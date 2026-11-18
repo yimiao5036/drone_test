@@ -8835,4 +8835,228 @@ TEST(MissionStateMachineTest, PreflightGate_RadarReadingRecoversAccepts) {
         << "受理后应按既有链路进入 S3 ARMING";
 }
 
+// ---------------------------------------------------------------------------
+// 65013 control_source / control_authority（2026-11-18）
+//
+// `control_source`（offset 6）自本版起填"最近一次发布意图的真实来源"；
+// `control_authority`（offset 51，新增）回答"我们此刻到底在不在控"，判据见
+// mission_state_machine.cpp 的 HasControlAuthority()（命令接口已注入 &&
+// 未被估计器降级/PX4 接管 && 最近意图仍在有效期内）。两者独立：
+// 有来源 ≠ 有控制权，降级让权也不该把来源抹成 0。
+// ---------------------------------------------------------------------------
+
+/// 等待满足谓词的 65013 快照（跳过状态迁移/周期回传产生的旧快照）。
+template <typename Predicate>
+std::optional<common::MissionStatus> WaitForStatus(
+    common::Topic<common::MissionStatus>::Subscription& subscription,
+    Predicate predicate, std::chrono::milliseconds timeout = 1500ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto message = subscription.WaitTakeFor(50ms);
+        if (!message) {
+            continue;
+        }
+        if (predicate(**message)) {
+            return **message;
+        }
+    }
+    return std::nullopt;
+}
+
+// 控制运行装配（已注入命令接口）自动起飞段：65014 受理 → S3 ARMING 每拍发布
+// 位置链起飞意图 → 65013 必须报告 control_authority=1 且 control_source=0
+// （位置链，真实来源；不是旧实现那个恒 0 的占位值）。
+// 注意：状态迁移当拍的 65013 是"迁移即发布"、此刻尚未发意图（authority=0），
+// 因此不能对第一条 kArming 快照直接断言，要等周期回传。
+TEST(MissionStateMachineTest, StatusReportsControlAuthorityAndPositionSourceInArming) {
+    AssignmentHarness harness;
+    ASSERT_TRUE(harness.Start(/*with_control=*/true, /*with_estimation=*/true))
+        << "夹具应启动并进入 S2 READY";
+    ASSERT_TRUE(harness.Send(MakeAssignment(61)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kArming)
+                    .has_value())
+        << "65014 受理后应进入 S3 ARMING";
+
+    const auto status = WaitForStatus(
+        harness.status_subscription, [](const common::MissionStatus& value) {
+            return value.state == common::MissionState::kArming &&
+                   value.control_authority == 1U;
+        }, 2500ms);
+    ASSERT_TRUE(status.has_value())
+        << "S3 持续发布起飞意图后，65013 应报告 control_authority=1";
+    EXPECT_EQ(status->control_source, 0U)
+        << "自动起飞走位置链：control_source 必须是真实来源 0";
+    EXPECT_EQ(harness.machine.CurrentState(), common::MissionState::kArming);
+    harness.machine.Stop();
+}
+
+// 只读装配（未注入命令接口，enable_control=false 的装配事实）：没有命令接口
+// 就没有控制权。产品语义下 65014 会以 kControlDisabled 被拒、无法自然进入 S3，
+// 所以这里用测试钩子把状态摆到 S3，仅验证 65013 的 authority 判据；S3 首拍
+// 因缺少命令接口按既有逻辑中止，本身就印证"不存在可下发的控制流"。
+TEST(MissionStateMachineTest, ReadOnlyAssemblyHasNoControlAuthorityInArming) {
+    auto config = MakeAssignmentHarnessConfig();
+    config.test_hooks_enabled = true;  // 只读装配无法经 65014 进入 S3
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    auto status_subscription = machine.StatusOutput().Subscribe(32);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+    // 地面待飞快照：S3 中止兜底需要最新飞行状态。
+    ASSERT_TRUE(PublishFlight(flight_topic, MakeGroundedFlight()));
+    ASSERT_TRUE(WaitForState(status_subscription, common::MissionState::kReady)
+                    .has_value());
+
+    machine.ForceStateForTest(common::MissionState::kArming);
+
+    // 强制迁移同步发布 kArming 快照；随后的 S3 中止可能再发 kReady，故按状态筛选。
+    const auto status = WaitForStatus(
+        status_subscription, [](const common::MissionStatus& value) {
+            return value.state == common::MissionState::kArming;
+        }, 1500ms);
+    ASSERT_TRUE(status.has_value()) << "强制迁移应发布一条 S3 状态快照";
+    EXPECT_EQ(status->control_authority, 0U)
+        << "未注入命令接口（只读装配）不得报告机载持有控制权";
+    EXPECT_EQ(status->control_source, 0U)
+        << "从未发布过控制意图时 control_source 保持 0";
+    machine.Stop();
+}
+
+// 估计器降级后控制权必须归零，且 control_source 保持降级前最后一次真实来源。
+// 装配复用 EstimatorGuard_FreezesMissionAndStopsIntents：喂 10m 相对高度的
+// Offboard 上锁快照 → 强推 S13 → S13a 每拍发下降意图（authority=1 的对照基线）；
+// 随后 z 单拍 -10m→-19m（9m 跳变）命中判据并锁存 → authority 必须回 0。
+TEST(MissionStateMachineTest, EstimatorDegradeDropsControlAuthority) {
+    auto config = MakeLandingDescentTestConfig();
+    // 工厂默认关闭判据（既有用例不模拟局部位置新鲜度）；本用例必须开启。
+    config.estimator_guard.enabled = true;
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto status_subscription = machine.StatusOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // S13a 装配：相对高度 10m、Offboard 6/0、上锁。
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -10.f,
+                                            TestMonotonicMs()))
+        << "S13a 初始快照应被 Topic 接收";
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               machine.CurrentState() != common::MissionState::kLanding) {
+            (void)PublishEstimatorGuardFlight(flight_topic, -10.f,
+                                              TestMonotonicMs());
+            std::this_thread::sleep_for(20ms);
+        }
+    }
+    ASSERT_EQ(machine.CurrentState(), common::MissionState::kLanding)
+        << "应已进入 S13 降落段（S13a）";
+
+    // 降级前基线：持续喂新鲜帧，等 65013 报告机载持有控制权。
+    // S13a 每决策拍发下降意图，因此 authority 必然在意图有效期内为 1。
+    std::optional<common::MissionStatus> controlled;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2500ms;
+        while (std::chrono::steady_clock::now() < deadline && !controlled) {
+            (void)PublishEstimatorGuardFlight(flight_topic, -10.f,
+                                              TestMonotonicMs());
+            while (auto message = status_subscription.TryTake()) {
+                if ((*message)->state == common::MissionState::kLanding &&
+                    (*message)->control_authority == 1U) {
+                    controlled = **message;
+                }
+            }
+            std::this_thread::sleep_for(100ms);
+        }
+    }
+    ASSERT_TRUE(controlled.has_value())
+        << "S13a 持续发布下降意图时，65013 应报告 control_authority=1";
+    ASSERT_FALSE(machine.EstimatorDegraded()) << "未注入跳变前不得锁存降级";
+    const uint8_t last_source = controlled->control_source;
+
+    // 注入降级：z 从 -10m 单拍跳到 -19m（9m），时间戳继续递增。
+    // 先空一个决策拍让输入队列排空，避免注入帧被"队列满静默丢弃"。
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -19.f,
+                                            TestMonotonicMs()))
+        << "降级注入快照应被 Topic 接收";
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !machine.EstimatorDegraded()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded())
+        << "S13a 期间 z 单拍 9m 跳变应锁存估计器降级";
+
+    // 降级后：继续喂新鲜快照让冻结分支的周期回传继续，等一条 authority=0 的 65013。
+    std::optional<common::MissionStatus> frozen;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 3000ms;
+        while (std::chrono::steady_clock::now() < deadline && !frozen) {
+            (void)PublishEstimatorGuardFlight(flight_topic, -19.f,
+                                              TestMonotonicMs());
+            while (auto message = status_subscription.TryTake()) {
+                if ((*message)->state == common::MissionState::kLanding &&
+                    (*message)->control_authority == 0U) {
+                    frozen = **message;
+                }
+            }
+            std::this_thread::sleep_for(100ms);
+        }
+    }
+    ASSERT_TRUE(frozen.has_value())
+        << "估计器降级后 65013 必须报告 control_authority=0";
+    EXPECT_EQ(frozen->control_source, last_source)
+        << "降级只让权（authority→0）：control_source 保持最后一次真实来源，"
+           "不得被清成固定值";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding)
+        << "降级后任务冻结，状态不得推进";
+    machine.Stop();
+}
+
+// 可选补充（视觉段）：S7 视觉伺服意图的 control_source 是 1（视觉），不是 0。
+// 装配复用 VisualServoFixture：S5→S6→S7 后每轮泵入新鲜姿态/视觉/测距，
+// 伺服意图持续发布期间 65013 必须报告 source=1。该夹具不注入命令接口
+// （HandoverFixture 本来就是只读装配），因此 authority 保持 0——正好验证
+// "有来源 ≠ 有控制权"。
+TEST(MissionStateMachineTest, StatusReportsVisualSourceInVisualTracking) {
+    VisualServoFixture f;
+    ASSERT_TRUE(f.started);
+    f.DriveToVisualTracking();
+    f.DrainIntents();
+
+    std::optional<common::MissionStatus> visual_status;
+    for (int round = 0; round < 20 && !visual_status; ++round) {
+        // 每轮约 120ms：保持姿态/视觉/测距三路新鲜，伺服意图持续发布。
+        (void)f.PumpAndCollect(/*rounds=*/1);
+        while (auto message = f.status_subscription.TryTake()) {
+            if ((*message)->state == common::MissionState::kVisualTracking &&
+                (*message)->control_source == 1U) {
+                visual_status = **message;
+            }
+        }
+    }
+    ASSERT_TRUE(visual_status.has_value())
+        << "S7 视觉伺服意图持续发布时，65013 应报告 control_source=1（视觉）";
+    EXPECT_EQ(visual_status->control_source, 1U)
+        << "视觉链路的 control_source 必须是真实来源 1";
+    EXPECT_EQ(visual_status->control_authority, 0U)
+        << "HandoverFixture 未注入命令接口（只读装配）：有来源不等于有控制权";
+}
+
 }  // namespace

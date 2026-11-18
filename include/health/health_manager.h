@@ -162,6 +162,7 @@ private:
         bool is_device = false;
         uint32_t health_bit = 0;
         uint32_t error_bit = 0;
+        uint32_t enabled_bit = 0;  ///< enabled_bits 的位（2026-11-18）
         uint64_t max_age_ms = 0;
         uint64_t last_receive_time_ms = 0;
         bool has_data = false;

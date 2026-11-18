@@ -708,6 +708,10 @@ public:
     /// 不动状态机当前状态与启动专属计数（transition_count_ 等），也不碰任何
     /// 遥测链路；调用方负责随后迁移状态并发布状态快照。
     void ResetSortieState() {
+        // 控制权记录随本轮任务一起清空（2026-11-18）：否则重置后 `intent_valid_for`
+        // 窗口内 `control_authority` 还可能短暂报 1，地面站会看到"刚重置就在控"。
+        last_intent_publish_ms_ = 0;
+        last_intent_control_source_ = 0;
         // 交接层迟滞计数复位；去重记忆一并清空，新一轮任务不得沿用旧帧计数。
         ResetHandoverHysteresis();
         last_counted_locked_frame_.reset();
@@ -3987,6 +3991,7 @@ private:
         (void)intent_output_.Publish(
             std::make_shared<const common::ControlIntent>(intent));
         last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = intent.control_source;
     }
 
     /// S3 入口初始化（TransitionTo 调用）：记录时序基准与 ACK 基线。
@@ -5088,6 +5093,7 @@ private:
         (void)intent_output_.Publish(
             std::make_shared<const common::ControlIntent>(intent));
         last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = intent.control_source;
 
         // 围栏钳制提示（2026-11-05）：记下本拍真正下发的局部 NED 引导点，
         // 供 EvaluateGuideOutsideFence 判断它是否被控制器钳到边界。
@@ -5164,6 +5170,8 @@ private:
         servo_intent_active_ = true;
         (void)intent_output_.Publish(
             std::make_shared<const common::ControlIntent>(*intent));
+        last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = intent->control_source;
     }
 
     /// 组装控制快照并计算 S7 视觉伺服意图（本任务核心）：
@@ -6496,8 +6504,12 @@ private:
         active_warning_bits_ = warnings;
     }
 
-    /// 发布任务状态回传。影子阶段control_source固定为0，表示未取得真实控制权。
-    // 发布不可变任务状态快照；影子阶段固定 control_source=0 且禁止拦截授权。
+    /// 发布任务状态回传（65013）。
+    ///
+    /// `control_source`（offset 6）自 2026-11-18 起填**最近一次发布意图的真实来源**
+    /// （0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），不再恒 0；`control_authority`
+    /// （offset 51，新增）回答"我们此刻到底在不在控"。之前恒发 0 且注释写
+    /// "影子阶段"，导致界面在自动起飞/接近/返航/降落时都显示"未取得控制权"。
     void PublishStatus(uint64_t now_ms) {
         common::MissionStatus status;
         {
@@ -6525,11 +6537,45 @@ private:
         status.header.valid_for_ms = kStatusValidForMs;
         status.header.source_id = 1;
         status.header.health = 1;
-        status.control_source = 0;
+        status.control_source = last_intent_control_source_;
+        status.control_authority = HasControlAuthority(now_ms) ? 1U : 0U;
         status.interception_authorized = false;
         (void)status_output_.Publish(std::make_shared<const common::MissionStatus>(status));
         last_status_publish_ms_ = now_ms;
         PublishFenceStatus(now_ms);
+    }
+
+    /// 机载此刻是否**真的在控** PX4（2026-11-18，65013 offset 51）。
+    ///
+    /// 判据只看能力，不看 `runtime.enable_control` 开关本身（与装配层约定一致：
+    /// 功能代码不按运行模式分支）：
+    /// 1. 命令接口已注入 —— 控制运行的装配事实，只读运行下注入不进来；
+    /// 2. 未被估计器降级、未被 PX4 接管（返航/降落段 `*_takeover_`）；
+    /// 3. 最近一次意图仍在 `intent_valid_for_ms_` 有效期内 —— 意图过期后
+    ///    FlightController 已按超时门禁刹停，再说"我们在控"就是骗人；
+    /// 4. 当前不在"地面/终态"（BOOT/SELF_CHECK/READY/DISARMED/FAILSAFE）——
+    ///    第 4 条是 2026-11-18 加的防御：重置/落地后 `last_intent_publish_ms_`
+    ///    可能还在有效期内（`ResetSortieState()` 也会清它），仅凭时间判会在
+    ///    重置后那一拍短暂报"在控"。
+    bool HasControlAuthority(uint64_t now_ms) const {
+        if (command_sender_ == nullptr || last_intent_publish_ms_ == 0U) {
+            return false;
+        }
+        if (estimator_degraded_ || return_px4_takeover_ || landing_takeover_) {
+            return false;
+        }
+        switch (CurrentState()) {
+            case common::MissionState::kBoot:
+            case common::MissionState::kSelfCheck:
+            case common::MissionState::kReady:
+            case common::MissionState::kDisarmed:
+            case common::MissionState::kFailsafe:
+                return false;
+            default:
+                break;
+        }
+        return now_ms >= last_intent_publish_ms_ &&
+               now_ms - last_intent_publish_ms_ <= intent_valid_for_ms_;
     }
 
     /// 发布围栏状态（65019）：按 fence.status_period 周期，地面站据此绘制区域
@@ -6967,6 +7013,9 @@ private:
     uint64_t landing_hold_intent_ms_ = 0;          ///< S13b 保持意图最近发布时刻
     uint64_t intent_sequence_ = 0;
     uint64_t last_intent_publish_ms_ = 0;
+    /// 最近一次发布意图的控制来源（0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），
+    /// 65013 `control_source` 直接用它（2026-11-18 起，之前恒发 0）。
+    uint8_t last_intent_control_source_ = 0;
     uint64_t intent_stale_count_ = 0;
     // ---- 引导点一阶低通（approach.guide_lowpass_ms，2026-11-02）----
     // 旧位置引导点低通状态已随 ApplyApproachPolicy 删除（2026-11-11）。

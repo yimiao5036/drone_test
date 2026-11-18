@@ -37,41 +37,60 @@ constexpr std::uint32_t kDeviceYoloBit = 1U << 1U;
 constexpr std::uint32_t kDevicePowerABit = 1U << 2U;
 constexpr std::uint32_t kDevicePowerBBit = 1U << 3U;
 
+// enabled_bits（2026-11-18，65012）：回答"这个来源装了没有"。
+// 布局：链路来源与 link_health_bits 同号；设备来源统一 +8（bit8 起），
+// 避免两套位图混用后 bit0 既可能是摄像头又可能是解码器
+// （详见 common/types.h 的 HealthStatus::enabled_bits）。
+constexpr std::uint32_t kEnabledCameraBit = kLinkCameraBit;
+constexpr std::uint32_t kEnabledPx4Bit = kLinkPx4Bit;
+constexpr std::uint32_t kEnabledGroundStationBit = kLinkGroundStationBit;
+constexpr std::uint32_t kEnabledLaserRangeBit = kLinkLaserRangeBit;
+constexpr std::uint32_t kEnabledVideoBit = kLinkVideoBit;
+constexpr std::uint32_t kEnabledDecoderBit = kDeviceDecoderBit << 8U;
+constexpr std::uint32_t kEnabledYoloBit = kDeviceYoloBit << 8U;
+constexpr std::uint32_t kEnabledPowerABit = kDevicePowerABit << 8U;
+constexpr std::uint32_t kEnabledPowerBBit = kDevicePowerBBit << 8U;
+
 constexpr std::chrono::milliseconds kMonitorPeriod{100};
 
 struct SourceSpec {
     bool is_device = false;
     std::uint32_t health_bit = 0;
     std::uint32_t error_bit = 0;
+    std::uint32_t enabled_bit = 0;
 };
 
 std::optional<SourceSpec> FindSourceSpec(const std::string& name) {
     if (name == source_names::kCamera) {
-        return SourceSpec{false, kLinkCameraBit, error_bits::kCamera};
+        return SourceSpec{false, kLinkCameraBit, error_bits::kCamera, kEnabledCameraBit};
     }
     if (name == source_names::kPx4) {
-        return SourceSpec{false, kLinkPx4Bit, error_bits::kPx4};
+        return SourceSpec{false, kLinkPx4Bit, error_bits::kPx4, kEnabledPx4Bit};
     }
     if (name == source_names::kGroundStation) {
-        return SourceSpec{false, kLinkGroundStationBit, error_bits::kGroundStation};
+        return SourceSpec{false, kLinkGroundStationBit, error_bits::kGroundStation,
+                          kEnabledGroundStationBit};
     }
     if (name == source_names::kLaserRange) {
-        return SourceSpec{false, kLinkLaserRangeBit, error_bits::kLaserRange};
+        return SourceSpec{false, kLinkLaserRangeBit, error_bits::kLaserRange,
+                          kEnabledLaserRangeBit};
     }
     if (name == source_names::kVideo) {
-        return SourceSpec{false, kLinkVideoBit, error_bits::kVideo};
+        return SourceSpec{false, kLinkVideoBit, error_bits::kVideo, kEnabledVideoBit};
     }
     if (name == source_names::kVideoDecoder) {
-        return SourceSpec{true, kDeviceDecoderBit, error_bits::kVideoDecoder};
+        return SourceSpec{true, kDeviceDecoderBit, error_bits::kVideoDecoder,
+                          kEnabledDecoderBit};
     }
     if (name == source_names::kYolo) {
-        return SourceSpec{true, kDeviceYoloBit, error_bits::kYolo};
+        return SourceSpec{true, kDeviceYoloBit, error_bits::kYolo,
+                          kEnabledYoloBit};
     }
     if (name == source_names::kPowerA) {
-        return SourceSpec{true, kDevicePowerABit, error_bits::kPower};
+        return SourceSpec{true, kDevicePowerABit, error_bits::kPower, kEnabledPowerABit};
     }
     if (name == source_names::kPowerB) {
-        return SourceSpec{true, kDevicePowerBBit, error_bits::kPower};
+        return SourceSpec{true, kDevicePowerBBit, error_bits::kPower, kEnabledPowerBBit};
     }
     return std::nullopt;
 }
@@ -249,6 +268,7 @@ bool HealthManager::RegisterSource(const std::string& name,
     sources_.emplace(name, SourceState{source_spec->is_device,
                                        source_spec->health_bit,
                                        source_spec->error_bit,
+                                       source_spec->enabled_bit,
                                        max_age_ms,
                                        0,
                                        false,
@@ -389,6 +409,9 @@ void HealthManager::PublishSnapshot(std::uint64_t now_ms) {
                 recovered_sources.push_back(name);
             }
 
+            // 已注册位：只要该来源登记过就置位（与健康无关），供地面站区分
+            // "没装/没跑" 与 "坏了"。
+            snapshot.enabled_bits |= source.enabled_bit;
             if (fresh) {
                 if (source.is_device) {
                     snapshot.device_health_bits |= source.health_bit;

@@ -832,6 +832,9 @@ private:
             const bool event = !latest_mission_status_ ||
                                next.state != latest_mission_status_->state ||
                                next.control_source != latest_mission_status_->control_source ||
+                               // 2026-11-18：控制权归属是操作员最关心的开关态，变化必须
+                               // 立即下行（否则最多晚 mission_status_send_interval=500ms）。
+                               next.control_authority != latest_mission_status_->control_authority ||
                                next.task_phase != latest_mission_status_->task_phase ||
                                next.active_warning_bits != latest_mission_status_->active_warning_bits ||
                                next.interception_authorized != latest_mission_status_->interception_authorized ||
@@ -2118,6 +2121,10 @@ private:
         WriteLe<uint8_t>(payload, 30, config_.aircraft_component_id);
         WriteLe<uint8_t>(payload, 31, cpu_load_valid ? 0x01U : 0x00U);
         WriteLe<uint64_t>(payload, 32, health.header.receive_time_ms);
+        // 2026-11-18：`enabled_bits`（已注册位）占用原保留区 40~43，payload_len
+        // 仍固定 60。布局见 common/types.h 的 HealthStatus::enabled_bits；
+        // 旧地面站读不到也不影响既有位（它是"装了没有"，不是健康位）。
+        WriteLe<uint32_t>(payload, 40, health.enabled_bits);
         // 保留尾字节非零，确保 MAVLink V2_EXTENSION 短帧 payload_len 固定为60。
         WriteLe<uint8_t>(payload, 54, 1);
         return SendStatusExtension(kHealthStatusMessageType, payload);
@@ -2143,6 +2150,10 @@ private:
         WriteLe<uint32_t>(payload, 44, mission.target_id);
         WriteLe<uint8_t>(payload, 48, static_cast<uint8_t>(mission.availability));
         WriteLe<uint8_t>(payload, 49, mission.interceptor_type);
+        // 2026-11-18：`control_authority`（控制权归属 0=未取得 1=机载持有）占用
+        // 原保留区 offset 51，payload_len 仍固定 60。`control_source`（offset 6）
+        // 从本版起填真实来源，不再恒 0。
+        WriteLe<uint8_t>(payload, 51, mission.control_authority);
         // 65013 v3（2026-10-29）：围栏区域与状态。offset 28~31 / 50 均为原保留区，
         // 0~27 与 v1、40~49 与 v2 完全一致（v1/v2 对端读不到新字段即视为无区域）。
         WriteLe<uint16_t>(payload, 28, mission.zone_id);

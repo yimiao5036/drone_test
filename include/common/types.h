@@ -740,6 +740,15 @@ struct HealthStatus {
     uint32_t data_freshness_bits = 0;
     /// 活动错误位：bit0摄像头 bit1解码器 bit2YOLO bit3PX4 bit4地面站 bit5图传 bit6~7预留
     uint32_t error_bits = 0;
+    /// 已注册位（2026-11-18 新增，65012）：回答"这个来源装了没有"，与 health 位分开。
+    /// 位布局：bit0~7 = 链路来源，**与 `link_health_bits` 同号**（bit0 摄像头、
+    /// bit1 PX4、bit2 地面站、bit3 激光测距预留、bit4 图传）；bit8~15 = 设备来源，
+    /// 编号 = 8 + `device_health_bits` 的位号（bit8 解码器、bit9 NPU/YOLO、
+    /// bit10/bit11 电源预留）。
+    /// 为什么必须分开：health 位的语义是「**已注册且健康**」，位为 0 有两种含义——
+    /// 没跑（仿真/未装配）与坏了。旧界面把"没启 RKNN、没接双目"显示成红色"异常"，
+    /// 现场会误判成设备故障（2026-11-18 实机截图核对时发现）。
+    uint32_t enabled_bits = 0;
     float cpu_load_pct = std::numeric_limits<float>::quiet_NaN();  ///< 算力板负载；无有效采样时为NaN
     uint32_t timeout_event_count = 0;  ///< 累计进入超时状态的事件次数
 };
@@ -835,8 +844,16 @@ struct MissionStatus {
     MessageHeader header;
     MissionState state = MissionState::kBoot;  ///< 当前任务状态
     uint64_t state_entered_ms = 0;             ///< 进入当前状态的时间
-    uint8_t control_source = 0;                ///< 当前控制来源（与 ControlIntent 一致）
-    uint8_t task_phase = 0;                    ///< 任务阶段（实现期定义）
+    /// **当前在用的控制来源**（2026-11-18 起填真实值，与 `ControlIntent` 同号）：
+    /// 0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护。取"最近一次发布意图"的来源；
+    /// 从未发过意图时为 0。**它不代表"我们此刻在不在控"**——那看 `control_authority`。
+    /// （2026-11-18 之前恒发 0，注释写"影子阶段"，该说法已废弃；旧固件仍恒为 0。）
+    uint8_t control_source = 0;
+    /// 控制权归属（2026-11-18，65013 新增）：0=未取得 1=机载持有。
+    /// 判据 = 命令接口已注入（控制运行的装配事实）+ 未被估计器降级/PX4 接管
+    /// + 最近一次意图仍在有效期内。旧地面站忽略该字节即可（payload 长度不变）。
+    uint8_t control_authority = 0;
+    uint8_t task_phase = 0;                    ///< 任务阶段（实现期定义；当前等于 MissionState 数值）
     uint32_t active_warning_bits = 0;          ///< 激活的告警位
     float front_distance_m = std::numeric_limits<float>::quiet_NaN();  ///< 前向障碍距离；无效为 NaN
     bool interception_authorized = false;      ///< 拦截授权

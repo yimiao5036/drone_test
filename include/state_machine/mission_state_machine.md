@@ -209,6 +209,20 @@ bit8 =「围栏停止点预测已介入」（`kWarningPredictedFenceBreach`）�
 `assignment_id` 只重发原 65015、起飞原点记录。`PublishStatus` 的 65013 v2
 字段（`assignment_id/target_id/availability/interceptor_type`）同步填写。
 
+**65013 控制来源与控制权（2026-11-18）**：`PublishStatus` 的 `control_source`（offset 6）
+不再恒 0，改填 `last_intent_control_source_`——在三个意图发布点同步记录（S3/S4 起飞意图、
+S5/S6/S12 位置引导意图、S7 视觉伺服意图），取值域 `0=位置 1=视觉 2=安全 3=遥控器
+4=PX4 保护`，**从未发过意图为 0**；本状态机自身只产出 0/1（视觉分支的安全意图同样走 1）。
+新增 `control_authority`（offset 51）由 `HasControlAuthority()` 判定：**命令接口已注入 &&
+未被估计器降级 && 未被返航/降落段的 PX4 接管 && 最近一次意图仍在 `intent_valid_for`
+有效期内 && 当前不在地面/终态（BOOT/SELF_CHECK/READY/DISARMED/FAILSAFE）**——
+后一条是 2026-11-18 补的防御（重置后上一拍意图可能还没过期）；
+`ResetSortieState()` 同时把 `last_intent_publish_ms_` 清零。只读运行（命令接口未注入）
+或意图过期恒 0；该字节变化经 `DrainStatusInputs()` 立即下行，不等状态周期。二者分工：`control_source` 答
+"最近一次意图来自哪条链"，`control_authority` 答"此刻在不在控"，旧地面站忽略 offset 51
+即可（payload 仍 60 字节）。字段定义见 `docs/数据接口文档.md` §3.4.1，界面误报排查见
+`docs/故障排查手册.md` §17.15。
+
 **65014 取消、S5 target_id 过滤与目标等待/丢失（Task 10，2026-10-22，设计
 §5.1/§7.5）**：
 
@@ -1385,6 +1399,12 @@ ctest --test-dir build --output-on-failure
 - 启动后发布`BOOT -> SELF_CHECK`。
 - PX4导航快照有效后进入`READY`。
 - 合法`GroundStationTarget`进入`GPS_APPROACH`并发布`MissionStatus`。
+- 65013 控制来源与控制权（2026-11-18）：`StatusReportsControlAuthorityAndPositionSourceInArming`
+  （起飞段 `control_source=0`、`control_authority=1`）、
+  `StatusReportsVisualSourceInVisualTracking`（S7 视觉伺服段 `control_source=1`、
+  `control_authority=1`）、`ReadOnlyAssemblyHasNoControlAuthorityInArming`（命令接口未注入 →
+  `control_authority` 恒 0）、`EstimatorDegradeDropsControlAuthority`（估计器降级 → 掉权，
+  `control_source` 保持降级前最后一次真实来源）。
 - 未绑定估计输入时`IntentOutput()`不发布自动控制意图（兜底）。
 - 绑定估计输入后 S5 发布`kPositionGuide`意图：指向估计目标、`control_source=0`、
   reason_code 带 bit31 控制权请求位、`valid_until_ms = receive_time_ms + valid_for_ms`。

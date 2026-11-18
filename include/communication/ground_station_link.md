@@ -94,8 +94,8 @@ Px4Link::StateOutput()
   见 `docs/故障排查手册.md` §17.9.1）。`alt` 仍是 `MSL`（EKF 绝对海拔），两者口径不同，
   地面站不要互相换算。
 - 接收方向处理来源`255/190`的GCS心跳、TIMESYNC和`V2_EXTENSION`承载的目标位置；其他合法MAVLink消息计入接收统计但不执行，不存在地面站到PX4的控制转发。实链验证中状态和`TRACK_TARGET_UPDATE`均采用MAVLink2短帧承载：`V2_EXTENSION`头部5字节加协议有效55字节，`mavlink_payload_len=60`，不要求发送满长扩展payload。
-- `HEALTH_STATUS`使用私有`message_type=65012`（版本1），`MISSION_STATUS`使用私有`message_type=65013`（版本2）；两者均为飞机→地面站单向状态消息，不返回ACK。状态变化由输入Topic事件触发立即发送，未变化时按JSON周期发送。65013 v2 在 offset 40/44/48/49 写入`assignment_id/target_id/availability/interceptor_type`，offset 0~39 与 v1 不变；`kHealthStatusProtocolVersion`与`kMissionStatusProtocolVersion`独立，不再共用版本常量。
-- 健康状态字段布局见`docs/地面站目标位置与时间同步协议.md` §13；任务状态中的距离使用毫米整数，未知值为`INT32_MIN`，CPU负载使用百分之一整数。
+- `HEALTH_STATUS`使用私有`message_type=65012`（版本1），`MISSION_STATUS`使用私有`message_type=65013`（版本2）；两者均为飞机→地面站单向状态消息，不返回ACK。状态变化由输入Topic事件触发立即发送，未变化时按JSON周期发送。65013 v2 在 offset 40/44/48/49 写入`assignment_id/target_id/availability/interceptor_type`，offset 51 写入`control_authority`（2026-11-18 增，见下节），offset 0~39 与 v1 不变；`kHealthStatusProtocolVersion`与`kMissionStatusProtocolVersion`独立，不再共用版本常量。
+- 健康状态帧布局见`docs/地面站目标位置与时间同步协议.md` §14.2、任务状态帧布局见同文 §14.3；任务状态中的距离使用毫米整数，未知值为`INT32_MIN`，CPU负载使用百分之一整数。
 - 65014 `MISSION_ASSIGN`只接受地面站来源`255/190`。先校验`message.len >= 60`，再要求`V2_EXTENSION.target_system/target_component`与payload offset 50/51同时等于本机二元身份、offset 54=1；任一不满足即计数并按第1次及每满100次WARN丢弃，不发布、不回65015。地址匹配后链路层原样发布`MissionAssignment`（含protocol_version/flags/target_id），语义拒绝由状态机负责。
 - 65015 `MISSION_ASSIGN_ACK`订阅状态机的`Topic<MissionAssignmentAck>`，逐条编码：offset 0 版本、1 assignment_id、5 target_id、9 result、10 reason、11 mission_state、12 availability、26/27 本机身份、54=1；以本机身份发往`255/190`。链路层不生成回执、不重发，发送失败只记账并节流日志。
 - 飞机在收到合法GCS心跳后主动发送定向TIMESYNC请求；请求`tc1=0`、`ts1=飞机单调纳秒`、target=`255/190`。
@@ -104,6 +104,27 @@ Px4Link::StateOutput()
 - GCS心跳超时会清空同步状态；同步样本独立超时也会从`SYNCHRONIZED`退回未同步。
 - 同时支持响应地面站发起的广播或定向TIMESYNC请求，响应target回填`255/190`。
 - `Start()`前必须绑定飞行状态Topic；`Start/Stop`幂等，停止后可以重新启动。
+
+### 65012/65013 新增字段的偏移（2026-11-18）
+
+`SendHealthStatus()`与`SendMissionStatus()`只在**原保留区**写入新字段：两帧
+`mavlink_payload_len`仍固定 60、尾部 offset 54 仍为`1`、协议版本仍是 65012 v1 / 65013 v2
+（完整帧布局见`docs/地面站目标位置与时间同步协议.md` §14.2/§14.3）。
+
+| 消息 | 编码函数 | offset | 字段 | 宽 | 语义 |
+|---|---|---:|---|---:|---|
+| 65012 | `SendHealthStatus()` | 40~43 | `enabled_bits` | u32 小端 | **已注册位**：答"这个来源装了没有"，与健康无关；位布局见`docs/数据接口文档.md` §3.4 |
+| 65013 | `SendMissionStatus()` | 6 | `control_source` | u8 | **最近一次发布意图的真实来源**（0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护；从未发过意图为 0）。旧固件恒发 0，**不代表在控** |
+| 65013 | `SendMissionStatus()` | 51 | `control_authority` | u8 | **控制权归属**：0=未取得 1=机载持有 |
+
+- 65012 的 offset 40~53 原是一整段`reserved`：`enabled_bits`只占 40~43，44~53 继续保留。
+- 65013 的 offset 50~53 原是`reserved`：50 自 2026-10-29 起为`fence_state`，
+  `control_authority`只占 51，52~53 继续保留。`control_source`是字段改义，**宽度与偏移都没变**。
+- 两个新字段都不改变帧长与版本号，**旧地面站忽略即可**；旧解析器读到 40~43/51 非零也只是
+  读到"保留区里有值"，不影响既有字段。新增字段时继续遵守"只占保留区、长度不变"。
+- 编码取值来自`common::HealthStatus::enabled_bits`（`RegisterSource()`记位号、每拍置位）
+  与`common::MissionStatus::control_source`/`control_authority`（状态机 `PublishStatus()` 填），
+  链路层只做字节搬移，不参与判定。
 
 ### 串口链路自愈（2026-10-30 增）
 
@@ -201,7 +222,7 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
-`tests/communication/ground_station_link_test.cpp`使用Linux PTY覆盖：配置校验、未绑定拒绝启动、MAVLink 2飞机二元身份心跳、捕网-02与火箭-01身份、飞行快照字段编码、健康/任务状态`V2_EXTENSION`字段与短帧长度（65012 v1、65013 v2 扩展字段）、GCS来源过滤与心跳超时、TIMESYNC请求字段、offset/RTT估算、错误target拒绝、同步超时、响应地面站TIMESYNC请求、幂等停止和重启；65014 地址双字段匹配发布、帧头/payload 地址不匹配静默丢弃、语义字段原样发布、截断短帧安全丢弃，以及65015字段/版本/身份编码。2026-10-30 新增用例：`RecoversSerialLinkAfterReadErrors`（关闭 PTY 主端→链路置未连接→换新 PTY 后自动重连并重新等心跳）、`FenceZoneRejectsInvalidActionAndAltitudeBand`（action=3、高度带倒置整帧拒收，action=2 正常发布）、`TrackTargetAcceptsTruncatedAltReference` 与 `TrackTargetUpdateRejectsTruncatedFrame`（65010 的 59/55 字节边界）、`TelemetrySendFailureRetriesWithBackoff`（周期发送失败按 100ms 退避重试）、`TimeSyncDegradesWhenJitterExceedsThreshold`、`TimeSyncStatusPublishIsLowFrequency`、`FenceZoneReportEncodesWideOffsetsAsV2Frames`、`FenceZoneFramedAssemblesTwoFrames`、`FenceZoneFramedDropsFrameWithoutFirst`、`FenceZoneFramedRejectsInconsistentFrameCount`、`FenceZoneReportRejectsTooManyVertices`。硬件阶段已在香橙派/HM30/Web闭环确认基础链路；TIMESYNC已使用`tools/ground_station_time_sync_responder.py`完成捕网-01实机采样，RTT中位数约78ms，历史最大约203ms，offset jitter常见约20～50ms，主动测量偶发超时率低于1%，忽略包为0。
+`tests/communication/ground_station_link_test.cpp`使用Linux PTY覆盖：配置校验、未绑定拒绝启动、MAVLink 2飞机二元身份心跳、捕网-02与火箭-01身份、飞行快照字段编码、健康/任务状态`V2_EXTENSION`字段与短帧长度（65012 v1、65013 v2 扩展字段；含 2026-11-18 的`enabled_bits`@40~43、`control_source`/`control_authority`@6/51）、GCS来源过滤与心跳超时、TIMESYNC请求字段、offset/RTT估算、错误target拒绝、同步超时、响应地面站TIMESYNC请求、幂等停止和重启；65014 地址双字段匹配发布、帧头/payload 地址不匹配静默丢弃、语义字段原样发布、截断短帧安全丢弃，以及65015字段/版本/身份编码。2026-10-30 新增用例：`RecoversSerialLinkAfterReadErrors`（关闭 PTY 主端→链路置未连接→换新 PTY 后自动重连并重新等心跳）、`FenceZoneRejectsInvalidActionAndAltitudeBand`（action=3、高度带倒置整帧拒收，action=2 正常发布）、`TrackTargetAcceptsTruncatedAltReference` 与 `TrackTargetUpdateRejectsTruncatedFrame`（65010 的 59/55 字节边界）、`TelemetrySendFailureRetriesWithBackoff`（周期发送失败按 100ms 退避重试）、`TimeSyncDegradesWhenJitterExceedsThreshold`、`TimeSyncStatusPublishIsLowFrequency`、`FenceZoneReportEncodesWideOffsetsAsV2Frames`、`FenceZoneFramedAssemblesTwoFrames`、`FenceZoneFramedDropsFrameWithoutFirst`、`FenceZoneFramedRejectsInconsistentFrameCount`、`FenceZoneReportRejectsTooManyVertices`。硬件阶段已在香橙派/HM30/Web闭环确认基础链路；TIMESYNC已使用`tools/ground_station_time_sync_responder.py`完成捕网-01实机采样，RTT中位数约78ms，历史最大约203ms，offset jitter常见约20～50ms，主动测量偶发超时率低于1%，忽略包为0。
 
 ## 排查与修改要点
 

@@ -1909,5 +1909,128 @@ TEST(GroundStationLinkTest, FenceZoneReportRejectsTooManyVertices) {
     link.Stop();
 }
 
+// 2026-11-18（65012）：enabled_bits（已注册位）编码在**原保留区 offset 40~43**，
+// 小端 uint32，payload_len 仍固定 60（尾部哨兵 offset 54 保证 MAVLink2 不截尾零）。
+// 0x00000301 = bit0（摄像头，链路来源与 link_health_bits 同号）+ bit8（解码器）
+// + bit9（YOLO），逐字节断言确认小端布局。
+TEST(GroundStationLinkTest, EncodesHealthEnabledBitsInReservedArea) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.health_status_send_interval = 100ms;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    common::Topic<common::HealthStatus> health_status;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    link.SetHealthInput(health_status);
+    ASSERT_TRUE(link.Start());
+
+    common::HealthStatus health;
+    health.header.sequence = 71;
+    health.enabled_bits = 0x0301U;  // bit0 + bit8 + bit9
+    // 既有健康位一并赋值：验证新字段占用保留区后不影响 offset 5/9 的旧字段。
+    health.link_health_bits = 0x01U;
+    health.device_health_bits = 0x03U;
+    ASSERT_TRUE(health_status.Publish(
+        std::make_shared<const common::HealthStatus>(health)).accepted);
+
+    mavlink_message_t health_message{};
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            if (message.msgid != MAVLINK_MSG_ID_V2_EXTENSION) {
+                return false;
+            }
+            mavlink_v2_extension_t extension{};
+            mavlink_msg_v2_extension_decode(&message, &extension);
+            return extension.message_type == kHealthStatusMessageType &&
+                   ReadLe<uint32_t>(extension.payload, 1) == 71U;
+        }, 800ms, &health_message));
+    mavlink_v2_extension_t health_extension{};
+    mavlink_msg_v2_extension_decode(&health_message, &health_extension);
+
+    EXPECT_EQ(health_message.len, 60)
+        << "65012 仍是固定 60 字节短帧（新增字段只占用原保留区）";
+    // offset 40~43 小端 == 0x00000301：低字节 0x01、次字节 0x03。
+    EXPECT_EQ(ReadLe<uint8_t>(health_extension.payload, 40), 0x01U)
+        << "enabled_bits 低字节 = bit0 摄像头";
+    EXPECT_EQ(ReadLe<uint8_t>(health_extension.payload, 41), 0x03U)
+        << "enabled_bits 次字节 = bit8 解码器 + bit9 YOLO";
+    EXPECT_EQ(ReadLe<uint8_t>(health_extension.payload, 42), 0x00U);
+    EXPECT_EQ(ReadLe<uint8_t>(health_extension.payload, 43), 0x00U);
+    EXPECT_EQ(ReadLe<uint32_t>(health_extension.payload, 40), 0x00000301U)
+        << "offset 40..43 小端必须等于 0x00000301";
+    EXPECT_EQ(ReadLe<uint8_t>(health_extension.payload, 54), 1U)
+        << "长度哨兵必须仍在 offset 54";
+    // 旧字段不受影响。
+    EXPECT_EQ(ReadLe<uint32_t>(health_extension.payload, 5), 0x01U);
+    EXPECT_EQ(ReadLe<uint32_t>(health_extension.payload, 9), 0x03U);
+    link.Stop();
+}
+
+// 2026-11-18（65013）：control_source（offset 6）从本版起填真实来源；
+// control_authority（offset 51，原保留区）表示"机载此刻是否真的在控"。
+// 两者独立：authority 归零不得把 source 也抹掉（source 是"最后在用的来源"）。
+TEST(GroundStationLinkTest, EncodesControlSourceAndAuthorityBytes) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.mission_status_send_interval = 100ms;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    common::Topic<common::MissionStatus> mission_status;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    link.SetMissionStatusInput(mission_status);
+    ASSERT_TRUE(link.Start());
+
+    common::MissionStatus mission;
+    mission.header.sequence = 31;
+    mission.control_source = 1;     // 1=视觉链
+    mission.control_authority = 1;  // 1=机载持有
+    ASSERT_TRUE(mission_status.Publish(
+        std::make_shared<const common::MissionStatus>(mission)).accepted);
+
+    mavlink_message_t controlled_message{};
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            if (message.msgid != MAVLINK_MSG_ID_V2_EXTENSION) {
+                return false;
+            }
+            mavlink_v2_extension_t extension{};
+            mavlink_msg_v2_extension_decode(&message, &extension);
+            return extension.message_type == kMissionStatusMessageType &&
+                   ReadLe<uint32_t>(extension.payload, 1) == 31U;
+        }, 800ms, &controlled_message));
+    mavlink_v2_extension_t controlled_extension{};
+    mavlink_msg_v2_extension_decode(&controlled_message, &controlled_extension);
+    EXPECT_EQ(controlled_message.len, 60)
+        << "65013 仍是固定 60 字节短帧（control_authority 占用原保留区 offset 51）";
+    EXPECT_EQ(ReadLe<uint8_t>(controlled_extension.payload, 6), 1U)
+        << "control_source 必须编码真实来源（1=视觉）";
+    EXPECT_EQ(ReadLe<uint8_t>(controlled_extension.payload, 51), 1U)
+        << "control_authority 编码在 offset 51（1=机载持有）";
+
+    // 再看"未取得控制权"：只改 authority，source 保持最后真实来源。
+    mission.header.sequence = 32;
+    mission.control_authority = 0;
+    ASSERT_TRUE(mission_status.Publish(
+        std::make_shared<const common::MissionStatus>(mission)).accepted);
+    mavlink_message_t released_message{};
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            if (message.msgid != MAVLINK_MSG_ID_V2_EXTENSION) {
+                return false;
+            }
+            mavlink_v2_extension_t extension{};
+            mavlink_msg_v2_extension_decode(&message, &extension);
+            return extension.message_type == kMissionStatusMessageType &&
+                   ReadLe<uint32_t>(extension.payload, 1) == 32U;
+        }, 800ms, &released_message));
+    mavlink_v2_extension_t released_extension{};
+    mavlink_msg_v2_extension_decode(&released_message, &released_extension);
+    EXPECT_EQ(ReadLe<uint8_t>(released_extension.payload, 51), 0U)
+        << "control_authority=0（未取得）必须原样编码";
+    EXPECT_EQ(ReadLe<uint8_t>(released_extension.payload, 6), 1U)
+        << "authority 归零不代表来源变 0：control_source 仍应为最后一次真实来源";
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

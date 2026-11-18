@@ -11,7 +11,7 @@
 - 注册需要监控的数据源及其最大允许数据年龄 `max_age_ms`；
 - 接收各模块上报的最近数据到达时间；
 - 按单调时钟判断数据是否新鲜，识别链路断开、设备异常和数据超时；
-- 汇总链路健康位、设备健康位、数据新鲜度位、错误位和算力板负载；
+- 汇总链路健康位、设备健康位、数据新鲜度位、错误位、**已注册位（`enabled_bits`）**和算力板负载；
 - 周期性发布 `common::HealthStatus`；
 - 统计数据超时事件和内部错误次数，供状态机和诊断工具观察；
 - 为状态机提供任务相关的安全门禁输入，例如“PX4遥测是否新鲜”“视频/NPU是否可用”。
@@ -73,10 +73,11 @@ Topic<common::HealthStatus>
 | `device_health_bits` | 设备健康位：bit0解码器、bit1 NPU/YOLO、bit2~3兼容预留 |
 | `data_freshness_bits` | 数据新鲜度位，与链路位顺序一致；`0` 表示新鲜，`1` 表示超时 |
 | `error_bits` | 活动错误位：bit0摄像头、bit1解码器、bit2YOLO、bit3PX4、bit4地面站、bit5图传、bit6~7兼容预留 |
+| `enabled_bits` | **已注册位**（2026-11-18 增）：bit0~7 链路来源与 `link_health_bits` 同号、bit8~15 设备来源 = 8 + `device_health_bits` 位号；`1=该来源已注册`，**与健康无关**，见 §3.5 |
 | `cpu_load_pct` | 算力板CPU总负载百分比；采样预热或读取失败时为NaN |
 | `timeout_event_count` | 累计进入数据超时状态的事件次数；持续超时不重复累计 |
 
-当前实现冻结位语义：健康位中 `1` 表示对应数据源已注册且数据新鲜，`0` 表示未注册或不可用；`data_freshness_bits` 中 `1` 表示对应链路数据超时，`0` 表示未超时。未注册的源不会被当作故障。CPU负载由Linux `/proc/stat` 相邻累计值差分计算，表示所有逻辑核心的整机综合利用率；首个样本只用于预热，读取失败或差分非法时发布NaN，并由状态协议有效位通知地面站显示未知。Linux `top`进程行的`%CPU`通常以单个逻辑核心100%计，与本字段口径不同。现有摄像头、解码器、YOLO、PX4、地面站和图传模块已接入活动错误上报；bit6~7仅保留协议兼容，当前产品不再接入独立激光雷达和电源监测。
+当前实现冻结位语义：健康位中 `1` 表示对应数据源已注册且数据新鲜，`0` 表示未注册或不可用；`data_freshness_bits` 中 `1` 表示对应链路数据超时，`0` 表示未超时。未注册的源不会被当作故障。**`enabled_bits` 与健康位正交**：它只表示"注册过"，不随数据新鲜度变化，用于把"没注册"从健康位 0 里区分出来（§3.5）。CPU负载由Linux `/proc/stat` 相邻累计值差分计算，表示所有逻辑核心的整机综合利用率；首个样本只用于预热，读取失败或差分非法时发布NaN，并由状态协议有效位通知地面站显示未知。Linux `top`进程行的`%CPU`通常以单个逻辑核心100%计，与本字段口径不同。现有摄像头、解码器、YOLO、PX4、地面站和图传模块已接入活动错误上报；bit6~7仅保留协议兼容，当前产品不再接入独立激光雷达和电源监测。
 
 ### 2.3 Topic 与生命周期
 
@@ -122,7 +123,44 @@ HealthManager 只发布事实快照，例如 PX4 数据已超时、YOLO 最近�
 
 具体名称、最大年龄和错误位必须与配置、模块实现和地面站协议同步，不能只修改其中一处。
 
-### 3.5 当前实现状态
+### 3.5 已注册位 `enabled_bits`（2026-11-18 增）
+
+**它答的是"装了没有"，不答健不健康。** 健康位（`link_health_bits`/`device_health_bits`）的
+语义是"**已注册且健康**"，所以位为 0 有两种完全不同的含义——"没跑/没装"和"坏了"，
+界面无法区分。2026-11-18 现场看「系统状态」抽屉时，SITL/无 RKNN 环境下的"解码器/NPU-YOLO"
+显示红色「异常」，实际是没装/没跑；`enabled_bits` 就是让界面能把它画成灰色「未启用」。
+
+产生过程（只登记、不判健康）：
+
+1. `RegisterSource(name, max_age_ms)` 按数据源名在 `SourceSpec` 里查出该源的 `enabled_bit`，
+   连同 `health_bit`/`error_bit` 一起存进 `SourceState`（`src/health/health_manager.cpp`）；
+2. 每次 `PublishSnapshot()` 汇总时，对**每个已注册来源**执行 `snapshot.enabled_bits |=
+   source.enabled_bit`——**无条件置位**，与数据是否新鲜、是否有活动错误都无关；
+3. 因此快照里该位为 1 等价于"本进程注册过这个源"；为 0 只可能是"没注册"（仿真/未装配/
+   没接硬件）。
+
+位布局（链路来源与 `link_health_bits` 同号，设备来源统一 +8，避免两套位图混用后
+bit0 既可能是摄像头又可能是解码器）：
+
+| 位 | 含义 | 说明 |
+|---:|---|---|
+| bit0 | 摄像头链路 | 与 `link_health_bits` bit0 同号 |
+| bit1 | PX4 链路 | 与 `link_health_bits` bit1 同号 |
+| bit2 | 地面站电台 | 与 `link_health_bits` bit2 同号 |
+| bit3 | 激光测距（兼容预留） | 当前产品不装配，恒 0 |
+| bit4 | 图传 | 与 `link_health_bits` bit4 同号 |
+| bit5~7 | 保留 | 与 `link_health_bits` 对齐 |
+| bit8 | 解码器 | = 8 + `device_health_bits` 位号 |
+| bit9 | NPU/YOLO | = 8 + `device_health_bits` 位号 |
+| bit10 | 电源 A（兼容预留） | 当前产品不装配，恒 0 |
+| bit11 | 电源 B（兼容预留） | 当前产品不装配，恒 0 |
+| bit12~15 | 保留 | — |
+
+消费口径：`enabled_bits` 位=0 → 灰色「未启用」；位=1 但对应健康位=0 → 红色「异常」
+（真的坏了/掉线）；两位都=1 → 正常。它不参与状态机的安全门禁判断，只用于诊断显示；
+下行编码占用 65012 payload offset 40~43（原保留区，帧长仍 60 字节，旧地面站忽略即可）。
+
+### 3.6 当前实现状态
 
 当前仓库已经实现 `HealthManager` 真实类，保留 `HealthManagerStub` 供骨架冒烟测试：
 
@@ -131,6 +169,7 @@ HealthManager 只发布事实快照，例如 PX4 数据已超时、YOLO 最近�
 - `ReportData()`保存最近接收时间并清除时间更早的活动错误，`ReportError()`按标准映射置活动错误位；
 - 独立监控线程默认每 100ms 检查一次新鲜度；
 - 健康位、新鲜度位、状态序号和超时事件计数已经实现；
+- 已注册位`enabled_bits`已实现（2026-11-18）：`RegisterSource()`记位号、每拍无条件置位，链路位与`link_health_bits`同号、设备位统一+8，经65012下行；
 - 状态进入超时和恢复时记录一次状态变化日志；
 - CPU负载已通过可替换的`ICpuLoadProvider`接入，生产使用`ProcStatCpuLoadProvider`读取`/proc/stat`，默认1000ms采样；
 - `DroneApplication` 已创建真实 HealthManager、接入状态机并绑定地面站 HealthStatus 输入 Topic；应用级监控线程把视频、PX4、地面站、解码器、YOLO和图传计数变化转换为 `ReportData()`；地面站已通过V2_EXTENSION 65012下行健康状态；
@@ -168,6 +207,8 @@ ctest --test-dir build --output-on-failure
 - 启停、重复启停和重新启动；
 - `/proc/stat`累计值差分计算、CPU采样预热为NaN、注入采样器发布有效负载；
 - 活动错误置位、错误位映射和较新有效数据恢复清除；
+- 已注册位`enabled_bits`（2026-11-18）：链路/设备位映射（设备位统一+8）、注册 YOLO 后置位、
+  数据超时与活动错误期间**仍保持置位**（`EnabledBits*` 三例）；
 - 启动首包宽限期内不产生虚假超时事件。
 
 后续还需补充：
@@ -184,6 +225,9 @@ ctest --test-dir build --output-on-failure
 - 看到“健康超时”时，先确认对应模块是否调用 `ReportData()`，再检查接收时间是否使用单调时钟；
 - 如果所有数据源同时超时，优先检查 HealthManager 线程、Topic 绑定或系统单调时钟，而不是逐个怀疑硬件；
 - 如果只有 `data_freshness_bits` 变化，说明链路可能仍在线，但业务数据没有按期到达；不能简单等同于串口断开；
+- 界面显示某设备红色「异常」但现场根本没装/没启（无 RKNN、无双目、SITL 无电源项）：先看 `enabled_bits`
+  对应位——为 0 说明该源没注册，属"未启用"而不是故障；只有 `enabled_bits=1` 且健康位=0 才是真不健康
+  （见 §3.5；排查入口见 `docs/故障排查手册.md` §17.14）；
 - 修改位定义时必须同步更新 `include/common/types.h`、`docs/数据接口文档.md`、本实现文档、状态机规则和地面站协议；
 - 修改 `DroneApplication` 健康接线时，必须先完成 Topic 绑定，再启动状态机、地面站消费者和 HealthManager；
 - 在只读运行（`enable_control=false`）阶段，健康状态只能用于观察与观测决策，不能触发任何 PX4 控制命令。
