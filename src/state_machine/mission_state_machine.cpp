@@ -6225,12 +6225,14 @@ private:
                         landing_baro_mismatch_latched_ = true;
                         SPDLOG_WARN(
                             "S13a 高度源交叉校验失败: {}={:.2f}m {}={:.2f}m "
-                            "偏差={:.2f}m 持续{}ms（门限{:.2f}m/{}ms），立即交 PX4",
+                            "偏差={:.2f}m 持续{}ms（门限{:.2f}m/{}ms），{}",
                             common::HeightSourceText(geo->height_source),
                             geo->relative_alt_m, witness_name, *witness, diff,
                             now_ms - landing_baro_mismatch_since_ms_,
                             landing_.baro_mismatch_m,
-                            landing_.baro_mismatch_hold.count());
+                            landing_.baro_mismatch_hold.count(),
+                            landing_.abort_on_mismatch ? "中止降落（不交 PX4）"
+                                                       : "立即交 PX4（回滚）");
                         // P8'（设计 §15.7）：**不再交给 PX4** —— AUTO.LAND 用同一个
                         // 不可信的高度做 land detector，正是 2026-11-17 的摔机形态。
                         if (landing_.abort_on_mismatch) {

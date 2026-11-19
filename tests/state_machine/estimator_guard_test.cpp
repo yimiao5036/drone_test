@@ -225,7 +225,7 @@ TEST(EstimatorGuardTest, 判据锁存后不因恢复自动清除) {
 }
 
 TEST(EstimatorGuardTest, 默认掩码识别accel_error与gps_glitch但不把可用位当故障) {
-    // 默认 0x600 = bit9 GPS_GLITCH + bit10 ACCEL_ERROR（PX4 源码确认的故障位）。
+    // 默认 0xC00 = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（PX4 get_ekf_soln_status 确认）。
     {
         EstimatorGuard guard;
         auto state = NormalState(1000);
@@ -251,7 +251,7 @@ TEST(EstimatorGuardTest, 默认掩码识别accel_error与gps_glitch但不把可�
         EstimatorGuard guard;
         auto state = NormalState(1000);
         state.estimator_status_valid = true;
-        state.estimator_flags = 0x1FFu;  // bit0~bit8 全部"可用"
+        state.estimator_flags = 0x3FFu;  // bit0~bit9 全部"可用"（含 512 PRED_POS_HORIZ_ABS）
         EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
     }
     {

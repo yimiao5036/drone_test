@@ -47,10 +47,11 @@ enum class EstimatorIssue : uint8_t {
 /// 判据中文文案（日志与事件用，禁止在别处另写一份）。
 const char* EstimatorIssueLabel(EstimatorIssue issue);
 
-/// `ESTIMATOR_STATUS.flags` 的故障位（PX4 v1.17 `ekf_helper.cpp` 的
-/// `updateSolutionStatusFlags()`）。bit0~bit8 是"该路可用"，**不能**当故障位。
-constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 9;    ///< GNSS 位置/速度新息 test ratio > 1
-constexpr uint16_t kEstimatorFlagAccelError = 1u << 10;  ///< bad_acc_vertical || bad_acc_clipping
+/// `ESTIMATOR_STATUS.flags` 的故障位（PX4 v1.17 `ekf_helper.cpp::get_ekf_soln_status()`）。
+/// bit0~bit9 是"该路可用/可用性"语义（attitude、vel、pos、pred_pos_horiz_abs…），
+/// **不能**当故障位；故障位只有下面两个。
+constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 10;    ///< 1024：GNSS pos/vel 新息 test_ratio > 1
+constexpr uint16_t kEstimatorFlagAccelError = 1u << 11;   ///< 2048：bad_acc_vertical || bad_acc_clipping
 
 /// 判据阈值。生产值来自 `config.json` 的 `estimator_guard` 节（2026-11-17 P3 起
 /// 外置，`enabled=false` 是回滚开关），由 `MissionStateMachine` 构造期换算注入
@@ -70,8 +71,9 @@ struct EstimatorGuardThresholds {
     /// LOCAL_POSITION_NED 新鲜度门限。
     uint64_t local_position_stale_ms = 500;
     /// `ESTIMATOR_STATUS.flags` 掩码：置位的位视为退化。
-    /// 默认 `0x600` = bit9 GPS_GLITCH + bit10 ACCEL_ERROR（位语义已由 PX4 源码确定）。
-    /// 设为 0 可关闭该判据。
+    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（位语义已由 PX4
+    /// `ekf_helper.cpp::get_ekf_soln_status()` 确认；bit0~bit9 是"可用"语义，
+    /// 误当故障位会在每次正常飞行都触发）。设为 0 可关闭该判据。
     uint16_t bad_estimator_flag_mask = kEstimatorFlagGpsGlitch |
                                        kEstimatorFlagAccelError;
 };

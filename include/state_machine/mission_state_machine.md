@@ -364,7 +364,7 @@ availability、飞行中 S12）由 Task 8 接入；65014 `flags.bit1` 取消、S
 [`estimator_guard.md`](estimator_guard.md)，设计与实施口径见
 [`降落与估计器保护设计-2026-11-17.md`](../../docs/降落与估计器保护设计-2026-11-17.md)
 §3.3/§5）。**判据 5 条**（2026-11-19 P6' 起，原 8 条已收窄）：z/xy 单拍跳变、
-`ESTIMATOR_STATUS.flags`（bit9 `GPS_GLITCH` / bit10 `ACCEL_ERROR`）、`STATUSTEXT`
+`ESTIMATOR_STATUS.flags`（bit10 `GPS_GLITCH` / bit11 `ACCEL_ERROR`）、`STATUSTEXT`
 关键字、`LOCAL_POSITION_NED` 超时、**两路高度不一致**（只报差值、不判谁坏）。任一命中
 即**锁存降级**，并按三级分流（P7'）：
 
@@ -1242,7 +1242,7 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
   `S13a→S13b: PX4 已在 AUTO.LAND（4/6），停止发布下降意图`；
 - WARN：三条保护与兜底各一条（都是安全事件，逐条不节流）：
   `S13a 跳过: Home 水平目标不在围栏区域内…`、
-  `S13a 高度源交叉校验失败: <在用源>=..m <对照源>=..m 偏差=..m 持续..ms（门限../..），立即交 PX4`
+  `S13a 高度源交叉校验失败: <在用源>=..m <对照源>=..m 偏差=..m 持续..ms（门限../..），中止降落（不交 PX4）`
   （对照源随在用高度源切换：雷达↔气压、气压↔EKF、EKF↔气压）、
   `S13a 低空水平漂移: 相对高度=..m 水平误差=..m 地速=../s（门限 1.0m / 0.5m/s）`、
   `S13a 下降超时（..ms，相对高度仍有 ..m）`、
@@ -1521,7 +1521,7 @@ ctest --test-dir build --output-on-failure
     带 bit31）→ 2.5m 切低速档 0.3 → 1.2m 稳定 500ms 后发 176（param2=4/param3=6）
     → landed+disarmed 收口 S14；
   - `Landing_BaroMismatchSkipsToPx4`：气压 AGL 5m vs EKF 10m（偏差 5m）持续
-    `baro_mismatch_hold=500ms` → 立即交 PX4（全程只喂 10m 高度，因此 176 只能来自保护）；
+    `baro_mismatch_hold=500ms` → 中止降落（有界爬升）、不发 176（全程只喂 10m 高度，因此 176 只能来自保护）；
   - `Landing_LowAltitudeDriftSkipsToPx4`：相对高度 2.5m、水平误差 1.2m → 立即交 PX4；
   - `Landing_DescentTimeout`：相对高度恒 10m（永不满足交段）→ `descent_timeout=10s`
     前不得发 176，到点后必须交段（配置范围下限 10s，本题按真实时钟等待）；

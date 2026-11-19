@@ -338,10 +338,12 @@ struct EstimatorGuardConfig {
     std::chrono::milliseconds local_position_stale{500};
 
     /// `ESTIMATOR_STATUS.flags` 位掩码：置位视为退化。
-    /// 默认 `0x600` = bit9 GPS_GLITCH + bit10 ACCEL_ERROR（PX4 v1.17 的
-    /// `updateSolutionStatusFlags()` 已确认位语义；bit0~bit8 是"该路可用"，不能当故障位）。
+    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（PX4 v1.17
+    /// `ekf_helper.cpp::get_ekf_soln_status()` 已确认位语义；**bit0~bit9 是
+    /// "可用/可用性"语义**——把它们当故障位会在每次正常飞行都触发，
+    /// 2026-11-19 SITL 上就用 `0x600`（误含 bit9 `PRED_POS_HORIZ_ABS`）实测到过）。
     /// **0 = 关闭**该判据。
-    uint16_t bad_estimator_flag_mask = 0x600;
+    uint16_t bad_estimator_flag_mask = 0xC00;
 
     // ---- ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）----
     /// 回滚开关：false = 两路高度不一致时**只冻结**、保持当前高度，不做任何爬升。

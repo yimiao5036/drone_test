@@ -1633,7 +1633,7 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 500);
     // 2026-11-19 v2：默认掩码 = bit9 GPS_GLITCH + bit10 ACCEL_ERROR。
-    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x600u);
+    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0xC00u);
     std::filesystem::remove(path);
 }
 
@@ -1653,7 +1653,7 @@ TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaults) {
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 500);
-    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x600u);
+    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0xC00u);
     std::filesystem::remove(path);
 }
 

@@ -11,8 +11,9 @@
 > **2026-11-19 v2（P6' 已落地）**：判据由 8 条收窄为 **5 条**——删掉关键传感器健康位、
 > 振动、新息检验比（传感器层与机架层的职务归 PX4），`kBaroDivergence` 改名为
 > `kHeightMismatch`（2 m / 3 s，**只报不一致、不判谁坏**），`bad_estimator_flag_mask`
-> 默认由 `0` 改为 **`0x600`**（bit9 GPS_GLITCH + bit10 ACCEL_ERROR，位语义已由 PX4 源码
-> 确认）。设计与理由见设计文档 §15.3/§15.4。
+> 默认由 `0` 改为 **`0xC00`**（bit10 GPS_GLITCH + bit11 ACCEL_ERROR；初版误写成
+> `0x600`，含 bit9 `PRED_POS_HORIZ_ABS`，正常飞行必置位——2026-11-19 SITL 实测抓到，
+> 已纠正）。设计与理由见设计文档 §15.3/§15.4。
 >
 > **2026-11-19 v2（P7' 已落地）**：处置改三级——判据 1~4 走 ② 级切 POSCTL；
 > **判据 5（`kHeightMismatch`）走 ②' 级"中止降落 + 有界脱离爬升"**，全程不发模式命令
@@ -88,7 +89,7 @@ guard.Reset();                        // 重置任务状态 / 程序重启时清
   只受气压计/QNH 影响，`base_z − local_z` 来自 EKF；两者不一致说明**我方输入自相矛盾**，
   不能据此裁定哪个传感器错——谁对需要物理真相，机上没有第三方仲裁（分层口径 R4）。
   本次事故里它在 T+85 前后就能触发（差 2 m），是唯一有提前量的判据。
-- **默认掩码 `0x600`**：bit9 `GPS_GLITCH`（GNSS 位置/速度新息 test ratio > 1）与
+- **默认掩码 `0xC00`**：bit10 `GPS_GLITCH`（GNSS 位置/速度新息 test ratio > 1）与
   bit10 `ACCEL_ERROR`（`bad_acc_vertical || bad_acc_clipping`）是 PX4 v1.17 的故障位
   （`ekf_helper.cpp::updateSolutionStatusFlags()`）；bit0~bit8 是"该路可用"，**绝不能**
   当故障位。设为 0 可关闭该判据。
@@ -158,7 +159,7 @@ cmake --build build -j$(nproc)
 - 局部位置超时；**两路高度不一致持续 3 s 命中**；**只报差值不判谁坏**（magnitude=绝对差）；
 - **回归：传感器健康位掉线不再判降级**、**新息检验比超限不再判降级**；
 - WARN 文本触发（现场原文 `primary EKF changed ... (filter fault)`）、INFO 文本不触发；
-- **默认掩码识别 bit10 ACCEL_ERROR / bit9 GPS_GLITCH，但不把 bit0~bit8 的"可用位"当故障**；
+- **默认掩码识别 bit11 ACCEL_ERROR / bit10 GPS_GLITCH，但不把 bit0~bit9 的"可用位"当故障**；
 - 掩码为 0 时关闭该判据；
 - **锁存不自动恢复**，`Reset()` 后可重新判定；
 - 判据文案非空且可读。
