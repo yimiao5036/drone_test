@@ -2333,9 +2333,11 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     machine.Stop();
 }
 
-// 保护 1：气压 AGL 与 EKF 相对高度相差 5m（>1.5m）持续 500ms → 不硬降到 1.2m，
-// 立即交 PX4。测试全程只喂 10m 高度的快照，因此任何 AUTO.LAND 都只能来自保护。
-TEST(MissionStateMachineTest, Landing_BaroMismatchSkipsToPx4) {
+// 保护 1（P8' 2026-11-19 改语义）：气压 AGL 与 EKF 相对高度相差 5m 持续 500ms
+// → **中止降落 + 有界爬升**，**不再交 PX4 AUTO.LAND**。
+// 为什么改：AUTO.LAND 的 land detector 用的正是同一个不可信的高度，2026-11-17 就是
+// 这么摔的（设计 §15.7）。
+TEST(MissionStateMachineTest, Landing_AbortClimbsInsteadOfHandover) {
     auto config = MakeLandingDescentTestConfig();
     config.landing.baro_mismatch_hold = 500ms;  // 缩短持续判据（配置下限）
     common::Topic<common::GroundStationTarget> ground_topic;
@@ -2352,21 +2354,102 @@ TEST(MissionStateMachineTest, Landing_BaroMismatchSkipsToPx4) {
     flight.baro_altitude_valid = true;
     flight.baro_takeoff_ref_valid = true;
     flight.baro_takeoff_ref_amsl_m = 100.f;
-    flight.baro_amsl_m = 105.f;  // 气压 AGL 5m → 偏差 5m
+    flight.baro_amsl_m = 110.f;  // 入口时两路一致（气压 AGL 10m）
     ASSERT_TRUE(flight_topic.Publish(
                     std::make_shared<const common::FlightStateSnapshot>(flight))
                     .accepted);
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    // 偏差持续 500ms 后立即交段（尚未到达 1.2m）。
-    for (int round = 0; round < 12 && CountCommands(sender, 176U) == 0U; ++round) {
+    // 进入 S13 之后才让两路拉开 → 走的是**保护 1**（不是入口门禁）。
+    flight.baro_amsl_m = 105.f;  // 气压 AGL 5m → 偏差 5m
+    bool aborted = false;
+    for (int round = 0; round < 20 && !aborted; ++round) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(flight)).accepted);
+        std::this_thread::sleep_for(80ms);
+        aborted = machine.EscapeClimbActive();
+    }
+    ASSERT_TRUE(aborted) << "保护 1 命中后应进入有界爬升（中止降落）";
+
+    // 再喂 1.2s：不得出现任何 176（AUTO.LAND/POSCTL 都不是这一级该做的），状态仍在 S13。
+    for (int round = 0; round < 15; ++round) {
         ASSERT_TRUE(flight_topic.Publish(
             std::make_shared<const common::FlightStateSnapshot>(flight)).accepted);
         std::this_thread::sleep_for(80ms);
     }
-    ASSERT_TRUE(WaitForCommand(sender, 176U, 2000ms))
-        << "高度源交叉校验失败应提前交 PX4";
+    EXPECT_EQ(CountCommands(sender, 176U), 0U)
+        << "中止降落不得把飞机交给 PX4 AUTO.LAND（会用坏高度做 land detector）";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
+    machine.Stop();
+}
+
+// 入口门禁（P8'）：两路高度一进 S13 就对不上 → **立即中止**，连下降意图都不发。
+TEST(MissionStateMachineTest, Landing_EntryBlockedWhenHeightMismatch) {
+    auto config = MakeLandingDescentTestConfig();
+    // 保护 1 的 hold 保持默认 2000ms：本用例要证明"入口门禁不等 hold，立刻拦"。
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto flight = MakeReturnHomeFlight(0.f, 0.f, -10.f);
+    flight.baro_altitude_valid = true;
+    flight.baro_takeoff_ref_valid = true;
+    flight.baro_takeoff_ref_amsl_m = 100.f;
+    flight.baro_amsl_m = 104.f;  // 气压 AGL 4m vs EKF 10m → 差 6m > 2m 门限
+    ASSERT_TRUE(flight_topic.Publish(
+                    std::make_shared<const common::FlightStateSnapshot>(flight))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    bool aborted = false;
+    for (int round = 0; round < 10 && !aborted; ++round) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(flight)).accepted);
+        std::this_thread::sleep_for(60ms);
+        aborted = machine.EscapeClimbActive();
+    }
+    EXPECT_TRUE(aborted) << "入口门禁应在第一拍就中止（不等 2s 的 hold）";
+    EXPECT_EQ(CountCommands(sender, 176U), 0U) << "入口门禁命中不得发 AUTO.LAND";
+    machine.Stop();
+}
+
+// 回滚开关：abort_on_mismatch=false → 保护 1 回到"立即交 PX4"的旧行为。
+TEST(MissionStateMachineTest, Landing_AbortOnMismatchRollbackKeepsHandover) {
+    auto config = MakeLandingDescentTestConfig();
+    config.landing.baro_mismatch_hold = 500ms;
+    config.landing.abort_on_mismatch = false;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto flight = MakeReturnHomeFlight(0.f, 0.f, -10.f);
+    flight.baro_altitude_valid = true;
+    flight.baro_takeoff_ref_valid = true;
+    flight.baro_takeoff_ref_amsl_m = 100.f;
+    flight.baro_amsl_m = 105.f;
+    ASSERT_TRUE(flight_topic.Publish(
+                    std::make_shared<const common::FlightStateSnapshot>(flight))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 3000ms))
+        << "回滚开关关闭时保护 1 应回到「立即交 PX4」（发 AUTO.LAND）";
+    EXPECT_FALSE(machine.EscapeClimbActive());
     machine.Stop();
 }
 

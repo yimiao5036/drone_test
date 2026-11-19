@@ -286,6 +286,15 @@ struct LandingConfig {
     /// 上面这条门禁的兜底等待：PX4 报 landed 但与高度见证矛盾超过该时长，
     /// 仍按 PX4 处置（打 ERROR 说明矛盾），避免雷达卡死时任务永远收不了尾。
     std::chrono::milliseconds landed_agl_timeout{3000};
+
+    // ---- 高度源一致性门禁（P8'，2026-11-19 设计 §15.7）----
+    /// 回滚开关：false = 保护 1 命中原行为（**立即交 PX4 `AUTO.LAND`**）。
+    /// true（默认）= **中止降落**：不再把飞机交给一个用坏高度做 land detector 的
+    /// AUTO.LAND，改为有界爬升脱离（复用 `estimator_guard.escape_*` 参数）+ 告警。
+    bool abort_on_mismatch = true;
+    /// S13 入口 / 交段前要求的两路高度一致门限（m）：`|气压 AGL − EKF 相对高度|`
+    /// 超过本值就不进入（或不再继续）自动降落流程。0 = 不做该判据（不推荐）。
+    double require_height_consistency_m = 2.0;
     void Validate() const;
 };
 

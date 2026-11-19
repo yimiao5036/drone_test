@@ -224,7 +224,9 @@
         "baro_mismatch_m": 1.5,
         "baro_mismatch_hold_ms": 2000,
         "landed_max_agl_m": 1.0,
-        "landed_agl_timeout_ms": 3000
+        "landed_agl_timeout_ms": 3000,
+        "abort_on_mismatch": true,
+        "require_height_consistency_m": 2.0
     },
     "estimator_guard": {
         "_comment": "估计器降级判据与处置（2026-11-19 v2）SITL 侧显式列出与 config/config.json 同源的默认值：判据命中即切 POSCTL + 停发 intent + 冻结任务，等飞手接管。判据 5 条：STATUSTEXT / ESTIMATOR_STATUS.flags(bit9 GPS_GLITCH、bit10 ACCEL_ERROR) / 局部位置超时 / 单拍跳变 / 两路高度不一致（只报不一致、不判谁坏）。不判传感器健康位与振动（归 PX4）。SITL 验收要看估计器降级链路时保持 enabled=true。",

@@ -1088,7 +1088,10 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
       对照气压 AGL（同为"离地"口径，最贴近同一物理量；气压不可用则退 EKF 差分），
       用气压时对照 EKF 差分（专抓 EKF 高度重置），用 EKF（含 `radar.enabled=false` 的旧
       路径）时对照气压 AGL（**P2 原逻辑，必须逐位保留**）。两者之差 > `baro_mismatch_m`(1.5m)
-      持续 `baro_mismatch_hold`(2s) → 锁存 + WARN + 立即交 S13b（**不硬降到 1.2m**）；
+      持续 `baro_mismatch_hold`(2s) → 锁存 + WARN + **中止降落（P8'，2026-11-19）**：
+      不再交 PX4 `AUTO.LAND`（它的 land detector 用的是同一个不可信的高度，2026-11-17
+      就是这么摔的），改为有界爬升脱离（复用 `estimator_guard.escape_*`）+ 等飞手；
+      `landing.abort_on_mismatch=false` 回滚成"立即交 S13b"；
       没有可用对照源时跳过（不冒充证据）；
       ② **低空水平漂移**：相对高度 ≤ `descend_slow_zone_m`(3m) 且（水平误差 > 1.0m 或地速
       > 0.5m/s）→ 立即交 S13b（宁可让 PX4 落，也不在 1m 高度画圈）；这两个门限是冻结值，
@@ -1137,7 +1140,7 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
   | 切 POSCTL（一次性） | 已注入命令接口时发 `MAV_CMD_DO_SET_MODE(176)`：`param1=1`（custom mode enabled）/`param2=3`（PX4 主模式 POSCTL）/`param3=0`，其余 0；**入队成功后永不再发**，全程最多一帧。仅当 `SendCommand` 返回 false（命令没离开本机：链路未就绪/队列满）时按 `return_home.command_retry`（默认 1000 ms）重试，**最多 3 次**；3 次都失败打一条 ERROR 交飞手 |
   | 早返回冻结分支 | 锁存后 `Evaluate()` 在 `UpdateInterceptionDevice()` 之后**早返回**：跳过分配入口/自动起飞时序/电池守卫/任务指令/围栏守卫/目标看门狗/交接等待/引导越界告警/交接/S9-S10 入口与拦截执行/位置与视觉伺服意图/围栏与出区保持意图/热备份/S11~S14 返航降落整链——即**不发任何控制意图、不推进任何状态**；只保留告警位维护（仅 `kWarningNavigationUnavailable`）与 `MissionStatus` 周期发布。拦截设备**自身**时序（ACK/保持/复位）仍按拍推进，被跳过的是拦截**决策** |
   | 唯一允许的迁移 | `kLanding` 且 `landed_state_valid && landed && !armed` → S14，日志 `任务结束: S14 DISARMED（估计器降级期间收口）`。**不发 DISARM**：判据前提就是位置/高度不可信，`landed` 也是用坏估计判出来的，空中上锁等于摔机；落地后由 PX4 `COM_DISARM_LAND` 或操作员手动上锁，机载只认"已上锁"这个事实 |
-  | 与 P2 保护 1 的优先级 | S13a 期间两路高度差超限会同时命中 P2 保护 1（当前实现：立即交 AUTO.LAND）与 P3 判据（`kHeightMismatch`）；P3 在 `Evaluate()` 更早位置生效，**实际行为是冻结**（不交 AUTO.LAND）。P8' 会把保护 1 的动作改成"中止降落 + 有界爬升"（设计 §15.7），届时两处语义一致 |
+  | 与 P2 保护 1 的优先级 | S13a 期间两路高度差超限会同时命中 P2 保护 1 与 P3 判据（`kHeightMismatch`）。**P8' 起两处语义一致**：保护 1 自己就走"中止降落 + 有界爬升"，不再交 `AUTO.LAND`；若 P3 先锁存，则走估计器降级冻结/②'，同样不交段 |
   | 能力判断而非装配门禁 | 未注入命令接口（只读运行）：只打一条 WARN，**不锁存、不冻结**；功能内部不读 `enable_control`，只看 `command_sender_ == nullptr` |
   | 对外可观测 | 新增**非虚** `EstimatorDegraded()`（测试/SITL 断言用，不扩张 `IMissionStateMachine`）；降级状态本期**不进 65013**（设计 Q1），机载 WARN + 10 s 存活摘要是全部出口 |
   | 配置 | `estimator_guard` 节 **9 键**（`enabled` + 8 个阈值/掩码；2026-11-19 v2 由 13 键收窄），`DroneApplication::BindTopics` 整节注入 `MissionStateMachineConfig::estimator_guard`；`config::EstimatorGuardConfig` → `EstimatorGuardThresholds` 的换算唯一发生在 `mission_state_machine.cpp` 的 `ToEstimatorThresholds()`；`enabled=false` 是唯一回滚开关 |

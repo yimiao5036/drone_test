@@ -198,7 +198,9 @@
         "baro_mismatch_m": 1.5,
         "baro_mismatch_hold_ms": 2000,
         "landed_max_agl_m": 1.0,
-        "landed_agl_timeout_ms": 3000
+        "landed_agl_timeout_ms": 3000,
+        "abort_on_mismatch": true,
+        "require_height_consistency_m": 2.0
     },
     "estimator_guard": {
         "_comment": "估计器降级判据与处置（2026-11-19 修订 v2，设计 §15.4/§15.5）。判据只留 5 条：①STATUSTEXT 含 EKF/estimator（WARN 及以上）②ESTIMATOR_STATUS.flags 命中 bad_estimator_flag_mask（bit9 GPS_GLITCH / bit10 ACCEL_ERROR，位语义已由 PX4 源码确认）③局部位置遥测超时 ④位置单拍跳变 ⑤气压 AGL 与 EKF 相对高度不一致（只报不一致、不判谁坏）。**不再判**传感器健康位/振动/新息检验比（归 PX4 传感器层与 EKF，机载没有信息权限）。任一判据命中即锁存：切 POSCTL 悬停 + 停发一切控制意图 + 冻结任务推进，等飞手切 STABILIZED 接管（不自动降落/返航/上锁/重试切模式）。enabled=false 是唯一回滚开关。",

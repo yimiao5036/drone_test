@@ -783,6 +783,14 @@ void LandingConfig::Validate() const {
         throw std::invalid_argument(
             "landing.landed_agl_timeout_ms 必须在 [500, 30000]");
     }
+    // 高度源一致性门禁（P8'，2026-11-19 设计 §15.7）：0 表示关闭，用允许 0 的语义；
+    // 上限 10 m 与 estimator_guard.height_mismatch_m 同一数量级。
+    if (!std::isfinite(require_height_consistency_m) ||
+        require_height_consistency_m < 0.0 ||
+        require_height_consistency_m > 10.0) {
+        throw std::invalid_argument(
+            "landing.require_height_consistency_m 必须在 [0.0, 10.0]（0 = 关闭该判据）");
+    }
 }
 
 void EstimatorGuardConfig::Validate() const {
@@ -1456,6 +1464,12 @@ AppConfig LoadAppConfig(const std::string& path,
         landing, "landed_max_agl_m", config.landing.landed_max_agl_m);
     config.landing.landed_agl_timeout = ReadOptionalPositiveMilliseconds(
         landing, "landed_agl_timeout_ms", config.landing.landed_agl_timeout);
+    // 高度源一致性门禁（P8'，2026-11-19）：abort_on_mismatch=false 回到"立即交 PX4"。
+    config.landing.abort_on_mismatch = landing.value(
+        "abort_on_mismatch", config.landing.abort_on_mismatch);
+    config.landing.require_height_consistency_m = ReadOptionalNonNegativeDouble(
+        landing, "require_height_consistency_m",
+        config.landing.require_height_consistency_m);
     config.landing.Validate();
 
     // 估计器降级判据与处置（estimator_guard 节，2026-11-17 P3）：全部可选，

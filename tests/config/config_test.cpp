@@ -1583,6 +1583,39 @@ TEST(ConfigTest, LandingLandedGateParsesAndRejectsOutOfRange) {
     std::filesystem::remove(too_high_path);
 }
 
+// 高度源一致性门禁（P8'，2026-11-19 设计 §15.7）：默认开启、默认 2.0 m；
+// 越界（>10 m 或负数）在加载期拒绝。abort_on_mismatch=false 是回滚开关。
+TEST(ConfigTest, LandingHeightConsistencyDefaultsAndRange) {
+    json defaults_json = ReadSourceConfig();
+    defaults_json["landing"].erase("abort_on_mismatch");
+    defaults_json["landing"].erase("require_height_consistency_m");
+    const auto defaults_path = WriteTemporaryConfig(
+        defaults_json, "drone_config_landing_consistency_default.json");
+    const auto defaults =
+        drone::config::LoadAppConfig(defaults_path.string(), "/opt/drone");
+    EXPECT_TRUE(defaults.landing.abort_on_mismatch);
+    EXPECT_DOUBLE_EQ(defaults.landing.require_height_consistency_m, 2.0);
+    std::filesystem::remove(defaults_path);
+
+    json rollback = ReadSourceConfig();
+    rollback["landing"]["abort_on_mismatch"] = false;
+    const auto rollback_path = WriteTemporaryConfig(
+        rollback, "drone_config_landing_consistency_rollback.json");
+    const auto rolled =
+        drone::config::LoadAppConfig(rollback_path.string(), "/opt/drone");
+    EXPECT_FALSE(rolled.landing.abort_on_mismatch);
+    std::filesystem::remove(rollback_path);
+
+    json too_high = ReadSourceConfig();
+    too_high["landing"]["require_height_consistency_m"] = 20.0;  // 上限 10.0
+    const auto too_high_path = WriteTemporaryConfig(
+        too_high, "drone_config_landing_consistency_high.json");
+    EXPECT_THROW(
+        (void)drone::config::LoadAppConfig(too_high_path.string(), "/opt/drone"),
+        std::invalid_argument);
+    std::filesystem::remove(too_high_path);
+}
+
 // 估计器降级判据（estimator_guard 节，2026-11-17 P3）：整节缺席时全部回退
 // EstimatorGuardThresholds 默认值，且默认开启（enabled 是唯一回滚开关）。
 TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
