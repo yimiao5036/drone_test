@@ -91,7 +91,7 @@ guard.Reset();                        // 重置任务状态 / 程序重启时清
   本次事故里它在 T+85 前后就能触发（差 2 m），是唯一有提前量的判据。
 - **默认掩码 `0xC00`**：bit10 `GPS_GLITCH`（GNSS 位置/速度新息 test ratio > 1）与
   bit10 `ACCEL_ERROR`（`bad_acc_vertical || bad_acc_clipping`）是 PX4 v1.17 的故障位
-  （`ekf_helper.cpp::updateSolutionStatusFlags()`）；bit0~bit8 是"该路可用"，**绝不能**
+  （`ekf_helper.cpp::get_ekf_soln_status()`）；bit0~bit9 是"可用/可用性"语义，**绝不能**
   当故障位。设为 0 可关闭该判据。
 - **不做的事**：不判 `SYS_STATUS` 健康位、不看 `vibration_*`、不用新息检验比。
   理由见设计文档 §15.4：前两条是 PX4/机架层的职责（本次事故里健康位一次都没亮、
@@ -169,7 +169,7 @@ cmake --build build -j$(nproc)
 | 现象 | 先查 |
 |---|---|
 | 从不触发 | `armed` 是否一直为 false；`local_position_time_valid` 是否写入（`HandleLocalPosition`）；`baro_takeoff_ref_valid` 是否在解锁时抓到了气压基准 |
-| 频繁误报 | `height_mismatch_hold_ms` 是否太短；气压基准是否在起飞瞬间就偏（起飞前气压曲线是否平稳）；`bad_estimator_flag_mask` 是否把 bit0~bit8 的"可用位"也圈进去了（那些位置 1 是**正常**） |
+| 频繁误报 | `height_mismatch_hold_ms` 是否太短；气压基准是否在起飞瞬间就偏（起飞前气压曲线是否平稳）；`bad_estimator_flag_mask` 是否把 bit0~bit9 的"可用位"也圈进去了（那些位置 1 是**正常**，含 bit9 `PRED_POS_HORIZ_ABS`） |
 | 跳变判据漏报 | `z_jump_m` 是否被调大；`local_position_time_ms` 是否没随消息更新（会导致一直比同一帧） |
 | 降级后不恢复 | 这是设计：只能 `Reset()`（状态机在「重置任务状态」65020 `type=2` 或程序重启时调用）。若冻结在非 S13 的任务态，落地后状态机不会自行走到 S14，65020 会被拒，需重启机载程序 |
 
