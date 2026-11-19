@@ -219,6 +219,13 @@ constexpr uint32_t kWarningVibrationHigh = 1U << 12U;
 /// `radar.preflight_required=true`（地面待命期间）置位。飞行中雷达掉数据
 /// **不置该位**：那时高度出口已经退化到气压/EKF，属设计内的降级，不是故障。
 constexpr uint32_t kWarningRadarUnavailable = 1U << 13U;
+/// 65013 告警位 bit14（2026-11-19 P7'）：估计器降级已锁存。
+///
+/// 为什么必须报：P7' 起"两路高度缓慢分歧"走 ②' 级——**不切模式**（仍是 Offboard），
+/// 只是停发意图并做有界爬升。此时地面站上只看到"在线、悬停、控制权=0"，
+/// **看不出是估计器降级**，操作员会误判成飞机没收到指令。
+/// 只在本机已注入命令接口且 `estimator_degraded_` 锁存时置位（只读运行不置）。
+constexpr uint32_t kWarningEstimatorDegraded = 1U << 14U;
 /// 起飞前门禁关注的关键传感器位（MAV_SYS_STATUS_SENSOR_*，与 EstimatorGuard 同口径，
 /// 不含 GPS：GNSS 丢失属精度下降，不属"传感器坏了"）。这里不引 mavlink 头，
 /// 避免状态机库把 third_party 的 SYSTEM include 传播给所有依赖方。
@@ -1164,6 +1171,9 @@ private:
             }
             // 冻结期间告警位也要维护（地面站据此显示导航不可用），但不新增
             // 协议位：估计器降级按设计 Q1 只落机载日志，暂不扩 65013。
+            // 2026-11-19 P7' 起打破该口径：②' 级不切模式，地面站只能靠这一位
+            // 知道"是估计器降级"，否则表现为"静默悬停"。位定义见 kWarningEstimatorDegraded。
+            warnings |= kWarningEstimatorDegraded;
             if (!HasNavigationForGps()) {
                 warnings |= kWarningNavigationUnavailable;
             }

@@ -9288,4 +9288,39 @@ TEST(MissionStateMachineTest, EstimatorGuard_EscapeDisabledFreezesOnly) {
     machine.Stop();
 }
 
+// 65013 bit14（2026-11-19 P7'）：估计器降级已锁存。
+//
+// 为什么必须有这一位：②' 级**不切模式**，地面站只能看到"在线、悬停、控制权=0"，
+// 会误判成"飞机没收到指令"。这一位把"是估计器降级"显式报上去。
+TEST(MissionStateMachineTest, EstimatorGuard_ReportsEstimatorDegradedWarningBit) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(
+        MakeEscapeTestConfig(/*escape_enabled=*/false, /*escape_max=*/2000ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto status_subscription = machine.StatusOutput().Subscribe(256);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    ASSERT_TRUE(flight_topic
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
+
+    const auto status = WaitForStatus(
+        status_subscription,
+        [](const common::MissionStatus& value) {
+            return (value.active_warning_bits & (1U << 14U)) != 0U;
+        },
+        2500ms);
+    ASSERT_TRUE(status.has_value())
+        << "降级锁存后 65013 必须置 bit14（估计器降级），否则地面站只能看到静默悬停";
+    machine.Stop();
+}
+
 }  // namespace
