@@ -153,6 +153,8 @@ constexpr uint32_t kReasonTargetOutsideFence = 11;
 /// 设计稿写"types.h"，实际沿用本文件既有的低位原因码常量集中定义（7~11 均在
 /// 此），避免同一枚举分散两处；docs/数据接口文档.md §3.5 同步登记该码。
 constexpr uint32_t kReasonLandingDescent = 12;
+/// 低位原因码 13：②' 中止降落的有界脱离爬升（P7'，2026-11-19 设计 §15.5）。
+constexpr uint32_t kReasonLandingAbort = 13;
 /// S13a 低空水平漂移保护门限（设计 §4.5 保护 2，冻结值、不进配置）：
 /// 相对高度 ≤ descend_slow_zone_m 时，水平误差 > 1.0m 或地速 > 0.5m/s 即交 PX4。
 /// 宁可让 PX4 落，也不在 1m 高度画圈。
@@ -461,6 +463,11 @@ public:
           landing_(config.landing),
           estimator_guard_(ToEstimatorThresholds(config.estimator_guard)),
           estimator_guard_enabled_(config.estimator_guard.enabled),
+          escape_enabled_(config.estimator_guard.escape_enabled),
+          escape_climb_mps_(config.estimator_guard.escape_climb_mps),
+          escape_climb_max_m_(config.estimator_guard.escape_climb_max_m),
+          escape_climb_max_ms_(static_cast<uint64_t>(
+              config.estimator_guard.escape_climb_max.count())),
           mission_(config.mission),
           preflight_gate_(config.preflight_gate),
           radar_(config.radar),
@@ -554,7 +561,7 @@ public:
             "两路高度不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
             "估计器故障位掩码=0x{:x}）",
             estimator_guard_enabled_
-                ? "启用（命中即切 POSCTL + 停发意图 + 冻结任务）"
+                ? "启用（按级别处置：② 切 POSCTL / ②' 中止降落+有界爬升，均停发意图并冻结任务）"
                 : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
             estimator_guard_.Thresholds().z_jump_m,
             estimator_guard_.Thresholds().xy_jump_m,
@@ -839,6 +846,9 @@ public:
     bool EstimatorDegraded() const {
         return estimator_degraded_.load(std::memory_order_acquire);
     }
+
+    /// ②' 有界脱离爬升是否进行中（测试/SITL 断言）。
+    bool EscapeClimbActive() const { return escape_active_; }
 
     /// 绑定输入Topic。必须在Start前调用；运行中重新绑定会破坏订阅一致性，因此拒绝。
     void SetInputs(common::Topic<common::GroundStationTarget>& ground_target,
@@ -1138,6 +1148,12 @@ private:
             // 准入判据（connected/未上锁/已落地）保证空中调不动它：悬停中 armed=true
             // 会被 kNotOnGround 拒；落地 disarm 后才受理。
             EvaluateMissionCommand(now_ms);
+            // ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）：冻结期间唯一允许
+            // 发布控制意图的出口——只有 `kHeightMismatch` 会把它打开，且限时限高、
+            // 每架次一次。结束后 `escape_active_` 自动归零，回到"停发一切意图"。
+            if (escape_active_ && latest_flight_.has_value()) {
+                AdvanceEscapeClimb(now_ms, *latest_flight_);
+            }
             // 冻结期间告警位也要维护（地面站据此显示导航不可用），但不新增
             // 协议位：估计器降级按设计 Q1 只落机载日志，暂不扩 65013。
             if (!HasNavigationForGps()) {
@@ -1350,18 +1366,31 @@ private:
         if (!EstimatorDegraded()) {
             estimator_degraded_.store(true, std::memory_order_release);
             estimator_degraded_since_ms_ = result.since_ms;
-            // 先尝试切模式，日志才能说清"命令到底有没有出去"。
-            UpdateEstimatorModeCommand(now_ms);
-            SPDLOG_WARN(
-                "估计器降级: 切 POSCTL 悬停，请飞手切 STABILIZED 接管: "
-                "判据={} 数值={:.2f} 判定耗时={}ms 模式命令={} state={}",
-                EstimatorIssueLabel(result.issue), result.magnitude,
-                now_ms >= result.since_ms ? now_ms - result.since_ms : 0,
-                estimator_mode_queued_ ? "已入队（POSCTL 3/0）" : "入队失败（将重试）",
-                MissionStateName(CurrentState()));
+            // 三级分流（P7'，2026-11-19 设计 §15.5）：
+            //  · 有"跳变/飞控自述故障"证据 → ② 切 POSCTL（锚在重置后的位置=就地悬停）；
+            //  · 只有"两路高度缓慢分歧" → ②' 不切模式（会去追错的高度），改为
+            //    中止降落 + 有界爬升脱离。
+            if (result.issue == EstimatorIssue::kHeightMismatch) {
+                StartEscapeClimb(now_ms, flight);
+            } else {
+                // 先尝试切模式，日志才能说清"命令到底有没有出去"。
+                estimator_mode_expected_ = true;
+                UpdateEstimatorModeCommand(now_ms);
+                SPDLOG_WARN(
+                    "估计器降级: 切 POSCTL 悬停，请飞手切 STABILIZED 接管: "
+                    "判据={} 数值={:.2f} 判定耗时={}ms 模式命令={} state={}",
+                    EstimatorIssueLabel(result.issue), result.magnitude,
+                    now_ms >= result.since_ms ? now_ms - result.since_ms : 0,
+                    estimator_mode_queued_ ? "已入队（POSCTL 3/0）" : "入队失败（将重试）",
+                    MissionStateName(CurrentState()));
+            }
         } else {
             // 命令从未成功入队时按 `return_home.command_retry` 有限重试。
-            UpdateEstimatorModeCommand(now_ms);
+            // **只有 ② 级（切 POSCTL）才重试**：②' 级从头到尾不该发模式命令，
+            // 否则锁存后的下一拍就会补发一条 POSCTL，把"不追错高度"的设计破坏掉。
+            if (estimator_mode_expected_) {
+                UpdateEstimatorModeCommand(now_ms);
+            }
         }
         // 降落段收口：已落地且已上锁仍正常走 S14（设计 §5.2 第 5 条）。
         // **不在这里发 DISARM**：判据命中的前提就是"位置/高度不可信"，此时
@@ -1426,6 +1455,76 @@ private:
                 "请飞手立即接管（STABILIZED）",
                 estimator_mode_attempts_);
         }
+    }
+
+    /// ②' 级：开始"有界脱离爬升"（P7'，2026-11-19 设计 §15.5）。
+    ///
+    /// 触发条件只有一个：`EstimatorIssue::kHeightMismatch`——两路高度量缓慢分歧，
+    /// **没有跳变证据**。此时不切 POSCTL，因为 POSCTL 会把设定值锚在"当前（可能错的）
+    /// 高度"上去追，等于把飞机锁在一个错误的高度上；而继续 `AUTO.LAND` 则会按
+    /// "以为已到地"砍推力（2026-11-17 的形态）。折中做法是：主动上升一小段，
+    /// 把"正在下降"这个最危险的状态先停掉，然后交出处置权给飞手。
+    ///
+    /// 三重上限保证它不会变成一次"自主飞行"：限速、限高、限时，且每架次只做一次。
+    void StartEscapeClimb(uint64_t now_ms,
+                          const common::FlightStateSnapshot& flight) {
+        escape_climbed_m_ = 0.0;
+        if (!escape_enabled_) {
+            SPDLOG_WARN(
+                "估计器降级（②' 中止降落）: 有界爬升已被 escape_enabled=false 关闭，"
+                "只冻结任务并保持当前高度，请飞手切 STABILIZED 接管");
+            return;
+        }
+        if (escape_done_) {
+            SPDLOG_WARN(
+                "估计器降级（②' 中止降落）: 本架次已做过一次脱离爬升，不再重复，"
+                "保持当前高度等飞手接管");
+            return;
+        }
+        if (!flight.local_position_valid || !std::isfinite(flight.local_z_m)) {
+            SPDLOG_WARN(
+                "估计器降级（②' 中止降落）: 局部高度不可用，无法爬升，保持等飞手接管");
+            return;
+        }
+        escape_active_ = true;
+        escape_started_ms_ = now_ms;
+        escape_start_z_ = static_cast<double>(flight.local_z_m);
+        SPDLOG_WARN(
+            "估计器降级（②' 中止降落）: 两路高度不一致（只报差值、不判谁坏），"
+            "不切 POSCTL（会追错高度），改为有界爬升脱离 {:.2f}m/s ≤{:.1f}m ≤{}ms；"
+            "请飞手切 STABILIZED 接管",
+            escape_climb_mps_, escape_climb_max_m_, escape_climb_max_ms_);
+    }
+
+    /// 冻结期间每拍推进 ②' 爬升：目标 NED z 随时间上移（向上为负），
+    /// 到时限或限高即停——此后不再发任何意图，由 PX4 的 Offboard 丢失兜底悬停。
+    void AdvanceEscapeClimb(uint64_t now_ms,
+                            const common::FlightStateSnapshot& flight) {
+        const uint64_t elapsed_ms =
+            now_ms >= escape_started_ms_ ? now_ms - escape_started_ms_ : 0;
+        const double climbed_by_time =
+            escape_climb_mps_ * static_cast<double>(elapsed_ms) / 1000.0;
+        const double climbed = std::min(climbed_by_time, escape_climb_max_m_);
+        escape_climbed_m_ = climbed;
+        if (elapsed_ms >= escape_climb_max_ms_ ||
+            climbed >= escape_climb_max_m_) {
+            escape_active_ = false;
+            escape_done_ = true;
+            SPDLOG_WARN(
+                "②' 有界爬升结束: 累计上升={:.2f}m 用时={}ms（上限 {:.1f}m/{}ms），"
+                "停发意图 → PX4 悬停，等飞手接管（本架次不再重复爬升）",
+                climbed, elapsed_ms, escape_climb_max_m_, escape_climb_max_ms_);
+            return;
+        }
+        // 水平保持当前点：这一级不修水平（水平估计同样可能不可信），只动垂直。
+        PositionIntentTarget target;
+        target.x = flight.local_x_m;
+        target.y = flight.local_y_m;
+        target.z = static_cast<float>(escape_start_z_ - climbed);
+        target.frame_id = kFrameLocalNed;
+        target.yaw_valid = false;
+        target.max_speed_mps = static_cast<float>(escape_climb_mps_);
+        PublishPositionIntent(target, now_ms, kReasonLandingAbort);
     }
 
     /// PX4 重启等待（2026-11-17 P4b，设计 §6.2/§6.3）。
@@ -6823,6 +6922,9 @@ private:
     uint64_t estimator_degraded_since_ms_ = 0;
     /// POSCTL 模式命令是否已成功入队（true 后永不再发）。
     bool estimator_mode_queued_ = false;
+    /// 本次降级是否需要切 POSCTL（② 级）。②' 级（kHeightMismatch）恒为 false，
+    /// 用于挡住"锁存后下一拍补发 POSCTL"——那会把"不追错高度"的设计破坏掉。
+    bool estimator_mode_expected_ = false;
     /// 模式命令入队尝试次数（上限 kEstimatorModeMaxAttempts）与最近尝试时刻。
     uint64_t estimator_mode_attempts_ = 0;
     uint64_t estimator_mode_ms_ = 0;
@@ -6830,6 +6932,21 @@ private:
     bool estimator_mode_unavailable_logged_ = false;
     /// 冻结存活摘要节流（10s 一条）。
     uint64_t estimator_freeze_diag_ms_ = 0;
+
+    // ---- ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）----
+    // 只有 `kHeightMismatch`（两路高度缓慢分歧、无跳变）走这一级：不切 POSCTL
+    // （POSCTL 会去追一个可能错的高度），而是发一段限时限高的上升位置意图，
+    // 结束即停发意图（PX4 按 Offboard 丢失兜底悬停），每个架次只做一次。
+    /// 回滚开关（estimator_guard.escape_enabled=false → 只冻结、不爬升）。
+    const bool escape_enabled_;
+    const double escape_climb_mps_;
+    const double escape_climb_max_m_;
+    const uint64_t escape_climb_max_ms_;
+    bool escape_active_ = false;
+    bool escape_done_ = false;
+    uint64_t escape_started_ms_ = 0;
+    double escape_start_z_ = 0.0;   ///< 触发时的 EKF local z（NED，向上为负）
+    double escape_climbed_m_ = 0.0;
     /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
     const config::MissionConfig mission_;
     /// 起飞前门禁配置（preflight_gate 节，2026-11-18 H 项；构造注入）。
@@ -7091,6 +7208,9 @@ uint64_t MissionStateMachine::TransitionCount() const {
 uint64_t MissionStateMachine::ErrorCount() const { return impl_->ErrorCount(); }
 bool MissionStateMachine::EstimatorDegraded() const {
     return impl_->EstimatorDegraded();
+}
+bool MissionStateMachine::EscapeClimbActive() const {
+    return impl_->EscapeClimbActive();
 }
 bool MissionStateMachine::Px4RebootPending() const {
     return impl_->Px4RebootPending();

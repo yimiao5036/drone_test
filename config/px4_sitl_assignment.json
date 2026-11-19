@@ -236,7 +236,11 @@
         "height_mismatch_m": 2.0,
         "height_mismatch_hold_ms": 3000,
         "local_position_stale_ms": 500,
-        "bad_estimator_flag_mask": 1536
+        "bad_estimator_flag_mask": 1536,
+        "escape_enabled": true,
+        "escape_climb_mps": 1.0,
+        "escape_climb_max_m": 5.0,
+        "escape_climb_max_ms": 5000
     },
     "preflight_gate": {
         "_comment": "起飞前门禁（2026-11-18 H 项，维护者裁决）。只作用于 65014 任务分配预检：关键传感器（陀螺|加速度计|磁罗盘|AHRS）的 SYS_STATUS 健康位持续 sensor_health_hold_ms 掉线 → 拒绝分配（65015 reason=23 kSensorUnhealthy）。振动只告警不阻断：VIBRATION.vibration_z 是【加速度计高频指标】(m/s/s)，超过 vibration_warn_mps2 打 WARN + 65013 bit12；vibration_block_mps2>0 时才真的拒绝（reason=24 kVibrationHigh）。注意：VIBRATION 三个字段都不来自磁力计（x=陀螺锥动、y=陀螺高频、z=加速度计高频），所以振动不会污染罗盘；振动真正伤的是加速度计与 EKF 姿态/速度。PX4 自身没有振动 arming 门禁，常引用的 30 m/s² 出自ArduPilot 文档，事故当天为 5.24。罗盘方面本门禁只能抓『缺磁/无数据/磁故障』（健康位），抓不到『未校准』——那类由 PX4 在 ARM 时拒绝，我们把 STATUSTEXT 打进日志。",

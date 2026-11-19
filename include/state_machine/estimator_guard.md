@@ -13,6 +13,11 @@
 > `kHeightMismatch`（2 m / 3 s，**只报不一致、不判谁坏**），`bad_estimator_flag_mask`
 > 默认由 `0` 改为 **`0x600`**（bit9 GPS_GLITCH + bit10 ACCEL_ERROR，位语义已由 PX4 源码
 > 确认）。设计与理由见设计文档 §15.3/§15.4。
+>
+> **2026-11-19 v2（P7' 已落地）**：处置改三级——判据 1~4 走 ② 级切 POSCTL；
+> **判据 5（`kHeightMismatch`）走 ②' 级"中止降落 + 有界脱离爬升"**，全程不发模式命令
+> （`estimator_guard.escape_enabled=false` 退化为只冻结）。判据模块本身不动作，
+> 分流在 `MissionStateMachine` 侧。
 
 ## 1. 功能职责
 

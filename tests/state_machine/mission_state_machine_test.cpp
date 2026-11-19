@@ -9059,4 +9059,150 @@ TEST(MissionStateMachineTest, StatusReportsVisualSourceInVisualTracking) {
         << "HandoverFixture 未注入命令接口（只读装配）：有来源不等于有控制权";
 }
 
+// ---------------------------------------------------------------------------
+// ②' 级"有界脱离爬升"（P7'，2026-11-19 设计 §15.5）
+//
+// 判据分三级：有"跳变/飞控自述故障"证据 → 切 POSCTL；**只有两路高度缓慢分歧**
+// → 不切模式（POSCTL 会去追一个可能错的高度），改为"中止降落 + 有界爬升"，
+// 结束后停发意图由 PX4 悬停。这组用例锁住：不切模式、会爬升、会按时结束、
+// 以及回滚开关退化为"只冻结"。
+// ---------------------------------------------------------------------------
+
+/// 构造一帧"两路高度差 5m"的快照：EKF 说 10m、气压说 5m（无跳变，判据 5 才抓得到）。
+common::FlightStateSnapshot MakeHeightMismatchFlight(float z_m,
+                                                     uint64_t stamp_ms) {
+    common::FlightStateSnapshot flight = MakeReturnHomeFlight(
+        0.f, 0.f, z_m, /*vx=*/0.f, /*vy=*/0.f, /*vz=*/0.f, /*armed=*/true);
+    flight.local_position_valid = true;
+    flight.local_position_time_valid = true;
+    flight.local_position_time_ms = stamp_ms;
+    flight.home_local_z_valid = true;
+    flight.home_local_z_m = 0.f;              // EKF 相对高度 = -z_m
+    flight.baro_altitude_valid = true;
+    flight.baro_amsl_m = 495.f;               // 气压 AGL = 495 - 490 = 5m
+    flight.baro_takeoff_ref_valid = true;
+    flight.baro_takeoff_ref_amsl_m = 490.f;
+    return flight;
+}
+
+state_machine::MissionStateMachineConfig MakeEscapeTestConfig(
+    bool escape_enabled, std::chrono::milliseconds escape_max) {
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.height_mismatch_hold = 300ms;
+    config.estimator_guard.escape_enabled = escape_enabled;
+    config.estimator_guard.escape_climb_max = escape_max;
+    // 不读不写 config/zone.json：避免工作目录里残留区域影响用例。
+    config.fence.zone_cache_path.clear();
+    return config;
+}
+
+/// 持续喂"两路高度差 5m"的快照，直到估计器降级（或超时）。
+bool FeedMismatchUntilDegraded(
+    common::Topic<common::FlightStateSnapshot>& flight_topic,
+    state_machine::MissionStateMachine& machine) {
+    const auto deadline = std::chrono::steady_clock::now() + 3000ms;
+    while (std::chrono::steady_clock::now() < deadline &&
+           !machine.EstimatorDegraded()) {
+        (void)flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                MakeHeightMismatchFlight(-10.f, TestMonotonicMs())));
+        std::this_thread::sleep_for(50ms);
+    }
+    return machine.EstimatorDegraded();
+}
+
+TEST(MissionStateMachineTest, EstimatorGuard_HeightMismatchStartsEscapeAndSkipsPosctl) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(
+        MakeEscapeTestConfig(/*escape_enabled=*/true, /*escape_max=*/2000ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 基线帧：两路高度一致（EKF 10m / 气压 10m），判据不亮。
+    ASSERT_TRUE(flight_topic
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+
+    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine))
+        << "两路高度差 5m 持续 300ms 应判定降级";
+    EXPECT_TRUE(machine.EscapeClimbActive())
+        << "②' 级应立即开始有界爬升（不用等下一拍）";
+    // 关键语义：这一级**不切 POSCTL**——POSCTL 会把设定值锚在可能错的高度上去追。
+    EXPECT_EQ(CountCommands(sender, 176U), 0U)
+        << "kHeightMismatch 不得切 POSCTL（设计 §15.5 ②'）";
+    machine.Stop();
+}
+
+TEST(MissionStateMachineTest, EstimatorGuard_EscapeClimbEndsAfterMaxTime) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    // 爬升窗口压到 600ms：用例不必真的等 5s。
+    state_machine::MissionStateMachine machine(
+        MakeEscapeTestConfig(/*escape_enabled=*/true, /*escape_max=*/600ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    ASSERT_TRUE(flight_topic
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
+    EXPECT_TRUE(machine.EscapeClimbActive());
+
+    // 继续喂同一形态（爬升期间也必须保持局部位置新鲜，否则判据会先报超时）。
+    const auto deadline = std::chrono::steady_clock::now() + 3000ms;
+    while (std::chrono::steady_clock::now() < deadline &&
+           machine.EscapeClimbActive()) {
+        (void)flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                MakeHeightMismatchFlight(-10.f, TestMonotonicMs())));
+        std::this_thread::sleep_for(50ms);
+    }
+    EXPECT_FALSE(machine.EscapeClimbActive())
+        << "到 escape_climb_max 后必须停止爬升（不再发意图，交给 PX4 悬停）";
+    EXPECT_TRUE(machine.EstimatorDegraded()) << "降级锁存不因爬升结束而清除";
+    EXPECT_EQ(CountCommands(sender, 176U), 0U) << "全程不得切 POSCTL";
+    machine.Stop();
+}
+
+TEST(MissionStateMachineTest, EstimatorGuard_EscapeDisabledFreezesOnly) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(
+        MakeEscapeTestConfig(/*escape_enabled=*/false, /*escape_max=*/2000ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    ASSERT_TRUE(flight_topic
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
+
+    // 回滚开关：只冻结、不爬升、也不切模式（保持当前高度等飞手）。
+    EXPECT_FALSE(machine.EscapeClimbActive())
+        << "escape_enabled=false 时必须退化为只冻结";
+    EXPECT_EQ(CountCommands(sender, 176U), 0U);
+    machine.Stop();
+}
+
 }  // namespace

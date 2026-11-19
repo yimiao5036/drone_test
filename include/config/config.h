@@ -334,6 +334,16 @@ struct EstimatorGuardConfig {
     /// **0 = 关闭**该判据。
     uint16_t bad_estimator_flag_mask = 0x600;
 
+    // ---- ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）----
+    /// 回滚开关：false = 两路高度不一致时**只冻结**、保持当前高度，不做任何爬升。
+    bool escape_enabled = true;
+    /// 脱离爬升速度（m/s）。
+    double escape_climb_mps = 1.0;
+    /// 单架次最大上升高度（m）。
+    double escape_climb_max_m = 5.0;
+    /// 单架次最长爬升时间。
+    std::chrono::milliseconds escape_climb_max{5000};
+
     void Validate() const;
 };
 

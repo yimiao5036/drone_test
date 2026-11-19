@@ -277,6 +277,14 @@ public:
     /// 非虚接口：只给具体实现与测试用，不扩张 `IMissionStateMachine` 契约。
     bool EstimatorDegraded() const;
 
+    /// ②' 级"有界脱离爬升"是否进行中（P7'，2026-11-19；测试/SITL 断言用）。
+    ///
+    /// 只有 `kHeightMismatch`（两路高度缓慢分歧、无跳变）会走这一级：**不切 POSCTL**，
+    /// 而是发一段有时限/限高的上升位置意图（默认 1.0 m/s、≤5 m、≤5 s、每架次一次），
+    /// 结束后转悬停等飞手接管。滚降开关 `estimator_guard.escape_enabled=false`
+    /// 退化为"只冻结、不爬升"。
+    bool EscapeClimbActive() const;
+
     /// PX4 重启等待是否进行中（P4b，2026-11-17；测试/SITL 断言用，不参与控制决策）。
     /// 65020 `type=2` 受理后在 S1 SELF_CHECK 等飞控回来期间为 true：这段时间本机
     /// **不发任何控制意图与命令**（246 重发除外），只维护 65013。
