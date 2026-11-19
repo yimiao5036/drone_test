@@ -302,8 +302,9 @@ struct LandingConfig {
 /// 不冻结），调度行为回到 P2 状态。阈值全部外置的原因：这些阈值错了就是漏报或
 /// 误报，实机首轮必须能按日志调，不能改代码重编。
 ///
-/// 判据实现与极性说明见 `include/state_machine/estimator_guard.md`（含"为什么
-/// `ESTIMATOR_STATUS.flags` 掩码默认 0=关闭"）。本结构只承载参数，不做判定。
+/// 判据实现与极性说明见 `include/state_machine/estimator_guard.md`。本结构只承载参数，
+/// 不做判定。判据集已于 2026-11-19 收窄为 5 条（删传感器健康位/振动/新息比，
+/// 见设计文档 §15.4）：**传感器层判断归 PX4，机载只判接口契约与自洽性**。
 struct EstimatorGuardConfig {
     /// 总开关（回滚开关）。false = 判据不跑（P1/P2 行为）。
     bool enabled = true;
@@ -318,27 +319,20 @@ struct EstimatorGuardConfig {
     double xy_jump_speed_margin_m = 0.3;
 
     // ---- 持续型判据（必须"持续"才判，单帧尖峰不算）----
-    /// 新息检验比门限（PX4 口径 >1 = 该路观测与状态不一致）。
-    double ratio_limit = 1.0;
-    /// 任一路比值超限需要持续的时长。
-    std::chrono::milliseconds ratio_hold{1000};
-    /// 气压高度（AGL）与 EKF 相对高度允许偏差（m）：两条独立物理路径交叉校验。
-    double baro_divergence_m = 1.5;
+    /// 两路高度不一致门限（m）：|气压 AGL − EKF 相对高度| 超过本值并持续 hold 才判。
+    /// 只报"不一致"，**不判谁坏**（2026-11-19 修订，见设计文档 §15.4）。
+    double height_mismatch_m = 2.0;
     /// 高度源不一致需要持续的时长。
-    std::chrono::milliseconds baro_hold{2000};
-    /// 关键传感器健康位（present 置位但 health 清零）持续掉线的判定时长。
-    std::chrono::milliseconds sensor_hold{1000};
+    std::chrono::milliseconds height_mismatch_hold{3000};
     /// `LOCAL_POSITION_NED` 新鲜度门限。**瞬时判据**（断链/丢帧本身就要降级），
     /// 不受 hold 保护。
     std::chrono::milliseconds local_position_stale{500};
 
-    /// 关键传感器掩码（MAV_SYS_STATUS_SENSOR_* 位值）。
-    /// **0 = 用模块默认**（陀螺|加速度计|磁罗盘|AHRS，不含 GPS）。
-    uint32_t critical_sensor_mask = 0;
     /// `ESTIMATOR_STATUS.flags` 位掩码：置位视为退化。
-    /// **默认 0 = 关闭**：本项目 third_party 的位定义是"置位=可用"的旧语义，
-    /// 未与固件核对前不能先验判（先验判会误报或漏报，都是安全风险）。
-    uint16_t bad_estimator_flag_mask = 0;
+    /// 默认 `0x600` = bit9 GPS_GLITCH + bit10 ACCEL_ERROR（PX4 v1.17 的
+    /// `updateSolutionStatusFlags()` 已确认位语义；bit0~bit8 是"该路可用"，不能当故障位）。
+    /// **0 = 关闭**该判据。
+    uint16_t bad_estimator_flag_mask = 0x600;
 
     void Validate() const;
 };

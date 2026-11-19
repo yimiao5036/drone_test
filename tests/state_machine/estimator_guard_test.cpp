@@ -1,10 +1,15 @@
-// 估计器健康判据单测（降落与估计器保护 P1，2026-11-17）。
+// 估计器健康判据单测（降落与估计器保护 P1/P6'，2026-11-17 首版、2026-11-19 修订 v2）。
 //
-// 现场依据：2026-11-17 10:24 EKF 全状态重置 delta_z≈9m + fs_bad_acc_vertical，
-// AUTO.LAND 中姿态外扩到 45° 后翻滚。这组用例锁住三件事：
-// 1. 9m 级 z 跳变必须**一帧**命中（这是当时唯一来得及的信号）；
+// 现场依据：2026-11-17 10:24 现场，GNSS 垂直解算先坏（T+80 起与气压计分歧扩到 20 m，
+// 而 epv/test_ratio/pos_vert_accuracy 全都报"好"）→ T+105.19 `fs_bad_acc_vertical` →
+// T+106.93 高度被重置到 GNSS 观测（+9.211 m）→ AUTO.LAND 收推力 → 翻滚。
+//
+// 这组用例锁住四件事：
+// 1. 9 m 级 z 跳变必须**一帧**命中（那 1.7 s 里唯一来得及的信号）；
 // 2. 正常下降/悬停不能误报（误报会打断任务、切错模式）；
-// 3. 判据锁存、未上锁不判（地面 EKF 重置无害）。
+// 3. **判据收窄**（2026-11-19 v2）：传感器健康位/新息检验比不再参与判据，
+//    高度不一致只报差值、不判谁坏；
+// 4. 锁存、未上锁不判（地面 EKF 重置无害）。
 #include "state_machine/estimator_guard.h"
 
 #include <gtest/gtest.h>
@@ -16,7 +21,7 @@ namespace {
 
 using drone::common::FlightStateSnapshot;
 
-/// 构造一帧"一切正常"的空中快照：10m 高、悬停、位置遥测新鲜。
+/// 构造一帧"一切正常"的空中快照：10m 高、悬停、位置遥测新鲜、两路高度一致。
 FlightStateSnapshot NormalState(uint64_t stamp_ms) {
     FlightStateSnapshot state;
     state.connected = true;
@@ -57,12 +62,12 @@ TEST(EstimatorGuardTest, EKF高度单拍跳变一帧命中) {
     EstimatorGuard guard;
     ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
     auto jumped = NormalState(1040);
-    jumped.local_z_m = -1.f;  // 现场是 z 从 -8.32 跳到 +0.74
+    jumped.local_z_m = 1.f;  // 现场是 z 从 -8.32 跳到 +0.74（+9.211m）
     const auto result = guard.Update(jumped, 1040, true);
     ASSERT_TRUE(result.degraded);
     EXPECT_EQ(result.issue, EstimatorIssue::kVerticalJump);
     EXPECT_EQ(result.since_ms, 1040u);
-    EXPECT_NEAR(result.magnitude, 9.0, 0.01);
+    EXPECT_NEAR(result.magnitude, 11.0, 0.01);
 }
 
 TEST(EstimatorGuardTest, 正常下降不因单拍位移误报) {
@@ -85,7 +90,7 @@ TEST(EstimatorGuardTest, 水平位置跳变命中但被真实高速位移排除)
     EstimatorGuard guard;
     ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
     auto jumped = NormalState(1040);
-    jumped.local_x_m = 5.f;  // 4m/40ms = 100m/s，不是机动
+    jumped.local_x_m = 5.f;  // 5m/40ms = 125m/s，不是机动
     jumped.vx_mps = 0.f;
     const auto result = guard.Update(jumped, 1040, true);
     ASSERT_TRUE(result.degraded);
@@ -111,57 +116,72 @@ TEST(EstimatorGuardTest, 局部位置遥测超时判降级) {
     EXPECT_EQ(result.issue, EstimatorIssue::kLocalPositionStale);
 }
 
-TEST(EstimatorGuardTest, 气压高度与EKF不一致持续两秒命中) {
+TEST(EstimatorGuardTest, 两路高度不一致持续三秒命中) {
     EstimatorGuard guard;
     uint64_t stamp = 1000;
     // EKF 说 10m、气压说 1m（EKF 被重置但 z 是"自洽"的缓慢平移，跳变判据抓不到）。
-    for (int i = 0; i < 25; ++i) {
+    for (int i = 0; i < 40; ++i) {
         auto state = NormalState(stamp);
-        state.baro_amsl_m = 491.f;  // 气压 AGL = 1m
+        state.baro_amsl_m = 491.f;  // 气压 AGL = 1m → 差 9m
         const auto result = guard.Update(state, stamp, true);
         if (result.degraded) {
-            EXPECT_EQ(result.issue, EstimatorIssue::kBaroDivergence);
-            EXPECT_GE(stamp, 3000u) << "应持续 2s 才判，实际在第 " << i << " 帧就报了";
+            EXPECT_EQ(result.issue, EstimatorIssue::kHeightMismatch);
+            EXPECT_GE(stamp, 4000u)
+                << "应持续 3000ms 才判，实际在第 " << i << " 帧就报了";
             return;
         }
         stamp += 100;
     }
-    FAIL() << "气压与 EKF 高度差 9m 持续 2.4s 仍未判降级";
+    FAIL() << "两路高度差 9m 持续 3.9s 仍未判降级";
 }
 
-TEST(EstimatorGuardTest, 关键传感器健康位掉线持续一秒命中) {
+TEST(EstimatorGuardTest, 高度不一致只报差值不判谁坏) {
     EstimatorGuard guard;
     uint64_t stamp = 1000;
-    for (int i = 0; i < 20; ++i) {
+    EstimatorGuardResult last;
+    for (int i = 0; i < 40; ++i) {
+        auto state = NormalState(stamp);
+        state.baro_amsl_m = 494.f;  // 气压 AGL = 4m，与 EKF 的 10m 差 6m
+        last = guard.Update(state, stamp, true);
+        if (last.degraded) {
+            break;
+        }
+        stamp += 100;
+    }
+    ASSERT_TRUE(last.degraded);
+    EXPECT_EQ(last.issue, EstimatorIssue::kHeightMismatch);
+    // 结果里只有"差多少"，没有"谁坏"：magnitude 是两个高度量的绝对差。
+    EXPECT_NEAR(last.magnitude, 6.0, 0.01);
+}
+
+TEST(EstimatorGuardTest, 传感器健康位掉线不再判降级) {
+    // 2026-11-19 v2 回归：传感器健康位归 PX4 解锁时判断，机载不再参与判据。
+    // 现场 PX4 始终认为 MAG 健康（唯一启用的外置罗盘间歇超时也不掉健康位），
+    // 这条判据当时一次都没亮过。
+    EstimatorGuard guard;
+    uint64_t stamp = 1000;
+    for (int i = 0; i < 30; ++i) {
         auto state = NormalState(stamp);
         state.sensors_health = state.sensors_present & ~0x4u;  // MAG 不健康
-        const auto result = guard.Update(state, stamp, true);
-        if (result.degraded) {
-            EXPECT_EQ(result.issue, EstimatorIssue::kSensorUnhealthy);
-            EXPECT_GE(stamp, 2000u) << "应持续 1s 才判";
-            return;
-        }
+        EXPECT_FALSE(guard.Update(state, stamp, true).degraded) << "第 " << i << " 帧";
         stamp += 100;
     }
-    FAIL() << "MAG 健康位持续掉线 1.9s 仍未判降级";
 }
 
-TEST(EstimatorGuardTest, 新息检验比持续超限命中) {
+TEST(EstimatorGuardTest, 新息检验比不再判降级) {
+    // 2026-11-19 v2 回归：本次事故全程 test_ratio ≤ 0.5 而两源差 20 m，
+    // 该判据无保护价值，降为遥测。
     EstimatorGuard guard;
     uint64_t stamp = 1000;
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 30; ++i) {
         auto state = NormalState(stamp);
         state.estimator_status_valid = true;
-        state.estimator_pos_vert_ratio = 1.8f;
-        const auto result = guard.Update(state, stamp, true);
-        if (result.degraded) {
-            EXPECT_EQ(result.issue, EstimatorIssue::kInnovationRatio);
-            EXPECT_GE(stamp, 2000u) << "单帧尖峰不该判，应持续 1s";
-            return;
-        }
+        state.estimator_pos_vert_ratio = 3.0f;
+        state.estimator_pos_horiz_ratio = 3.0f;
+        state.estimator_vel_ratio = 3.0f;
+        EXPECT_FALSE(guard.Update(state, stamp, true).degraded) << "第 " << i << " 帧";
         stamp += 100;
     }
-    FAIL() << "比值持续 1.8 超过 1s 仍未判降级";
 }
 
 TEST(EstimatorGuardTest, PX4估计器告警文本触发但INFO不触发) {
@@ -173,10 +193,11 @@ TEST(EstimatorGuardTest, PX4估计器告警文本触发但INFO不触发) {
     info.statustext_time_ms = 1000;
     EXPECT_FALSE(guard.Update(info, 1000, true).degraded);
 
+    // 现场原文：severity=WARNING，含 "primary EKF changed ... (filter fault)"。
     auto warning = NormalState(1100);
     warning.statustext_valid = true;
-    warning.statustext_severity = 3;  // ERROR
-    warning.statustext_text = "EKF2 emergency reset due to bad accel";
+    warning.statustext_severity = 4;  // WARNING
+    warning.statustext_text = "[ekf2] primary EKF changed 0 (filter fault) -> 1";
     warning.statustext_time_ms = 1100;
     const auto result = guard.Update(warning, 1100, true);
     ASSERT_TRUE(result.degraded);
@@ -187,7 +208,7 @@ TEST(EstimatorGuardTest, 判据锁存后不因恢复自动清除) {
     EstimatorGuard guard;
     ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
     auto jumped = NormalState(1040);
-    jumped.local_z_m = -1.f;
+    jumped.local_z_m = 1.f;
     ASSERT_TRUE(guard.Update(jumped, 1040, true).degraded);
     // 后续帧完全正常：锁存必须保持，避免抖动下反复切模式。
     uint64_t stamp = 1080;
@@ -203,34 +224,61 @@ TEST(EstimatorGuardTest, 判据锁存后不因恢复自动清除) {
     EXPECT_FALSE(guard.Update(NormalState(stamp), stamp, true).degraded);
 }
 
-TEST(EstimatorGuardTest, flags掩码默认关闭时置位也不判) {
-    EstimatorGuard guard;  // 默认 bad_estimator_flag_mask = 0
+TEST(EstimatorGuardTest, 默认掩码识别accel_error与gps_glitch但不把可用位当故障) {
+    // 默认 0x600 = bit9 GPS_GLITCH + bit10 ACCEL_ERROR（PX4 源码确认的故障位）。
+    {
+        EstimatorGuard guard;
+        auto state = NormalState(1000);
+        state.estimator_status_valid = true;
+        state.estimator_flags = kEstimatorFlagAccelError;
+        const auto result = guard.Update(state, 1000, true);
+        ASSERT_TRUE(result.degraded);
+        EXPECT_EQ(result.issue, EstimatorIssue::kEstimatorFlag);
+        // magnitude 是**命中的那几位**，便于日志区分是哪类故障。
+        EXPECT_EQ(static_cast<uint16_t>(result.magnitude), kEstimatorFlagAccelError);
+    }
+    {
+        EstimatorGuard guard;
+        auto state = NormalState(1000);
+        state.estimator_status_valid = true;
+        state.estimator_flags = kEstimatorFlagGpsGlitch;
+        const auto result = guard.Update(state, 1000, true);
+        ASSERT_TRUE(result.degraded);
+        EXPECT_EQ(static_cast<uint16_t>(result.magnitude), kEstimatorFlagGpsGlitch);
+    }
+    {
+        // bit0（ESTIMATOR_ATTITUDE）= "姿态可用"，是**正常**状态，绝不能当故障。
+        EstimatorGuard guard;
+        auto state = NormalState(1000);
+        state.estimator_status_valid = true;
+        state.estimator_flags = 0x1FFu;  // bit0~bit8 全部"可用"
+        EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
+    }
+    {
+        // 0 值不能算命中（掩码与结果都为 0 时不能误判）。
+        EstimatorGuard guard;
+        auto state = NormalState(1000);
+        state.estimator_status_valid = true;
+        state.estimator_flags = 0;
+        EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
+    }
+}
+
+TEST(EstimatorGuardTest, flags掩码为0时关闭该判据) {
+    EstimatorGuardThresholds thresholds;
+    thresholds.bad_estimator_flag_mask = 0;
+    EstimatorGuard guard(thresholds);
     auto state = NormalState(1000);
     state.estimator_status_valid = true;
     state.estimator_flags = 0xFFFFu;
     EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
-    EXPECT_EQ(guard.result().issue, EstimatorIssue::kNone);
-}
-
-TEST(EstimatorGuardTest, flags掩码打开后按配置位判定) {
-    EstimatorGuardThresholds thresholds;
-    thresholds.bad_estimator_flag_mask = 0x8u;
-    EstimatorGuard guard(thresholds);
-    auto state = NormalState(1000);
-    state.estimator_status_valid = true;
-    state.estimator_flags = 0x8u;
-    const auto result = guard.Update(state, 1000, true);
-    ASSERT_TRUE(result.degraded);
-    EXPECT_EQ(result.issue, EstimatorIssue::kEstimatorFlag);
 }
 
 TEST(EstimatorGuardTest, 判据文案非空且可读) {
     for (auto issue : {EstimatorIssue::kNone, EstimatorIssue::kVerticalJump,
                        EstimatorIssue::kHorizontalJump,
                        EstimatorIssue::kEstimatorFlag,
-                       EstimatorIssue::kInnovationRatio,
-                       EstimatorIssue::kSensorUnhealthy,
-                       EstimatorIssue::kBaroDivergence,
+                       EstimatorIssue::kHeightMismatch,
                        EstimatorIssue::kStatustext,
                        EstimatorIssue::kLocalPositionStale}) {
         const char* label = EstimatorIssueLabel(issue);

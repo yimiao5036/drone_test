@@ -118,23 +118,10 @@ double ReadOptionalNonNegativeDouble(const json& object, const char* key,
     return value;
 }
 
-// 读取无符号位掩码（estimator_guard 的两个掩码字段）。
-// **0 是合法语义**（critical_sensor_mask=0 用模块默认，bad_estimator_flag_mask=0
-// 关闭该判据），因此这里只挡负数与超出目标类型宽度的值：超出宽度会被 static_cast
-// 静默截断，把"另一组位"当成配置执行，属于安全风险。
-uint32_t ReadOptionalUint32(const json& object, const char* key,
-                            uint32_t default_value) {
-    if (object.find(key) == object.end()) {
-        return default_value;
-    }
-    const int64_t value = object.at(key).get<int64_t>();
-    if (value < 0 ||
-        value > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
-        throw std::invalid_argument(std::string(key) + " 必须在 [0, 4294967295]");
-    }
-    return static_cast<uint32_t>(value);
-}
-
+// 读取无符号位掩码（estimator_guard 的 flags 掩码字段）。
+// **0 是合法语义**（bad_estimator_flag_mask=0 关闭该判据），因此这里只挡负数与
+// 超出目标类型宽度的值：超出宽度会被 static_cast 静默截断，把"另一组位"当成配置执行，
+// 属于安全风险。
 uint16_t ReadOptionalUint16(const json& object, const char* key,
                             uint16_t default_value) {
     if (object.find(key) == object.end()) {
@@ -822,32 +809,19 @@ void EstimatorGuardConfig::Validate() const {
         throw std::invalid_argument(
             "estimator_guard.xy_jump_speed_margin_m 必须在 [0.0, 2.0]");
     }
-    // 新息检验比：PX4 口径 1.0 是"观测与状态一致"的边界，低于 0.5 会把正常
-    // 噪声判成不一致（误报），高于 10 则等于关掉该判据（漏报）。
-    if (!std::isfinite(ratio_limit) || ratio_limit <= 0.5 ||
-        ratio_limit > 10.0) {
+    // 两路高度不一致的允许偏差：气压受桨风 0.2~0.5 m 影响，正常飞行 GPS 垂直误差
+    // 1~2 m，低于 0.5 m 会常态误报；高于 10 m 则等于不再做两源交叉检查。
+    // （2026-11-19 修订：原 baro_divergence_m 改名，语义由"气压是基准"改为"只报不一致"）
+    if (!std::isfinite(height_mismatch_m) || height_mismatch_m < 0.5 ||
+        height_mismatch_m > 10.0) {
         throw std::invalid_argument(
-            "estimator_guard.ratio_limit 必须在 (0.5, 10.0]");
+            "estimator_guard.height_mismatch_m 必须在 [0.5, 10.0]");
     }
     // 持续型判据的 hold：下限挡"单帧尖峰即切模式"，上限挡"迟迟不判"。
-    if (ratio_hold.count() < 100 || ratio_hold.count() > 10000) {
+    if (height_mismatch_hold.count() < 200 ||
+        height_mismatch_hold.count() > 15000) {
         throw std::invalid_argument(
-            "estimator_guard.ratio_hold_ms 必须在 [100, 10000]");
-    }
-    // 气压与 EKF 两条独立物理路径的允许偏差：气压受桨风 0.2~0.5 m 影响，
-    // 低于 0.5 m 会常态误报；高于 10 m 则等于不再交叉校验。
-    if (!std::isfinite(baro_divergence_m) || baro_divergence_m < 0.5 ||
-        baro_divergence_m > 10.0) {
-        throw std::invalid_argument(
-            "estimator_guard.baro_divergence_m 必须在 [0.5, 10.0]");
-    }
-    if (baro_hold.count() < 200 || baro_hold.count() > 10000) {
-        throw std::invalid_argument(
-            "estimator_guard.baro_hold_ms 必须在 [200, 10000]");
-    }
-    if (sensor_hold.count() < 100 || sensor_hold.count() > 10000) {
-        throw std::invalid_argument(
-            "estimator_guard.sensor_hold_ms 必须在 [100, 10000]");
+            "estimator_guard.height_mismatch_hold_ms 必须在 [200, 15000]");
     }
     // 瞬时判据（断链/丢帧本身就要降级），不受 hold 保护，但下限仍是 100 ms：
     // 低于它会把 LOCAL_POSITION_NED 的正常帧间隔判成丢帧。
@@ -856,9 +830,8 @@ void EstimatorGuardConfig::Validate() const {
         throw std::invalid_argument(
             "estimator_guard.local_position_stale_ms 必须在 [100, 5000]");
     }
-    // 两个掩码刻意不做范围校验：0 是合法语义（critical_sensor_mask=0 用模块
-    // 默认掩码，bad_estimator_flag_mask=0 关闭该判据），位值由调用方按
-    // MAV_SYS_STATUS_SENSOR_* / ESTIMATOR_STATUS_FLAGS 定义填写。
+    // 掩码刻意不做范围校验：0 是合法语义（bad_estimator_flag_mask=0 关闭该判据），
+    // 位值由调用方按 ESTIMATOR_STATUS_FLAGS 定义填写（bit9/bit10 已由 PX4 源码确认）。
 }
 
 void MissionConfig::Validate() const {
@@ -1487,25 +1460,18 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.xy_jump_speed_margin_m = ReadOptionalNonNegativeDouble(
         estimator_guard, "xy_jump_speed_margin_m",
         config.estimator_guard.xy_jump_speed_margin_m);
-    config.estimator_guard.ratio_limit = ReadOptionalPositiveDouble(
-        estimator_guard, "ratio_limit", config.estimator_guard.ratio_limit);
-    config.estimator_guard.ratio_hold = ReadOptionalPositiveMilliseconds(
-        estimator_guard, "ratio_hold_ms", config.estimator_guard.ratio_hold);
-    config.estimator_guard.baro_divergence_m = ReadOptionalPositiveDouble(
-        estimator_guard, "baro_divergence_m",
-        config.estimator_guard.baro_divergence_m);
-    config.estimator_guard.baro_hold = ReadOptionalPositiveMilliseconds(
-        estimator_guard, "baro_hold_ms", config.estimator_guard.baro_hold);
-    config.estimator_guard.sensor_hold = ReadOptionalPositiveMilliseconds(
-        estimator_guard, "sensor_hold_ms", config.estimator_guard.sensor_hold);
+    config.estimator_guard.height_mismatch_m = ReadOptionalPositiveDouble(
+        estimator_guard, "height_mismatch_m",
+        config.estimator_guard.height_mismatch_m);
+    config.estimator_guard.height_mismatch_hold =
+        ReadOptionalPositiveMilliseconds(
+            estimator_guard, "height_mismatch_hold_ms",
+            config.estimator_guard.height_mismatch_hold);
     config.estimator_guard.local_position_stale =
         ReadOptionalPositiveMilliseconds(
             estimator_guard, "local_position_stale_ms",
             config.estimator_guard.local_position_stale);
-    // 两个掩码：0 是合法语义（见 config.h 注释），不做范围校验，只挡负值与溢出。
-    config.estimator_guard.critical_sensor_mask = ReadOptionalUint32(
-        estimator_guard, "critical_sensor_mask",
-        config.estimator_guard.critical_sensor_mask);
+    // flags 掩码：0 是合法语义（关闭该判据），不做范围校验，只挡负值与溢出。
     config.estimator_guard.bad_estimator_flag_mask = ReadOptionalUint16(
         estimator_guard, "bad_estimator_flag_mask",
         config.estimator_guard.bad_estimator_flag_mask);

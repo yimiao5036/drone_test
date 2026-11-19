@@ -1596,14 +1596,11 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_speed_margin_m, 0.1);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_speed_margin_m, 0.3);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.ratio_limit, 1.0);
-    EXPECT_EQ(config.estimator_guard.ratio_hold.count(), 1000);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.baro_divergence_m, 1.5);
-    EXPECT_EQ(config.estimator_guard.baro_hold.count(), 2000);
-    EXPECT_EQ(config.estimator_guard.sensor_hold.count(), 1000);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.0);
+    EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 500);
-    EXPECT_EQ(config.estimator_guard.critical_sensor_mask, 0u);
-    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0u);
+    // 2026-11-19 v2：默认掩码 = bit9 GPS_GLITCH + bit10 ACCEL_ERROR。
+    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x600u);
     std::filesystem::remove(path);
 }
 
@@ -1621,12 +1618,9 @@ TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaults) {
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 1.2);
     // 未写的键仍是默认值。
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
-    EXPECT_EQ(config.estimator_guard.ratio_hold.count(), 1000);
-    EXPECT_EQ(config.estimator_guard.baro_hold.count(), 2000);
-    EXPECT_EQ(config.estimator_guard.sensor_hold.count(), 1000);
+    EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 500);
-    EXPECT_EQ(config.estimator_guard.critical_sensor_mask, 0u);
-    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0u);
+    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x600u);
     std::filesystem::remove(path);
 }
 
@@ -1642,10 +1636,10 @@ TEST(ConfigTest, EstimatorGuardOutOfRangeRejected) {
                  std::invalid_argument);
     std::filesystem::remove(jump_path);
 
-    // 新息比持续时长 50 ms：正常噪声抖一下就会切 POSCTL（误报）。
+    // 高度不一致的 hold 50 ms：正常噪声抖一下就会切 POSCTL（误报）。
     json hold = ReadSourceConfig();
     hold["estimator_guard"] = json::object();
-    hold["estimator_guard"]["ratio_hold_ms"] = 50;
+    hold["estimator_guard"]["height_mismatch_hold_ms"] = 50;
     const auto hold_path =
         WriteTemporaryConfig(hold, "drone_config_estimator_guard_hold.json");
     EXPECT_THROW((void)drone::config::LoadAppConfig(hold_path.string(), "/opt/drone"),
@@ -1653,31 +1647,27 @@ TEST(ConfigTest, EstimatorGuardOutOfRangeRejected) {
     std::filesystem::remove(hold_path);
 }
 
-// 两个掩码：显式非 0 原样保存（值由 MAV_SYS_STATUS_SENSOR_* /
-// ESTIMATOR_STATUS_FLAGS 定义），显式 0 不被默认值覆盖（0 本身有语义）。
-TEST(ConfigTest, EstimatorGuardMasksPreservedWhenExplicit) {
+// flags 掩码：显式非 0 原样保存（位值由 ESTIMATOR_STATUS_FLAGS 定义），
+// 显式 0 不被默认值覆盖（0 表示关闭该判据，本身有语义）。
+TEST(ConfigTest, EstimatorGuardFlagMaskPreservedWhenExplicit) {
     json explicit_mask = ReadSourceConfig();
     json mask = json::object();
-    mask["critical_sensor_mask"] = 1048576;
     mask["bad_estimator_flag_mask"] = 1;
     explicit_mask["estimator_guard"] = mask;
     const auto mask_path = WriteTemporaryConfig(
         explicit_mask, "drone_config_estimator_guard_masks.json");
     const auto masked =
         drone::config::LoadAppConfig(mask_path.string(), "/opt/drone");
-    EXPECT_EQ(masked.estimator_guard.critical_sensor_mask, 1048576u);
     EXPECT_EQ(masked.estimator_guard.bad_estimator_flag_mask, 1u);
     std::filesystem::remove(mask_path);
 
     json zero_mask = ReadSourceConfig();
     json zero = json::object();
-    zero["critical_sensor_mask"] = 0;
     zero["bad_estimator_flag_mask"] = 0;
     zero_mask["estimator_guard"] = zero;
     const auto zero_path = WriteTemporaryConfig(
         zero_mask, "drone_config_estimator_guard_masks_zero.json");
     const auto zeroed = drone::config::LoadAppConfig(zero_path.string(), "/opt/drone");
-    EXPECT_EQ(zeroed.estimator_guard.critical_sensor_mask, 0u);
     EXPECT_EQ(zeroed.estimator_guard.bad_estimator_flag_mask, 0u);
     std::filesystem::remove(zero_path);
 }

@@ -408,16 +408,11 @@ EstimatorGuardThresholds ToEstimatorThresholds(
     thresholds.z_jump_speed_margin_m = cfg.z_jump_speed_margin_m;
     thresholds.xy_jump_m = cfg.xy_jump_m;
     thresholds.xy_jump_speed_margin_m = cfg.xy_jump_speed_margin_m;
-    thresholds.ratio_limit = cfg.ratio_limit;
-    thresholds.ratio_hold_ms =
-        static_cast<uint64_t>(cfg.ratio_hold.count());
-    thresholds.baro_divergence_m = cfg.baro_divergence_m;
-    thresholds.baro_hold_ms = static_cast<uint64_t>(cfg.baro_hold.count());
-    thresholds.sensor_hold_ms =
-        static_cast<uint64_t>(cfg.sensor_hold.count());
+    thresholds.height_mismatch_m = cfg.height_mismatch_m;
+    thresholds.height_mismatch_hold_ms =
+        static_cast<uint64_t>(cfg.height_mismatch_hold.count());
     thresholds.local_position_stale_ms =
         static_cast<uint64_t>(cfg.local_position_stale.count());
-    thresholds.critical_sensor_mask = cfg.critical_sensor_mask;
     thresholds.bad_estimator_flag_mask = cfg.bad_estimator_flag_mask;
     return thresholds;
 }
@@ -555,21 +550,17 @@ public:
         // 估计器降级处置（2026-11-17 P3）：阈值全部可调，启动时把它们印出来，
         // 现场排"为什么没告警/为什么误告警"时不必回头翻 config.json。
         SPDLOG_INFO(
-            "估计器降级处置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m 新息比>{:.2f}@{}ms "
-            "baro偏差>{:.2f}m@{}ms 传感器不健康@{}ms 局部位置超时>{}ms "
-            "掩码 传感器=0x{:x} 估计器位=0x{:x}）",
+            "估计器降级处置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
+            "两路高度不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
+            "估计器故障位掩码=0x{:x}）",
             estimator_guard_enabled_
                 ? "启用（命中即切 POSCTL + 停发意图 + 冻结任务）"
                 : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
             estimator_guard_.Thresholds().z_jump_m,
             estimator_guard_.Thresholds().xy_jump_m,
-            estimator_guard_.Thresholds().ratio_limit,
-            estimator_guard_.Thresholds().ratio_hold_ms,
-            estimator_guard_.Thresholds().baro_divergence_m,
-            estimator_guard_.Thresholds().baro_hold_ms,
-            estimator_guard_.Thresholds().sensor_hold_ms,
+            estimator_guard_.Thresholds().height_mismatch_m,
+            estimator_guard_.Thresholds().height_mismatch_hold_ms,
             estimator_guard_.Thresholds().local_position_stale_ms,
-            estimator_guard_.Thresholds().critical_sensor_mask,
             estimator_guard_.Thresholds().bad_estimator_flag_mask);
         // 重置动作（2026-11-17 P4b）：把"重置会不会重启飞控"在启动日志里说清楚——
         // 现场按重置按钮前必须先知道飞控要断 20~30 s。

@@ -11,15 +11,19 @@
  * 不切模式、不发指令、不持有 Topic —— 处置（P3：切 POSCTL 悬停 + 告警）由状态机决定。
  * 单独成模块是为了可被单测覆盖：这些阈值和极性错了就是漏报或误报，必须能回归。
  *
- * 判据分三类（见 docs/降落与估计器保护设计-2026-11-17.md §3.3）：
- * 1. **瞬时跳变**：EKF local z/xy 单拍跳变（本次事故的 9m 就属这类，一帧命中）；
- * 2. **持续不一致**：气压 AGL 与 EKF 相对高度差、新息检验比超限、关键传感器健康位掉线；
- * 3. **兜底文本**：STATUSTEXT 里出现 EKF/estimator 关键字（WARN 及以上）。
+ * 判据分三类（2026-11-19 修订 v2，见 docs/降落与估计器保护设计-2026-11-17.md §15.4）：
+ * 1. **接口契约**：EKF 位置单拍跳变（我方的控制输入不连续）、局部位置遥测超时；
+ * 2. **上层结论**：PX4 自述的估计器故障——STATUSTEXT 出现 EKF/estimator 关键字、
+ *    `ESTIMATOR_STATUS.flags` 命中 bit9(GPS_GLITCH)/bit10(ACCEL_ERROR)；
+ * 3. **接口自洽**：气压 AGL 与 EKF 相对高度**不一致**（只报差值，不判谁坏）。
  *
- * 关于 ESTIMATOR_STATUS.flags：不同 MAVLink 方言的位号不同（本项目 third_party 里是
- * "置位=该路可用"的旧语义，而部分固件的 ESTIMATOR_STATUS 用另一套位定义）。**位掩码
- * 默认全 0（关闭）**，等实机确认 PX4 1.17 的实际位语义后再由 config 打开；在此之前
- * 靠数值判据，避免"按错的极性判据报警"这种更危险的情况。
+ * **明确不做（分层口径 R4）**：不判传感器健康位（PX4 解锁时已判）、不看振动（机架层）、
+ * 不用新息检验比（估计器层内部指标，本次事故全程 ≤0.5 而两源差 20 m，无保护价值）。
+ *
+ * 关于 `ESTIMATOR_STATUS.flags`：PX4 v1.17 的 `mavlink/streams/ESTIMATOR_STATUS.hpp`
+ * 直接透传 `solution_status_flags`；bit0~bit8 是"该路可用"（不能当故障位），
+ * bit9=GPS_GLITCH、bit10=ACCEL_ERROR（`ekf_helper.cpp::updateSolutionStatusFlags()`）。
+ * 掩码默认 `0x600`。
  */
 #pragma once
 
@@ -35,15 +39,18 @@ enum class EstimatorIssue : uint8_t {
     kVerticalJump,        ///< EKF local z 单拍跳变
     kHorizontalJump,      ///< EKF local xy 单拍跳变
     kEstimatorFlag,       ///< ESTIMATOR_STATUS.flags 命中配置的掩码
-    kInnovationRatio,     ///< 新息检验比持续 > 门限
-    kSensorUnhealthy,     ///< SYS_STATUS 关键传感器健康位持续掉线
-    kBaroDivergence,      ///< 气压 AGL 与 EKF 相对高度持续不一致
+    kHeightMismatch,      ///< 气压 AGL 与 EKF 相对高度持续不一致（只报差值，不判谁坏）
     kStatustext,          ///< STATUSTEXT 出现 EKF/估计器关键字（WARN 及以上）
     kLocalPositionStale,  ///< LOCAL_POSITION_NED 长时间未更新
 };
 
 /// 判据中文文案（日志与事件用，禁止在别处另写一份）。
 const char* EstimatorIssueLabel(EstimatorIssue issue);
+
+/// `ESTIMATOR_STATUS.flags` 的故障位（PX4 v1.17 `ekf_helper.cpp` 的
+/// `updateSolutionStatusFlags()`）。bit0~bit8 是"该路可用"，**不能**当故障位。
+constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 9;    ///< GNSS 位置/速度新息 test ratio > 1
+constexpr uint16_t kEstimatorFlagAccelError = 1u << 10;  ///< bad_acc_vertical || bad_acc_clipping
 
 /// 判据阈值。生产值来自 `config.json` 的 `estimator_guard` 节（2026-11-17 P3 起
 /// 外置，`enabled=false` 是回滚开关），由 `MissionStateMachine` 构造期换算注入
@@ -56,21 +63,17 @@ struct EstimatorGuardThresholds {
     double z_jump_speed_margin_m = 0.1;
     double xy_jump_m = 1.0;
     double xy_jump_speed_margin_m = 0.3;
-    /// 归一化新息检验比门限（PX4 口径 >1 视为该路不可信）。
-    double ratio_limit = 1.0;
-    uint64_t ratio_hold_ms = 1000;
-    /// 气压 AGL 与 EKF 相对高度允许的偏差，以及需要持续多久。
-    double baro_divergence_m = 1.5;
-    uint64_t baro_hold_ms = 2000;
-    /// 关键传感器健康位需要持续掉线多久才判降级（防 PX4 健康位抖动）。
-    uint64_t sensor_hold_ms = 1000;
+    /// 两路高度不一致门限（m）：|气压 AGL − EKF 相对高度| 超过本值并持续 hold 才判。
+    /// 只回答"不一致"，**不判谁对**——谁对需要物理真相，机上没有（设计 §15.3 规则 2）。
+    double height_mismatch_m = 2.0;
+    uint64_t height_mismatch_hold_ms = 3000;
     /// LOCAL_POSITION_NED 新鲜度门限。
     uint64_t local_position_stale_ms = 500;
-    /// 关键传感器掩码（MAV_SYS_STATUS_SENSOR_*）。0 表示关闭该判据；
-    /// 默认由构造函数填 GYRO|ACCEL|MAG|AHRS。
-    uint32_t critical_sensor_mask = 0;
-    /// ESTIMATOR_STATUS.flags 掩码：置位的位视为退化。0 = 关闭（见文件头说明）。
-    uint16_t bad_estimator_flag_mask = 0;
+    /// `ESTIMATOR_STATUS.flags` 掩码：置位的位视为退化。
+    /// 默认 `0x600` = bit9 GPS_GLITCH + bit10 ACCEL_ERROR（位语义已由 PX4 源码确定）。
+    /// 设为 0 可关闭该判据。
+    uint16_t bad_estimator_flag_mask = kEstimatorFlagGpsGlitch |
+                                       kEstimatorFlagAccelError;
 };
 
 /// 判据结果。
@@ -96,8 +99,8 @@ public:
 
     bool degraded() const { return result_.degraded; }
     const EstimatorGuardResult& result() const { return result_; }
-    /// 当前生效阈值（只读）。构造函数会把 `critical_sensor_mask==0` 归一成模块
-    /// 默认掩码，所以启动日志与排查必须以这里为准，不能回读配置文件。
+    /// 当前生效阈值（只读）。启动日志与排查必须以这里为准，不能回读配置文件
+    /// （配置可能缺省，本结构的默认值是唯一事实上限）。
     const EstimatorGuardThresholds& Thresholds() const { return thresholds_; }
     void Reset();
 
@@ -115,9 +118,7 @@ private:
     double prev_local_x_ = 0.0;
     double prev_local_y_ = 0.0;
     double prev_local_z_ = 0.0;
-    uint64_t ratio_since_ms_ = 0;
-    uint64_t baro_since_ms_ = 0;
-    uint64_t sensor_since_ms_ = 0;
+    uint64_t mismatch_since_ms_ = 0;
     uint64_t statustext_checked_ms_ = 0;
 };
 

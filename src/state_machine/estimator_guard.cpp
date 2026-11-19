@@ -12,18 +12,6 @@
 namespace drone::state_machine {
 namespace {
 
-// MAV_SYS_STATUS_SENSOR_*（数值与 MAVLink common.xml 一致）。这里不引 mavlink 头，
-// 避免状态机库把 third_party 的 SYSTEM include 传播到所有依赖方。
-constexpr uint32_t kSensor3dGyro = 1u << 0;   ///< MAV_SYS_STATUS_SENSOR_3D_GYRO
-constexpr uint32_t kSensor3dAccel = 1u << 1;  ///< MAV_SYS_STATUS_SENSOR_3D_ACCEL
-constexpr uint32_t kSensor3dMag = 1u << 2;    ///< MAV_SYS_STATUS_SENSOR_3D_MAG
-constexpr uint32_t kSensorAhrs = 1u << 21;    ///< MAV_SYS_STATUS_AHRS
-/// 默认关键传感器：陀螺/加速度计/磁罗盘/AHRS。
-/// 不含 GPS：GNSS 丢失时 EKF 会转惯导，属于"精度下降"而不是"估计已坏"，
-/// 直接切 POSCTL 反而打断任务；GPS 相关处置由既有健康管理负责。
-constexpr uint32_t kCriticalSensorMask =
-    kSensor3dGyro | kSensor3dAccel | kSensor3dMag | kSensorAhrs;
-
 // MAV_SEVERITY_WARNING = 4；0~4 表示 WARNING 及以上。
 constexpr uint8_t kSeverityWarning = 4;
 
@@ -41,11 +29,6 @@ bool HasEstimatorKeyword(const std::string& text) {
            lower.find("estimator") != std::string::npos;
 }
 
-/// 非有限值（NaN/Inf）视为"该路没有有效数据"，不参与比较。
-double FiniteOr(double value, double fallback) {
-    return std::isfinite(value) ? value : fallback;
-}
-
 }  // namespace
 
 const char* EstimatorIssueLabel(EstimatorIssue issue) {
@@ -58,12 +41,8 @@ const char* EstimatorIssueLabel(EstimatorIssue issue) {
             return "EKF 水平位置单拍跳变";
         case EstimatorIssue::kEstimatorFlag:
             return "估计器状态位异常";
-        case EstimatorIssue::kInnovationRatio:
-            return "新息检验比超限";
-        case EstimatorIssue::kSensorUnhealthy:
-            return "关键传感器不健康";
-        case EstimatorIssue::kBaroDivergence:
-            return "气压高度与 EKF 高度不一致";
+        case EstimatorIssue::kHeightMismatch:
+            return "气压与 EKF 高度不一致";
         case EstimatorIssue::kStatustext:
             return "PX4 估计器告警文本";
         case EstimatorIssue::kLocalPositionStale:
@@ -73,11 +52,7 @@ const char* EstimatorIssueLabel(EstimatorIssue issue) {
 }
 
 EstimatorGuard::EstimatorGuard(EstimatorGuardThresholds thresholds)
-    : thresholds_(thresholds) {
-    if (thresholds_.critical_sensor_mask == 0) {
-        thresholds_.critical_sensor_mask = kCriticalSensorMask;
-    }
-}
+    : thresholds_(thresholds) {}
 
 void EstimatorGuard::Reset() {
     const EstimatorGuardThresholds thresholds = thresholds_;
@@ -126,9 +101,7 @@ EstimatorGuardResult EstimatorGuard::Update(
     // 未上锁：只维护基线。地面上的 EKF 重置无害，上电阶段的对齐抖动也不该报警。
     if (!armed) {
         RememberLocalPosition(state);
-        ratio_since_ms_ = 0;
-        baro_since_ms_ = 0;
-        sensor_since_ms_ = 0;
+        mismatch_since_ms_ = 0;
         statustext_checked_ms_ = state.statustext_time_ms;
         return result_;
     }
@@ -184,63 +157,34 @@ EstimatorGuardResult EstimatorGuard::Update(
         }
     }
 
-    // 4) ESTIMATOR_STATUS.flags：位语义按固件方言而定，默认掩码 0（关闭）。
+    // 4) ESTIMATOR_STATUS.flags：**PX4 自己给的结论**（consumer，不退化成再判一次）。
+    //    bit9 = GPS_GLITCH、bit10 = ACCEL_ERROR；默认掩码 0x600，0 表示关闭。
     if (thresholds_.bad_estimator_flag_mask != 0 &&
+        state.estimator_status_valid &&
         (state.estimator_flags & thresholds_.bad_estimator_flag_mask) != 0) {
         return Hit(EstimatorIssue::kEstimatorFlag, now_ms,
-                   static_cast<double>(state.estimator_flags));
+                   static_cast<double>(state.estimator_flags &
+                                       thresholds_.bad_estimator_flag_mask));
     }
 
-    // 5) 新息检验比：>1 表示该路观测与状态不一致，持续 1s 才判（单帧尖峰不判）。
-    const bool ratio_bad =
-        state.estimator_status_valid &&
-        (FiniteOr(static_cast<double>(state.estimator_pos_vert_ratio), 0.0) >
-             thresholds_.ratio_limit ||
-         FiniteOr(static_cast<double>(state.estimator_pos_horiz_ratio), 0.0) >
-             thresholds_.ratio_limit ||
-         FiniteOr(static_cast<double>(state.estimator_vel_ratio), 0.0) >
-             thresholds_.ratio_limit);
-    if (!ratio_bad) {
-        ratio_since_ms_ = 0;
-    } else if (Hold(now_ms, thresholds_.ratio_hold_ms, &ratio_since_ms_)) {
-        return Hit(EstimatorIssue::kInnovationRatio, now_ms,
-                   std::max({FiniteOr(static_cast<double>(
-                                 state.estimator_pos_vert_ratio), 0.0),
-                             FiniteOr(static_cast<double>(
-                                 state.estimator_pos_horiz_ratio), 0.0),
-                             FiniteOr(static_cast<double>(
-                                 state.estimator_vel_ratio), 0.0)}));
-    }
-
-    // 6) 关键传感器健康位：present 里被置位但 health 里被清掉 = 不健康。
-    const uint32_t critical_present =
-        state.sensors_present & thresholds_.critical_sensor_mask;
-    const uint32_t unhealthy =
-        critical_present & ~state.sensors_health;
-    const bool sensor_bad =
-        state.sensors_status_valid && critical_present != 0 && unhealthy != 0;
-    if (!sensor_bad) {
-        sensor_since_ms_ = 0;
-    } else if (Hold(now_ms, thresholds_.sensor_hold_ms, &sensor_since_ms_)) {
-        return Hit(EstimatorIssue::kSensorUnhealthy, now_ms,
-                   static_cast<double>(unhealthy));
-    }
-
-    // 7) 气压 AGL 与 EKF 相对高度交叉校验（两个不同物理路径）。
+    // 5) 两路高度**不一致**（气压 AGL vs EKF 相对高度）。
+    //    只回答"不一致、差多少"，**不判谁对**：谁对需要物理真相，机上没有第三人仲裁。
+    //    （2026-11-19 修订：原 `kBaroDivergence` 的因果措辞把气压预设成基准，已改）
     const auto baro_agl = common::BaroAboveTakeoffM(state);
     const auto base_z = common::RelativeAltitudeBaseZ(state);
-    bool baro_bad = false;
+    bool mismatch = false;
     double divergence = 0.0;
     if (baro_agl && base_z && state.local_position_valid) {
         const double ekf_relative =
             *base_z - static_cast<double>(state.local_z_m);
         divergence = std::fabs(*baro_agl - ekf_relative);
-        baro_bad = divergence > thresholds_.baro_divergence_m;
+        mismatch = divergence > thresholds_.height_mismatch_m;
     }
-    if (!baro_bad) {
-        baro_since_ms_ = 0;
-    } else if (Hold(now_ms, thresholds_.baro_hold_ms, &baro_since_ms_)) {
-        return Hit(EstimatorIssue::kBaroDivergence, now_ms, divergence);
+    if (!mismatch) {
+        mismatch_since_ms_ = 0;
+    } else if (Hold(now_ms, thresholds_.height_mismatch_hold_ms,
+                    &mismatch_since_ms_)) {
+        return Hit(EstimatorIssue::kHeightMismatch, now_ms, divergence);
     }
 
     return result_;

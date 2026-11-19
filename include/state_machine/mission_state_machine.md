@@ -1125,14 +1125,14 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
   | 项 | 实现事实 |
   |---|---|
   | 接线点 | `Evaluate()` **首行**调 `EvaluateEstimatorGuard(now_ms)`（在拦截设备推进 `UpdateInterceptionDevice()` 之前），每决策拍（100 ms）取最新 `FlightStateSnapshot` 调一次 `EstimatorGuard::Update(state, now_ms, state.armed)`；无快照时直接跳过。`EstimatorGuard` 无内部同步，**只在决策线程调用** |
-  | 判据与锁存 | 8 类判据任一命中 → `estimator_degraded_`（`std::atomic<bool>`）**锁存**；判据模块内部同样锁存，不因后续帧好转自动恢复。清除只有两条：65020 `type=2`「重置任务状态」经 `ResetSortieState()`，或进程重启（`Start()` 走同一份清单） |
+  | 判据与锁存 | **5 条判据**（2026-11-19 v2 收窄：STATUSTEXT EKF 关键字 / `ESTIMATOR_STATUS.flags` bit9·bit10 / 局部位置超时 / 单拍跳变 / 两路高度不一致）任一命中 → `estimator_degraded_`（`std::atomic<bool>`）**锁存**；判据模块内部同样锁存，不因后续帧好转自动恢复。清除只有两条：65020 `type=2`「重置任务状态」经 `ResetSortieState()`，或进程重启（`Start()` 走同一份清单） |
   | 切 POSCTL（一次性） | 已注入命令接口时发 `MAV_CMD_DO_SET_MODE(176)`：`param1=1`（custom mode enabled）/`param2=3`（PX4 主模式 POSCTL）/`param3=0`，其余 0；**入队成功后永不再发**，全程最多一帧。仅当 `SendCommand` 返回 false（命令没离开本机：链路未就绪/队列满）时按 `return_home.command_retry`（默认 1000 ms）重试，**最多 3 次**；3 次都失败打一条 ERROR 交飞手 |
   | 早返回冻结分支 | 锁存后 `Evaluate()` 在 `UpdateInterceptionDevice()` 之后**早返回**：跳过分配入口/自动起飞时序/电池守卫/任务指令/围栏守卫/目标看门狗/交接等待/引导越界告警/交接/S9-S10 入口与拦截执行/位置与视觉伺服意图/围栏与出区保持意图/热备份/S11~S14 返航降落整链——即**不发任何控制意图、不推进任何状态**；只保留告警位维护（仅 `kWarningNavigationUnavailable`）与 `MissionStatus` 周期发布。拦截设备**自身**时序（ACK/保持/复位）仍按拍推进，被跳过的是拦截**决策** |
   | 唯一允许的迁移 | `kLanding` 且 `landed_state_valid && landed && !armed` → S14，日志 `任务结束: S14 DISARMED（估计器降级期间收口）`。**不发 DISARM**：判据前提就是位置/高度不可信，`landed` 也是用坏估计判出来的，空中上锁等于摔机；落地后由 PX4 `COM_DISARM_LAND` 或操作员手动上锁，机载只认"已上锁"这个事实 |
-  | 与 P2 保护 1 的优先级 | S13a 期间 baro 与 EKF 高度差超限会同时命中 P2 保护 1（立即交 AUTO.LAND）与 P3 判据；P3 在 `Evaluate()` 更早位置生效，**实际行为是冻结**（不交 AUTO.LAND）。要恢复 P2 处置只能关 `estimator_guard.enabled` |
+  | 与 P2 保护 1 的优先级 | S13a 期间两路高度差超限会同时命中 P2 保护 1（当前实现：立即交 AUTO.LAND）与 P3 判据（`kHeightMismatch`）；P3 在 `Evaluate()` 更早位置生效，**实际行为是冻结**（不交 AUTO.LAND）。P8' 会把保护 1 的动作改成"中止降落 + 有界爬升"（设计 §15.7），届时两处语义一致 |
   | 能力判断而非装配门禁 | 未注入命令接口（只读运行）：只打一条 WARN，**不锁存、不冻结**；功能内部不读 `enable_control`，只看 `command_sender_ == nullptr` |
   | 对外可观测 | 新增**非虚** `EstimatorDegraded()`（测试/SITL 断言用，不扩张 `IMissionStateMachine`）；降级状态本期**不进 65013**（设计 Q1），机载 WARN + 10 s 存活摘要是全部出口 |
-  | 配置 | `estimator_guard` 节 13 键（`enabled` + 12 个阈值/掩码），`DroneApplication::BindTopics` 整节注入 `MissionStateMachineConfig::estimator_guard`；`config::EstimatorGuardConfig` → `EstimatorGuardThresholds` 的换算唯一发生在 `mission_state_machine.cpp` 的 `ToEstimatorThresholds()`；`enabled=false` 是唯一回滚开关 |
+  | 配置 | `estimator_guard` 节 **9 键**（`enabled` + 8 个阈值/掩码；2026-11-19 v2 由 13 键收窄），`DroneApplication::BindTopics` 整节注入 `MissionStateMachineConfig::estimator_guard`；`config::EstimatorGuardConfig` → `EstimatorGuardThresholds` 的换算唯一发生在 `mission_state_machine.cpp` 的 `ToEstimatorThresholds()`；`enabled=false` 是唯一回滚开关 |
 - **起飞前门禁（2026-11-18，H 项）**：`EvaluatePreflightGate(now_ms)` 每决策拍评估地面这一层的
   判据并**锁存**，结论供受理 65014 时读取。设计口径见
   [`降落与估计器保护设计-2026-11-17.md`](../../docs/降落与估计器保护设计-2026-11-17.md) §11.6，

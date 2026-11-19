@@ -201,20 +201,16 @@
         "landed_agl_timeout_ms": 3000
     },
     "estimator_guard": {
-        "_comment": "估计器降级判据与处置（2026-11-17 降落与估计器保护 P3）。任一判据命中即锁存：切 POSCTL 悬停 + 停发一切控制意图 + 冻结任务推进，等飞手切 STABILIZED 接管（不自动降落/返航/上锁/重试切模式）。enabled=false 是唯一回滚开关：关掉后判据完全不跑。单拍跳变判据一帧即命中；持续型判据各自有 hold，local_position_stale_ms 是瞬时判据（不受 hold 保护）。critical_sensor_mask=0 表示用模块默认（陀螺|加速度计|磁罗盘|AHRS，不含 GPS）；bad_estimator_flag_mask=0 表示关闭该判据（位语义未与固件核对，见 include/state_machine/estimator_guard.md）。阈值只用于判据，不改变控制律；实机首轮先看日志里「估计器降级:」WARN 的判据/数值再定。",
+        "_comment": "估计器降级判据与处置（2026-11-19 修订 v2，设计 §15.4/§15.5）。判据只留 5 条：①STATUSTEXT 含 EKF/estimator（WARN 及以上）②ESTIMATOR_STATUS.flags 命中 bad_estimator_flag_mask（bit9 GPS_GLITCH / bit10 ACCEL_ERROR，位语义已由 PX4 源码确认）③局部位置遥测超时 ④位置单拍跳变 ⑤气压 AGL 与 EKF 相对高度不一致（只报不一致、不判谁坏）。**不再判**传感器健康位/振动/新息检验比（归 PX4 传感器层与 EKF，机载没有信息权限）。任一判据命中即锁存：切 POSCTL 悬停 + 停发一切控制意图 + 冻结任务推进，等飞手切 STABILIZED 接管（不自动降落/返航/上锁/重试切模式）。enabled=false 是唯一回滚开关。",
         "enabled": true,
         "z_jump_m": 0.5,
         "z_jump_speed_margin_m": 0.1,
         "xy_jump_m": 1.0,
         "xy_jump_speed_margin_m": 0.3,
-        "ratio_limit": 1.0,
-        "ratio_hold_ms": 1000,
-        "baro_divergence_m": 1.5,
-        "baro_hold_ms": 2000,
-        "sensor_hold_ms": 1000,
+        "height_mismatch_m": 2.0,
+        "height_mismatch_hold_ms": 3000,
         "local_position_stale_ms": 500,
-        "critical_sensor_mask": 0,
-        "bad_estimator_flag_mask": 0
+        "bad_estimator_flag_mask": 1536
     },
     "preflight_gate": {
         "_comment": "起飞前门禁（2026-11-18 H 项，维护者裁决）。只作用于 65014 任务分配预检：关键传感器（陀螺|加速度计|磁罗盘|AHRS）的 SYS_STATUS 健康位持续 sensor_health_hold_ms 掉线 → 拒绝分配（65015 reason=23 kSensorUnhealthy）。振动只告警不阻断：VIBRATION.vibration_z 是【加速度计高频指标】(m/s/s)，超过 vibration_warn_mps2 打 WARN + 65013 bit12；vibration_block_mps2>0 时才真的拒绝（reason=24 kVibrationHigh）。注意：VIBRATION 三个字段都不来自磁力计（x=陀螺锥动、y=陀螺高频、z=加速度计高频），所以振动不会污染罗盘；振动真正伤的是加速度计与 EKF 姿态/速度。PX4 自身没有振动 arming 门禁，常引用的 30 m/s² 出自ArduPilot 文档，事故当天为 5.24。罗盘方面本门禁只能抓『缺磁/无数据/磁故障』（健康位），抓不到『未校准』——那类由 PX4 在 ARM 时拒绝，我们把 STATUSTEXT 打进日志。",
