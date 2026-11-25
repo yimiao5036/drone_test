@@ -144,6 +144,35 @@ std::optional<common::MissionStatus> WaitForState(
     return std::nullopt;
 }
 
+/// 等待满足谓词的 65013 快照（跳过状态迁移/周期回传产生的旧快照）。
+template <typename Predicate>
+std::optional<common::MissionStatus> WaitForStatus(
+    common::Topic<common::MissionStatus>::Subscription& subscription,
+    Predicate predicate, std::chrono::milliseconds timeout = 1500ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto message = subscription.WaitTakeFor(50ms);
+        if (!message) {
+            continue;
+        }
+        if (predicate(**message)) {
+            return **message;
+        }
+    }
+    return std::nullopt;
+}
+
+/// 统计某条 MAVLink 命令的入队次数。
+uint64_t CountCommands(const FakeCommandSender& sender, uint16_t command) {
+    uint64_t count = 0;
+    for (const auto& call : sender.History()) {
+        if (call.command == command) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 TEST(MissionStateMachineTest, StartFailsBeforeInputsAreBound) {
     state_machine::MissionStateMachine machine;
 
@@ -1856,14 +1885,18 @@ TEST(MissionStateMachineTest, InterceptionFiresThenReturnsHomeAndLands) {
         EXPECT_TRUE(found);
     }
 
-    // 落地但仍 armed → DISARM（400，param1=0）。
+    // 落地但仍 armed：2026-11-25 重构裁决 D5 —— 机载在降落段绝不主动发 DISARM，
+    // 等待 PX4 COM_DISARM_LAND 自主上锁。
     ASSERT_TRUE(flight_topic.Publish(
         std::make_shared<const common::FlightStateSnapshot>(
             MakeReturnHomeFlight(0.0f, 0.0f, 0.0f, 0,0,0, /*armed=*/true,
                                  /*landed=*/true, 4, 6))).accepted);
-    ASSERT_TRUE(WaitForCommand(sender, 400U));
+    std::this_thread::sleep_for(300ms);
+    EXPECT_EQ(CountCommands(sender, 400U), 0U)
+        << "S13b 即使 landed && armed 也不得主动发 DISARM(400)";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
 
-    // 确认 disarmed → S14。
+    // PX4 自主上锁（disarmed）→ S14。
     ASSERT_TRUE(flight_topic.Publish(
         std::make_shared<const common::FlightStateSnapshot>(
             MakeReturnHomeFlight(0.0f, 0.0f, 0.0f, 0,0,0, /*armed=*/false,
@@ -2240,17 +2273,6 @@ std::optional<common::ControlIntent> WaitForLandingIntentIf(
     return std::nullopt;
 }
 
-/// 统计某条 MAVLink 命令的入队次数。
-uint64_t CountCommands(const FakeCommandSender& sender, uint16_t command) {
-    uint64_t count = 0;
-    for (const auto& call : sender.History()) {
-        if (call.command == command) {
-            ++count;
-        }
-    }
-    return count;
-}
-
 // 正常路径：≥低速档高度用主降速（0.8m/s）压向 1.2m → 进入低速档（0.3m/s）→
 // 高度/垂速/水平误差达标并保持 500ms → 发 AUTO.LAND（4/6）一次。
 TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
@@ -2288,9 +2310,9 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
         << "下降意图必须请求控制权（授权链依赖 bit31）";
     EXPECT_EQ(CountCommands(sender, 176U), 0U) << "未到交段高度不得发 AUTO.LAND";
 
-    // 相对高度 2.5m ≤ 低速档 3m → 限速降到 0.3m/s。
+    // 相对高度 3.2m ≤ 默认低速档 3.5m（匹配 0.7×EKF2_RNG_A_HMAX=5.0m）→ 限速降到 0.3m/s。
     ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
-                                         MakeReturnHomeFlight(0.f, 0.f, -2.5f)))
+                                         MakeReturnHomeFlight(0.f, 0.f, -3.2f)))
                     .accepted);
     const auto slow_intent = WaitForLandingIntentIf(
         intent_subscription,
@@ -2333,13 +2355,13 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     machine.Stop();
 }
 
-// 保护 1（P8' 2026-11-19 改语义）：气压 AGL 与 EKF 相对高度相差 5m 持续 500ms
-// → **中止降落 + 有界爬升**，**不再交 PX4 AUTO.LAND**。
-// 为什么改：AUTO.LAND 的 land detector 用的正是同一个不可信的高度，2026-11-17 就是
-// 这么摔的（设计 §15.7）。
-TEST(MissionStateMachineTest, Landing_AbortClimbsInsteadOfHandover) {
+// 2026-11-25 重构：S13a 不再重复设无 hold 入口门禁或单独保护 1，高度不一致统一由
+// EstimatorGuard 经 hold 判定 L1，置 65013 bit14 并切 AUTO.LOITER(4/3) HOLD 悬停，
+// 停发一切意图，不交 AUTO.LAND(4/6)、不做有界爬升。
+TEST(MissionStateMachineTest, Landing_HeightMismatchHandledByEstimatorGuardToHold) {
     auto config = MakeLandingDescentTestConfig();
-    config.landing.baro_mismatch_hold = 500ms;  // 缩短持续判据（配置下限）
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.height_mismatch_hold = 300ms;
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
     common::Topic<common::HealthStatus> health_topic;
@@ -2347,109 +2369,65 @@ TEST(MissionStateMachineTest, Landing_AbortClimbsInsteadOfHandover) {
     state_machine::MissionStateMachine machine(config);
     machine.SetInputs(ground_topic, flight_topic, health_topic);
     machine.SetCommandSender(&sender);
+    auto status_subscription = machine.StatusOutput().Subscribe(128);
+    auto intent_subscription = machine.IntentOutput().Subscribe(64);
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    auto flight = MakeReturnHomeFlight(0.f, 0.f, -10.f);  // EKF 相对高度 10m
-    flight.baro_altitude_valid = true;
-    flight.baro_takeoff_ref_valid = true;
-    flight.baro_takeoff_ref_amsl_m = 100.f;
-    flight.baro_amsl_m = 110.f;  // 入口时两路一致（气压 AGL 10m）
+    auto make_flight = [](float baro_mono_m) {
+        auto flight = MakeReturnHomeFlight(0.f, 0.f, -10.f);  // EKF 相对高度 10m
+        flight.home_local_z_valid = true;
+        flight.home_local_z_m = 0.f;
+        flight.local_position_time_valid = true;
+        flight.local_position_time_ms = TestMonotonicMs();
+        flight.baro_altitude_valid = true;
+        flight.baro_takeoff_ref_valid = true;
+        flight.baro_takeoff_ref_monotonic_m = 100.f;
+        flight.baro_monotonic_m = baro_mono_m;
+        return flight;
+    };
+
     ASSERT_TRUE(flight_topic.Publish(
-                    std::make_shared<const common::FlightStateSnapshot>(flight))
+                    std::make_shared<const common::FlightStateSnapshot>(make_flight(110.f)))
                     .accepted);
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    // 进入 S13 之后才让两路拉开 → 走的是**保护 1**（不是入口门禁）。
-    flight.baro_amsl_m = 105.f;  // 气压 AGL 5m → 偏差 5m
-    bool aborted = false;
-    for (int round = 0; round < 20 && !aborted; ++round) {
+    // 高度差 5m（> 2.5m 门限）持续 300ms → EstimatorGuard L1 触发切 HOLD(4/3) + 冻结。
+    const auto deadline = std::chrono::steady_clock::now() + 3000ms;
+    while (std::chrono::steady_clock::now() < deadline &&
+           !machine.EstimatorDegraded()) {
         ASSERT_TRUE(flight_topic.Publish(
-            std::make_shared<const common::FlightStateSnapshot>(flight)).accepted);
-        std::this_thread::sleep_for(80ms);
-        aborted = machine.EscapeClimbActive();
-    }
-    ASSERT_TRUE(aborted) << "保护 1 命中后应进入有界爬升（中止降落）";
-
-    // 再喂 1.2s：不得出现任何 176（AUTO.LAND/POSCTL 都不是这一级该做的），状态仍在 S13。
-    for (int round = 0; round < 15; ++round) {
-        ASSERT_TRUE(flight_topic.Publish(
-            std::make_shared<const common::FlightStateSnapshot>(flight)).accepted);
-        std::this_thread::sleep_for(80ms);
-    }
-    EXPECT_EQ(CountCommands(sender, 176U), 0U)
-        << "中止降落不得把飞机交给 PX4 AUTO.LAND（会用坏高度做 land detector）";
-    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
-    machine.Stop();
-}
-
-// 入口门禁（P8'）：两路高度一进 S13 就对不上 → **立即中止**，连下降意图都不发。
-TEST(MissionStateMachineTest, Landing_EntryBlockedWhenHeightMismatch) {
-    auto config = MakeLandingDescentTestConfig();
-    // 保护 1 的 hold 保持默认 2000ms：本用例要证明"入口门禁不等 hold，立刻拦"。
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(config);
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    auto flight = MakeReturnHomeFlight(0.f, 0.f, -10.f);
-    flight.baro_altitude_valid = true;
-    flight.baro_takeoff_ref_valid = true;
-    flight.baro_takeoff_ref_amsl_m = 100.f;
-    flight.baro_amsl_m = 104.f;  // 气压 AGL 4m vs EKF 10m → 差 6m > 2m 门限
-    ASSERT_TRUE(flight_topic.Publish(
-                    std::make_shared<const common::FlightStateSnapshot>(flight))
-                    .accepted);
-    std::this_thread::sleep_for(150ms);
-    machine.ForceStateForTest(common::MissionState::kLanding);
-
-    bool aborted = false;
-    for (int round = 0; round < 10 && !aborted; ++round) {
-        ASSERT_TRUE(flight_topic.Publish(
-            std::make_shared<const common::FlightStateSnapshot>(flight)).accepted);
+            std::make_shared<const common::FlightStateSnapshot>(make_flight(105.f))).accepted);
         std::this_thread::sleep_for(60ms);
-        aborted = machine.EscapeClimbActive();
     }
-    EXPECT_TRUE(aborted) << "入口门禁应在第一拍就中止（不等 2s 的 hold）";
-    EXPECT_EQ(CountCommands(sender, 176U), 0U) << "入口门禁命中不得发 AUTO.LAND";
-    machine.Stop();
-}
+    ASSERT_TRUE(machine.EstimatorDegraded());
+    EXPECT_EQ(machine.EstimatorGuardSeverity(),
+              state_machine::EstimatorSeverity::kHeightWarning);
 
-// 回滚开关：abort_on_mismatch=false → 保护 1 回到"立即交 PX4"的旧行为。
-TEST(MissionStateMachineTest, Landing_AbortOnMismatchRollbackKeepsHandover) {
-    auto config = MakeLandingDescentTestConfig();
-    config.landing.baro_mismatch_hold = 500ms;
-    config.landing.abort_on_mismatch = false;
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(config);
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    auto flight = MakeReturnHomeFlight(0.f, 0.f, -10.f);
-    flight.baro_altitude_valid = true;
-    flight.baro_takeoff_ref_valid = true;
-    flight.baro_takeoff_ref_amsl_m = 100.f;
-    flight.baro_amsl_m = 105.f;
-    ASSERT_TRUE(flight_topic.Publish(
-                    std::make_shared<const common::FlightStateSnapshot>(flight))
-                    .accepted);
-    std::this_thread::sleep_for(150ms);
-    machine.ForceStateForTest(common::MissionState::kLanding);
-
-    ASSERT_TRUE(WaitForCommand(sender, 176U, 3000ms))
-        << "回滚开关关闭时保护 1 应回到「立即交 PX4」（发 AUTO.LAND）";
-    EXPECT_FALSE(machine.EscapeClimbActive());
+    // 确认发的是 AUTO.LOITER(4/3) 而非 AUTO.LAND(4/6) 或 POSCTL(3/0)。
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 1500ms));
+    for (const auto& call : sender.History()) {
+        if (call.command == 176U) {
+            EXPECT_FLOAT_EQ(call.params[1], 4.0f);
+            EXPECT_FLOAT_EQ(call.params[2], 3.0f)
+                << "必须切 AUTO.LOITER(4/3) HOLD，不得发 AUTO.LAND(4/6) 或 POSCTL(3/0)";
+        }
+    }
+    // 置 65013 bit14 且停发意图。
+    const auto status = WaitForStatus(
+        status_subscription,
+        [](const common::MissionStatus& value) {
+            return (value.active_warning_bits & (1U << 14U)) != 0U;
+        },
+        2000ms);
+    ASSERT_TRUE(status.has_value());
+    while (intent_subscription.TryTake().has_value()) {
+    }
+    std::this_thread::sleep_for(300ms);
+    EXPECT_FALSE(intent_subscription.TryTake().has_value())
+        << "L1 冻结后必须停发一切控制意图（不再有界爬升）";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
     machine.Stop();
 }
 
@@ -7439,19 +7417,16 @@ bool PublishEstimatorGuardFlight(
         .accepted;
 }
 
-// 用例 1：命中判据 → 切 POSCTL 恰好一次并锁存。
-// 现场事故就是 EKF 全状态重置把 local z 在单拍内平移约 9m（设计 §1.1），
-// 这条用例锁住"一帧命中即切、切完不再重试"的处置语义。
-TEST(MissionStateMachineTest, EstimatorGuard_DegradedSwitchesToPosctlOnceAndLatches) {
+// 用例 1：命中 L2 判据 → 切 AUTO.LOITER(HOLD 4/3)，收到 ACK 后立即停止重试并锁存。
+TEST(MissionStateMachineTest, EstimatorGuard_DegradedSwitchesToHoldOnceAfterAckAndLatches) {
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
     common::Topic<common::HealthStatus> health_topic;
     FakeCommandSender sender;
     state_machine::MissionStateMachineConfig config;
     config.test_hooks_enabled = true;
-    // 判据必须开启（生产语义）：P3 接线由本组三条用例覆盖。
     config.estimator_guard.enabled = true;
-    // 不读不写 config/zone.json：避免工作目录里残留区域影响用例。
+    config.return_home.command_retry = 200ms;
     config.fence.zone_cache_path.clear();
     state_machine::MissionStateMachine machine(config);
     machine.SetInputs(ground_topic, flight_topic, health_topic);
@@ -7459,20 +7434,12 @@ TEST(MissionStateMachineTest, EstimatorGuard_DegradedSwitchesToPosctlOnceAndLatc
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // 基线帧：上锁、局部位置新鲜、z=0、静止。
     const uint64_t t0 = TestMonotonicMs();
-    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 0.f, t0))
-        << "基线快照应被 Topic 接收";
-    // 决策线程每拍 DrainInputs 只保留最新帧：两帧必须分开喂，
-    // 否则跳变帧会把基线帧挤掉、判据拿不到"上一拍位置"。
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 0.f, t0));
     std::this_thread::sleep_for(150ms);
 
-    // 跳变帧：同一上锁状态，局部位置时间戳 +100ms，z 单拍 +9m
-    // （远超 0.5m 门限与 |vz|·dt+0.1m 的速度余量）。
-    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 9.f, t0 + 100))
-        << "跳变快照应被 Topic 接收";
-
-    // 轮询等待锁存（上限 2s、10ms 节拍）：不写死 sleep，机器负载高时也不误判。
+    // 跳变帧：单拍 +9m → L2 kFault。
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 9.f, t0 + 100));
     {
         const auto deadline = std::chrono::steady_clock::now() + 2000ms;
         while (std::chrono::steady_clock::now() < deadline &&
@@ -7482,9 +7449,13 @@ TEST(MissionStateMachineTest, EstimatorGuard_DegradedSwitchesToPosctlOnceAndLatc
     }
     ASSERT_TRUE(machine.EstimatorDegraded())
         << "单拍 9m 高度跳变应立即锁存估计器降级";
+    EXPECT_EQ(machine.EstimatorGuardSeverity(),
+              state_machine::EstimatorSeverity::kFault);
 
-    // 切模式命令：DO_SET_MODE(176) + custom mode enabled(1) + PX4 主模式 POSCTL(3)
-    // + 子模式 0，其余参数必须为 0（不得带无关参数扰动模式切换）。
+    // 模拟 PX4 返回 DO_SET_MODE ACCEPTED ACK：后续即使再喂跳变也不得再重发。
+    sender.SimulateAck(176U, 0U, TestMonotonicMs());
+
+    // 切模式命令：DO_SET_MODE(176) + custom mode enabled(1) + PX4 AUTO(4) + LOITER(3)。
     const auto history = sender.History();
     uint64_t switch_count = 0;
     for (const auto& call : history) {
@@ -7494,30 +7465,67 @@ TEST(MissionStateMachineTest, EstimatorGuard_DegradedSwitchesToPosctlOnceAndLatc
         ++switch_count;
         EXPECT_FLOAT_EQ(call.params[0], 1.0f)
             << "param1 必须是 custom mode enabled=1";
-        EXPECT_FLOAT_EQ(call.params[1], 3.0f)
-            << "param2 必须是 PX4 主模式 POSCTL=3";
-        EXPECT_FLOAT_EQ(call.params[2], 0.0f)
-            << "param3 必须是子模式 0（POSCTL 无子模式）";
+        EXPECT_FLOAT_EQ(call.params[1], 4.0f)
+            << "param2 必须是 PX4 主模式 AUTO=4（绝不能再切 POSCTL=3）";
+        EXPECT_FLOAT_EQ(call.params[2], 3.0f)
+            << "param3 必须是子模式 AUTO.LOITER=3（HOLD 悬停）";
         const bool tail_zero = call.params[3] == 0.0f &&
                                call.params[4] == 0.0f &&
                                call.params[5] == 0.0f &&
                                call.params[6] == 0.0f;
         EXPECT_TRUE(tail_zero) << "param4~7 必须为 0";
     }
-    EXPECT_EQ(switch_count, 1U) << "命中后应恰好发一条 176，实际 " << switch_count;
+    EXPECT_EQ(switch_count, 1U) << "确认 ACK 后应恰好发一条 176，实际 " << switch_count;
 
-    // 再连续喂 3 帧"新的等同跳变"（时间戳继续递增）→ 锁存后不得重复切模式。
+    // 再连续喂 3 帧重复跳变 → 已确认 HOLD + 锁存，不得重发 176。
     const float repeated_z[] = {0.0f, 9.0f, 0.0f};
     for (float z_m : repeated_z) {
         ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, z_m,
-                                                TestMonotonicMs()))
-            << "锁存后的快照仍应被 Topic 接收";
-        std::this_thread::sleep_for(100ms);
+                                                TestMonotonicMs()));
+        std::this_thread::sleep_for(120ms);
     }
     std::this_thread::sleep_for(300ms);
     EXPECT_EQ(CountCommands(sender, 176U), 1U)
-        << "判据已锁存，后续同等跳变不得重复切模式（历史里最多一条 176）";
+        << "确认切入 HOLD 后不得重复发送 176";
 
+    machine.Stop();
+}
+
+// 用例 1b：未收到 ACK 且飞控未切入 4/3 时按 command_retry 有限重试（最多 3 次），随后停止。
+TEST(MissionStateMachineTest, EstimatorGuard_HoldRetriesUpToThreeTimesWhenUnconfirmed) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.return_home.command_retry = 150ms;
+    config.fence.zone_cache_path.clear();
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    const uint64_t t0 = TestMonotonicMs();
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 0.f, t0));
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 9.f, t0 + 100));
+
+    // 不发 ACK、飞控仍保持 Offboard 6/0：等待 900ms 应恰好重试满 3 次后停止。
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 9.f, TestMonotonicMs()));
+        std::this_thread::sleep_for(100ms);
+    }
+    EXPECT_EQ(CountCommands(sender, 176U), 3U)
+        << "未确认切入 HOLD 时应按 command_retry 有限重试最多 3 次";
+    for (const auto& call : sender.History()) {
+        if (call.command == 176U) {
+            EXPECT_FLOAT_EQ(call.params[1], 4.0f);
+            EXPECT_FLOAT_EQ(call.params[2], 3.0f);
+        }
+    }
     machine.Stop();
 }
 
@@ -7563,7 +7571,7 @@ TEST(MissionStateMachineTest, EstimatorGuard_DisarmedDoesNotReact) {
 
     EXPECT_FALSE(machine.EstimatorDegraded())
         << "未上锁时不得锁存估计器降级（地面 EKF 重置无害）";
-    EXPECT_EQ(CountCommands(sender, 176U), 0U) << "未上锁时不得切 POSCTL";
+    EXPECT_EQ(CountCommands(sender, 176U), 0U) << "未上锁时不得切 HOLD";
 
     machine.Stop();
 }
@@ -7659,6 +7667,8 @@ TEST(MissionStateMachineTest, EstimatorGuard_FreezesMissionAndStopsIntents) {
     }
     ASSERT_TRUE(machine.EstimatorDegraded())
         << "S13a 期间 z 单拍 9m 跳变应锁存降级";
+    // 模拟 PX4 返回 ACCEPTED ACK，确认已切入 HOLD(4/3)。
+    sender.SimulateAck(176U, 0U, TestMonotonicMs());
 
     // 清掉降级当拍可能残留的意图，再从下一拍开始计数。
     while (intent_subscription.TryTake().has_value()) {
@@ -7673,15 +7683,15 @@ TEST(MissionStateMachineTest, EstimatorGuard_FreezesMissionAndStopsIntents) {
         << "降级后状态机不得离开 S13（不推进/不返航/不进 S14）";
     EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding)
         << "降级后任务状态必须冻结在 kLanding";
-    // 判据命中确实切了 POSCTL（176 一条），但绝不允许交段 AUTO.LAND（176 + 4/6）。
-    EXPECT_EQ(CountCommands(sender, 176U), 1U)
-        << "判据命中应恰好切一次 POSCTL（176），不得有第二条";
+    // 判据命中切的是 AUTO.LOITER(4/3)，绝不允许交段 AUTO.LAND(4/6) 或 POSCTL(3/0)。
+    EXPECT_GE(CountCommands(sender, 176U), 1U);
     for (const auto& call : sender.History()) {
         if (call.command != 176U) {
             continue;
         }
-        EXPECT_FALSE(call.params[1] == 4.0f && call.params[2] == 6.0f)
-            << "降级后不得交段（不得发 AUTO.LAND 4/6）";
+        EXPECT_FLOAT_EQ(call.params[1], 4.0f);
+        EXPECT_FLOAT_EQ(call.params[2], 3.0f)
+            << "降级后必须切 HOLD(4/3)，不得发 AUTO.LAND(4/6) 或 POSCTL(3/0)";
     }
     EXPECT_EQ(intents_after_window, 0U)
         << "降级后 1.5s 内不得再发控制意图，实际 " << intents_after_window;
@@ -8582,12 +8592,12 @@ common::FlightStateSnapshot MakeRadarLandingFlight(
     return flight;
 }
 
-/// 给快照补气压 AGL（`baro_amsl_m - baro_takeoff_ref_amsl_m = baro_agl_m`）。
+/// 给快照补气压 AGL（`baro_monotonic_m - baro_takeoff_ref_monotonic_m = baro_agl_m`）。
 void SetBaroAgl(common::FlightStateSnapshot& flight, float baro_agl_m) {
     flight.baro_altitude_valid = true;
     flight.baro_takeoff_ref_valid = true;
-    flight.baro_takeoff_ref_amsl_m = 100.f;
-    flight.baro_amsl_m = 100.f + baro_agl_m;
+    flight.baro_takeoff_ref_monotonic_m = 100.f;
+    flight.baro_monotonic_m = 100.f + baro_agl_m;
 }
 
 // A. 最重要的一条：S13a 交段判据必须吃雷达 AGL，而不是 EKF 差分。
@@ -8695,14 +8705,12 @@ TEST(MissionStateMachineTest, Radar_OutOfRangeFallsBackToBaroAndCrossChecks) {
     machine.Stop();
 }
 
-// C. 落地确认门禁：PX4 报 landed 且仍上锁，但高度见证说还有 2.0m ——
-// "PX4 说落地但高度见证说还悬着 → 暂不上锁"（上锁即砍推力，2m 高度同样危险）。
-// 先让状态机处于 S13b（PX4 已在 AUTO.LAND 4/6），再喂 landed=true 快照。
-TEST(MissionStateMachineTest, Landing_HigherThanEvidenceDoesNotDisarmImmediately) {
+// C. R3 安全红线（裁决 D5）：S13b 即使 PX4 报 landed && armed（无论雷达高度见证
+// 是 2.0m 还是 0.6m），机载绝不主动发 COMPONENT_ARM_DISARM(400)；仅等 PX4 自行上锁
+// （landed && !armed，COM_DISARM_LAND=2.0s）后收口 S14 DISARMED。
+TEST(MissionStateMachineTest, Landing_NeverSendsDisarmAndClosesOnPx4Disarmed) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = true;
-    config.landing.landed_max_agl_m = 1.0;
-    config.landing.landed_agl_timeout = 5000ms;  // 矛盾兜底 5s（用例只观察 ~1s）
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
     common::Topic<common::HealthStatus> health_topic;
@@ -8713,113 +8721,45 @@ TEST(MissionStateMachineTest, Landing_HigherThanEvidenceDoesNotDisarmImmediately
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // Offboard 下降中（2m，交段判据不满足）→ 强制进 S13。
     ASSERT_TRUE(PublishFlight(flight_topic, MakeRadarLandingFlight(-2.0f, 2.0f)));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    // PX4 已在 AUTO.LAND(4/6)：S13a 首拍观察到后 EnterLandingHandover → S13b。
+    // 进入 S13b（PX4 已在 AUTO.LAND 4/6）。
     for (int round = 0; round < 3; ++round) {
         ASSERT_TRUE(PublishFlight(flight_topic,
                                   MakeRadarLandingFlight(-2.0f, 2.0f, 4, 6)));
         std::this_thread::sleep_for(80ms);
     }
 
-    // PX4 报 landed + 仍 armed，雷达高度见证 2.0m > landed_max_agl_m(1.0m)：
-    // 持续 1s（远小于 landed_agl_timeout=5s）不得发 COMPONENT_ARM_DISARM(400)。
+    // 1) PX4 误报 landed + 仍 armed，雷达仍在 2.0m：持续 1s 不得发 DISARM(400)。
     for (int round = 0; round < 12; ++round) {
         ASSERT_TRUE(PublishFlight(
             flight_topic, MakeRadarLandingFlight(-2.0f, 2.0f, 4, 6, true, true)));
         std::this_thread::sleep_for(80ms);
     }
+    // 2) 即使雷达已贴地 0.3m + landed + 仍 armed：机载仍绝不发 DISARM(400)。
+    for (int round = 0; round < 12; ++round) {
+        ASSERT_TRUE(PublishFlight(
+            flight_topic, MakeRadarLandingFlight(-0.3f, 0.3f, 4, 6, true, true)));
+        std::this_thread::sleep_for(80ms);
+    }
     EXPECT_EQ(CountCommands(sender, 400U), 0U)
-        << "高度见证 2.0m > 1.0m 时不得上锁（PX4 的 land detector 可能被 EKF 骗过）";
-    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding)
-        << "被门禁拦住的收口必须停在 S13，不能悄悄进 S14";
-    machine.Stop();
-}
+        << "S13b 绝不允许机载主动发 DISARM(400)，上锁完全交给 PX4 COM_DISARM_LAND";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
 
-// C2. 落地确认门禁的兜底分支：矛盾**持续**超过 landed_agl_timeout 后必须按 PX4
-// 处置（继续 DISARM）并打 ERROR，而不是无限期卡在 S13——否则雷达一旦卡在某个
-// 高度值（或地面见证源整体失效），任务永远收不了尾。这里把超时缩到 500ms
-// 让用例只等 ~1.5s。
-TEST(MissionStateMachineTest, Landing_EvidenceMismatchTimesOutAndDisarms) {
-    auto config = MakeLandingDescentTestConfig();
-    config.radar.enabled = true;
-    config.landing.landed_max_agl_m = 1.0;
-    config.landing.landed_agl_timeout = 500ms;  // 兜底等待 0.5s（下限 500ms）
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(config);
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    ASSERT_TRUE(PublishFlight(flight_topic, MakeRadarLandingFlight(-2.0f, 2.0f)));
-    std::this_thread::sleep_for(150ms);
-    machine.ForceStateForTest(common::MissionState::kLanding);
-    for (int round = 0; round < 3; ++round) {
-        ASSERT_TRUE(PublishFlight(flight_topic,
-                                  MakeRadarLandingFlight(-2.0f, 2.0f, 4, 6)));
-        std::this_thread::sleep_for(80ms);
-    }
-
-    // 矛盾持续（2.0m > 1.0m）超过 500ms 兜底等待 → 按 PX4 处置发 DISARM。
-    bool disarmed = false;
-    for (int round = 0; round < 25 && !disarmed; ++round) {
+    // 3) PX4 自主上锁（landed=true, armed=false）→ 正常收口 S14。
+    for (int round = 0; round < 10 &&
+                        machine.CurrentState() != common::MissionState::kDisarmed;
+         ++round) {
         ASSERT_TRUE(PublishFlight(
-            flight_topic, MakeRadarLandingFlight(-2.0f, 2.0f, 4, 6, true, true)));
-        std::this_thread::sleep_for(80ms);
-        disarmed = CountCommands(sender, 400U) > 0U;
-    }
-    EXPECT_TRUE(disarmed)
-        << "矛盾超过 landed_agl_timeout 后必须按 PX4 处置（否则任务永远收不了尾）";
-    machine.Stop();
-}
-
-// D. 同样是 PX4 报 landed + 仍上锁，但雷达高度见证 0.6m ≤ 1.0m → 认账并发
-// COMPONENT_ARM_DISARM(400) 上锁（收口 S14 的正常路径不能被门禁误伤）。
-TEST(MissionStateMachineTest, Landing_DisarmsWhenEvidenceAgrees) {
-    auto config = MakeLandingDescentTestConfig();
-    config.radar.enabled = true;
-    config.landing.landed_max_agl_m = 1.0;
-    config.landing.landed_agl_timeout = 5000ms;
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(config);
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    ASSERT_TRUE(PublishFlight(flight_topic, MakeRadarLandingFlight(-0.6f, 0.6f)));
-    std::this_thread::sleep_for(150ms);
-    machine.ForceStateForTest(common::MissionState::kLanding);
-    for (int round = 0; round < 3; ++round) {
-        ASSERT_TRUE(PublishFlight(flight_topic,
-                                  MakeRadarLandingFlight(-0.6f, 0.6f, 4, 6)));
+            flight_topic,
+            MakeRadarLandingFlight(-0.1f, 0.3f, 4, 6, /*landed=*/true,
+                                   /*armed=*/false)));
         std::this_thread::sleep_for(80ms);
     }
-
-    // 落地且高度见证一致（0.6m ≤ 1.0m）：~1s 内必须下发 DISARM。
-    bool disarmed = false;
-    for (int round = 0; round < 15 && !disarmed; ++round) {
-        ASSERT_TRUE(PublishFlight(
-            flight_topic, MakeRadarLandingFlight(-0.6f, 0.6f, 4, 6, true, true)));
-        std::this_thread::sleep_for(80ms);
-        disarmed = CountCommands(sender, 400U) > 0U;
-    }
-    ASSERT_TRUE(disarmed) << "高度见证 ≤ 1.0m 时应认可 PX4 落地并上锁";
-    for (const auto& call : sender.History()) {
-        if (call.command == 400U) {
-            EXPECT_FLOAT_EQ(call.params[0], 0.0f) << "param1=0 是 DISARM";
-        }
-    }
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kDisarmed);
+    EXPECT_EQ(CountCommands(sender, 400U), 0U);
     machine.Stop();
 }
 
@@ -8927,24 +8867,6 @@ TEST(MissionStateMachineTest, PreflightGate_RadarReadingRecoversAccepts) {
 // 未被估计器降级/PX4 接管 && 最近意图仍在有效期内）。两者独立：
 // 有来源 ≠ 有控制权，降级让权也不该把来源抹成 0。
 // ---------------------------------------------------------------------------
-
-/// 等待满足谓词的 65013 快照（跳过状态迁移/周期回传产生的旧快照）。
-template <typename Predicate>
-std::optional<common::MissionStatus> WaitForStatus(
-    common::Topic<common::MissionStatus>::Subscription& subscription,
-    Predicate predicate, std::chrono::milliseconds timeout = 1500ms) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto message = subscription.WaitTakeFor(50ms);
-        if (!message) {
-            continue;
-        }
-        if (predicate(**message)) {
-            return **message;
-        }
-    }
-    return std::nullopt;
-}
 
 // 控制运行装配（已注入命令接口）自动起飞段：65014 受理 → S3 ARMING 每拍发布
 // 位置链起飞意图 → 65013 必须报告 control_authority=1 且 control_source=0
@@ -9143,40 +9065,41 @@ TEST(MissionStateMachineTest, StatusReportsVisualSourceInVisualTracking) {
 }
 
 // ---------------------------------------------------------------------------
-// ②' 级"有界脱离爬升"（P7'，2026-11-19 设计 §15.5）
+// R3 估计器保护 L1/L2 统一处置（2026-11-25 重构）
 //
-// 判据分三级：有"跳变/飞控自述故障"证据 → 切 POSCTL；**只有两路高度缓慢分歧**
-// → 不切模式（POSCTL 会去追一个可能错的高度），改为"中止降落 + 有界爬升"，
-// 结束后停发意图由 PX4 悬停。这组用例锁住：不切模式、会爬升、会按时结束、
-// 以及回滚开关退化为"只冻结"。
+// L1（高度不一致预警）与 L2（跳变/flags/warn_statustext/超时）统一置 65013 bit14、
+// 发 DO_SET_MODE(AUTO.LOITER 4/3) HOLD 悬停（不发 POSCTL、不发有界爬升意图），
+// 校验 ACK 或 4/3 模式快照确认后停发；L1 期间继续评估 L2，升级时补记日志并在
+// 未确认处于 HOLD/人工模式时允许额外尝试一次切 HOLD。
 // ---------------------------------------------------------------------------
 
-/// 构造一帧"两路高度差 5m"的快照：EKF 说 10m、气压说 5m（无跳变，判据 5 才抓得到）。
+/// 构造一帧"两路高度差 5m"的快照：EKF 说 10m、真气压说 5m（无跳变，L1 判据捕获）。
 common::FlightStateSnapshot MakeHeightMismatchFlight(float z_m,
-                                                     uint64_t stamp_ms) {
+                                                     uint64_t stamp_ms,
+                                                     uint8_t main_mode = 6,
+                                                     uint8_t sub_mode = 0) {
     common::FlightStateSnapshot flight = MakeReturnHomeFlight(
-        0.f, 0.f, z_m, /*vx=*/0.f, /*vy=*/0.f, /*vz=*/0.f, /*armed=*/true);
+        0.f, 0.f, z_m, /*vx=*/0.f, /*vy=*/0.f, /*vz=*/0.f, /*armed=*/true,
+        /*landed=*/false, main_mode, sub_mode);
     flight.local_position_valid = true;
     flight.local_position_time_valid = true;
     flight.local_position_time_ms = stamp_ms;
     flight.home_local_z_valid = true;
     flight.home_local_z_m = 0.f;              // EKF 相对高度 = -z_m
     flight.baro_altitude_valid = true;
-    flight.baro_amsl_m = 495.f;               // 气压 AGL = 495 - 490 = 5m
+    flight.baro_monotonic_m = 495.f;          // 真气压 AGL = 495 - 490 = 5m
     flight.baro_takeoff_ref_valid = true;
-    flight.baro_takeoff_ref_amsl_m = 490.f;
+    flight.baro_takeoff_ref_monotonic_m = 490.f;
     return flight;
 }
 
-state_machine::MissionStateMachineConfig MakeEscapeTestConfig(
-    bool escape_enabled, std::chrono::milliseconds escape_max) {
+state_machine::MissionStateMachineConfig MakeHoldGuardTestConfig(
+    std::chrono::milliseconds retry_ms = 200ms) {
     state_machine::MissionStateMachineConfig config;
     config.test_hooks_enabled = true;
     config.estimator_guard.enabled = true;
     config.estimator_guard.height_mismatch_hold = 300ms;
-    config.estimator_guard.escape_enabled = escape_enabled;
-    config.estimator_guard.escape_climb_max = escape_max;
-    // 不读不写 config/zone.json：避免工作目录里残留区域影响用例。
+    config.return_home.command_retry = retry_ms;
     config.fence.zone_cache_path.clear();
     return config;
 }
@@ -9184,31 +9107,33 @@ state_machine::MissionStateMachineConfig MakeEscapeTestConfig(
 /// 持续喂"两路高度差 5m"的快照，直到估计器降级（或超时）。
 bool FeedMismatchUntilDegraded(
     common::Topic<common::FlightStateSnapshot>& flight_topic,
-    state_machine::MissionStateMachine& machine) {
+    state_machine::MissionStateMachine& machine,
+    uint8_t main_mode = 6, uint8_t sub_mode = 0) {
     const auto deadline = std::chrono::steady_clock::now() + 3000ms;
     while (std::chrono::steady_clock::now() < deadline &&
            !machine.EstimatorDegraded()) {
         (void)flight_topic.Publish(
             std::make_shared<const common::FlightStateSnapshot>(
-                MakeHeightMismatchFlight(-10.f, TestMonotonicMs())));
+                MakeHeightMismatchFlight(-10.f, TestMonotonicMs(), main_mode,
+                                         sub_mode)));
         std::this_thread::sleep_for(50ms);
     }
     return machine.EstimatorDegraded();
 }
 
-TEST(MissionStateMachineTest, EstimatorGuard_HeightMismatchStartsEscapeAndSkipsPosctl) {
+TEST(MissionStateMachineTest, EstimatorGuard_L1SwitchesToHoldSetsBit14AndNoClimb) {
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
     common::Topic<common::HealthStatus> health_topic;
     FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(
-        MakeEscapeTestConfig(/*escape_enabled=*/true, /*escape_max=*/2000ms));
+    state_machine::MissionStateMachine machine(MakeHoldGuardTestConfig());
     machine.SetInputs(ground_topic, flight_topic, health_topic);
     machine.SetCommandSender(&sender);
+    auto status_subscription = machine.StatusOutput().Subscribe(256);
+    auto intent_subscription = machine.IntentOutput().Subscribe(64);
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // 基线帧：两路高度一致（EKF 10m / 气压 10m），判据不亮。
     ASSERT_TRUE(flight_topic
                     .Publish(std::make_shared<const common::FlightStateSnapshot>(
                         MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
@@ -9216,110 +9141,110 @@ TEST(MissionStateMachineTest, EstimatorGuard_HeightMismatchStartsEscapeAndSkipsP
     std::this_thread::sleep_for(150ms);
 
     ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine))
-        << "两路高度差 5m 持续 300ms 应判定降级";
-    EXPECT_TRUE(machine.EscapeClimbActive())
-        << "②' 级应立即开始有界爬升（不用等下一拍）";
-    // 关键语义：这一级**不切 POSCTL**——POSCTL 会把设定值锚在可能错的高度上去追。
-    EXPECT_EQ(CountCommands(sender, 176U), 0U)
-        << "kHeightMismatch 不得切 POSCTL（设计 §15.5 ②'）";
-    machine.Stop();
-}
+        << "两路高度差 5m 持续 300ms 应判定 L1 预警";
+    EXPECT_EQ(machine.EstimatorGuardSeverity(),
+              state_machine::EstimatorSeverity::kHeightWarning);
+    sender.SimulateAck(176U, 0U, TestMonotonicMs());
 
-TEST(MissionStateMachineTest, EstimatorGuard_EscapeClimbEndsAfterMaxTime) {
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    // 爬升窗口压到 600ms：用例不必真的等 5s。
-    state_machine::MissionStateMachine machine(
-        MakeEscapeTestConfig(/*escape_enabled=*/true, /*escape_max=*/600ms));
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    ASSERT_TRUE(flight_topic
-                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
-                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
-                    .accepted);
-    std::this_thread::sleep_for(150ms);
-    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
-    EXPECT_TRUE(machine.EscapeClimbActive());
-
-    // 继续喂同一形态（爬升期间也必须保持局部位置新鲜，否则判据会先报超时）。
-    const auto deadline = std::chrono::steady_clock::now() + 3000ms;
-    while (std::chrono::steady_clock::now() < deadline &&
-           machine.EscapeClimbActive()) {
-        (void)flight_topic.Publish(
-            std::make_shared<const common::FlightStateSnapshot>(
-                MakeHeightMismatchFlight(-10.f, TestMonotonicMs())));
-        std::this_thread::sleep_for(50ms);
+    // 必须发 AUTO.LOITER(4/3)（绝不发 POSCTL 3/0），且停发一切意图（无爬升）。
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 1500ms));
+    for (const auto& call : sender.History()) {
+        if (call.command == 176U) {
+            EXPECT_FLOAT_EQ(call.params[1], 4.0f);
+            EXPECT_FLOAT_EQ(call.params[2], 3.0f);
+        }
     }
-    EXPECT_FALSE(machine.EscapeClimbActive())
-        << "到 escape_climb_max 后必须停止爬升（不再发意图，交给 PX4 悬停）";
-    EXPECT_TRUE(machine.EstimatorDegraded()) << "降级锁存不因爬升结束而清除";
-    EXPECT_EQ(CountCommands(sender, 176U), 0U) << "全程不得切 POSCTL";
-    machine.Stop();
-}
-
-TEST(MissionStateMachineTest, EstimatorGuard_EscapeDisabledFreezesOnly) {
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(
-        MakeEscapeTestConfig(/*escape_enabled=*/false, /*escape_max=*/2000ms));
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    ASSERT_TRUE(flight_topic
-                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
-                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
-                    .accepted);
-    std::this_thread::sleep_for(150ms);
-    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
-
-    // 回滚开关：只冻结、不爬升、也不切模式（保持当前高度等飞手）。
-    EXPECT_FALSE(machine.EscapeClimbActive())
-        << "escape_enabled=false 时必须退化为只冻结";
-    EXPECT_EQ(CountCommands(sender, 176U), 0U);
-    machine.Stop();
-}
-
-// 65013 bit14（2026-11-19 P7'）：估计器降级已锁存。
-//
-// 为什么必须有这一位：②' 级**不切模式**，地面站只能看到"在线、悬停、控制权=0"，
-// 会误判成"飞机没收到指令"。这一位把"是估计器降级"显式报上去。
-TEST(MissionStateMachineTest, EstimatorGuard_ReportsEstimatorDegradedWarningBit) {
-    common::Topic<common::GroundStationTarget> ground_topic;
-    common::Topic<common::FlightStateSnapshot> flight_topic;
-    common::Topic<common::HealthStatus> health_topic;
-    FakeCommandSender sender;
-    state_machine::MissionStateMachine machine(
-        MakeEscapeTestConfig(/*escape_enabled=*/false, /*escape_max=*/2000ms));
-    machine.SetInputs(ground_topic, flight_topic, health_topic);
-    machine.SetCommandSender(&sender);
-    auto status_subscription = machine.StatusOutput().Subscribe(256);
-    ASSERT_TRUE(machine.Start());
-    ASSERT_TRUE(WaitForSelfCheck(machine));
-
-    ASSERT_TRUE(flight_topic
-                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
-                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
-                    .accepted);
-    std::this_thread::sleep_for(150ms);
-    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
-
     const auto status = WaitForStatus(
         status_subscription,
         [](const common::MissionStatus& value) {
             return (value.active_warning_bits & (1U << 14U)) != 0U;
         },
         2500ms);
-    ASSERT_TRUE(status.has_value())
-        << "降级锁存后 65013 必须置 bit14（估计器降级），否则地面站只能看到静默悬停";
+    ASSERT_TRUE(status.has_value()) << "L1 锁存后 65013 必须置 bit14";
+    while (intent_subscription.TryTake().has_value()) {
+    }
+    std::this_thread::sleep_for(300ms);
+    EXPECT_FALSE(intent_subscription.TryTake().has_value())
+        << "L1 冻结期间不得发布任何爬升或控制意图";
+    machine.Stop();
+}
+
+TEST(MissionStateMachineTest, EstimatorGuard_L1UpgradesToL2AndRetriesHoldIfUnconfirmed) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeHoldGuardTestConfig(120ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    ASSERT_TRUE(flight_topic
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        MakeEstimatorGuardFlight(-10.f, TestMonotonicMs())))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+
+    // 1) 触发 L1；不回 ACK 且保持 Offboard 6/0，等基础 3 次重试用完。
+    ASSERT_TRUE(FeedMismatchUntilDegraded(flight_topic, machine));
+    EXPECT_EQ(machine.EstimatorGuardSeverity(),
+              state_machine::EstimatorSeverity::kHeightWarning);
+    for (int i = 0; i < 8; ++i) {
+        (void)flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                MakeHeightMismatchFlight(-10.f, TestMonotonicMs(), 6, 0)));
+        std::this_thread::sleep_for(80ms);
+    }
+    ASSERT_EQ(CountCommands(sender, 176U), 3U)
+        << "L1 阶段未确认 HOLD 应恰好重试满 3 次";
+
+    // 2) 注入单拍 9m 跳变：L1 必须升级到 L2，且因尚未确认处于 HOLD/人工模式，
+    //    允许再额外尝试 1 次切 HOLD(4/3)。
+    ASSERT_TRUE(flight_topic
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        MakeHeightMismatchFlight(-1.f, TestMonotonicMs(), 6, 0)))
+                    .accepted);
+    const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+    while (std::chrono::steady_clock::now() < deadline &&
+           machine.EstimatorGuardSeverity() !=
+               state_machine::EstimatorSeverity::kFault) {
+        std::this_thread::sleep_for(20ms);
+    }
+    EXPECT_EQ(machine.EstimatorGuardSeverity(),
+              state_machine::EstimatorSeverity::kFault)
+        << "L1 期间出现跳变必须升级到 L2";
+    EXPECT_EQ(CountCommands(sender, 176U), 4U)
+        << "L1→L2 升级且未确认处于 HOLD/人工模式时应允许再尝试 1 次切 HOLD";
+    machine.Stop();
+}
+
+TEST(MissionStateMachineTest, EstimatorGuard_HoldConfirmedByModeSnapshotStopsRetry) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeHoldGuardTestConfig(150ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    const uint64_t t0 = TestMonotonicMs();
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 0.f, t0));
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, 9.f, t0 + 100));
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 1500ms));
+
+    // 不注入 ACK，改为上报飞控模式已切入 AUTO.LOITER(4/3) → 立即确认并停止重试。
+    for (int i = 0; i < 6; ++i) {
+        auto hold_flight = MakeHeightMismatchFlight(-10.f, TestMonotonicMs(), 4, 3);
+        (void)flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(hold_flight));
+        std::this_thread::sleep_for(80ms);
+    }
+    EXPECT_EQ(CountCommands(sender, 176U), 1U)
+        << "飞控快照确认已处于 AUTO.LOITER(4/3) 后必须立即停止重试";
     machine.Stop();
 }
 

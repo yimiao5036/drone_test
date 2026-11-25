@@ -144,16 +144,12 @@ void DroneApplication::BuildComponents() {
         state_machine_config.actuator = config_.actuator;
         state_machine_config.interception = config_.interception;
         state_machine_config.return_home = config_.return_home;
-        // 降落两段（landing 节，2026-11-17 P2）整节同源注入。是否真走 S13a 由两件
-        // 事共同决定：`landing.enabled` 与命令接口是否注入——后者只在
-        // enable_control=true 的装配分支注入（见 BindTopics），因此影子装配天然
-        // 保持"S13 直接 AUTO.LAND"，不需要额外的装配门禁字段。
+        // 降落两段（landing 节，2026-11-25 重构）整节同源注入。是否真走 S13a 由
+        // `landing.enabled` 与命令接口是否注入共同决定；S13b 绝不主动发 DISARM。
         state_machine_config.landing = config_.landing;
-        // 估计器降级处置（estimator_guard 节，2026-11-17 P3）整节同源注入：阈值
-        // 全部来自 JSON，状态机不做二次换算；`enabled=false` 是唯一回滚开关。
-        // 命中后的处置（切 POSCTL + 停发意图 + 冻结任务）只在命令接口已注入时
-        // 生效，而这个注入点本身就在下面的控制运行装配分支里——所以只读运行
-        // 天然只告警不动作，功能内部不需要再判断 enable_control。
+        // 估计器保护（estimator_guard 节，2026-11-25 重构）整节同源注入：L1/L2 可升级
+        // 两级保护，命中后置 65013 bit14、切 AUTO.LOITER(4/3) HOLD 悬停、停发意图并
+        // 冻结任务；只在命令接口已注入（控制运行）时处置，只读运行只告警不冻结。
         state_machine_config.estimator_guard = config_.estimator_guard;
         // 重置动作（mission 节，2026-11-17 P4b）整节同源注入：65020 type=2 受理后
         // "清状态 + 重启 PX4" 的超时/重试/最小间隔都来自 JSON。`reset_reboot_px4=false`

@@ -1595,5 +1595,212 @@ TEST(Px4LinkTest, TelemetryRequestDroppedWithoutRetryWhileCriticalCommandRetries
     link.Stop();
 }
 
+// R1 验收：ALTITUDE 必须读 altitude_monotonic（纯气压计）作为真气压高度源。
+// 室外有 GPS 时 PX4 的 altitude_amsl = -local_pos.z + ref_alt（即 EKF 自己），
+// 随 EKF 跳变时 BaroAboveTakeoffM() 绝不能跟着跳变；NaN 的 altitude_monotonic 必须忽略。
+TEST(Px4LinkTest, AltitudeUsesMonotonicNotAmslForBaroAgl) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 500ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    // 先发一条 altitude_monotonic=NaN 的 ALTITUDE：不得把 baro_altitude_valid 置真。
+    std::vector<uint8_t> init_bytes = EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0);
+    mavlink_altitude_t nan_alt{};
+    nan_alt.altitude_monotonic = std::numeric_limits<float>::quiet_NaN();
+    nan_alt.altitude_amsl = 300.f;
+    nan_alt.altitude_relative = 0.f;
+    AppendEncoded(encoder, &init_bytes,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &nan_alt);
+                  });
+    ASSERT_TRUE(terminal.Write(init_bytes));
+    ASSERT_TRUE(WaitUntil([&link] { return link.IsConnected(); }, 500ms));
+    std::this_thread::sleep_for(60ms);
+    EXPECT_FALSE(link.LatestState().baro_altitude_valid);
+
+    // 解锁并在地面发送有效 ALTITUDE（monotonic=300m, amsl=300m）+ LOCAL_POSITION_NED（z=0）。
+    std::vector<uint8_t> takeoff_bytes = EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, true, 6, 0);
+    mavlink_local_position_ned_t local{};
+    local.z = 0.f;
+    AppendEncoded(encoder, &takeoff_bytes,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_local_position_ned_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &local);
+                  });
+    mavlink_altitude_t ground_alt{};
+    ground_alt.altitude_monotonic = 300.f;
+    ground_alt.altitude_amsl = 300.f;
+    ground_alt.altitude_relative = 0.f;
+    AppendEncoded(encoder, &takeoff_bytes,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &ground_alt);
+                  });
+    ASSERT_TRUE(terminal.Write(takeoff_bytes));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto state = link.LatestState();
+        return state.baro_altitude_valid && state.baro_takeoff_ref_valid;
+    }, 500ms));
+    EXPECT_FLOAT_EQ(link.LatestState().baro_takeoff_ref_monotonic_m, 300.f);
+
+    // 模拟室外 GPS 垂偏导致 EKF / altitude_amsl 跳变 +20m，而纯气压计 altitude_monotonic 仍在 +5m。
+    mavlink_altitude_t jump_alt{};
+    jump_alt.altitude_monotonic = 305.f;
+    jump_alt.altitude_amsl = 325.f;
+    jump_alt.altitude_relative = 25.f;
+    std::vector<uint8_t> jump_bytes;
+    AppendEncoded(encoder, &jump_bytes,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &jump_alt);
+                  });
+    ASSERT_TRUE(terminal.Write(jump_bytes));
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.LatestState().baro_monotonic_m == 305.f;
+    }, 500ms));
+
+    const auto state = link.LatestState();
+    const auto baro_agl = common::BaroAboveTakeoffM(state);
+    ASSERT_TRUE(baro_agl.has_value());
+    EXPECT_DOUBLE_EQ(*baro_agl, 5.0)
+        << "altitude_amsl 跳变时 BaroAboveTakeoffM() 必须只跟 altitude_monotonic";
+    EXPECT_FLOAT_EQ(state.baro_amsl_m, 325.f)
+        << "altitude_amsl 仅作诊断字段保留";
+    link.Stop();
+}
+
+// R1 验收：STATUSTEXT 独立保留最近一条 WARN 及以上告警，绝不被后续 INFO/NOTICE 覆盖；
+// 断连时同步清零。
+TEST(Px4LinkTest, WarnStatustextNotOverwrittenByInfoAndClearedOnDisconnect) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 120ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    auto encode_status = [&](uint8_t severity, const char* text) {
+        mavlink_statustext_t msg{};
+        msg.severity = severity;
+        std::strncpy(msg.text, text, sizeof(msg.text) - 1);
+        return encoder.Encode(
+            [&](mavlink_status_t* status, mavlink_message_t* message) {
+                return mavlink_msg_statustext_encode_status(
+                    1, MAV_COMP_ID_AUTOPILOT1, status, message, &msg);
+            });
+    };
+
+    std::vector<uint8_t> bytes = EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, true, 6, 0);
+    auto warn_frame = encode_status(MAV_SEVERITY_WARNING,
+                                    "[ekf2] primary EKF changed 0 -> 1");
+    bytes.insert(bytes.end(), warn_frame.begin(), warn_frame.end());
+    ASSERT_TRUE(terminal.Write(bytes));
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.LatestState().warn_statustext_valid;
+    }, 500ms));
+    const auto after_warn = link.LatestState();
+    EXPECT_EQ(after_warn.warn_statustext_severity, MAV_SEVERITY_WARNING);
+    EXPECT_EQ(after_warn.warn_statustext_text, "[ekf2] primary EKF changed 0 -> 1");
+    EXPECT_GT(after_warn.warn_statustext_time_ms, 0u);
+
+    // 紧跟一条 INFO：普通 statustext_* 会更新，但 warn_statustext_* 必须保持原样。
+    ASSERT_TRUE(terminal.Write(
+        encode_status(MAV_SEVERITY_INFO, "EKF2 IMU0 is using GPS")));
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.LatestState().statustext_text == "EKF2 IMU0 is using GPS";
+    }, 500ms));
+    const auto after_info = link.LatestState();
+    EXPECT_TRUE(after_info.warn_statustext_valid);
+    EXPECT_EQ(after_info.warn_statustext_severity, MAV_SEVERITY_WARNING);
+    EXPECT_EQ(after_info.warn_statustext_text, "[ekf2] primary EKF changed 0 -> 1");
+    EXPECT_EQ(after_info.warn_statustext_time_ms, after_warn.warn_statustext_time_ms);
+
+    // 断连后 warn_statustext_* 必须清零。
+    ASSERT_TRUE(WaitUntil([&link] { return !link.IsConnected(); }, 600ms));
+    const auto disconnected = link.LatestState();
+    EXPECT_FALSE(disconnected.warn_statustext_valid);
+    EXPECT_TRUE(disconnected.warn_statustext_text.empty());
+    EXPECT_EQ(disconnected.warn_statustext_time_ms, 0u);
+    link.Stop();
+}
+
+// R1 验收：LOCAL_POSITION_NED（25 Hz）新鲜有效时，GLOBAL_POSITION_INT（5 Hz）
+// 不得覆写局部 NED 速度；无新鲜局部位置时允许回退使用全局速度。
+TEST(Px4LinkTest, GlobalPositionDoesNotOverwriteFreshLocalVelocity) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 500ms;
+    config.telemetry_timeout = 300ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    // 1) 仅有 GLOBAL_POSITION_INT（无 LOCAL_POSITION_NED）：允许填充速度。
+    std::vector<uint8_t> global_only = EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0);
+    mavlink_global_position_int_t global{};
+    global.lat = 311234567;
+    global.lon = 1211234567;
+    global.alt = 100000;
+    global.vx = 120;   // 1.2 m/s
+    global.vy = -230;  // -2.3 m/s
+    global.vz = 40;    // 0.4 m/s
+    AppendEncoded(encoder, &global_only,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_global_position_int_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &global);
+                  });
+    ASSERT_TRUE(terminal.Write(global_only));
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.LatestState().global_position_valid;
+    }, 500ms));
+    EXPECT_FLOAT_EQ(link.LatestState().vx_mps, 1.2f);
+    EXPECT_FLOAT_EQ(link.LatestState().vy_mps, -2.3f);
+    EXPECT_FLOAT_EQ(link.LatestState().vz_mps, 0.4f);
+
+    // 2) 收到 LOCAL_POSITION_NED 后紧接着再收到 GLOBAL_POSITION_INT：
+    //    速度必须保持 LOCAL_POSITION_NED 的值，不得被 GLOBAL_POSITION_INT 覆写。
+    std::vector<uint8_t> mixed;
+    mavlink_local_position_ned_t local{};
+    local.x = 1.f;
+    local.y = 2.f;
+    local.z = -3.f;
+    local.vx = 4.f;
+    local.vy = 5.f;
+    local.vz = 6.f;
+    AppendEncoded(encoder, &mixed,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_local_position_ned_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &local);
+                  });
+    global.lat = 311234999;  // 用经度变化确认该帧已处理
+    global.vx = 999;
+    global.vy = -888;
+    global.vz = 777;
+    AppendEncoded(encoder, &mixed,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_global_position_int_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &global);
+                  });
+    ASSERT_TRUE(terminal.Write(mixed));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.local_position_valid && s.latitude_1e7 == 311234999;
+    }, 500ms));
+
+    const auto state = link.LatestState();
+    EXPECT_FLOAT_EQ(state.vx_mps, 4.f);
+    EXPECT_FLOAT_EQ(state.vy_mps, 5.f);
+    EXPECT_FLOAT_EQ(state.vz_mps, 6.f);
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

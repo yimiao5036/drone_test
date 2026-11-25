@@ -53,7 +53,7 @@ sitl_web_gcs.py → TCP 5761（只桥机载地面站链路，与上一行是两�
 3. 本仓库已构建：`cmake -S . -B build && cmake --build build -j$(nproc)`
    （需要 `build/drone_control` 与 `build/px4_link_smoke`）；
 4. 无需真实硬件；SITL 参数由装置在启动后设置（`COM_LOW_BAT_ACT=0`、
-   `BAT_LOW_THR=0.15`、`SIM_BAT_MIN_PCT=50`、`SIM_BAT_DRAIN=0`；`stack` 设
+   `BAT_LOW_THR=0.15`、`SIM_BAT_MIN_PCT=50`、`SIM_BAT_DRAIN=0`、`COM_OBL_RC_ACT=5`（Offboard 丢失切 HOLD）、`COM_DISARM_LAND=2.0`（触地 2s 自主上锁）；`stack` 设
    `MPC_XY_VEL_MAX=10.0` 供接近速度律验收（与 `controller.max_speed_mps=10` 同源），
    `smoke` 另设 `MPC_XY_VEL_MAX=2.0`）。
 5. **想看 3D（可选）**：需要 WSLg（`/mnt/wslg` 存在、`$DISPLAY` 有值，Windows 11 +
@@ -187,7 +187,7 @@ SITL_LIDAR=1 bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --du
 | `SYS_HAS_NUM_DIST` | `1` | 0 | 0~4 | `src/lib/systemlib/system_params.c:241` | 不设 >0 时 commander 的 `distanceSensorChecks` 直接 return（`distanceSensorChecks.cpp:40~42`），缺测距也不会在 ARM 时被拒 |
 | `EKF2_RNG_CTRL` | `1` | 1 | 0/1/2 | `src/modules/ekf2/params_range_finder.yaml:5` | 条件融合；**不用 2**（2=始终融合，设计稿明确"先别上 2"） |
 | `EKF2_HGT_REF` | `1` | 1 | 0~3 | `src/modules/ekf2/module.yaml:87` | **1 是 GPS 不是 Baro**（0=Baro、2=Range sensor）；保持默认即保证雷达不作主基准 |
-| `EKF2_RNG_A_HMAX` | `10` | 5.0 | 1.0~**10.0** m | `src/modules/ekf2/params_range_finder.yaml:75` | 条件模式下超过该高度停融；设计稿写 12，但元数据上限是 10（`param set` 不校验范围，写 12 会存成元数据外的值），取上限 10 |
+| `EKF2_RNG_A_HMAX` | `5.0` | 5.0 | 1.0~**10.0** m | `src/modules/ekf2/params_range_finder.yaml:75` | 条件模式下超过该高度停融；2026-11-25 重构方案 §3.2 面向 8 m 级雷达设为 `5.0 m`，使 `0.7×5.0 = 3.5 m` 与 `landing.descend_slow_zone_m=3.5` 精确对齐 |
 
 > - 参数改完**不需要重启 PX4**：`param set` 触发 `parameter_update`，EKF2 在 `Run()`
 >   里 `updateParams()` 重读（`src/modules/ekf2/EKF2.cpp:445~451`）。

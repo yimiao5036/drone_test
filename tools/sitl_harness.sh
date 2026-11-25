@@ -144,6 +144,10 @@ set_common_params() {
     px4_param BAT_LOW_THR 0.15
     px4_param SIM_BAT_MIN_PCT 50
     px4_param SIM_BAT_DRAIN 0
+    # 2026-11-25 重构方案 §3.2：Offboard 丢失统一切 AUTO.LOITER(Hold)，
+    # 与机载保护切 HOLD 同向对齐；触地 2.0s 由 PX4 自主上锁（机载 S13b 不再主动发 DISARM）。
+    px4_param COM_OBL_RC_ACT 5
+    px4_param COM_DISARM_LAND 2.0
     sleep 1
 }
 
@@ -172,10 +176,9 @@ set_common_params() {
 #   GPS（0=Baro、1=GPS、2=Range sensor、3=Vision），本就不含雷达。显式写 0 或 1 都会
 #   覆盖现场基线（基线若是 Baro 会被这行悄悄改掉），所以只在这里钉住"必须是 0/1/3，
 #   **绝不能是 2**"。
-# - EKF2_RNG_A_HMAX=10：设计稿写 12，但 PX4 元数据 max=10.0（params_range_finder.yaml:82~84）。
-#   `param set` 不做范围校验（src/systemcmds/param/param.cpp:762~828 直接把值写进去），
-#   写 12 会被存成 12 但属于元数据外的值（地面站会标红、后续 PX4 版本可能拒绝）。
-#   SITL 低空验收（<5 m）下 10 与 12 无差别，故取元数据上限 10。
+# - EKF2_RNG_A_HMAX=5.0：2026-11-25 重构方案 §3.2 面向 8 m 级下视激光雷达（室外稳态约 5.5~7 m），
+#   设为 5.0 m 使 0.7×5.0 = 3.5 m 以下稳定接入（与 landing.descend_slow_zone_m=3.5 精确匹配）、
+#   5 m 以上干净退出，避免边缘抖动。
 #
 # 生效方式：`param set` → PX4 发 parameter_update → EKF2 在 Run() 里 updateParams()
 # 重新读参数（src/modules/ekf2/EKF2.cpp:445~451），**无需重启 PX4**。
@@ -189,10 +192,10 @@ set_common_params() {
 set_lidar_params() {
     # 非雷达机体直接跳过：默认路径（gz_x500）行为与改动前完全一致。
     [ "$SITL_LIDAR_MODEL" = "1" ] || return 0
-    info "雷达机体：设置 PX4 雷达参数（SYS_HAS_NUM_DIST=1 / EKF2_RNG_CTRL=1 / EKF2_RNG_A_HMAX=10）"
+    info "雷达机体：设置 PX4 雷达参数（SYS_HAS_NUM_DIST=1 / EKF2_RNG_CTRL=1 / EKF2_RNG_A_HMAX=5.0）"
     px4_param SYS_HAS_NUM_DIST 1
     px4_param EKF2_RNG_CTRL 1
-    px4_param EKF2_RNG_A_HMAX 10
+    px4_param EKF2_RNG_A_HMAX 5.0
     sleep 1
 }
 

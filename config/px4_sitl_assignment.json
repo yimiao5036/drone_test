@@ -89,7 +89,7 @@
             },
             {
                 "message_id": 230,
-                "interval_us": 1000000
+                "interval_us": 200000
             },
             {
                 "message_id": 241,
@@ -210,39 +210,30 @@
         "command_retry_ms": 1000
     },
     "landing": {
-        "_comment": "S13 拆两段（2026-11-17 P2）SITL 侧显式启用：enable_control=true 时才走 S13a，验收要看 S13a→S13b→disarm 全流程。数值与 config/config.json 同源，默认值兜底，缺省也可跑。",
+        "_comment": "S13 两段降落（2026-11-25 重构）SITL 侧与 config/config.json 同源：低空档 <=3.5m 切 0.3m/s 慢降，1.2m 交 PX4 AUTO.LAND，S13b 绝不主动发 DISARM（等 PX4 COM_DISARM_LAND 上锁收口 S14）。",
         "enabled": true,
         "descend_target_ag_m": 1.2,
         "descend_speed_mps": 0.8,
         "descend_slow_speed_mps": 0.3,
-        "descend_slow_zone_m": 3.0,
+        "descend_slow_zone_m": 3.5,
         "handover_alt_tolerance_m": 0.15,
         "handover_vz_mps": 0.2,
         "handover_horizontal_m": 0.5,
         "handover_hold_ms": 500,
-        "descent_timeout_ms": 120000,
-        "baro_mismatch_m": 1.5,
-        "baro_mismatch_hold_ms": 2000,
-        "landed_max_agl_m": 1.0,
-        "landed_agl_timeout_ms": 3000,
-        "abort_on_mismatch": true,
-        "require_height_consistency_m": 2.0
+        "descent_timeout_ms": 120000
     },
     "estimator_guard": {
-        "_comment": "估计器降级判据与处置（2026-11-19 v2）SITL 侧显式列出与 config/config.json 同源的默认值：判据命中即切 POSCTL + 停发 intent + 冻结任务，等飞手接管。判据 5 条：STATUSTEXT / ESTIMATOR_STATUS.flags(bit10 GPS_GLITCH、bit11 ACCEL_ERROR) / 局部位置超时 / 单拍跳变 / 两路高度不一致（只报不一致、不判谁坏）。不判传感器健康位与振动（归 PX4）。SITL 验收要看估计器降级链路时保持 enabled=true。",
+        "_comment": "估计器保护 L1/L2 可升级两级模型（2026-11-25 重构）SITL 侧与 config/config.json 同源：L1（雷达优先 1.5m / 真气压 2.5m 持续 3000ms）与 L2（warn_statustext / flags 0xC00 / 局部位置超时 1000ms / 跳变）统一置 bit14 并切 AUTO.LOITER(HOLD 4/3) 冻结任务。",
         "enabled": true,
         "z_jump_m": 0.5,
         "z_jump_speed_margin_m": 0.1,
         "xy_jump_m": 1.0,
         "xy_jump_speed_margin_m": 0.3,
-        "height_mismatch_m": 2.0,
+        "height_mismatch_m": 2.5,
+        "radar_height_mismatch_m": 1.5,
         "height_mismatch_hold_ms": 3000,
-        "local_position_stale_ms": 500,
-        "bad_estimator_flag_mask": 3072,
-        "escape_enabled": true,
-        "escape_climb_mps": 1.0,
-        "escape_climb_max_m": 5.0,
-        "escape_climb_max_ms": 5000
+        "local_position_stale_ms": 1000,
+        "bad_estimator_flag_mask": 3072
     },
     "preflight_gate": {
         "_comment": "起飞前门禁（2026-11-18 H 项，维护者裁决）。只作用于 65014 任务分配预检：关键传感器（陀螺|加速度计|磁罗盘|AHRS）的 SYS_STATUS 健康位持续 sensor_health_hold_ms 掉线 → 拒绝分配（65015 reason=23 kSensorUnhealthy）。振动只告警不阻断：VIBRATION.vibration_z 是【加速度计高频指标】(m/s/s)，超过 vibration_warn_mps2 打 WARN + 65013 bit12；vibration_block_mps2>0 时才真的拒绝（reason=24 kVibrationHigh）。注意：VIBRATION 三个字段都不来自磁力计（x=陀螺锥动、y=陀螺高频、z=加速度计高频），所以振动不会污染罗盘；振动真正伤的是加速度计与 EKF 姿态/速度。PX4 自身没有振动 arming 门禁，常引用的 30 m/s² 出自ArduPilot 文档，事故当天为 5.24。罗盘方面本门禁只能抓『缺磁/无数据/磁故障』（健康位），抓不到『未校准』——那类由 PX4 在 ARM 时拒绝，我们把 STATUSTEXT 打进日志。",

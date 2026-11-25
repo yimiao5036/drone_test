@@ -31,6 +31,18 @@ bool HasEstimatorKeyword(const std::string& text) {
 
 }  // namespace
 
+const char* EstimatorSeverityLabel(EstimatorSeverity severity) {
+    switch (severity) {
+        case EstimatorSeverity::kOk:
+            return "正常";
+        case EstimatorSeverity::kHeightWarning:
+            return "L1高度预警";
+        case EstimatorSeverity::kFault:
+            return "L2严重故障";
+    }
+    return "未知级别";
+}
+
 const char* EstimatorIssueLabel(EstimatorIssue issue) {
     switch (issue) {
         case EstimatorIssue::kNone:
@@ -42,13 +54,25 @@ const char* EstimatorIssueLabel(EstimatorIssue issue) {
         case EstimatorIssue::kEstimatorFlag:
             return "估计器状态位异常";
         case EstimatorIssue::kHeightMismatch:
-            return "气压与 EKF 高度不一致";
+            return "高度源与 EKF 高度不一致";
         case EstimatorIssue::kStatustext:
             return "PX4 估计器告警文本";
         case EstimatorIssue::kLocalPositionStale:
             return "局部位置遥测超时";
     }
     return "未知判据";
+}
+
+const char* HeightCompareSourceLabel(HeightCompareSource source) {
+    switch (source) {
+        case HeightCompareSource::kNone:
+            return "无";
+        case HeightCompareSource::kRadarVsEkf:
+            return "雷达AGL vs EKF";
+        case HeightCompareSource::kBaroVsEkf:
+            return "真气压AGL vs EKF";
+    }
+    return "未知";
 }
 
 EstimatorGuard::EstimatorGuard(EstimatorGuardThresholds thresholds)
@@ -80,11 +104,28 @@ void EstimatorGuard::RememberLocalPosition(
     prev_local_z_ = static_cast<double>(state.local_z_m);
 }
 
-EstimatorGuardResult EstimatorGuard::Hit(EstimatorIssue issue, uint64_t now_ms,
-                                         double magnitude) {
-    if (!result_.degraded) {
+EstimatorGuardResult EstimatorGuard::HitWarning(
+    EstimatorIssue issue, uint64_t now_ms, double magnitude,
+    HeightCompareSource compare_source) {
+    if (result_.severity == EstimatorSeverity::kOk) {
         result_.degraded = true;
+        result_.severity = EstimatorSeverity::kHeightWarning;
         result_.issue = issue;
+        result_.height_compare_source = compare_source;
+        result_.since_ms = now_ms;
+        result_.magnitude = magnitude;
+    }
+    return result_;
+}
+
+EstimatorGuardResult EstimatorGuard::HitFault(EstimatorIssue issue,
+                                              uint64_t now_ms,
+                                              double magnitude) {
+    if (result_.severity != EstimatorSeverity::kFault) {
+        result_.degraded = true;
+        result_.severity = EstimatorSeverity::kFault;
+        result_.issue = issue;
+        result_.height_compare_source = HeightCompareSource::kNone;
         result_.since_ms = now_ms;
         result_.magnitude = magnitude;
     }
@@ -92,19 +133,23 @@ EstimatorGuardResult EstimatorGuard::Hit(EstimatorIssue issue, uint64_t now_ms,
 }
 
 EstimatorGuardResult EstimatorGuard::Update(
-    const common::FlightStateSnapshot& state, uint64_t now_ms, bool armed) {
-    // 已锁存：一律返回首次命中的结果，不因后续帧好转而自动恢复。
-    if (result_.degraded) {
+    const common::FlightStateSnapshot& state, uint64_t now_ms, bool armed,
+    const common::RadarGateParams& radar_gate) {
+    // 已锁存 L2（最高级）：一律返回缓存结果，不因后续帧好转而自动恢复。
+    if (result_.severity == EstimatorSeverity::kFault) {
         return result_;
     }
 
-    // 未上锁：只维护基线。地面上的 EKF 重置无害，上电阶段的对齐抖动也不该报警。
+    // 未上锁：只维护基线与 warn_statustext 水位。地面上的 EKF 重置无害，
+    // 上电阶段的对齐抖动也不该报警；若之前已锁存 L1 则保持 L1 不自动清除。
     if (!armed) {
         RememberLocalPosition(state);
         mismatch_since_ms_ = 0;
-        statustext_checked_ms_ = state.statustext_time_ms;
+        statustext_checked_ms_ = state.warn_statustext_time_ms;
         return result_;
     }
+
+    // ---- L2 严重故障判据（即使当前处于 L1 预警也每拍继续评估，命中即升级为 kFault）----
 
     // 1) 局部位置新鲜度：断链/串口丢帧本身就是"不可用"，不再往下用陈旧值判断。
     if (!state.local_position_time_valid ||
@@ -112,8 +157,8 @@ EstimatorGuardResult EstimatorGuard::Update(
         now_ms < state.local_position_time_ms ||
         now_ms - state.local_position_time_ms >
             thresholds_.local_position_stale_ms) {
-        return Hit(EstimatorIssue::kLocalPositionStale, now_ms,
-                   static_cast<double>(state.local_position_time_ms));
+        return HitFault(EstimatorIssue::kLocalPositionStale, now_ms,
+                        static_cast<double>(state.local_position_time_ms));
     }
 
     // 2) 单拍跳变：只在收到新的一帧时比较，且要扣掉速度本身带来的位移。
@@ -128,7 +173,7 @@ EstimatorGuardResult EstimatorGuard::Update(
         const double vz = std::fabs(static_cast<double>(state.vz_mps));
         const double allowed_z = vz * dt_s + thresholds_.z_jump_speed_margin_m;
         if (dz > thresholds_.z_jump_m && dz > allowed_z) {
-            return Hit(EstimatorIssue::kVerticalJump, now_ms, dz);
+            return HitFault(EstimatorIssue::kVerticalJump, now_ms, dz);
         }
         const double dx =
             static_cast<double>(state.local_x_m) - prev_local_x_;
@@ -140,51 +185,68 @@ EstimatorGuardResult EstimatorGuard::Update(
         const double allowed_xy =
             ground_speed * dt_s + thresholds_.xy_jump_speed_margin_m;
         if (dxy > thresholds_.xy_jump_m && dxy > allowed_xy) {
-            return Hit(EstimatorIssue::kHorizontalJump, now_ms, dxy);
+            return HitFault(EstimatorIssue::kHorizontalJump, now_ms, dxy);
         }
     }
     RememberLocalPosition(state);
 
-    // 3) PX4 文本告警（WARN 及以上里出现 EKF/estimator）。
-    // 先判文本：EKF 故障通常先发 STATUSTEXT，再出现位置跳变。
-    if (state.statustext_valid &&
-        state.statustext_time_ms > statustext_checked_ms_) {
-        statustext_checked_ms_ = state.statustext_time_ms;
-        if (state.statustext_severity <= kSeverityWarning &&
-            HasEstimatorKeyword(state.statustext_text)) {
-            return Hit(EstimatorIssue::kStatustext, now_ms,
-                       static_cast<double>(state.statustext_severity));
+    // 3) PX4 高危文本告警（消费独立缓冲 warn_statustext_*，绝不被 INFO/NOTICE 覆盖）。
+    if (state.warn_statustext_valid &&
+        state.warn_statustext_time_ms > statustext_checked_ms_) {
+        statustext_checked_ms_ = state.warn_statustext_time_ms;
+        if (state.warn_statustext_severity <= kSeverityWarning &&
+            HasEstimatorKeyword(state.warn_statustext_text)) {
+            return HitFault(EstimatorIssue::kStatustext, now_ms,
+                            static_cast<double>(state.warn_statustext_severity));
         }
     }
 
-    // 4) ESTIMATOR_STATUS.flags：**PX4 自己给的结论**（consumer，不退化成再判一次）。
-    //    bit9 = GPS_GLITCH、bit10 = ACCEL_ERROR；默认掩码 0x600，0 表示关闭。
+    // 4) ESTIMATOR_STATUS.flags：PX4 自述的估计器故障位（默认 0xC00 = bit10 GPS_GLITCH
+    //    | bit11 ACCEL_ERROR；bit0~bit9 是可用语义，0 表示关闭）。
     if (thresholds_.bad_estimator_flag_mask != 0 &&
         state.estimator_status_valid &&
         (state.estimator_flags & thresholds_.bad_estimator_flag_mask) != 0) {
-        return Hit(EstimatorIssue::kEstimatorFlag, now_ms,
-                   static_cast<double>(state.estimator_flags &
-                                       thresholds_.bad_estimator_flag_mask));
+        return HitFault(EstimatorIssue::kEstimatorFlag, now_ms,
+                        static_cast<double>(state.estimator_flags &
+                                            thresholds_.bad_estimator_flag_mask));
     }
 
-    // 5) 两路高度**不一致**（气压 AGL vs EKF 相对高度）。
-    //    只回答"不一致、差多少"，**不判谁对**：谁对需要物理真相，机上没有第三人仲裁。
-    //    （2026-11-19 修订：原 `kBaroDivergence` 的因果措辞把气压预设成基准，已改）
-    const auto baro_agl = common::BaroAboveTakeoffM(state);
-    const auto base_z = common::RelativeAltitudeBaseZ(state);
+    // ---- L1 高度不一致预警（已处于 L1 时保持原结果，等待 L2 升级或 Reset）----
+    if (result_.severity == EstimatorSeverity::kHeightWarning) {
+        return result_;
+    }
+
+    // 5) 高度不一致：低空雷达优先（radar_height_mismatch_m 默认 1.5m），
+    //    高空/无雷达回退真气压 AGL（altitude_monotonic，height_mismatch_m 默认 2.5m）。
+    //    只回答"不一致、差多少、对比哪两路"，不猜测谁坏。
+    const auto ekf_alt = common::EkfAboveTakeoffM(state);
     bool mismatch = false;
     double divergence = 0.0;
-    if (baro_agl && base_z && state.local_position_valid) {
-        const double ekf_relative =
-            *base_z - static_cast<double>(state.local_z_m);
-        divergence = std::fabs(*baro_agl - ekf_relative);
-        mismatch = divergence > thresholds_.height_mismatch_m;
+    HeightCompareSource compare_source = HeightCompareSource::kNone;
+    if (ekf_alt.has_value()) {
+        if (radar_gate.enabled) {
+            if (const auto radar_agl = common::RadarAglM(state, now_ms, radar_gate);
+                radar_agl.has_value()) {
+                compare_source = HeightCompareSource::kRadarVsEkf;
+                divergence = std::fabs(*radar_agl - *ekf_alt);
+                mismatch = divergence > thresholds_.radar_height_mismatch_m;
+            }
+        }
+        if (compare_source == HeightCompareSource::kNone) {
+            if (const auto baro_agl = common::BaroAboveTakeoffM(state);
+                baro_agl.has_value()) {
+                compare_source = HeightCompareSource::kBaroVsEkf;
+                divergence = std::fabs(*baro_agl - *ekf_alt);
+                mismatch = divergence > thresholds_.height_mismatch_m;
+            }
+        }
     }
     if (!mismatch) {
         mismatch_since_ms_ = 0;
     } else if (Hold(now_ms, thresholds_.height_mismatch_hold_ms,
                     &mismatch_since_ms_)) {
-        return Hit(EstimatorIssue::kHeightMismatch, now_ms, divergence);
+        return HitWarning(EstimatorIssue::kHeightMismatch, now_ms, divergence,
+                          compare_source);
     }
 
     return result_;

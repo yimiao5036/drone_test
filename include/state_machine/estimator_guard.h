@@ -1,29 +1,31 @@
 /**
  * @file estimator_guard.h
- * @brief 估计器健康判据（降落与估计器保护 P1）
+ * @brief 估计器健康判据（2026-11-25 重构：L1 预警 / L2 严重两级可升级模型）
  *
- * 背景：2026-11-17 10:24 现场 EKF 全状态重置（delta_z≈9m）+ fs_bad_acc_vertical，
- * AUTO.LAND 过程中姿态设定值外扩到 45° 后翻滚。当时机载对估计器状态**零可见性**：
- * 没有 EKF 重置检测、没有传感器健康判据、也没有 PX4 文本告警（"Arming denied: ..."）
- * 的通道，因此"7 秒的止损窗口"里我们什么也做不了。
+ * 背景：2026-11-17 10:24 现场 GNSS 垂直解算持续拉偏 17~20 m，EKF 踢掉气压计后
+ * 报 `fs_bad_acc_vertical` 并将高度重置（delta_z≈9 m），当时已交 `AUTO.LAND`
+ * 放手导致翻滚。2026-11-25 重构方案（见 `docs/降落与估计器保护重构方案-2026-11-25.md`）：
  *
- * 本模块只做**判据**：输入一帧 PX4 快照，输出"是否已判为降级"与首个命中的原因。
- * 不切模式、不发指令、不持有 Topic —— 处置（P3：切 POSCTL 悬停 + 告警）由状态机决定。
- * 单独成模块是为了可被单测覆盖：这些阈值和极性错了就是漏报或误报，必须能回归。
+ * 本模块只做**判据**：输入一帧 PX4 快照与雷达门禁参数，输出两级严重度与判据原因。
+ * 不切模式、不发指令、不持有 Topic —— 处置（统一切 `AUTO.LOITER(4/3)` HOLD 悬停、
+ * 置 65013 bit14、停发意图并冻结任务）由状态机决定。
  *
- * 判据分三类（2026-11-19 修订 v2，见 docs/降落与估计器保护设计-2026-11-17.md §15.4）：
- * 1. **接口契约**：EKF 位置单拍跳变（我方的控制输入不连续）、局部位置遥测超时；
- * 2. **上层结论**：PX4 自述的估计器故障——STATUSTEXT 出现 EKF/estimator 关键字、
- *    `ESTIMATOR_STATUS.flags` 命中 bit9(GPS_GLITCH)/bit10(ACCEL_ERROR)；
- * 3. **接口自洽**：气压 AGL 与 EKF 相对高度**不一致**（只报差值，不判谁坏）。
+ * 两级模型（取代旧版单一 degraded 死锁）：
+ * - **L1 高度不一致预警（`kHeightWarning`）**：
+ *   5. `kHeightMismatch`：低空雷达有效时优先比较 `|雷达 AGL − EKF 相对高度| > radar_height_mismatch_m`
+ *      （默认 1.5 m），无雷达时回退真气压 `|真气压 AGL (altitude_monotonic) − EKF 相对高度| > height_mismatch_m`
+ *      （默认 2.5 m），持续 `height_mismatch_hold_ms`（默认 3000 ms）锁存 L1；
+ *      **L1 期间后续每拍仍继续评估 L2 判据，命中则升级为 L2（不互锁）**。
+ * - **L2 严重估计器故障（`kFault`，瞬时命中即锁存，不可降级）**：
+ *   1. `kStatustext`：`warn_statustext_valid` 有新时间戳且文本含 `ekf`/`estimator`（大小写不敏感）；
+ *   2. `kEstimatorFlag`：`estimator_status_valid` 且 `(estimator_flags & bad_estimator_flag_mask) != 0`
+ *      （默认 `0xC00` = bit10 `GPS_GLITCH` | bit11 `ACCEL_ERROR`，位语义经 PX4 v1.17
+ *      `ekf_helper.cpp::get_ekf_soln_status()` 核实；bit0~bit9 为“可用”语义，不得当故障位）；
+ *   3. `kLocalPositionStale`：`local_position_time_ms` 距今 > `local_position_stale_ms`（默认 1000 ms）；
+ *   4. `kVerticalJump` / `kHorizontalJump`：单拍跳变（扣速度位移 + 余量）。
  *
- * **明确不做（分层口径 R4）**：不判传感器健康位（PX4 解锁时已判）、不看振动（机架层）、
- * 不用新息检验比（估计器层内部指标，本次事故全程 ≤0.5 而两源差 20 m，无保护价值）。
- *
- * 关于 `ESTIMATOR_STATUS.flags`：PX4 v1.17 的 `mavlink/streams/ESTIMATOR_STATUS.hpp`
- * 直接透传 `solution_status_flags`；bit0~bit8 是"该路可用"（不能当故障位），
- * bit9=GPS_GLITCH、bit10=ACCEL_ERROR（`ekf_helper.cpp::updateSolutionStatusFlags()`）。
- * 掩码默认 `0x600`。
+ * **明确不做**：不判传感器健康位（归 PX4 解锁门禁与起飞前门禁）、不看振动、
+ * 不用新息检验比、不猜测高度分歧时“谁坏”。
  */
 #pragma once
 
@@ -33,19 +35,39 @@
 
 namespace drone::state_machine {
 
-/// 判据原因（首个命中项，锁存后不再变化）。
+/// 估计器保护级别：允许 kOk → kHeightWarning → kFault 升级，不可自动降级。
+enum class EstimatorSeverity : uint8_t {
+    kOk = 0,
+    kHeightWarning = 1,  ///< L1：高度源持续不一致（预警，允许被 L2 升级）
+    kFault = 2,          ///< L2：严重估计器故障（锁存，最高级）
+};
+
+/// 级别中文文案（日志与事件用）。
+const char* EstimatorSeverityLabel(EstimatorSeverity severity);
+
+/// 判据原因。L1 升级到 L2 时更新为触发 L2 的判据。
 enum class EstimatorIssue : uint8_t {
     kNone = 0,
-    kVerticalJump,        ///< EKF local z 单拍跳变
-    kHorizontalJump,      ///< EKF local xy 单拍跳变
-    kEstimatorFlag,       ///< ESTIMATOR_STATUS.flags 命中配置的掩码
-    kHeightMismatch,      ///< 气压 AGL 与 EKF 相对高度持续不一致（只报差值，不判谁坏）
-    kStatustext,          ///< STATUSTEXT 出现 EKF/估计器关键字（WARN 及以上）
-    kLocalPositionStale,  ///< LOCAL_POSITION_NED 长时间未更新
+    kVerticalJump,        ///< EKF local z 单拍跳变（L2）
+    kHorizontalJump,      ///< EKF local xy 单拍跳变（L2）
+    kEstimatorFlag,       ///< ESTIMATOR_STATUS.flags 命中配置的掩码（L2）
+    kHeightMismatch,      ///< 雷达/真气压 AGL 与 EKF 相对高度持续不一致（L1）
+    kStatustext,          ///< warn_statustext 出现 EKF/估计器关键字（L2）
+    kLocalPositionStale,  ///< LOCAL_POSITION_NED 长时间未更新（L2）
 };
 
 /// 判据中文文案（日志与事件用，禁止在别处另写一份）。
 const char* EstimatorIssueLabel(EstimatorIssue issue);
+
+/// L1 高度不一致判据实际使用的对比源（仅用于日志排障，不猜测谁坏）。
+enum class HeightCompareSource : uint8_t {
+    kNone = 0,
+    kRadarVsEkf = 1,  ///< 低空雷达 AGL vs EKF 相对高度
+    kBaroVsEkf = 2,   ///< 真气压 AGL (altitude_monotonic) vs EKF 相对高度
+};
+
+/// 高度对比源中文文案。
+const char* HeightCompareSourceLabel(HeightCompareSource source);
 
 /// `ESTIMATOR_STATUS.flags` 的故障位（PX4 v1.17 `ekf_helper.cpp::get_ekf_soln_status()`）。
 /// bit0~bit9 是"该路可用/可用性"语义（attitude、vel、pos、pred_pos_horiz_abs…），
@@ -53,10 +75,9 @@ const char* EstimatorIssueLabel(EstimatorIssue issue);
 constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 10;    ///< 1024：GNSS pos/vel 新息 test_ratio > 1
 constexpr uint16_t kEstimatorFlagAccelError = 1u << 11;   ///< 2048：bad_acc_vertical || bad_acc_clipping
 
-/// 判据阈值。生产值来自 `config.json` 的 `estimator_guard` 节（2026-11-17 P3 起
-/// 外置，`enabled=false` 是回滚开关），由 `MissionStateMachine` 构造期换算注入
-/// （`config::EstimatorGuardConfig` → 本结构，唯一转换点）；这里的默认值与
-/// 配置默认值同源，字段语义见 `include/config/配置管理.md`。
+/// 判据阈值。生产值来自 `config.json` 的 `estimator_guard` 节，由 `MissionStateMachine`
+/// 构造期换算注入（`config::EstimatorGuardConfig` → 本结构，唯一转换点）；
+/// 这里的默认值与配置默认值同源，字段语义见 `include/config/配置管理.md`。
 struct EstimatorGuardThresholds {
     /// 单拍 z 跳变门限。本次现场是约 9m；0.5m 对 EKF 重置足够灵敏。
     double z_jump_m = 0.5;
@@ -64,26 +85,28 @@ struct EstimatorGuardThresholds {
     double z_jump_speed_margin_m = 0.1;
     double xy_jump_m = 1.0;
     double xy_jump_speed_margin_m = 0.3;
-    /// 两路高度不一致门限（m）：|气压 AGL − EKF 相对高度| 超过本值并持续 hold 才判。
-    /// 只回答"不一致"，**不判谁对**——谁对需要物理真相，机上没有（设计 §15.3 规则 2）。
-    double height_mismatch_m = 2.0;
+    /// 高空/无雷达回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
+    /// 2026-11-25 放宽到 2.5 m，留足室外气压自然漂移与 GPS 正常波动余量。
+    double height_mismatch_m = 2.5;
+    /// 低空雷达优先高度不一致门限（m）：雷达有效时比较 |雷达 AGL − EKF 相对高度|。
+    double radar_height_mismatch_m = 1.5;
     uint64_t height_mismatch_hold_ms = 3000;
-    /// LOCAL_POSITION_NED 新鲜度门限。
-    uint64_t local_position_stale_ms = 500;
-    /// `ESTIMATOR_STATUS.flags` 掩码：置位的位视为退化。
-    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（位语义已由 PX4
-    /// `ekf_helper.cpp::get_ekf_soln_status()` 确认；bit0~bit9 是"可用"语义，
-    /// 误当故障位会在每次正常飞行都触发）。设为 0 可关闭该判据。
+    /// LOCAL_POSITION_NED 新鲜度门限（默认 1000 ms，抗串口偶发抖动，仍远小于 2000 ms telemetry_timeout）。
+    uint64_t local_position_stale_ms = 1000;
+    /// `ESTIMATOR_STATUS.flags` 掩码：置位的位视为 L2 故障。
+    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR。设为 0 可关闭该判据。
     uint16_t bad_estimator_flag_mask = kEstimatorFlagGpsGlitch |
                                        kEstimatorFlagAccelError;
 };
 
 /// 判据结果。
 struct EstimatorGuardResult {
-    bool degraded = false;
-    EstimatorIssue issue = EstimatorIssue::kNone;
-    uint64_t since_ms = 0;     ///< 首次命中时刻（单调时钟）
-    double magnitude = 0.0;    ///< 触发时的关键数值（跳变量/比值/偏差），供日志与告警
+    bool degraded = false;                                      ///< 等价于 severity != kOk
+    EstimatorSeverity severity = EstimatorSeverity::kOk;        ///< kOk / L1 kHeightWarning / L2 kFault
+    EstimatorIssue issue = EstimatorIssue::kNone;               ///< 当前级别的命中判据
+    HeightCompareSource height_compare_source = HeightCompareSource::kNone;  ///< L1 高度对比源
+    uint64_t since_ms = 0;                                      ///< 当前级别首次命中时刻（单调时钟）
+    double magnitude = 0.0;                                     ///< 触发时的关键数值（跳变量/标志位/高度差）
 };
 
 class EstimatorGuard {
@@ -92,23 +115,33 @@ public:
 
     /// 喂一帧快照。只有 `armed` 为真时判据才生效：
     /// 地面上的 EKF 重置无害，且上电阶段的对齐抖动会被误报成降级。
-    /// 未上锁时只刷新基线（上一拍位置），不置位。
+    /// 未上锁时只刷新基线（上一拍位置与 warn_statustext 水位），不置位。
     ///
-    /// 判据一旦置位即**锁存**，不自动恢复——避免抖动下反复切模式；
-    /// 清理由"重置任务状态"或程序重启完成。
+    /// 两级可升级锁存：
+    /// - 命中 L1（`kHeightWarning`）后不自动清除，但**后续每拍仍继续评估 L2 判据**，
+    ///   命中 L2 时升级为 `kFault`；
+    /// - 命中 L2（`kFault`）后彻底锁存，仅经 `Reset()`（65020 type=2 或重启）清除。
+    ///
+    /// @param radar_gate 低空雷达可用性门禁；enabled=true 且雷达有效时 L1 优先对比雷达 vs EKF。
     EstimatorGuardResult Update(const common::FlightStateSnapshot& state,
-                               uint64_t now_ms, bool armed);
+                                uint64_t now_ms, bool armed,
+                                const common::RadarGateParams& radar_gate = {});
 
     bool degraded() const { return result_.degraded; }
+    EstimatorSeverity severity() const { return result_.severity; }
     const EstimatorGuardResult& result() const { return result_; }
-    /// 当前生效阈值（只读）。启动日志与排查必须以这里为准，不能回读配置文件
-    /// （配置可能缺省，本结构的默认值是唯一事实上限）。
+    /// 当前生效阈值（只读）。启动日志与排查必须以这里为准，不能回读配置文件。
     const EstimatorGuardThresholds& Thresholds() const { return thresholds_; }
     void Reset();
 
 private:
-    /// 记录一次命中并锁存；已锁存时直接返回缓存结果。
-    EstimatorGuardResult Hit(EstimatorIssue issue, uint64_t now_ms, double magnitude);
+    /// 锁存 L1 高度不一致预警（仅在当前为 kOk 时生效）。
+    EstimatorGuardResult HitWarning(EstimatorIssue issue, uint64_t now_ms,
+                                    double magnitude,
+                                    HeightCompareSource compare_source);
+    /// 锁存 L2 严重故障（可从 kOk 或 kHeightWarning 升级到 kFault）。
+    EstimatorGuardResult HitFault(EstimatorIssue issue, uint64_t now_ms,
+                                  double magnitude);
     /// 持续型判据的滞回：首次满足记时刻，满足超过 hold 才返回 true。
     bool Hold(uint64_t now_ms, uint64_t hold_ms, uint64_t* since_ms);
     void RememberLocalPosition(const common::FlightStateSnapshot& state);

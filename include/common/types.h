@@ -341,15 +341,18 @@ struct FlightStateSnapshot {
     uint32_t sensors_health = 0;
     uint32_t sensors_enabled = 0;
     /// 气压高度（ALTITUDE，141）：与 EKF local_z 不同源，用于交叉校验。
-    /// altitude_amsl 来自气压计（只受 QNH 影响），是唯一不被 EKF 重置平移的高度量；
-    /// 起飞时抓取的 `baro_takeoff_ref_amsl_m` 与它相减即"气压 AGL"（见 BaroAboveTakeoffM）。
+    /// PX4 v1.17 `ALTITUDE.hpp` 在室外有 GPS 时 `altitude_amsl = -local_pos.z + ref_alt`
+    /// （即 EKF 自身）；真正的纯气压计高度是 `altitude_monotonic = air_data.baro_alt_meter`。
+    /// 起飞时抓取的 `baro_takeoff_ref_monotonic_m` 与 `baro_monotonic_m` 相减即真“气压 AGL”
+    /// （见 BaroAboveTakeoffM）；`baro_amsl_m` 仅作诊断/日志，不得用于交叉校验。
     bool baro_altitude_valid = false;
-    float baro_amsl_m = 0.f;                 ///< ALTITUDE.altitude_amsl
+    float baro_monotonic_m = 0.f;            ///< ALTITUDE.altitude_monotonic（纯气压计高度）
+    float baro_amsl_m = 0.f;                 ///< ALTITUDE.altitude_amsl（仅诊断/日志）
     float baro_local_up_m = 0.f;             ///< ALTITUDE.altitude_local（本地坐标，向上为正）
     float baro_relative_m = 0.f;             ///< ALTITUDE.altitude_relative（相对 Home，向上为正）
-    float baro_bottom_clearance_m = -1.f;    ///< 融合离地高度，<0 表示无测量（P5 装雷达后才可靠）
-    bool baro_takeoff_ref_valid = false;     ///< 起飞时抓取的气压 MSL 基准
-    float baro_takeoff_ref_amsl_m = 0.f;
+    float baro_bottom_clearance_m = -1.f;    ///< 融合离地高度，<0 表示无测量（装雷达后才可靠）
+    bool baro_takeoff_ref_valid = false;     ///< 起飞时抓取的纯气压基准（altitude_monotonic）
+    float baro_takeoff_ref_monotonic_m = 0.f;
     /// 振动（VIBRATION，241）：本次事故的根因之一是 Z 轴振动 5.24 m/s² 与削波。
     bool vibration_valid = false;
     float vibration_x = 0.f;
@@ -361,8 +364,14 @@ struct FlightStateSnapshot {
     /// PX4 文本告警（STATUSTEXT，253）：`Arming denied: ...` 与 EKF 告警只走这条。
     bool statustext_valid = false;
     uint8_t statustext_severity = 0;         ///< MAV_SEVERITY（0 最严重）
-    std::string statustext_text;             ///< 最近一条（截断到 63 字节）
+    std::string statustext_text;             ///< 最近一条任意等级文本（截断到 63 字节）
     uint64_t statustext_time_ms = 0;
+    /// 最近一条高危告警文本（severity <= MAV_SEVERITY_WARNING），绝不被后续
+    /// INFO/NOTICE 覆盖；断连时清零。EstimatorGuard 判据必须消费本组字段。
+    bool warn_statustext_valid = false;
+    uint8_t warn_statustext_severity = 0;    ///< MAV_SEVERITY（<= 4）
+    std::string warn_statustext_text;        ///< 最近一条 WARN 及以上文本
+    uint64_t warn_statustext_time_ms = 0;
     /// 测距传感器（DISTANCE_SENSOR，132）：P5 雷达，2026-11-18 起参与单一高度出口。
     ///
     /// `signal_quality` 的编码必须按 PX4 出口实现读，不能按 MAVLink 文档想当然
@@ -397,17 +406,16 @@ inline std::optional<double> RelativeAltitudeBaseZ(
     return std::nullopt;
 }
 
-/// 气压 AGL（相对起飞点，向上为正）：`ALTITUDE.altitude_amsl` 减去起飞时抓取的气压基准。
-/// 用途：与 EKF 相对高度交叉校验，**不被 EKF 坐标重置平移**——2026-11-17 事故里
-/// EKF z 被重置约 9m，而气压曲线是平滑的（baro_alt_meter 277.84→276.41 只降 1.4m），
-/// 这类判据正是靠"两个不同物理路径的高度不一致"发现估计器出了问题。
+/// 气压 AGL（相对起飞点，向上为正）：`ALTITUDE.altitude_monotonic` 减去起飞时抓取的纯气压基准。
+/// 用途：与 EKF 相对高度交叉校验，**不被 EKF 坐标重置平移**——PX4 v1.17 的 `altitude_monotonic`
+/// 直接取自 `vehicle_air_data.baro_alt_meter`（而 `altitude_amsl` 在有 GPS 时即 EKF 自身）。
 /// 数据缺失返回 nullopt，调用方按"不做交叉校验"处理，不得退化成"用 EKF 高度当气压"。
 inline std::optional<double> BaroAboveTakeoffM(const FlightStateSnapshot& state) {
     if (!state.baro_altitude_valid || !state.baro_takeoff_ref_valid) {
         return std::nullopt;
     }
-    return static_cast<double>(state.baro_amsl_m) -
-           static_cast<double>(state.baro_takeoff_ref_amsl_m);
+    return static_cast<double>(state.baro_monotonic_m) -
+           static_cast<double>(state.baro_takeoff_ref_monotonic_m);
 }
 
 // ---- 单一高度出口（2026-11-18 P5 雷达接入，设计 §7/§11.5）--------------------

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -153,14 +154,12 @@ constexpr uint32_t kReasonTargetOutsideFence = 11;
 /// 设计稿写"types.h"，实际沿用本文件既有的低位原因码常量集中定义（7~11 均在
 /// 此），避免同一枚举分散两处；docs/数据接口文档.md §3.5 同步登记该码。
 constexpr uint32_t kReasonLandingDescent = 12;
-/// 低位原因码 13：②' 中止降落的有界脱离爬升（P7'，2026-11-19 设计 §15.5）。
-constexpr uint32_t kReasonLandingAbort = 13;
-/// S13a 低空水平漂移保护门限（设计 §4.5 保护 2，冻结值、不进配置）：
-/// 相对高度 ≤ descend_slow_zone_m 时，水平误差 > 1.0m 或地速 > 0.5m/s 即交 PX4。
-/// 宁可让 PX4 落，也不在 1m 高度画圈。
+/// S13a 低空水平漂移保护门限（冻结值、不进配置）：
+/// 相对高度 ≤ descend_slow_zone_m（3.5m）时，水平误差 > 1.0m 或地速 > 0.5m/s 即交 PX4。
+/// 宁可让 PX4 落，也不在低空画圈。
 constexpr double kLandingLowAltitudeDriftM = 1.0;
 constexpr double kLandingLowAltitudeDriftSpeedMps = 0.5;
-/// S13a 控制权保持保护（设计 §4.5 保护 3）：连续 N 拍无法发布可用的下降意图
+/// S13a 控制权保持保护：连续 N 拍无法发布可用的下降意图
 /// （局部位置/高度基准/水平目标任一不可用，或引导点落在围栏外被控制器钳制）
 /// 即交 PX4。10 拍 × 100ms 决策周期 = 1s。
 constexpr uint64_t kLandingIntentUnusableFrames = 10;
@@ -178,18 +177,14 @@ constexpr float kMavModeFlagCustomModeEnabled = 1.0F;
 constexpr float kPx4MainModeOffboard = 6.0F;
 constexpr float kPx4SubModeOffboard = 0.0F;
 constexpr float kPx4MainModeAuto = 4.0F;
+/// 估计器保护统一让权模式（2026-11-25 重构裁决 D6）：PX4 `AUTO.LOITER`（HOLD 悬停，
+/// main=4, sub=3）。不吃遥控器油门杆、不要求 RC 在线，与飞控 `COM_OBL_RC_ACT=5`
+/// 同向对齐。
+constexpr float kPx4SubModeAutoLoiter = 3.0F;
 constexpr float kPx4SubModeAutoLand = 6.0F;
-/// 估计器降级的处置目标模式（2026-11-17 P3）：PX4 主模式 3=POSCTL（自稳 + 位置环），
-/// 无子模式。设计稿写"types.h 新常量"，实际与上面 6/4 这些模式编码放在同一处
-/// ——模式编码只在本文件与 Px4Link 消费，分散到 types.h 反而要多维护一份。
-/// 选 POSCTL 的理由：EKF 的水平/垂直估计已不可信，但**角速度/姿态环仍可用**；
-/// POSCTL 让 PX4 用自身位置环悬停（位置冻结在切模式那一刻），不再吃我们的
-/// Offboard 设定值，飞手接管时也只需切 STABILIZED。
-constexpr float kPx4MainModePosctl = 3.0F;
-constexpr float kPx4SubModePosctl = 0.0F;
-/// 估计器降级时切 POSCTL 的入队重试上限。**只在命令没有离开本机**
-/// （`SendCommand` 返回 false：链路未就绪/队列满）时重试；一旦入队成功就永不再发
-/// ——"反复切模式"本身会扰动姿态，正是设计 §5.3 禁止的那件事。
+/// 估计器降级时切 AUTO.LOITER(HOLD) 的基础重试上限：仅在入队失败或未确认切入 HOLD
+/// （COMMAND_ACK accepted 或模式快照 4/3）时按 `return_home.command_retry` 有限重试；
+/// 确认后立即停止发送。L1 升级 L2 且尚未确认处于 HOLD/人工接管模式时允许再试 1 次。
 constexpr uint64_t kEstimatorModeMaxAttempts = 3;
 /// 降级冻结期间的存活摘要周期：冻结后日志会安静下来，现场需要能确认
 /// "机载还活着、仍在等飞手接管"，又不至于刷屏。
@@ -250,7 +245,14 @@ constexpr uint8_t kMavResultFailed = 4;       // MAV_RESULT_FAILED
 constexpr uint8_t kPx4FlightMainModeOffboard = 6;
 constexpr uint8_t kPx4FlightSubModeOffboard = 0;
 constexpr uint8_t kPx4FlightMainModeAuto = 4;
+constexpr uint8_t kPx4FlightSubModeAutoLoiter = 3;
 constexpr uint8_t kPx4FlightSubModeAutoLand = 6;
+/// PX4 手动接管主模式（MANUAL=1 / ALTCTL=2 / POSCTL=3 / ACRO=5 / STABILIZED=7）：
+/// 飞手已切入手动模式时，L1→L2 升级不得再发切 HOLD 与飞手争控。
+bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
+    return main_mode == 1U || main_mode == 2U || main_mode == 3U ||
+           main_mode == 5U || main_mode == 7U;
+}
 /// 局部 NED 坐标系编码（types.h 文件头约定：3=局部NED）。
 /// 视觉伺服输出（机体系→NED 旋转在控制律内完成）按该坐标系标注。
 constexpr uint8_t kFrameLocalNed = 3;
@@ -418,6 +420,7 @@ EstimatorGuardThresholds ToEstimatorThresholds(
     thresholds.xy_jump_m = cfg.xy_jump_m;
     thresholds.xy_jump_speed_margin_m = cfg.xy_jump_speed_margin_m;
     thresholds.height_mismatch_m = cfg.height_mismatch_m;
+    thresholds.radar_height_mismatch_m = cfg.radar_height_mismatch_m;
     thresholds.height_mismatch_hold_ms =
         static_cast<uint64_t>(cfg.height_mismatch_hold.count());
     thresholds.local_position_stale_ms =
@@ -470,11 +473,6 @@ public:
           landing_(config.landing),
           estimator_guard_(ToEstimatorThresholds(config.estimator_guard)),
           estimator_guard_enabled_(config.estimator_guard.enabled),
-          escape_enabled_(config.estimator_guard.escape_enabled),
-          escape_climb_mps_(config.estimator_guard.escape_climb_mps),
-          escape_climb_max_m_(config.estimator_guard.escape_climb_max_m),
-          escape_climb_max_ms_(static_cast<uint64_t>(
-              config.estimator_guard.escape_climb_max.count())),
           mission_(config.mission),
           preflight_gate_(config.preflight_gate),
           radar_(config.radar),
@@ -546,12 +544,11 @@ public:
             fow_half_elevation_deg_,
             control::VisualProfileName(visual_law_->Profile()),
             tracking_config_.control.frequency_hz);
-        // 降落两段（2026-11-17 P2）：把"这一段到底走不走机载下降"在启动日志里
-        // 说清楚——现场读日志时不必再回头核对配置。
+        // 降落两段（2026-11-25 重构）：启动日志打印生效参数。
         SPDLOG_INFO(
             "降落两段配置: {}（descend_target={:.2f}m 主降速={:.2f}m/s "
             "低速档={:.2f}m/s@<={:.1f}m 交段容差={:.2f}m/垂速{:.2f}m/s/"
-            "水平{:.2f}m 保持={}ms 超时={}ms baro门限={:.2f}m@{}ms）",
+            "水平{:.2f}m 保持={}ms 超时={}ms，S13b 不主动发 DISARM）",
             landing_.enabled
                 ? "启用（S13a 机载下降 → S13b 交 PX4 AUTO.LAND）"
                 : "关闭（回滚开关 landing.enabled=false：S13 直接 AUTO.LAND）",
@@ -559,19 +556,18 @@ public:
             landing_.descend_slow_speed_mps, landing_.descend_slow_zone_m,
             landing_.handover_alt_tolerance_m, landing_.handover_vz_mps,
             landing_.handover_horizontal_m, landing_.handover_hold.count(),
-            landing_.descent_timeout.count(), landing_.baro_mismatch_m,
-            landing_.baro_mismatch_hold.count());
-        // 估计器降级处置（2026-11-17 P3）：阈值全部可调，启动时把它们印出来，
-        // 现场排"为什么没告警/为什么误告警"时不必回头翻 config.json。
+            landing_.descent_timeout.count());
+        // 估计器保护（2026-11-25 重构）：L1/L2 可升级两级，统一切 HOLD(4/3) 并冻结任务。
         SPDLOG_INFO(
-            "估计器降级处置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
-            "两路高度不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
+            "估计器保护配置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
+            "雷达不一致>{:.2f}m 真气压不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
             "估计器故障位掩码=0x{:x}）",
             estimator_guard_enabled_
-                ? "启用（按级别处置：② 切 POSCTL / ②' 中止降落+有界爬升，均停发意图并冻结任务）"
+                ? "启用（L1/L2 统一置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK、停发意图并冻结任务）"
                 : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
             estimator_guard_.Thresholds().z_jump_m,
             estimator_guard_.Thresholds().xy_jump_m,
+            estimator_guard_.Thresholds().radar_height_mismatch_m,
             estimator_guard_.Thresholds().height_mismatch_m,
             estimator_guard_.Thresholds().height_mismatch_hold_ms,
             estimator_guard_.Thresholds().local_position_stale_ms,
@@ -775,30 +771,22 @@ public:
         landing_takeover_ = false;
         landing_command_unavailable_logged_ = false;
         landing_command_fail_count_ = 0;
-        disarm_command_sent_ = false;
-        disarm_command_ms_ = 0;
-        disarm_command_fail_count_ = 0;
+        landing_wait_px4_disarm_logged_ = false;
         mission_end_logged_ = false;
-        // 估计器降级锁存（2026-11-17 P3）：恢复只允许「重置任务状态」或程序重启
-        // （设计 §5.5/§5.3）——判据本身不自动恢复，避免抖动下反复切模式。
-        // 注意重置指令在空中会被准入拒绝（未上锁），所以误报只能在地面清除：
-        // 这是设计要求的行为，不是缺陷。
+        // 估计器保护锁存（2026-11-25 重构）：恢复只允许「重置任务状态」或程序重启。
         estimator_guard_.Reset();
         estimator_degraded_.store(false, std::memory_order_release);
+        estimator_severity_.store(
+            static_cast<uint8_t>(EstimatorSeverity::kOk),
+            std::memory_order_release);
         estimator_mode_queued_ = false;
+        estimator_mode_confirmed_ = false;
         estimator_mode_attempts_ = 0;
+        estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
         estimator_mode_ms_ = 0;
         estimator_mode_unavailable_logged_ = false;
         estimator_degraded_since_ms_ = 0;
         estimator_freeze_diag_ms_ = 0;
-        // ②' 有界爬升（P7'/P8'）：每架次一次，随任务状态一起清。
-        escape_active_ = false;
-        escape_done_ = false;
-        escape_started_ms_ = 0;
-        escape_start_z_ = 0.0;
-        escape_climbed_m_ = 0.0;
-        estimator_mode_expected_ = false;
-        landing_aborted_ = false;
         // PX4 重启等待（2026-11-17 P4b）：清零。调用方（ExecuteResetStateCommand）
         // 在清理完成后才置 pending 并发 246，避免自己把自己清掉。
         px4_reboot_pending_ = false;
@@ -862,8 +850,11 @@ public:
         return estimator_degraded_.load(std::memory_order_acquire);
     }
 
-    /// ②' 有界脱离爬升是否进行中（测试/SITL 断言）。
-    bool EscapeClimbActive() const { return escape_active_; }
+    /// 当前锁存的估计器保护级别（线程安全读取；测试/SITL 断言）。
+    EstimatorSeverity EstimatorGuardSeverity() const {
+        return static_cast<EstimatorSeverity>(
+            estimator_severity_.load(std::memory_order_acquire));
+    }
 
     /// 绑定输入Topic。必须在Start前调用；运行中重新绑定会破坏订阅一致性，因此拒绝。
     void SetInputs(common::Topic<common::GroundStationTarget>& ground_target,
@@ -1152,27 +1143,11 @@ private:
             return;
         }
 
-        // 估计器降级 → 任务冻结（设计 §5.2）：本拍起**不再发布任何控制意图**，
-        // 也不再推进任何任务动作（不返航、不降落、不进 S13a/S13b、不再起飞）。
-        // 为什么不复用 S16：S16 是"执行器故障"终态，语义与处置都不同（S16 仍允许
-        // 后续重置流程）；这里只冻结，状态保持原样，等飞手接管后人工处置。
+        // 估计器保护冻结（2026-11-25 重构）：L1/L2 命中后本拍起**不再发布任何控制意图**，
+        // 也不再推进任何任务动作（不返航、不进 S13、不自动降落、不上锁），只保持 65013
+        // bit14 与 65020 重置入口（落地 disarm 后可重置）。
         if (EstimatorFreezeActive()) {
-            // 冻结期间仍然逐条处理 65020：重置是**解除降级锁存的唯一入口**
-            // （`ResetSortieState()` 会清 `estimator_degraded_`），不处理等于让
-            // 现场只剩"重启机载程序"一条路——这正是 2026-11-17 P3 遗留的缺口。
-            // 准入判据（connected/未上锁/已落地）保证空中调不动它：悬停中 armed=true
-            // 会被 kNotOnGround 拒；落地 disarm 后才受理。
             EvaluateMissionCommand(now_ms);
-            // ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）：冻结期间唯一允许
-            // 发布控制意图的出口——只有 `kHeightMismatch` 会把它打开，且限时限高、
-            // 每架次一次。结束后 `escape_active_` 自动归零，回到"停发一切意图"。
-            if (escape_active_ && latest_flight_.has_value()) {
-                AdvanceEscapeClimb(now_ms, *latest_flight_);
-            }
-            // 冻结期间告警位也要维护（地面站据此显示导航不可用），但不新增
-            // 协议位：估计器降级按设计 Q1 只落机载日志，暂不扩 65013。
-            // 2026-11-19 P7' 起打破该口径：②' 级不切模式，地面站只能靠这一位
-            // 知道"是估计器降级"，否则表现为"静默悬停"。位定义见 kWarningEstimatorDegraded。
             warnings |= kWarningEstimatorDegraded;
             if (!HasNavigationForGps()) {
                 warnings |= kWarningNavigationUnavailable;
@@ -1342,20 +1317,36 @@ private:
         return estimator_guard_enabled_ && EstimatorDegraded();
     }
 
-    /// 估计器降级判据与处置入口（2026-11-17 降落与估计器保护 P3，设计 §5）。
+    /// 格式化当前三路高度（雷达 / 真气压 / EKF）用于估计器保护日志排障。
+    std::string FormatThreeHeights(const common::FlightStateSnapshot& flight,
+                                   uint64_t now_ms) const {
+        auto fmt = [](const std::optional<double>& value) -> std::string {
+            if (!value.has_value()) {
+                return "N/A";
+            }
+            char buf[32] = {};
+            std::snprintf(buf, sizeof(buf), "%.2fm", *value);
+            return std::string(buf);
+        };
+        const auto radar_agl =
+            common::RadarAglM(flight, now_ms, radar_.ToGateParams());
+        const auto baro_agl = common::BaroAboveTakeoffM(flight);
+        const auto ekf_agl = common::EkfAboveTakeoffM(flight);
+        return "雷达=" + fmt(radar_agl) + " 真气压=" + fmt(baro_agl) +
+               " EKF=" + fmt(ekf_agl);
+    }
+
+    /// 估计器保护统一处置入口（2026-11-25 重构：L1/L2 可升级两级模型）。
     ///
-    /// 每拍把最新 `FlightStateSnapshot` 喂给 `EstimatorGuard`（判据与极性见
-    /// `state_machine/estimator_guard.md`）。任一判据命中即**锁存**并一次性完成：
-    ///   ① 切 `POSCTL(3/0)`：命令入队即止，成功后再不重发；
-    ///   ② `estimator_degraded_ = true` → 本拍起的 `Evaluate()` 走冻结分支
-    ///      （停发一切控制意图、不推进任务）；
-    ///   ③ WARN 一次，带判据名与数值；此后每 10s 一条存活摘要。
-    ///
-    /// **能力判断而非装配门禁**：没注入命令接口（只读运行）时只告警不冻结——
-    /// 那种装配本来就不向 PX4 发控制，冻结只会让人看不清任务链路的走向。
-    ///
-    /// 恢复只允许「重置任务状态」（65020 type=2 → `ResetSortieState`）或程序重启；
-    /// 判据模块内部同样锁存，不因后续帧好转而自动恢复（设计 §5.3）。
+    /// 每拍把最新 `FlightStateSnapshot` 与雷达门禁参数喂给 `EstimatorGuard`：
+    /// - 只读运行（`command_sender_ == nullptr`）：只打 WARN，不锁存冻结；
+    /// - 控制运行（`command_sender_ != nullptr`）：
+    ///   ① 首次进入 L1(`kHeightWarning`) 或 L2(`kFault`)：立即置 65013 bit14、
+    ///      发 `DO_SET_MODE(AUTO.LOITER 4/3)`（HOLD 悬停，核对 ACK 或模式 4/3，
+    ///      最多重试 3 次，确认即停）、停发一切控制意图并冻结任务推进；
+    ///   ② L1 → L2 升级：补打 ERROR 升级日志，若尚未确认处于 HOLD/人工接管模式
+    ///      则允许再尝试一次切 HOLD；
+    ///   ③ 冻结期间在 `kLanding && landed && !armed` 时正常收口到 S14（绝不发 DISARM）。
     void EvaluateEstimatorGuard(uint64_t now_ms) {
         if (!estimator_guard_enabled_) {
             return;
@@ -1364,9 +1355,8 @@ private:
             return;
         }
         const common::FlightStateSnapshot& flight = *latest_flight_;
-        // 判据内部只在 armed 时生效；未上锁只刷新基线（地面 EKF 重置无害）。
-        const EstimatorGuardResult result =
-            estimator_guard_.Update(flight, now_ms, flight.armed);
+        const EstimatorGuardResult result = estimator_guard_.Update(
+            flight, now_ms, flight.armed, radar_.ToGateParams());
         if (!result.degraded) {
             return;
         }
@@ -1374,86 +1364,141 @@ private:
             if (!estimator_mode_unavailable_logged_) {
                 estimator_mode_unavailable_logged_ = true;
                 SPDLOG_WARN(
-                    "估计器降级判据命中（命令接口未注入：只读运行，不处置）: "
-                    "判据={} 数值={:.2f} armed={}",
+                    "估计器保护判据命中（命令接口未注入：只读运行，不处置）: "
+                    "级别={} 判据={} 数值={:.2f} {} armed={}",
+                    EstimatorSeverityLabel(result.severity),
                     EstimatorIssueLabel(result.issue), result.magnitude,
+                    FormatThreeHeights(flight, now_ms),
                     flight.armed ? 1 : 0);
             }
             return;
         }
+
+        const auto prev_severity = EstimatorGuardSeverity();
         if (!EstimatorDegraded()) {
             estimator_degraded_.store(true, std::memory_order_release);
+            estimator_severity_.store(static_cast<uint8_t>(result.severity),
+                                      std::memory_order_release);
             estimator_degraded_since_ms_ = result.since_ms;
-            // 三级分流（P7'，2026-11-19 设计 §15.5）：
-            //  · 有"跳变/飞控自述故障"证据 → ② 切 POSCTL（锚在重置后的位置=就地悬停）；
-            //  · 只有"两路高度缓慢分歧" → ②' 不切模式（会去追错的高度），改为
-            //    中止降落 + 有界爬升脱离。
-            if (result.issue == EstimatorIssue::kHeightMismatch) {
-                StartEscapeClimb(now_ms, flight, "估计器降级（②' 中止降落）");
+            estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
+            UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/true);
+            const std::string heights = FormatThreeHeights(flight, now_ms);
+            const char* mode_state =
+                estimator_mode_confirmed_
+                    ? "已确认（HOLD 4/3）"
+                    : (estimator_mode_queued_ ? "已入队（HOLD 4/3，待确认）"
+                                              : "入队失败（将重试）");
+            if (result.severity == EstimatorSeverity::kFault) {
+                SPDLOG_ERROR(
+                    "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
+                    "判据={} 数值={:.2f} {} 模式命令={} state={}",
+                    EstimatorSeverityLabel(result.severity),
+                    EstimatorIssueLabel(result.issue), result.magnitude, heights,
+                    mode_state, MissionStateName(CurrentState()));
             } else {
-                // 先尝试切模式，日志才能说清"命令到底有没有出去"。
-                estimator_mode_expected_ = true;
-                UpdateEstimatorModeCommand(now_ms);
                 SPDLOG_WARN(
-                    "估计器降级: 切 POSCTL 悬停，请飞手切 STABILIZED 接管: "
-                    "判据={} 数值={:.2f} 判定耗时={}ms 模式命令={} state={}",
-                    EstimatorIssueLabel(result.issue), result.magnitude,
-                    now_ms >= result.since_ms ? now_ms - result.since_ms : 0,
-                    estimator_mode_queued_ ? "已入队（POSCTL 3/0）" : "入队失败（将重试）",
+                    "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
+                    "判据={}({}) 数值={:.2f} {} 模式命令={} state={}",
+                    EstimatorSeverityLabel(result.severity),
+                    EstimatorIssueLabel(result.issue),
+                    HeightCompareSourceLabel(result.height_compare_source),
+                    result.magnitude, heights, mode_state,
                     MissionStateName(CurrentState()));
             }
-        } else {
-            // 命令从未成功入队时按 `return_home.command_retry` 有限重试。
-            // **只有 ② 级（切 POSCTL）才重试**：②' 级从头到尾不该发模式命令，
-            // 否则锁存后的下一拍就会补发一条 POSCTL，把"不追错高度"的设计破坏掉。
-            if (estimator_mode_expected_) {
-                UpdateEstimatorModeCommand(now_ms);
+        } else if (result.severity == EstimatorSeverity::kFault &&
+                   prev_severity == EstimatorSeverity::kHeightWarning) {
+            estimator_severity_.store(
+                static_cast<uint8_t>(EstimatorSeverity::kFault),
+                std::memory_order_release);
+            estimator_degraded_since_ms_ = result.since_ms;
+            const bool in_hold =
+                flight.flight_mode == kPx4FlightMainModeAuto &&
+                flight.flight_sub_mode == kPx4FlightSubModeAutoLoiter;
+            const bool manual_takeover =
+                IsPx4ManualTakeoverMode(flight.flight_mode);
+            if (!estimator_mode_confirmed_ && !in_hold && !manual_takeover) {
+                if (estimator_mode_attempts_ >= estimator_mode_max_attempts_) {
+                    estimator_mode_max_attempts_ = estimator_mode_attempts_ + 1;
+                }
+                UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/true);
+            } else {
+                UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/false);
             }
+            SPDLOG_ERROR(
+                "估计器保护升级 [L1高度预警 -> L2严重故障]: 判据={} 数值={:.2f} "
+                "{} 飞控模式={}/{} HOLD确认={} state={}",
+                EstimatorIssueLabel(result.issue), result.magnitude,
+                FormatThreeHeights(flight, now_ms), flight.flight_mode,
+                flight.flight_sub_mode, estimator_mode_confirmed_ ? "是" : "否",
+                MissionStateName(CurrentState()));
+        } else {
+            UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/false);
         }
-        // 降落段收口：已落地且已上锁仍正常走 S14（设计 §5.2 第 5 条）。
-        // **不在这里发 DISARM**：判据命中的前提就是"位置/高度不可信"，此时
-        // 空中上锁等于摔机（§5.3）；PX4 的 COM_DISARM_LAND 会自己上锁，
-        // 操作员也可以手动上锁，我们只认"已上锁"这个事实。
+
+        // 降落段收口：已落地且已上锁仍正常走 S14；绝不在此主动发 DISARM。
         if (CurrentState() == common::MissionState::kLanding &&
             flight.landed_state_valid && flight.landed && !flight.armed) {
             TransitionTo(common::MissionState::kDisarmed,
-                         "估计器降级期间 PX4 已确认 landed + disarmed，任务结束");
+                         "估计器保护冻结期间 PX4 已确认 landed + disarmed，任务结束");
             if (!mission_end_logged_) {
                 mission_end_logged_ = true;
-                SPDLOG_INFO("任务结束: S14 DISARMED（估计器降级期间收口），拦截结果={}",
+                SPDLOG_INFO("任务结束: S14 DISARMED（估计器保护冻结期间收口），拦截结果={}",
                             interception_fired_ ? "已发射" : "未发射");
             }
             return;
         }
-        // 存活摘要：冻结后动作全部停止、日志安静下来，现场需要能确认
-        // "机载还在跑、仍在等飞手接管、模式命令已发"。
+        // 存活摘要：每 10s 一条。
         if (estimator_freeze_diag_ms_ == 0 ||
             now_ms - estimator_freeze_diag_ms_ >= kEstimatorFreezeDiagIntervalMs) {
             estimator_freeze_diag_ms_ = now_ms;
             SPDLOG_INFO(
-                "估计器降级冻结中: state={} 判据={} 已持续={}s 模式命令={} "
-                "（不发意图/不返航/不降落/不上锁）",
+                "估计器保护冻结中 [{}]: state={} 判据={} 已持续={}s "
+                "HOLD确认={} 尝试={}/{} 飞控模式={}/{}（不发意图/不返航/不降落/不上锁）",
+                EstimatorSeverityLabel(EstimatorGuardSeverity()),
                 MissionStateName(CurrentState()),
                 EstimatorIssueLabel(estimator_guard_.result().issue),
                 now_ms >= estimator_degraded_since_ms_
                     ? (now_ms - estimator_degraded_since_ms_) / 1000
                     : 0,
-                estimator_mode_queued_ ? "已入队" : "未入队");
+                estimator_mode_confirmed_ ? "是" : "否",
+                estimator_mode_attempts_, estimator_mode_max_attempts_,
+                flight.flight_mode, flight.flight_sub_mode);
         }
     }
 
-    /// 切 POSCTL(3/0)：只在"命令从未成功入队"时尝试，入队成功后**永不再发**。
-    ///
-    /// `SendCommand` 返回 false 表示命令没有离开本机（链路未就绪/队列满），PX4 侧
-    /// 不会因此扰动姿态，所以这种情况下按 `return_home.command_retry` 重试是安全的；
-    /// 一旦入队（true）立即锁死，最多发出**一帧** `DO_SET_MODE`——设计 §5.3
-    /// "不自动重试切模式"针对的正是"已经切过去了还反复切"。
-    void UpdateEstimatorModeCommand(uint64_t now_ms) {
-        if (estimator_mode_queued_ ||
-            estimator_mode_attempts_ >= kEstimatorModeMaxAttempts) {
+    /// 切 AUTO.LOITER(HOLD 4/3) 并核对 ACK 或飞控模式快照：
+    /// - 只要观察到飞控已处于 AUTO.LOITER(4/3)，或收到本次 DO_SET_MODE 的
+    ///   `COMMAND_ACK(MAV_RESULT_ACCEPTED)`，立即置 `estimator_mode_confirmed_=true` 停发；
+    /// - 否则在未达上限时按 `return_home.command_retry` 有限重试（默认最多 3 次）。
+    void UpdateEstimatorHoldModeCommand(uint64_t now_ms,
+                                        const common::FlightStateSnapshot& flight,
+                                        bool force_now) {
+        if (estimator_mode_confirmed_) {
             return;
         }
-        if (estimator_mode_attempts_ > 0 &&
+        const bool in_hold =
+            flight.flight_mode == kPx4FlightMainModeAuto &&
+            flight.flight_sub_mode == kPx4FlightSubModeAutoLoiter;
+        if (in_hold) {
+            estimator_mode_confirmed_ = true;
+            SPDLOG_INFO("估计器保护: 飞控已确认处于 AUTO.LOITER(HOLD 4/3)，停止发送切模式命令");
+            return;
+        }
+        if (estimator_mode_attempts_ > 0) {
+            const common::CommandAckStatus ack = command_sender_->AckStatus();
+            if (ack.last_command == kMavCmdDoSetMode &&
+                ack.last_time_ms >= estimator_mode_ms_ &&
+                ack.last_result == kMavResultAccepted) {
+                estimator_mode_confirmed_ = true;
+                SPDLOG_INFO(
+                    "估计器保护: DO_SET_MODE(AUTO.LOITER 4/3) 已收到 ACCEPTED ACK，停止重试");
+                return;
+            }
+        }
+        if (estimator_mode_attempts_ >= estimator_mode_max_attempts_) {
+            return;
+        }
+        if (!force_now && estimator_mode_attempts_ > 0 &&
             now_ms - estimator_mode_ms_ <
                 static_cast<uint64_t>(return_home_.command_retry.count())) {
             return;
@@ -1461,89 +1506,19 @@ private:
         ++estimator_mode_attempts_;
         estimator_mode_ms_ = now_ms;
         const bool queued = command_sender_->SendCommand(
-            kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled, kPx4MainModePosctl,
-            kPx4SubModePosctl, 0.f, 0.f, 0.f, 0.f);
+            kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled, kPx4MainModeAuto,
+            kPx4SubModeAutoLoiter, 0.f, 0.f, 0.f, 0.f);
         if (queued) {
             estimator_mode_queued_ = true;
             return;
         }
-        if (estimator_mode_attempts_ >= kEstimatorModeMaxAttempts) {
+        if (estimator_mode_attempts_ >= estimator_mode_max_attempts_) {
             SPDLOG_ERROR(
-                "估计器降级: 切 POSCTL 连续 {} 次入队失败，模式仍在原状态，"
-                "请飞手立即接管（STABILIZED）",
-                estimator_mode_attempts_);
+                "估计器保护: 切 AUTO.LOITER(HOLD 4/3) 连续 {} 次未确认/入队失败，"
+                "当前模式={}/{}，依赖飞控 COM_OBL_RC_ACT=5(Hold) 或人工接管",
+                estimator_mode_attempts_, flight.flight_mode,
+                flight.flight_sub_mode);
         }
-    }
-
-    /// ②' 级：开始"有界脱离爬升"（P7'，2026-11-19 设计 §15.5）。
-    ///
-    /// 触发条件只有一个：`EstimatorIssue::kHeightMismatch`——两路高度量缓慢分歧，
-    /// **没有跳变证据**。此时不切 POSCTL，因为 POSCTL 会把设定值锚在"当前（可能错的）
-    /// 高度"上去追，等于把飞机锁在一个错误的高度上；而继续 `AUTO.LAND` 则会按
-    /// "以为已到地"砍推力（2026-11-17 的形态）。折中做法是：主动上升一小段，
-    /// 把"正在下降"这个最危险的状态先停掉，然后交出处置权给飞手。
-    ///
-    /// 三重上限保证它不会变成一次"自主飞行"：限速、限高、限时，且每架次只做一次。
-    void StartEscapeClimb(uint64_t now_ms,
-                          const common::FlightStateSnapshot& flight,
-                          const char* reason = "②' 中止降落") {
-        escape_climbed_m_ = 0.0;
-        if (!escape_enabled_) {
-            SPDLOG_WARN(
-                "{}: 有界爬升已被 escape_enabled=false 关闭，"
-                "只冻结任务并保持当前高度，请飞手切 STABILIZED 接管",
-                reason);
-            return;
-        }
-        if (escape_done_) {
-            SPDLOG_WARN(
-                "{}: 本架次已做过一次脱离爬升，不再重复，保持当前高度等飞手接管",
-                reason);
-            return;
-        }
-        if (!flight.local_position_valid || !std::isfinite(flight.local_z_m)) {
-            SPDLOG_WARN("{}: 局部高度不可用，无法爬升，保持等飞手接管", reason);
-            return;
-        }
-        escape_active_ = true;
-        escape_started_ms_ = now_ms;
-        escape_start_z_ = static_cast<double>(flight.local_z_m);
-        SPDLOG_WARN(
-            "{}: 两路高度不一致（只报差值、不判谁坏），不切 POSCTL、不交 AUTO.LAND"
-            "（都会追/用错高度），改为有界爬升脱离 {:.2f}m/s ≤{:.1f}m ≤{}ms；"
-            "请飞手切 STABILIZED 接管",
-            reason, escape_climb_mps_, escape_climb_max_m_, escape_climb_max_ms_);
-    }
-
-    /// 冻结期间每拍推进 ②' 爬升：目标 NED z 随时间上移（向上为负），
-    /// 到时限或限高即停——此后不再发任何意图，由 PX4 的 Offboard 丢失兜底悬停。
-    void AdvanceEscapeClimb(uint64_t now_ms,
-                            const common::FlightStateSnapshot& flight) {
-        const uint64_t elapsed_ms =
-            now_ms >= escape_started_ms_ ? now_ms - escape_started_ms_ : 0;
-        const double climbed_by_time =
-            escape_climb_mps_ * static_cast<double>(elapsed_ms) / 1000.0;
-        const double climbed = std::min(climbed_by_time, escape_climb_max_m_);
-        escape_climbed_m_ = climbed;
-        if (elapsed_ms >= escape_climb_max_ms_ ||
-            climbed >= escape_climb_max_m_) {
-            escape_active_ = false;
-            escape_done_ = true;
-            SPDLOG_WARN(
-                "②' 有界爬升结束: 累计上升={:.2f}m 用时={}ms（上限 {:.1f}m/{}ms），"
-                "停发意图 → PX4 悬停，等飞手接管（本架次不再重复爬升）",
-                climbed, elapsed_ms, escape_climb_max_m_, escape_climb_max_ms_);
-            return;
-        }
-        // 水平保持当前点：这一级不修水平（水平估计同样可能不可信），只动垂直。
-        PositionIntentTarget target;
-        target.x = flight.local_x_m;
-        target.y = flight.local_y_m;
-        target.z = static_cast<float>(escape_start_z_ - climbed);
-        target.frame_id = kFrameLocalNed;
-        target.yaw_valid = false;
-        target.max_speed_mps = static_cast<float>(escape_climb_mps_);
-        PublishPositionIntent(target, now_ms, kReasonLandingAbort);
     }
 
     /// PX4 重启等待（2026-11-17 P4b，设计 §6.2/§6.3）。
@@ -3998,7 +3973,11 @@ private:
         // PX4 拒绝解锁时真正的原因只写在 STATUSTEXT 里（例如
         // "Preflight Fail: Compass 1 uncalibrated"）。这是现场唯一能看到的
         // 官方解释，原样打出来；H 项门禁也抓不到"未校准"这类非健康位问题。
-        if (have_flight && latest_flight_->statustext_valid) {
+        if (have_flight && latest_flight_->warn_statustext_valid) {
+            SPDLOG_WARN("自动起飞中止: PX4 最近高危告警文本（severity={}）: {}",
+                        latest_flight_->warn_statustext_severity,
+                        latest_flight_->warn_statustext_text);
+        } else if (have_flight && latest_flight_->statustext_valid) {
             SPDLOG_WARN("自动起飞中止: PX4 最近告警文本（severity={}）: {}",
                         latest_flight_->statustext_severity,
                         latest_flight_->statustext_text);
@@ -6042,66 +6021,20 @@ private:
         landing_intent_unusable_streak_ = 0;
     }
 
-    /// S13a：机载受控下降（Offboard 位置引导，我们持有控制权）。
+    /// S13a：机载受控下降（Offboard 位置引导，2026-11-25 重构精简）。
     ///
-    /// 每拍顺序（命中任一条即交 S13b，且当拍不再发布下降意图）：
-    /// 1. PX4 已不在 Offboard：AUTO.LAND → 交段完成；其它模式 → 视为被抢，
-    ///    `landing_takeover_` 只等落地（沿用既有规则，不抢回控制权）；
-    /// 2. 几何量不可用 / 引导点被围栏钳制 → §4.5 保护 3 计数，连续 10 拍交段；
-    /// 3. 气压 AGL 与 EKF 相对高度偏差 > 阈值持续 → §4.5 保护 1，立即交段；
-    /// 4. 低空水平漂移（相对高度 ≤ 低速档高度 且 水平误差/地速超限）→
-    ///    §4.5 保护 2，立即交段；
-    /// 5. 下降超时 → 立即交段；
-    /// 6. 否则发布下降意图（目标相对高度 descend_target_ag_m，垂直推进速度
-    ///    由主降速/低速档限制），并评估交段判据（高度/垂速/水平误差 + 保持）。
-    /// 当前"S13a 正在用的高度源"与它的**见证源**之差（m）。无见证源返回 nullopt。
-    ///
-    /// 对照源选择必须与保护 1 **同一口径**（雷达→气压、气压→EKF、EKF→气压），
-    /// 否则入口门禁会在"雷达与气压一致、只有 EKF 偏"时误拦——那恰恰是装雷达后
-    /// 的正常场景（测试 `Radar_DescentHandoverUsesRadarAglNotEkf` 锁死这一点）。
-    std::optional<double> LandingHeightGapM(
-        const common::FlightStateSnapshot& flight,
-        const LandingGeometry& geo) const {
-        std::optional<double> witness;
-        if (geo.height_source == common::HeightSource::kRadar) {
-            witness = common::BaroAboveTakeoffM(flight);
-            if (!witness.has_value()) {
-                witness = geo.ekf_relative_alt_m;
-            }
-        } else if (geo.height_source == common::HeightSource::kBaro) {
-            witness = geo.ekf_relative_alt_m;
-        } else {
-            witness = common::BaroAboveTakeoffM(flight);
-        }
-        if (!witness.has_value()) {
-            return std::nullopt;
-        }
-        return std::fabs(geo.relative_alt_m - *witness);
-    }
-
-    /// 中止降落（P8'，2026-11-19 设计 §15.7）：**不交 PX4 AUTO.LAND**，改为
-    /// 有界爬升脱离（复用 `estimator_guard.escape_*` 参数）+ 告警，然后等飞手接管。
-    /// 为什么不能"交 PX4 让它自己落"：AUTO.LAND 的 land detector 用的正是同一个
-    /// 不可信的高度，2026-11-17 就是这么摔的。
-    void AbortLandingForHeightMismatch(
-        uint64_t now_ms, const common::FlightStateSnapshot& flight,
-        const char* why) {
-        if (landing_aborted_) {
-            return;
-        }
-        landing_aborted_ = true;
-        landing_handover_hold_since_ms_ = 0;
-        SPDLOG_WARN(
-            "S13 中止降落（不交 PX4 AUTO.LAND）: {}；改为有界爬升脱离后悬停，"
-            "请飞手切 STABILIZED 接管",
-            why);
-        StartEscapeClimb(now_ms, flight, "S13 中止降落");
-    }
-
+    /// 高度源交叉校验已统一归口 `EstimatorGuard`（L1/L2），本段不再重复设门禁。
+    /// 每拍顺序：
+    /// 0. Home 围栏前置检查（不在界内直接交 PX4）；
+    /// 1. PX4 已离开 Offboard：AUTO.LAND → 交段完成；其它模式 → 视为被抢只等落地；
+    /// 2. 几何量不可用 → 保护 3，连续 10 拍交段；
+    /// 3. 低空水平漂移（相对高度 ≤ 3.5m 且水平误差 > 1.0m 或地速 > 0.5m/s）→ 保护 2，立即交段；
+    /// 4. 下降超时 → 立即交段；
+    /// 5. 发布下降意图（≤3.5m 切 0.3m/s 慢降，匹配 0.7×EKF2_RNG_A_HMAX=5.0m 切入雷达）；
+    /// 6. 交段判据（1.2m 经 AboveTakeoffM 优先读雷达 AGL，保持 500ms）→ 交 S13b。
     void EvaluateLandingDescent(uint64_t now_ms,
                                 const common::FlightStateSnapshot& flight) {
-        // 0) 首拍先做围栏前置判据（放在决策线程而非状态迁移里：迁移可能由测试
-        //    钩子从其它线程触发，读飞行快照不安全）。
+        // 0) 首拍先做围栏前置判据。
         if (!landing_fence_checked_) {
             landing_fence_checked_ = true;
             if (!LandingHomeInsideFence()) {
@@ -6111,18 +6044,6 @@ private:
                 EnterLandingHandover();
                 return;
             }
-        }
-        // 0.5) 中止降落后的收口（P8'，设计 §15.7）：不再推进下降、不再发 AUTO.LAND，
-        //      只把一个还有界爬升走完，然后等飞手接管；落地且上锁仍可正常走 S14。
-        if (landing_aborted_) {
-            if (escape_active_) {
-                AdvanceEscapeClimb(now_ms, flight);
-            }
-            if (flight.landed_state_valid && flight.landed && !flight.armed) {
-                TransitionTo(common::MissionState::kDisarmed,
-                             "中止降落后 PX4 已确认落地并上锁，任务结束");
-            }
-            return;
         }
         // 1) PX4 模式：已离开 Offboard 就不再是我们推进下降的舞台。
         const bool offboard =
@@ -6164,22 +6085,7 @@ private:
             }
             return;
         }
-        // 2.6) S13 入口高度源一致性门禁（P8'）：两路高度对不上就不进入自动降落——
-        //      "在哪一米"本身不可信时，任何自动下降都是在赌。放在几何量算好之后，
-        //      用 `geo->ekf_relative_alt_m`（含 Home 兜底）而不是再算一遍。
-        if (landing_.abort_on_mismatch &&
-            landing_.require_height_consistency_m > 0.0) {
-            if (const auto gap = LandingHeightGapM(flight, *geo);
-                gap.has_value() &&
-                *gap > landing_.require_height_consistency_m) {
-                AbortLandingForHeightMismatch(
-                    now_ms, flight, "S13 入口两路高度不一致（超入口门限）");
-                return;
-            }
-        }
-        // 2.5) 高度源退化可见性（2026-11-18 P5）：装雷达后如果某一段没用上雷达，
-        //      如实说一次"为什么"（超量程/过期/质量…）。**不是**故障告警：退化链
-        //      本身是设计内的安全方向（雷达没了就退气压，再退 EKF），所以只 INFO。
+        // 2.5) 高度源退化可见性：装雷达后如果某一段没用上雷达，如实说明原因（只 INFO）。
         if (radar_.enabled && !landing_height_source_logged_) {
             landing_height_source_logged_ = true;
             if (geo->height_source == common::HeightSource::kRadar) {
@@ -6193,72 +6099,7 @@ private:
                     common::RadarRejectReasonText(geo->radar_reject));
             }
         }
-        // 3) 保护 1：高度源交叉校验。**对照源随"正在用的高度源"变**（2026-11-18 P5）：
-        //    - 用雷达：对照气压 AGL（同为"离地"口径，最贴近同一物理量）；
-        //      气压不可用时退到 EKF 差分（仍能抓住 EKF 高度重置）。
-        //    - 用气压：对照 EKF 差分（专抓 EKF 高度重置）。
-        //    - 用 EKF（含 `radar.enabled=false` 的旧路径）：对照气压 AGL——这就是
-        //      P2 的原逻辑，必须逐位保留，否则回滚开关会少一层保护。
-        //    - 两路都没有：跳过（无对照源）。
-        if (!landing_baro_mismatch_latched_) {
-            std::optional<double> witness;
-            const char* witness_name = "";
-            if (geo->height_source == common::HeightSource::kRadar) {
-                if (const auto baro_ag = common::BaroAboveTakeoffM(flight);
-                    baro_ag.has_value()) {
-                    witness = baro_ag;
-                    witness_name = "气压AGL";
-                } else if (geo->ekf_relative_alt_m.has_value()) {
-                    witness = geo->ekf_relative_alt_m;
-                    witness_name = "EKF差分";
-                }
-            } else if (geo->height_source == common::HeightSource::kBaro) {
-                if (geo->ekf_relative_alt_m.has_value()) {
-                    witness = geo->ekf_relative_alt_m;
-                    witness_name = "EKF差分";
-                }
-            } else if (geo->height_source == common::HeightSource::kEkf) {
-                if (const auto baro_ag = common::BaroAboveTakeoffM(flight);
-                    baro_ag.has_value()) {
-                    witness = baro_ag;
-                    witness_name = "气压AGL";
-                }
-            }
-            if (witness.has_value()) {
-                const double diff = std::fabs(geo->relative_alt_m - *witness);
-                if (diff > landing_.baro_mismatch_m) {
-                    if (landing_baro_mismatch_since_ms_ == 0) {
-                        landing_baro_mismatch_since_ms_ = now_ms;
-                    } else if (now_ms - landing_baro_mismatch_since_ms_ >=
-                               static_cast<uint64_t>(
-                                   landing_.baro_mismatch_hold.count())) {
-                        landing_baro_mismatch_latched_ = true;
-                        SPDLOG_WARN(
-                            "S13a 高度源交叉校验失败: {}={:.2f}m {}={:.2f}m "
-                            "偏差={:.2f}m 持续{}ms（门限{:.2f}m/{}ms），{}",
-                            common::HeightSourceText(geo->height_source),
-                            geo->relative_alt_m, witness_name, *witness, diff,
-                            now_ms - landing_baro_mismatch_since_ms_,
-                            landing_.baro_mismatch_m,
-                            landing_.baro_mismatch_hold.count(),
-                            landing_.abort_on_mismatch ? "中止降落（不交 PX4）"
-                                                       : "立即交 PX4（回滚）");
-                        // P8'（设计 §15.7）：**不再交给 PX4** —— AUTO.LAND 用同一个
-                        // 不可信的高度做 land detector，正是 2026-11-17 的摔机形态。
-                        if (landing_.abort_on_mismatch) {
-                            AbortLandingForHeightMismatch(
-                                now_ms, flight, "保护 1 高度源交叉校验失败");
-                        } else {
-                            EnterLandingHandover();
-                        }
-                        return;
-                    }
-                } else {
-                    landing_baro_mismatch_since_ms_ = 0;
-                }
-            }
-        }
-        // 4) 保护 2：低空水平漂移——宁可让 PX4 落，也不在 1 m 高度画圈。
+        // 3) 保护 2：低空水平漂移——宁可让 PX4 落，也不在低空画圈。
         if (geo->relative_alt_m <= landing_.descend_slow_zone_m &&
             (geo->horizontal_m > kLandingLowAltitudeDriftM ||
              geo->ground_speed_mps > kLandingLowAltitudeDriftSpeedMps)) {
@@ -6270,7 +6111,7 @@ private:
             EnterLandingHandover();
             return;
         }
-        // 5) 超时兜底：到点即交 PX4（27 m 按 0.8 m/s 约 33 s，默认 120 s）。
+        // 4) 超时兜底：到点即交 PX4。
         if (!landing_descent_timeout_warned_ &&
             now_ms >= landing_descent_started_ms_ &&
             now_ms - landing_descent_started_ms_ >=
@@ -6282,7 +6123,7 @@ private:
             EnterLandingHandover();
             return;
         }
-        // 6) 发布下降意图：目标相对高度 = descend_target_ag_m；推进速度按高度分档。
+        // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；推进速度按高度分档。
         const bool low_zone = geo->relative_alt_m <= landing_.descend_slow_zone_m;
         const double speed_limit = low_zone ? landing_.descend_slow_speed_mps
                                             : landing_.descend_speed_mps;
@@ -6290,19 +6131,7 @@ private:
                              speed_limit, now_ms);
         landing_intent_unusable_streak_ = 0;
 
-        // 7) 交段判据：高度到点 + 垂速收敛 + 水平误差达标，连续保持才交段。
-        //    P8'（§15.7）：交段前再确认一次两路高度一致性——交出去就是把飞机交给
-        //    PX4 的 land detector，这一步不能省。
-        if (landing_.abort_on_mismatch &&
-            landing_.require_height_consistency_m > 0.0) {
-            if (const auto gap = LandingHeightGapM(flight, *geo);
-                gap.has_value() &&
-                *gap > landing_.require_height_consistency_m) {
-                AbortLandingForHeightMismatch(
-                    now_ms, flight, "交段前两路高度不一致（超交段门限）");
-                return;
-            }
-        }
+        // 6) 交段判据：高度到点 + 垂速收敛 + 水平误差达标，连续保持才交段。
         const bool at_target =
             geo->relative_alt_m <=
                 landing_.descend_target_ag_m + landing_.handover_alt_tolerance_m &&
@@ -6327,19 +6156,17 @@ private:
             return;
         }
 
-        // 8) 1Hz 下降摘要：现场核对"降没降、降多快、离目标多远"。
+        // 7) 1Hz 下降摘要：现场核对"降没降、降多快、离目标多远"。
         if (now_ms - landing_diag_last_ms_ >= kLandingDiagIntervalMs) {
             landing_diag_last_ms_ = now_ms;
             SPDLOG_INFO(
                 "S13a 下降摘要: 高度={:.2f}m@{} 目标={:.2f}m 垂速={:.2f}m/s "
-                "水平误差={:.2f}m 地速={:.2f}m/s 限速={:.2f}m/s 低空档={} "
-                "交叉校验={}",
+                "水平误差={:.2f}m 地速={:.2f}m/s 限速={:.2f}m/s 低空档={}",
                 geo->relative_alt_m,
                 common::HeightSourceText(geo->height_source),
                 landing_.descend_target_ag_m,
                 static_cast<double>(flight.vz_mps), geo->horizontal_m,
-                geo->ground_speed_mps, speed_limit, low_zone ? "是" : "否",
-                landing_baro_mismatch_latched_ ? "已锁存不一致" : "正常");
+                geo->ground_speed_mps, speed_limit, low_zone ? "是" : "否");
         }
     }
 
@@ -6439,9 +6266,10 @@ private:
         }
     }
 
-    /// S13 降落收口：S13a 机载受控下降 → S13b 交 PX4 → S14 前发 DISARM。
-    /// 落地/disarm 收口与 PX4 接管判定在 S13a/S13b 共用；段内推进分别在
-    /// EvaluateLandingDescent / EvaluateLandingHandover。
+    /// S13 降落收口（2026-11-25 重构裁决 D5）：
+    /// S13a 机载受控下降 → S13b 交 PX4 AUTO.LAND → **绝不主动发 DISARM**，
+    /// 仅监视 `landed_state_valid && landed && !armed` 收口到 S14；
+    /// 上锁 100% 交由 PX4 `COM_DISARM_LAND=2.0 s` 或人工完成。
     void EvaluateLandingAndDisarm(uint64_t now_ms) {
         if (!return_home_.enabled) {
             return;
@@ -6458,76 +6286,13 @@ private:
                                  "PX4 已确认 landed + disarmed，任务结束");
                     return;
                 }
-                // 落地确认门禁（2026-11-18 P5）：PX4 报 landed，但**我们自己的高度
-                // 见证**说还悬着——先别 DISARM（上锁即砍推力，1~2 m 高度同样危险）。
-                // 矛盾持续超过 `landing.landed_agl_timeout` 才按 PX4 处置并打 ERROR，
-                // 避免雷达卡死时任务永远收不了尾。
-                // **能力边界**：这条只约束"我们是否认账并上锁"，拦不住 PX4 在
-                // AUTO.LAND 里自己的 land detector 决策（设计 §7 已写明）。
-                // 只在 radar.enabled 时生效：P5 之前没有独立高度见证，拿 EKF 自己
-                // 当见证等于自证——回滚开关必须让落地确认行为也回到旧路径。
-                if (radar_.enabled && landing_.landed_max_agl_m > 0.0) {
-                    const auto agl = common::AboveTakeoffM(
-                        flight, now_ms, radar_.ToGateParams());
-                    if (agl.has_value() &&
-                        agl->agl_m > landing_.landed_max_agl_m) {
-                        if (landing_landed_agl_block_since_ms_ == 0) {
-                            landing_landed_agl_block_since_ms_ = now_ms;
-                        }
-                        const uint64_t blocked_ms =
-                            ElapsedMs(now_ms, landing_landed_agl_block_since_ms_);
-                        if (blocked_ms < static_cast<uint64_t>(
-                                             landing_.landed_agl_timeout.count())) {
-                            const uint64_t count = ++landing_landed_agl_warn_count_;
-                            if (ShouldLogThrottled(count)) {
-                                SPDLOG_WARN(
-                                    "S13b 落地确认: PX4 报 landed，但高度见证（{}）为 "
-                                    "{:.2f}m > {:.2f}m，暂不发 DISARM（累计 {} 拍）",
-                                    common::HeightSourceText(agl->source),
-                                    agl->agl_m, landing_.landed_max_agl_m, count);
-                            }
-                            return;
-                        }
-                        if (!landing_landed_agl_overridden_) {
-                            landing_landed_agl_overridden_ = true;
-                            SPDLOG_ERROR(
-                                "S13b 落地确认: 矛盾已持续 {}ms（PX4 landed vs {}={:.2f}m "
-                                "> {:.2f}m），按 PX4 处置继续 DISARM；"
-                                "landing.landed_max_agl_m=0 可关闭该门禁",
-                                blocked_ms,
-                                common::HeightSourceText(agl->source),
-                                agl->agl_m, landing_.landed_max_agl_m);
-                        }
-                    } else {
-                        landing_landed_agl_block_since_ms_ = 0;
-                        landing_landed_agl_overridden_ = false;
-                        landing_landed_agl_warn_count_ = 0;
-                    }
-                }
-                if (command_sender_ == nullptr) {
-                    if (!landing_command_unavailable_logged_) {
-                        SPDLOG_ERROR("S13 无法 DISARM：命令接口未注入");
-                        landing_command_unavailable_logged_ = true;
-                    }
-                    return;
-                }
-                if (now_ms - disarm_command_ms_ >=
-                    static_cast<uint64_t>(return_home_.command_retry.count())) {
-                    const bool queued = command_sender_->SendCommand(
-                        kMavCmdComponentArmDisarm, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-                        0.f);
-                    disarm_command_ms_ = now_ms;
-                    if (queued) {
-                        if (!disarm_command_sent_) {
-                            disarm_command_sent_ = true;
-                            SPDLOG_INFO("S14 前 DISARM 命令已入队");
-                        }
-                    } else {
-                        const uint64_t count = ++disarm_command_fail_count_;
-                        if (ShouldLogThrottled(count)) {
-                            SPDLOG_WARN("DISARM 入队失败（下拍重试）累计={}", count);
-                        }
-                    }
+                // 守住安全红线（裁决 D5）：机载在降落段绝不主动发 DISARM，避免空中
+                // 误判 landed 导致停桨摔机；等待 PX4 COM_DISARM_LAND 或人工上锁。
+                if (!landing_wait_px4_disarm_logged_) {
+                    landing_wait_px4_disarm_logged_ = true;
+                    SPDLOG_INFO(
+                        "S13b 已检测到 PX4 landed（仍 armed），机载不主动发 DISARM，"
+                        "等待 PX4 COM_DISARM_LAND 或人工上锁");
                 }
                 return;
             }
@@ -6614,15 +6379,9 @@ private:
                 landing_takeover_ = return_px4_takeover_;
                 landing_command_unavailable_logged_ = false;
                 landing_command_fail_count_ = 0;
-                disarm_command_sent_ = false;
-                disarm_command_ms_ = 0;
-                disarm_command_fail_count_ = 0;
-                // S13 拆两段（2026-11-17 P2）：先按"旧路径（直接 AUTO.LAND）"复位，
-                // 只有 `landing.enabled` + 命令接口已注入 + 未被 PX4 接管才进入
-                // S13a。命令接口是否注入就是"能不能发控制"的唯一事实依据（生产
-                // 只在 enable_control=true 时注入），不再单独维护一份装配门禁。
-                // 围栏前置判据**不在迁移里做**（迁移可能由测试钩子从其它线程触发，
-                // 读飞行快照不安全），放到 EvaluateLandingDescent 的首拍。
+                landing_wait_px4_disarm_logged_ = false;
+                // S13 两段降落（2026-11-25 重构）：只有 `landing.enabled` + 命令接口
+                // 已注入 + 未被 PX4 接管才进入 S13a。
                 landing_descent_phase_ = landing_.enabled &&
                                          command_sender_ != nullptr &&
                                          !landing_takeover_;
@@ -6631,16 +6390,9 @@ private:
                 landing_handover_hold_since_ms_ = 0;
                 landing_handover_confirmed_ = false;
                 landing_handover_confirmed_logged_ = false;
-                landing_baro_mismatch_since_ms_ = 0;
-                landing_baro_mismatch_latched_ = false;
-                landing_aborted_ = false;
                 landing_intent_unusable_streak_ = 0;
                 landing_descent_timeout_warned_ = false;
-                // P5（2026-11-18）：高度源说明与落地确认门禁同样按段复位。
                 landing_height_source_logged_ = false;
-                landing_landed_agl_block_since_ms_ = 0;
-                landing_landed_agl_warn_count_ = 0;
-                landing_landed_agl_overridden_ = false;
                 landing_px4_reject_warned_ = false;
                 landing_intent_fail_count_ = 0;
                 landing_diag_last_ms_ = 0;
@@ -7028,35 +6780,22 @@ private:
     /// 降级锁存（原子：决策线程写，测试/SITL 线程读）。置位前必须先注入命令接口
     /// ——只读运行只告警不冻结，理由见 EvaluateEstimatorGuard。
     std::atomic<bool> estimator_degraded_{false};
-    /// 首次判定降级的时刻（判据内部 since_ms，用于"已持续 Ns"摘要）。
+    /// 当前锁存的保护级别（kOk / L1 kHeightWarning / L2 kFault，原子）。
+    std::atomic<uint8_t> estimator_severity_{
+        static_cast<uint8_t>(EstimatorSeverity::kOk)};
+    /// 当前级别首次命中时刻（用于"已持续 Ns"摘要）。
     uint64_t estimator_degraded_since_ms_ = 0;
-    /// POSCTL 模式命令是否已成功入队（true 后永不再发）。
+    /// AUTO.LOITER(HOLD 4/3) 模式命令是否已入队 / 已确认（ACK ACCEPTED 或飞控模式 4/3）。
     bool estimator_mode_queued_ = false;
-    /// 本次降级是否需要切 POSCTL（② 级）。②' 级（kHeightMismatch）恒为 false，
-    /// 用于挡住"锁存后下一拍补发 POSCTL"——那会把"不追错高度"的设计破坏掉。
-    bool estimator_mode_expected_ = false;
-    /// 模式命令入队尝试次数（上限 kEstimatorModeMaxAttempts）与最近尝试时刻。
+    bool estimator_mode_confirmed_ = false;
+    /// 模式命令发送尝试次数、动态上限（默认 3，L1→L2 升级未确认时允许 +1）与最近发送时刻。
     uint64_t estimator_mode_attempts_ = 0;
+    uint64_t estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
     uint64_t estimator_mode_ms_ = 0;
     /// "命令接口未注入，不处置"告警只打一次（只读运行会每拍命中判据）。
     bool estimator_mode_unavailable_logged_ = false;
     /// 冻结存活摘要节流（10s 一条）。
     uint64_t estimator_freeze_diag_ms_ = 0;
-
-    // ---- ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）----
-    // 只有 `kHeightMismatch`（两路高度缓慢分歧、无跳变）走这一级：不切 POSCTL
-    // （POSCTL 会去追一个可能错的高度），而是发一段限时限高的上升位置意图，
-    // 结束即停发意图（PX4 按 Offboard 丢失兜底悬停），每个架次只做一次。
-    /// 回滚开关（estimator_guard.escape_enabled=false → 只冻结、不爬升）。
-    const bool escape_enabled_;
-    const double escape_climb_mps_;
-    const double escape_climb_max_m_;
-    const uint64_t escape_climb_max_ms_;
-    bool escape_active_ = false;
-    bool escape_done_ = false;
-    uint64_t escape_started_ms_ = 0;
-    double escape_start_z_ = 0.0;   ///< 触发时的 EKF local z（NED，向上为负）
-    double escape_climbed_m_ = 0.0;
     /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
     const config::MissionConfig mission_;
     /// 起飞前门禁配置（preflight_gate 节，2026-11-18 H 项；构造注入）。
@@ -7193,41 +6932,26 @@ private:
     bool landing_takeover_ = false;         ///< S13 由 PX4 接管（不再发 AUTO.LAND）
     bool landing_command_unavailable_logged_ = false;  ///< 命令接口未注入只报一次
     uint64_t landing_command_fail_count_ = 0;          ///< AUTO.LAND 入队失败计数
-    bool disarm_command_sent_ = false;      ///< DISARM 曾成功入队
-    uint64_t disarm_command_ms_ = 0;        ///< 最近一次 DISARM 入队尝试时刻
-    uint64_t disarm_command_fail_count_ = 0;///< DISARM 入队失败计数
+    bool landing_wait_px4_disarm_logged_ = false;      ///< S13b 等 PX4 自主上锁日志只打一次
     bool mission_end_logged_ = false;       ///< S14 结束日志只打一次
-    // ---- S13 拆两段（landing 节，2026-11-17 降落与估计器保护 P2）----
+    // ---- S13 两段降落（landing 节，2026-11-25 重构）----
     /// true=S13a 机载受控下降（Offboard 位置引导，我们持有控制权）；
     /// false=S13b 已交 PX4 AUTO.LAND（不再推进下降目标）。
-    /// 入口判定：`landing_.enabled && command_sender_ != nullptr &&
-    /// !landing_takeover_`，任一不满足即 false（回滚路径：S13 直发 AUTO.LAND）。
     bool landing_descent_phase_ = false;
     uint64_t landing_descent_started_ms_ = 0;  ///< S13a 起点（超时基准）
-    /// S13a 首拍是否已做围栏前置判据（Home 在界内才继续下降，设计 §4.6）。
+    /// S13a 首拍是否已做围栏前置判据（Home 在界内才继续下降）。
     bool landing_fence_checked_ = false;
     /// 交段判据连续成立起点（0=当前不成立）；达到 handover_hold 即发起交段。
     uint64_t landing_handover_hold_since_ms_ = 0;
     /// S13b：AUTO.LAND 是否已确认（ACK result=0 或观察到 PX4 已进 AUTO.LAND）。
-    /// 确认后停止发布 intent（让授权链按现有规则断开），只监视 landed/armed。
+    /// 确认后停止发布 intent，只监视 landed && !armed 收口 S14。
     bool landing_handover_confirmed_ = false;
     bool landing_handover_confirmed_logged_ = false;  ///< "交段确认"日志只打一次
-    /// 保护 1（高度源交叉校验）：不一致起点（0=当前一致）与锁存标志。
-    uint64_t landing_baro_mismatch_since_ms_ = 0;
-    bool landing_baro_mismatch_latched_ = false;
-    /// 中止降落已锁存（P8'，2026-11-19 设计 §15.7）：置位后不再推进下降、
-    /// 不再发 AUTO.LAND，只把有界爬升走完并等飞手；落地且上锁仍可收口到 S14。
-    bool landing_aborted_ = false;
     /// 保护 3（控制权保持）：连续"无法发布可用下降意图"的拍数。
     uint64_t landing_intent_unusable_streak_ = 0;
     bool landing_descent_timeout_warned_ = false;  ///< 超时告警只打一次
-    /// 高度源首次说明（P5）：每段降落只打一条"这次用的哪个高度源"。
+    /// 高度源首次说明：每段降落只打一条"这次用的哪个高度源"。
     bool landing_height_source_logged_ = false;
-    /// 落地确认门禁状态（P5 `landing.landed_max_agl_m`）：PX4 landed 与高度见证
-    /// 矛盾时的计时/告警计数/是否已按 PX4 处置放行。
-    uint64_t landing_landed_agl_block_since_ms_ = 0;
-    uint64_t landing_landed_agl_warn_count_ = 0;
-    bool landing_landed_agl_overridden_ = false;
     bool landing_px4_reject_warned_ = false;       ///< AUTO.LAND 非 0 ACK 告警只打一次
     uint64_t landing_intent_fail_count_ = 0;       ///< 下降意图停发累计（节流告警）
     uint64_t landing_diag_last_ms_ = 0;            ///< 1Hz 下降摘要节流
@@ -7322,8 +7046,8 @@ uint64_t MissionStateMachine::ErrorCount() const { return impl_->ErrorCount(); }
 bool MissionStateMachine::EstimatorDegraded() const {
     return impl_->EstimatorDegraded();
 }
-bool MissionStateMachine::EscapeClimbActive() const {
-    return impl_->EscapeClimbActive();
+EstimatorSeverity MissionStateMachine::EstimatorGuardSeverity() const {
+    return impl_->EstimatorGuardSeverity();
 }
 bool MissionStateMachine::Px4RebootPending() const {
     return impl_->Px4RebootPending();

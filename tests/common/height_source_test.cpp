@@ -37,8 +37,8 @@ FlightStateSnapshot MakeFlight() {
     state.local_z_m = -5.f;
     state.baro_altitude_valid = true;
     state.baro_takeoff_ref_valid = true;
-    state.baro_takeoff_ref_amsl_m = 100.f;
-    state.baro_amsl_m = 107.f;  // 气压 AGL = 107 - 100 = 7.0m
+    state.baro_takeoff_ref_monotonic_m = 100.f;
+    state.baro_monotonic_m = 107.f;  // 气压 AGL = 107 - 100 = 7.0m
     state.distance_valid = true;
     state.distance_time_valid = true;
     state.distance_time_ms = 1000;

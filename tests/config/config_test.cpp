@@ -1386,7 +1386,7 @@ TEST(ConfigTest, ReturnHomeHeadingDefaultsToVelocityDirection) {
     std::filesystem::remove(path);
 }
 
-// 降落两段（landing 节，2026-11-17 P2）：生产配置解析 + 显式覆盖。
+// 降落两段（landing 节，2026-11-25 重构）：生产配置解析 + 显式覆盖 + 老键静默忽略。
 TEST(ConfigTest, LandingDefaultsAndParse) {
     const auto baseline = ReadSourceConfig();
     const auto baseline_path =
@@ -1397,14 +1397,12 @@ TEST(ConfigTest, LandingDefaultsAndParse) {
     EXPECT_DOUBLE_EQ(defaults.landing.descend_target_ag_m, 1.2);
     EXPECT_DOUBLE_EQ(defaults.landing.descend_speed_mps, 0.8);
     EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_speed_mps, 0.3);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_zone_m, 3.0);
+    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_zone_m, 3.5);
     EXPECT_DOUBLE_EQ(defaults.landing.handover_alt_tolerance_m, 0.15);
     EXPECT_DOUBLE_EQ(defaults.landing.handover_vz_mps, 0.2);
     EXPECT_DOUBLE_EQ(defaults.landing.handover_horizontal_m, 0.5);
     EXPECT_EQ(defaults.landing.handover_hold.count(), 500);
     EXPECT_EQ(defaults.landing.descent_timeout.count(), 120000);
-    EXPECT_DOUBLE_EQ(defaults.landing.baro_mismatch_m, 1.5);
-    EXPECT_EQ(defaults.landing.baro_mismatch_hold.count(), 2000);
     std::filesystem::remove(baseline_path);
 
     json value = baseline;
@@ -1418,8 +1416,13 @@ TEST(ConfigTest, LandingDefaultsAndParse) {
     value["landing"]["handover_horizontal_m"] = 0.8;
     value["landing"]["handover_hold_ms"] = 800;
     value["landing"]["descent_timeout_ms"] = 60000;
-    value["landing"]["baro_mismatch_m"] = 2.0;
-    value["landing"]["baro_mismatch_hold_ms"] = 1500;
+    // 老配置残留键应静默忽略，不抛异常。
+    value["landing"]["baro_mismatch_m"] = 99.0;
+    value["landing"]["baro_mismatch_hold_ms"] = 1;
+    value["landing"]["landed_max_agl_m"] = 99.0;
+    value["landing"]["landed_agl_timeout_ms"] = 1;
+    value["landing"]["abort_on_mismatch"] = false;
+    value["landing"]["require_height_consistency_m"] = 99.0;
     const auto path = WriteTemporaryConfig(value, "drone_config_landing_parse.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
     EXPECT_FALSE(config.landing.enabled);
@@ -1432,8 +1435,6 @@ TEST(ConfigTest, LandingDefaultsAndParse) {
     EXPECT_DOUBLE_EQ(config.landing.handover_horizontal_m, 0.8);
     EXPECT_EQ(config.landing.handover_hold.count(), 800);
     EXPECT_EQ(config.landing.descent_timeout.count(), 60000);
-    EXPECT_DOUBLE_EQ(config.landing.baro_mismatch_m, 2.0);
-    EXPECT_EQ(config.landing.baro_mismatch_hold.count(), 1500);
     std::filesystem::remove(path);
 }
 
@@ -1548,75 +1549,7 @@ TEST(ConfigTest, RadarStaleTooSmallRejected) {
     std::filesystem::remove(path);
 }
 
-// 落地确认门禁（landing.landed_*，2026-11-18 P5）：默认 1.0m / 3000ms，
-// 显式覆盖生效；landed_max_agl_m=4.0 超上限 3.0（量级放到 3m 等于关掉门禁）→
-// 加载期拒绝。
-TEST(ConfigTest, LandingLandedGateParsesAndRejectsOutOfRange) {
-    json defaults_json = ReadSourceConfig();
-    defaults_json["landing"].erase("landed_max_agl_m");
-    defaults_json["landing"].erase("landed_agl_timeout_ms");
-    const auto defaults_path =
-        WriteTemporaryConfig(defaults_json, "drone_config_landed_default.json");
-    const auto defaults =
-        drone::config::LoadAppConfig(defaults_path.string(), "/opt/drone");
-    EXPECT_DOUBLE_EQ(defaults.landing.landed_max_agl_m, 1.0);
-    EXPECT_EQ(defaults.landing.landed_agl_timeout.count(), 3000);
-    std::filesystem::remove(defaults_path);
-
-    json value = ReadSourceConfig();
-    value["landing"]["landed_max_agl_m"] = 1.5;
-    value["landing"]["landed_agl_timeout_ms"] = 2500;
-    const auto path =
-        WriteTemporaryConfig(value, "drone_config_landed_parse.json");
-    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_DOUBLE_EQ(config.landing.landed_max_agl_m, 1.5);
-    EXPECT_EQ(config.landing.landed_agl_timeout.count(), 2500);
-    std::filesystem::remove(path);
-
-    json too_high = ReadSourceConfig();
-    too_high["landing"]["landed_max_agl_m"] = 4.0;  // 上限 3.0
-    const auto too_high_path =
-        WriteTemporaryConfig(too_high, "drone_config_landed_high.json");
-    EXPECT_THROW(
-        (void)drone::config::LoadAppConfig(too_high_path.string(), "/opt/drone"),
-        std::invalid_argument);
-    std::filesystem::remove(too_high_path);
-}
-
-// 高度源一致性门禁（P8'，2026-11-19 设计 §15.7）：默认开启、默认 2.0 m；
-// 越界（>10 m 或负数）在加载期拒绝。abort_on_mismatch=false 是回滚开关。
-TEST(ConfigTest, LandingHeightConsistencyDefaultsAndRange) {
-    json defaults_json = ReadSourceConfig();
-    defaults_json["landing"].erase("abort_on_mismatch");
-    defaults_json["landing"].erase("require_height_consistency_m");
-    const auto defaults_path = WriteTemporaryConfig(
-        defaults_json, "drone_config_landing_consistency_default.json");
-    const auto defaults =
-        drone::config::LoadAppConfig(defaults_path.string(), "/opt/drone");
-    EXPECT_TRUE(defaults.landing.abort_on_mismatch);
-    EXPECT_DOUBLE_EQ(defaults.landing.require_height_consistency_m, 2.0);
-    std::filesystem::remove(defaults_path);
-
-    json rollback = ReadSourceConfig();
-    rollback["landing"]["abort_on_mismatch"] = false;
-    const auto rollback_path = WriteTemporaryConfig(
-        rollback, "drone_config_landing_consistency_rollback.json");
-    const auto rolled =
-        drone::config::LoadAppConfig(rollback_path.string(), "/opt/drone");
-    EXPECT_FALSE(rolled.landing.abort_on_mismatch);
-    std::filesystem::remove(rollback_path);
-
-    json too_high = ReadSourceConfig();
-    too_high["landing"]["require_height_consistency_m"] = 20.0;  // 上限 10.0
-    const auto too_high_path = WriteTemporaryConfig(
-        too_high, "drone_config_landing_consistency_high.json");
-    EXPECT_THROW(
-        (void)drone::config::LoadAppConfig(too_high_path.string(), "/opt/drone"),
-        std::invalid_argument);
-    std::filesystem::remove(too_high_path);
-}
-
-// 估计器降级判据（estimator_guard 节，2026-11-17 P3）：整节缺席时全部回退
+// 估计器降级判据（estimator_guard 节，2026-11-25 重构）：整节缺席时全部回退
 // EstimatorGuardThresholds 默认值，且默认开启（enabled 是唯一回滚开关）。
 TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     json value = ReadSourceConfig();
@@ -1629,30 +1562,39 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_speed_margin_m, 0.1);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_speed_margin_m, 0.3);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.5);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.5);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
-    EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 500);
-    // 2026-11-19 v2：默认掩码 = bit9 GPS_GLITCH + bit10 ACCEL_ERROR。
+    EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
+    // 默认掩码 = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（0xC00）。
     EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0xC00u);
     std::filesystem::remove(path);
 }
 
-// 只写部分键时其余键回退默认（阈值可以一个一个调，不必整节照抄）。
-TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaults) {
+// 只写部分键时其余键回退默认；老配置残留的 escape_* 键静默忽略。
+TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaultsAndIgnoreLegacyEscape) {
     json value = ReadSourceConfig();
     json partial = json::object();
     partial["enabled"] = false;
     partial["z_jump_m"] = 1.2;
+    partial["radar_height_mismatch_m"] = 1.8;
+    // 老配置残留键应静默忽略，即使值越界也不报错。
+    partial["escape_enabled"] = true;
+    partial["escape_climb_mps"] = 99.0;
+    partial["escape_climb_max_m"] = 99.0;
+    partial["escape_climb_max_ms"] = 1;
     value["estimator_guard"] = partial;
     const auto path =
         WriteTemporaryConfig(value, "drone_config_estimator_guard_partial.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
     EXPECT_FALSE(config.estimator_guard.enabled);
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 1.2);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.8);
     // 未写的键仍是默认值。
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.5);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
-    EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 500);
+    EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
     EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0xC00u);
     std::filesystem::remove(path);
 }
@@ -1669,7 +1611,7 @@ TEST(ConfigTest, EstimatorGuardOutOfRangeRejected) {
                  std::invalid_argument);
     std::filesystem::remove(jump_path);
 
-    // 高度不一致的 hold 50 ms：正常噪声抖一下就会切 POSCTL（误报）。
+    // 高度不一致的 hold 50 ms：正常噪声抖一下就会切 HOLD（误报）。
     json hold = ReadSourceConfig();
     hold["estimator_guard"] = json::object();
     hold["estimator_guard"]["height_mismatch_hold_ms"] = 50;
@@ -1678,6 +1620,16 @@ TEST(ConfigTest, EstimatorGuardOutOfRangeRejected) {
     EXPECT_THROW((void)drone::config::LoadAppConfig(hold_path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(hold_path);
+
+    // radar_height_mismatch_m 越界拒绝（下限 0.5m，上限 10.0m）。
+    json radar_mismatch = ReadSourceConfig();
+    radar_mismatch["estimator_guard"] = json::object();
+    radar_mismatch["estimator_guard"]["radar_height_mismatch_m"] = 0.2;
+    const auto radar_path = WriteTemporaryConfig(
+        radar_mismatch, "drone_config_estimator_guard_radar_mismatch.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(radar_path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(radar_path);
 }
 
 // flags 掩码：显式非 0 原样保存（位值由 ESTIMATOR_STATUS_FLAGS 定义），

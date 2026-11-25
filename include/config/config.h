@@ -236,33 +236,28 @@ struct ReturnHomeConfig {
     void Validate() const;
 };
 
-/// 降落两段（landing 节，2026-11-17 降落与估计器保护 P2）。
-/// 背景：2026-11-17 10:24 现场 `AUTO.LAND` 从 27 m 一路无人监督地降到底，
-/// 期间 EKF 全状态重置把 local z 平移 9 m，PX4 认为"已触地"而砍推力 → 翻滚。
-/// 改为两段收口：
+/// 降落两段（landing 节，2026-11-25 重构）。
 /// - **S13a**（机载受控下降）：Offboard 位置引导，把相对高度压到 `descend_target_ag_m`
-///   （默认 1.2 m），全程我们持有控制权，可随时中止/提前交段；
-/// - **S13b**（交 PX4）：发 `DO_SET_MODE(AUTO.LAND 4/6)`，确认后停止发布 intent，
-///   触地仍由 PX4 land detector 判定。
-/// `enabled=false` 是回滚开关：S13 直接发 AUTO.LAND（2026-10 之前的旧行为）。
-/// 纯影子装配（`runtime.enable_control=false`）不注入命令接口，状态机因此
-/// 自然走旧路径，不需要另设装配门禁字段。
+///   （默认 1.2 m）；低空档 ≤ `descend_slow_zone_m`（默认 3.5 m，精确匹配
+///   0.7 × EKF2_RNG_A_HMAX=5.0 m）切 0.3 m/s 慢降，让 PX4 条件模式平滑接入 8 m 雷达；
+/// - **S13b**（交 PX4）：发 `DO_SET_MODE(AUTO.LAND 4/6)`，确认后停止发布 intent；
+///   **机载绝不主动发 DISARM**，上锁 100% 交由 PX4 `COM_DISARM_LAND=2.0 s` 或人工完成。
+/// 高度一致性交叉校验统一归 `EstimatorGuard`（L1/L2），本节不再重复设门禁。
+/// `enabled=false` 是回滚开关：S13 直接发 AUTO.LAND。
 struct LandingConfig {
     /// 两段降落总开关（回滚开关）。false = S13 直接 AUTO.LAND。
     bool enabled = true;
-    /// 交 PX4 时的相对高度（m，相对起飞点/Home 基准，见 RelativeAltitudeBaseZ）。
-    /// 不用 0：留余量给 PX4 的 land detector 与姿态收敛；也不用 ≥3 m：
-    /// 交段越晚，无人监督的下降段越短。
+    /// 交 PX4 时的相对高度（m，经 AboveTakeoffM 优先读雷达 AGL）。
     double descend_target_ag_m = 1.2;
     /// 主下降速度（m/s）：作为位置引导意图的 max_speed_mps。
     double descend_speed_mps = 0.8;
-    /// 低速档下降速度（m/s）：相对高度进入 `descend_slow_zone_m` 后使用，
-    /// 让交段判据（高度/垂速/水平误差）有收敛时间，避免 1~2 m 处冲过头。
+    /// 低速档下降速度（m/s）：相对高度进入 `descend_slow_zone_m` 后使用。
     double descend_slow_speed_mps = 0.3;
     /// 低速档切换高度（m）：相对高度 ≤ 该值用低速档。
-    double descend_slow_zone_m = 3.0;
+    /// 2026-11-25 调整为 3.5 m，精确匹配 0.7 × EKF2_RNG_A_HMAX(5.0 m) = 3.5 m，
+    /// 让 PX4 条件模式平滑将低空高度参考切到 8 m 雷达。
+    double descend_slow_zone_m = 3.5;
     /// 交段判据：相对高度容差（m）→ 要求相对高度 ≤ 目标 + 容差。
-    /// 只用 EKF/baro 差分，baro 受桨风影响 0.2~0.5 m，实机首轮先看日志再定。
     double handover_alt_tolerance_m = 0.15;
     /// 交段判据：垂直速度上限（m/s）。
     double handover_vz_mps = 0.2;
@@ -270,90 +265,45 @@ struct LandingConfig {
     double handover_horizontal_m = 0.5;
     /// 交段判据持续成立时长：避免"擦过 1.2 m"就交段。
     std::chrono::milliseconds handover_hold{500};
-    /// S13a 超时（27 m 按 0.8 m/s 约 33 s，留余量）：到点即交 PX4。
+    /// S13a 超时兜底：到点即交 PX4。
     std::chrono::milliseconds descent_timeout{120000};
-    /// 高度源交叉校验阈值（m）：气压 AGL 与 EKF 相对高度之差超过该值，
-    /// 且持续 `baro_mismatch_hold`，立即交 PX4（不再硬降到 1.2 m）。
-    double baro_mismatch_m = 1.5;
-    std::chrono::milliseconds baro_mismatch_hold{2000};
-    /// 落地确认门禁（2026-11-18 P5）：PX4 报 `landed` 且**仍上锁**时，要求单一高度
-    /// 出口（`AboveTakeoffM()`）给出的离地高度 ≤ 本值，才认账并发 DISARM。
-    /// 背景：事故形态是"EKF 高度被重置 → land detector 误判已落地 → 砍推力"，
-    /// 在 2 m 高度上锁与砍推力同样危险，所以落地确认也必须有独立高度见证。
-    /// 0 = 不做该判据。**能力边界**：它只能约束"我们是否认账并上锁"，
-    /// 拦不住 PX4 自己在 AUTO.LAND 里做的 land detector 决策。
-    double landed_max_agl_m = 1.0;
-    /// 上面这条门禁的兜底等待：PX4 报 landed 但与高度见证矛盾超过该时长，
-    /// 仍按 PX4 处置（打 ERROR 说明矛盾），避免雷达卡死时任务永远收不了尾。
-    std::chrono::milliseconds landed_agl_timeout{3000};
-
-    // ---- 高度源一致性门禁（P8'，2026-11-19 设计 §15.7）----
-    /// 回滚开关：false = 保护 1 命中原行为（**立即交 PX4 `AUTO.LAND`**）。
-    /// true（默认）= **中止降落**：不再把飞机交给一个用坏高度做 land detector 的
-    /// AUTO.LAND，改为有界爬升脱离（复用 `estimator_guard.escape_*` 参数）+ 告警。
-    bool abort_on_mismatch = true;
-    /// S13 入口 / 交段前要求的两路高度一致门限（m）：`|气压 AGL − EKF 相对高度|`
-    /// 超过本值就不进入（或不再继续）自动降落流程。0 = 不做该判据（不推荐）。
-    double require_height_consistency_m = 2.0;
     void Validate() const;
 };
 
-/// 估计器降级判据与处置（estimator_guard 节，2026-11-17 降落与估计器保护 P3）。
+/// 估计器保护配置（estimator_guard 节，2026-11-25 重构为 L1/L2 可升级两级模型）。
 ///
-/// 背景：2026-11-17 10:25 现场 EKF 全状态重置（local z 平移 9 m）后，`AUTO.LAND`
-/// 无人监督一路降到底、PX4 误判触地砍推力而翻滚。判据模块 `EstimatorGuard`
-/// （`include/state_machine/estimator_guard.h`）在 P1 已落地并接通遥测，P3 起由
-/// `MissionStateMachine` **每拍喂快照**：任一判据命中即**锁存**，切 `POSCTL` 悬停、
-/// 停发一切控制意图、冻结任务推进，等飞手接 `STABILIZED` 处置
-/// （设计 §5：不自动降落、不自动返航、不自动上锁、不重试切模式）。
-///
-/// **`enabled=false` 是唯一回滚开关**：关掉后判据完全不跑（不告警、不切模式、
-/// 不冻结），调度行为回到 P2 状态。阈值全部外置的原因：这些阈值错了就是漏报或
-/// 误报，实机首轮必须能按日志调，不能改代码重编。
-///
-/// 判据实现与极性说明见 `include/state_machine/estimator_guard.md`。本结构只承载参数，
-/// 不做判定。判据集已于 2026-11-19 收窄为 5 条（删传感器健康位/振动/新息比，
-/// 见设计文档 §15.4）：**传感器层判断归 PX4，机载只判接口契约与自洽性**。
+/// 由 `MissionStateMachine` 每拍把飞行快照和雷达门禁参数喂给 `EstimatorGuard`：
+/// - L1（`kHeightWarning`）：低空雷达优先（|雷达 AGL − EKF| > `radar_height_mismatch_m`），
+///   无雷达回退真气压（`ALTITUDE.altitude_monotonic`，|真气压 AGL − EKF| > `height_mismatch_m`）
+///   持续 `height_mismatch_hold`；L1 期间继续评估 L2 判据、命中则升级；
+/// - L2（`kFault`）：`warn_statustext`、`ESTIMATOR_STATUS.flags`、`local_position_stale`、
+///   单拍跳变。
+/// 触发后统一置 65013 bit14、发 `DO_SET_MODE(AUTO.LOITER 4/3)`（HOLD 悬停，与飞控
+/// `COM_OBL_RC_ACT=5` 同向对齐，核对 ACK/模式）、停发一切控制意图并冻结任务。
+/// **`enabled=false` 是唯一回滚开关**。
 struct EstimatorGuardConfig {
-    /// 总开关（回滚开关）。false = 判据不跑（P1/P2 行为）。
+    /// 总开关（回滚开关）。false = 判据不跑。
     bool enabled = true;
 
-    // ---- 单拍跳变判据（本次事故是 z 单拍跳 9 m，一帧即命中）----
-    /// EKF 局部 z 单拍跳变门限（m）：|Δz| > 本值 **且** |Δz| > |vz|·Δt + 余量。
+    // ---- L2 单拍跳变判据 ----
     double z_jump_m = 0.5;
-    /// 跳变判据里扣掉"速度本身位移"之外的余量（m）。
     double z_jump_speed_margin_m = 0.1;
-    /// EKF 局部 xy 单拍跳变门限（m）：同样要求大于地速位移 + 余量。
     double xy_jump_m = 1.0;
     double xy_jump_speed_margin_m = 0.3;
 
-    // ---- 持续型判据（必须"持续"才判，单帧尖峰不算）----
-    /// 两路高度不一致门限（m）：|气压 AGL − EKF 相对高度| 超过本值并持续 hold 才判。
-    /// 只报"不一致"，**不判谁坏**（2026-11-19 修订，见设计文档 §15.4）。
-    double height_mismatch_m = 2.0;
+    // ---- L1 持续型高度不一致判据（允许被 L2 升级）----
+    /// 高空/无雷达回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
+    double height_mismatch_m = 2.5;
+    /// 低空雷达优先高度不一致门限（m）：雷达有效时比较 |雷达 AGL − EKF 相对高度|。
+    double radar_height_mismatch_m = 1.5;
     /// 高度源不一致需要持续的时长。
     std::chrono::milliseconds height_mismatch_hold{3000};
-    /// `LOCAL_POSITION_NED` 新鲜度门限。**瞬时判据**（断链/丢帧本身就要降级），
-    /// 不受 hold 保护。
-    std::chrono::milliseconds local_position_stale{500};
+    /// `LOCAL_POSITION_NED` 新鲜度门限（L2 瞬时判据，默认 1000 ms，抗串口偶发抖动）。
+    std::chrono::milliseconds local_position_stale{1000};
 
-    /// `ESTIMATOR_STATUS.flags` 位掩码：置位视为退化。
-    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（PX4 v1.17
-    /// `ekf_helper.cpp::get_ekf_soln_status()` 已确认位语义；**bit0~bit9 是
-    /// "可用/可用性"语义**——把它们当故障位会在每次正常飞行都触发，
-    /// 2026-11-19 SITL 上就用 `0x600`（误含 bit9 `PRED_POS_HORIZ_ABS`）实测到过）。
-    /// **0 = 关闭**该判据。
+    /// `ESTIMATOR_STATUS.flags` 位掩码（L2 瞬时判据）。
+    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR；0 = 关闭该判据。
     uint16_t bad_estimator_flag_mask = 0xC00;
-
-    // ---- ②' 有界脱离爬升（P7'，2026-11-19 设计 §15.5）----
-    /// 回滚开关：false = 两路高度不一致时**只冻结**、保持当前高度，不做任何爬升。
-    bool escape_enabled = true;
-    /// 脱离爬升速度（m/s）。
-    double escape_climb_mps = 1.0;
-    /// 单架次最大上升高度（m）。
-    double escape_climb_max_m = 5.0;
-    /// 单架次最长爬升时间。
-    std::chrono::milliseconds escape_climb_max{5000};
 
     void Validate() const;
 };

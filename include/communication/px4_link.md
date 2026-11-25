@@ -253,17 +253,17 @@ bits 24..31 → flight_sub_mode（sub mode）
   链路失效一并清空。
 
 - **估计器与传感器健康遥测**（2026-11-17 新增，对应
-  `docs/降落与估计器保护设计-2026-11-17.md` §3）：2026-11-17 10:24 现场 EKF 全状态
+  `docs/archive/降落与估计器保护设计-2026-11-17.md` §3）：2026-11-17 10:24 现场 EKF 全状态
   重置（`delta_z≈9m`）+ `fs_bad_acc_vertical` 导致 AUTO.LAND 中翻滚，而机载当时
   对这些量零可见性。新增订阅四类消息（`config/config.json` 的
   `message_interval_requests` 同时登记）：
 
   | 消息 | ID | 频率 | 快照字段 | 用途 |
   |---|---|---|---|---|
-  | `ALTITUDE` | 141 | 5 Hz | `baro_altitude_valid`/`baro_amsl_m`/`baro_local_up_m`/`baro_relative_m`/`baro_bottom_clearance_m` | 气压高度独立源，与 EKF `local_z` 不同源，做交叉校验 |
-  | `ESTIMATOR_STATUS` | 230 | 1 Hz | `estimator_status_valid`/`estimator_flags`/`estimator_*_ratio`/`estimator_*_accuracy` | 估计器健康（原始值透出，极性判断在 `EstimatorGuard`） |
-  | `VIBRATION` | 241 | 1 Hz | `vibration_*`、`vibration_clipping_*` | 本次根因（Z 轴振动与削波）在线观测 |
-  | `STATUSTEXT` | 253 | 事件式 | `statustext_valid`/`statustext_severity`/`statustext_text`/`statustext_time_ms` | PX4 拒绝原因（`Arming denied: ...`）与 EKF 告警文本 |
+  | `ALTITUDE` | 141 | 5 Hz | `baro_altitude_valid`/`baro_monotonic_m`（主）/ `baro_amsl_m`（诊断）/`baro_local_up_m`/`baro_relative_m`/`baro_bottom_clearance_m` | 真气压高度独立源（`altitude_monotonic` = PX4 `vehicle_air_data.baro_alt_meter`，真正不经 EKF；2026-11-25 R1 修正，不再拿随 EKF 联动的 `altitude_amsl` 做交叉校验） |
+  | `ESTIMATOR_STATUS` | 230 | 5 Hz（2026-11-25 R1 从 1 Hz 提频） | `estimator_status_valid`/`estimator_flags`/`estimator_*_ratio`/`estimator_*_accuracy` | 估计器健康（原始值透出，极性判断在 `EstimatorGuard`；最坏发现延迟压到 200 ms） |
+  | `VIBRATION` | 241 | 1 Hz | `vibration_*`、`vibration_clipping_*` | 振动与削波在线观测 |
+  | `STATUSTEXT` | 253 | 事件式 | `statustext_*`（最近任意条）+ `warn_statustext_*`（2026-11-25 R1 新增：仅 `severity <= MAV_SEVERITY_WARNING`，不被 `INFO/NOTICE` 覆盖） | PX4 拒绝原因（`Arming denied: ...`）与 EKF 告警文本 |
   | `DISTANCE_SENSOR` | 132 | 10 Hz（P5，2026-11-18 起订阅） | `distance_valid`/`distance_m`/`distance_min_m`/`distance_max_m`/`distance_type`/`distance_orientation`/`distance_signal_quality`/`distance_time_valid`/`distance_time_ms` | 下视雷达 AGL——低空唯一不经 EKF 的物理量，是 `common::AboveTakeoffM()` 的首选高度源，也是 `radar.preflight_required` 的预检证据 |
 
   另扩展 `SYS_STATUS`：新增 `sensors_status_valid`/`sensors_present`/`sensors_health`/
@@ -292,15 +292,18 @@ bits 24..31 → flight_sub_mode（sub mode）
   - 链路失效（心跳超时/断连）时 `distance_*` 的 valid 一并清零，高度出口随即退化到
     气压/EKF——这是设计内的降级，不是故障（不置 65013 bit13）。
 
-  **气压基准**：`baro_takeoff_ref_valid`/`baro_takeoff_ref_amsl_m` 与起飞高度基准
-  同一时刻抓取（`CaptureTakeoffReference()`），二者相减即"气压 AGL"
-  （`common::BaroAboveTakeoffM()`）。若解锁瞬间 `ALTITUDE` 还没到（5 Hz，最多晚
-  200 ms），置 `baro_ref_pending_`，由 `HandleAltitude()` 在**PX4 相对高度仍 ≤5 m**
-  时补抓——上限 5 m 是硬约束：空中补抓会把当时高度当成 0，气压 AGL 与 EKF 恒一致，
-  等于悄无声息地关掉这条交叉校验。`baro_amsl_m` 只受气压计/QNH 影响，不会被
-  EKF 坐标重置整体平移——这正是识别"EKF 被重置而气压平滑"的依据。
-  `statustext_text` 落盘前按严重级节流：同文本 10 s 内只打一条，`INFO/NOTICE`
-  只计数不落盘，被抑制条数在下一条里带出。链路失效时上述 valid 全部清零。
+  **真气压基准（2026-11-25 R1 修复）**：`baro_takeoff_ref_valid`/`baro_takeoff_ref_monotonic_m`
+  与起飞高度基准同一时刻抓取（`CaptureTakeoffReference()`），与 `baro_monotonic_m` 相减即"真气压
+  AGL"（`common::BaroAboveTakeoffM()`）。PX4 v1.17.0 室外 GPS 下 `ALTITUDE.altitude_amsl` 实为
+  `-local_pos.z + ref_alt`（即 EKF 自己），而 `ALTITUDE.altitude_monotonic` 才是 `vehicle_air_data.baro_alt_meter`
+  纯气压高度，不会被 EKF 重置整体平移；`baro_amsl_m` 仅保留作诊断参考。`HandleAltitude()` 以
+  `std::isfinite(altitude.altitude_monotonic)` 判有效；若解锁瞬间 `ALTITUDE` 还没到，置
+  `baro_ref_pending_`，在 PX4 相对高度仍 ≤5 m 时补抓（同时清零 `baro_ref_pending_` 防重复覆写）。
+  **速度分离（2026-11-25 R1）**：`HandleGlobalPosition()`（5 Hz）在 `LOCAL_POSITION_NED` 新鲜有效时
+  不再覆写 `vx_mps/vy_mps/vz_mps`，避免两路不同步速度交替混写干扰单拍跳变判据。
+  **告警文本防覆盖（2026-11-25 R1）**：`HandleStatustext()` 在保留最近任意文本（`statustext_*`）的同时，
+  单独维护 `warn_statustext_*`（仅 `severity <= MAV_SEVERITY_WARNING`），不被后续 `INFO/NOTICE` 冲掉；
+  `statustext_text` 落盘前仍按严重级节流（同文本 10 s 内只打一条）。链路失效时上述 valid 全部清零。
 
 各类周期遥测使用 `telemetry_timeout` 判断新鲜度。超时后保留最后数值供排查，但将对应 valid
 标志清零，控制模块只能使用 valid=true 的字段。Home 在心跳连接期间保持有效，但连接断开时
@@ -403,7 +406,7 @@ PX4 内部用它把局部坐标换算回经纬高。因此上文"帧 id=3 本地
 - `MAV_CMD_SET_MESSAGE_INTERVAL`：请求 SYS_STATUS、GPS、姿态、本地/全局位置、RC、电池和
   `EXTENDED_SYS_STATE` 的配置频率（当前生产配置：姿态/局部位置 25Hz、GPS 10Hz、
   全局位置/RC 5Hz、EXTENDED_SYS_STATE 2Hz、SYS_STATUS/电池 1Hz；另含估计器健康三路订阅
-  `ALTITUDE(141)` 5Hz、`ESTIMATOR_STATUS(230)` 1Hz、`VIBRATION(241)` 1Hz，以及
+  `ALTITUDE(141)` 5Hz、`ESTIMATOR_STATUS(230)` 5Hz（2026-11-25 R1 从 1Hz 提频）、`VIBRATION(241)` 1Hz，以及
   **P5 起 `DISTANCE_SENSOR(132)` 10Hz**）。
   **2026-11-17 起串口波特率为 921600**（原 115200）：115200 下这套订阅 + 65010 目标流
   已占约 45%，现场出现设定值迟到导致 `ARM` 被 `TEMPORARILY_REJECTED` 拒绝；
@@ -535,7 +538,8 @@ false）。
 - 非有限置位轴、未知前馈掩码位、速度型携带前馈掩码均拒绝；
 - 本地 NED 速度设定值、type mask 和 yaw rate 转换；
 - 过期设定值停止重发；
-- 非 NED、姿态、NaN/Inf 和 yaw 选择冲突拒绝。
+- 非 NED、姿态、NaN/Inf 和 yaw 选择冲突拒绝；
+- R1 专项（2026-11-25）：`AltitudeUsesMonotonicNotAmslForBaroAgl`（`altitude_amsl` 随 EKF 跳变而 `altitude_monotonic` 不动时 `BaroAboveTakeoffM()` 不跳变，且起飞后重复低空帧不覆写基准）、`WarnStatustextNotOverwrittenByInfoAndClearedOnDisconnect`（`INFO` 不覆盖 `warn_statustext_*`，断连同步清零）、`GlobalPositionDoesNotOverwriteFreshLocalVelocity`（新鲜 `LOCAL_POSITION_NED` 速度不被 `GLOBAL_POSITION_INT` 覆写）。
 
 运行：
 

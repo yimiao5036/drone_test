@@ -359,30 +359,24 @@ availability、飞行中 S12）由 Task 8 接入；65014 `flags.bit1` 取消、S
 `target_id` 过滤与 `target_wait_timeout`/`target_lost_timeout` 收口由 Task 10
 接入（2026-10-22），原「已知缺口」已关闭。
 
-**估计器降级处置（2026-11-17，降落与估计器保护 P3）**：每决策拍（100 ms）把最新
-`FlightStateSnapshot` 交给 `EstimatorGuard` 判"位置/高度估计还能不能信"（判据与极性见
-[`estimator_guard.md`](estimator_guard.md)，设计与实施口径见
-[`降落与估计器保护设计-2026-11-17.md`](../../docs/降落与估计器保护设计-2026-11-17.md)
-§3.3/§5）。**判据 5 条**（2026-11-19 P6' 起，原 8 条已收窄）：z/xy 单拍跳变、
-`ESTIMATOR_STATUS.flags`（bit10 `GPS_GLITCH` / bit11 `ACCEL_ERROR`）、`STATUSTEXT`
-关键字、`LOCAL_POSITION_NED` 超时、**两路高度不一致**（只报差值、不判谁坏）。任一命中
-即**锁存降级**，并按三级分流（P7'）：
+**估计器降级处置（2026-11-25 重构）**：每决策拍（100 ms）把最新 `FlightStateSnapshot` 与
+`radar_.ToGateParams()` 交给 `EstimatorGuard` 判 L1（`kHeightWarning`）/ L2（`kFault`）两级状态
+（判据见 [`estimator_guard.md`](estimator_guard.md)，方案见
+[`降落与估计器保护重构方案-2026-11-25.md`](../../docs/降落与估计器保护重构方案-2026-11-25.md)）。
+已彻底删除旧版切 `POSCTL(3/0)`、②' 有界脱离爬升（`StartEscapeClimb`/`kReasonLandingAbort`）与
+S13b 机载主动 `DISARM(400)`；L1 与 L2 统一处置：
 
-- **② 级**（有跳变或飞控自述故障）→ 发 `MAV_CMD_DO_SET_MODE(176)` 切 **POSCTL(3/0)**
-  悬停（进入时设定值锚在当前值，重置后即就地悬停）、停发一切意图、冻结任务；
-- **②' 级**（只有两路高度缓慢分歧、无跳变）→ **不切 POSCTL**（会去追一个可能错的高度），
-  改为"中止降落 + **有界脱离爬升**"：限速/限高/限时、每架次一次（`estimator_guard.escape_*`，
-  低位原因码 13）；结束后停发意图，由 PX4 按 Offboard 丢失兜底悬停；
-- **③** 不自动降落、不自动返航、不空中上锁、不自动重试切模式、不纠偏估计。
+- 立即置 **65013 bit14**（`kWarningEstimatorDegraded`）；
+- 打 WARN/ERROR（含级别、判据、数值、当时雷达/真气压/EKF 三路高度、当前状态）；
+- 发 `MAV_CMD_DO_SET_MODE(176)` 切 **`AUTO.LOITER(4/3)`（HOLD 悬停）**，核对 `COMMAND_ACK` 或
+  飞控模式快照（`flight_mode==4 && flight_sub_mode==3`）；仅在入队失败或未确认时按 `command_retry`
+  最多重试 3 次，确认或观察到人工接管后立即停发；
+- 停发一切控制意图 + 冻结任务推进（不返航、不自动降落、不进 S13b、不主动上锁）；
+- L1→L2 升级时补打 ERROR 升级日志，若尚未确认处于 HOLD/人工接管则允许再试一次切 HOLD。
 
-解除只允许「重置任务状态」
-（65020 `type=2`）或进程重启。**只读运行**（未注入命令接口）时只打一条 WARN、
-**不锁存、不冻结**——功能内部按能力判断，不读 `enable_control`。
-**冻结期间 65020 仍可达（2026-11-17 P4b 修复）**：冻结分支里照样调用
-`EvaluateMissionCommand()`，所以锁存期间 65020 **逐条回 65021**——空中（`armed=true`）
-被 `kRejected/kNotOnGround` 拒（悬停中不许重启飞控），**落地 + 已上锁后的重置是解除
-降级锁存的唯一入口**（`ResetSortieState()` 清 `estimator_degraded_`，再按
-`mission.reset_reboot_px4` 走 S1 重启或 S2 回滚），不必重启机载程序。
+解除只允许「重置任务状态」（65020 `type=2`）或进程重启。**只读运行**（未注入命令接口）时只打一条 WARN、
+**不锁存、不冻结**。冻结期间仍调用 `EvaluateMissionCommand()`（保证落地 disarm 后 65020 可达），
+且 `kLanding && landed && !armed` 时正常收口到 S14。
 
 **重置任务状态 = 清状态 + 重启 PX4（2026-11-17 降落与估计器保护 P4b）**：65020
 `type=2` 的职责从"把 S14 拉回 S2"扩为"清空本次任务状态 + 重启 PX4"。准入**只看飞控
@@ -394,7 +388,7 @@ availability、飞行中 S12）由 Task 8 接入；65014 `flags.bit1` 取消、S
 直接回 S2 READY"。**明确不做**：不修复硬件（罗盘失效/Z 轴振动重启后会复发）、不自动
 重启机载程序、不在被拒/无 ACK 后无限重发、不自动解除估计器降级锁存（只清状态）；
 重启不是"修好飞机"，只是把飞控与状态机拉回同一起点（设计与实施口径见
-[`降落与估计器保护设计-2026-11-17.md`](../../docs/降落与估计器保护设计-2026-11-17.md) §6/§6.7）。
+[`降落与估计器保护设计-2026-11-17.md`](../../docs/archive/降落与估计器保护设计-2026-11-17.md) §6/§6.7）。
 
 **人工返航指令 = 受理 + 收口两条 65021（2026-11-17 §11.6 E 项）**：地面站 65020 `type=1`
 "主动返航"受理（空中任务态，或已离地的起飞阶段/已在返航）时只回 `accepted`（"已开始执行"），
@@ -1055,7 +1049,7 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
     S13 仍回 `kCompleted/kAlreadyReturning`。地面站「主动返航」按钮本身只在
     `mission.state ∈ [3,11]` 可点，这条路径主要给脚本/命令行重发用。
   - **S13 拆两段（2026-11-17，降落与估计器保护 P2；设计
-    [`降落与估计器保护设计-2026-11-17.md`](../../docs/降落与估计器保护设计-2026-11-17.md) §4）**：
+    [`降落与估计器保护设计-2026-11-17.md`](../../docs/archive/降落与估计器保护设计-2026-11-17.md) §4）**：
     旧流程 S13 发一次 `AUTO.LAND` 后即放手，27m 全程无人监督；2026-11-17 10:24 现场
     EKF 全状态重置把 `local z` 平移 9m，PX4 以为已触地而砍推力 → 翻滚。现在把最后一段
     高度留在我们手里，**不新增状态编号**（仍是 `kLanding`），内部用两个标志分段：
@@ -1083,44 +1077,13 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
     - **交段判据**：相对高度 ≤ `descend_target_ag_m + handover_alt_tolerance_m`(0.15)
       且 `|vz| ≤ handover_vz_mps`(0.2) 且 `水平误差 ≤ handover_horizontal_m`(0.5)，
       连续保持 `handover_hold`(500ms)。判据里的"相对高度"就是上面那个**决策高度**。
-    - **三条保护（缺一不可，设计 §4.5）**：
-      ① **高度源交叉校验**：**对照源随"正在用的高度源"变**（2026-11-18 P5）——用雷达时
-      对照气压 AGL（同为"离地"口径，最贴近同一物理量；气压不可用则退 EKF 差分），
-      用气压时对照 EKF 差分（专抓 EKF 高度重置），用 EKF（含 `radar.enabled=false` 的旧
-      路径）时对照气压 AGL（**P2 原逻辑，必须逐位保留**）。两者之差 > `baro_mismatch_m`(1.5m)
-      持续 `baro_mismatch_hold`(2s) → 锁存 + WARN + **中止降落（P8'，2026-11-19）**：
-      不再交 PX4 `AUTO.LAND`（它的 land detector 用的是同一个不可信的高度，2026-11-17
-      就是这么摔的），改为有界爬升脱离（复用 `estimator_guard.escape_*`）+ 等飞手；
-      `landing.abort_on_mismatch=false` 回滚成"立即交 S13b"；
-      没有可用对照源时跳过（不冒充证据）；
-      ② **低空水平漂移**：相对高度 ≤ `descend_slow_zone_m`(3m) 且（水平误差 > 1.0m 或地速
-      > 0.5m/s）→ 立即交 S13b（宁可让 PX4 落，也不在 1m 高度画圈）；这两个门限是冻结值，
-      不进配置（`kLandingLowAltitudeDriftM` / `kLandingLowAltitudeDriftSpeedMps`）；
-      ③ **控制权保持**：每拍必须能发布可用意图。`FlightController` 没有回执通道，
-      因此把"被拒"落到本模块**能看见**的不可用条件上：无局部位置 / 无高度基准 /
-      **单一高度出口三条都不可用** / 无 Home 水平目标 / Home 落在围栏外（控制器会
-      `ClampIntoPolygon` 把落点带偏）。连续 `kLandingIntentUnusableFrames`(10 拍 = 1s)
-      不可用 → 交 S13b，途中按 `ShouldLogThrottled` 记累计计数。
-    - **落地确认门禁（2026-11-18 P5，仅 `radar.enabled=true` 生效）**：PX4 报 `landed` 且
-      **仍上锁**时，要求单一高度出口的离地高度 ≤ `landing.landed_max_agl_m`（默认 1.0m，
-      0=关闭）才认账并发 DISARM；矛盾持续超过 `landing.landed_agl_timeout_ms`（默认 3000ms）
-      则**按 PX4 处置**继续 DISARM 并打一条 ERROR（避免雷达卡死时任务永远收不了尾）。
-      **能力边界**：这条只约束"我们是否认账并上锁"，**拦不住** PX4 在 `AUTO.LAND` 里自己的
-      land detector 决策（它判已落地就砍推力）。**为什么只在 `radar.enabled=true` 时生效**：
-      P5 之前没有独立高度见证，拿 EKF 自己当见证等于自证。
-    - **兜底**：`landing.descent_timeout`(120s) 到点即交 S13b（27m 按 0.8m/s 约 33s）；
-      控制权被抢（PX4 离开 Offboard 且非 AUTO.LAND）沿用 `landing_takeover_ = true`，
-      只等落地、不抢回控制权。
-    - **围栏前置判据（设计 §4.6）**：S13a **首拍**（决策线程，不是在状态迁移里——迁移可能
-      由测试钩子从其它线程触发，读飞行快照不安全）判 Home 水平目标是否在多边形内；
-      不在界内（或水平目标不可用）→ WARN + 跳过 S13a 直接 S13b。
-    - **`SetCommandSender` 消费点新增**：S13a 不新增命令，只是把"发 AUTO.LAND 的时机"
-      从"进入 S13 立刻"改为"交段判据满足/保护命中/超时"。
-  - **S13/S14 收口**：落地后若仍 armed 发 `MAV_CMD_COMPONENT_ARM_DISARM`（0）；确认
-    disarmed → S14。正常返航不使用 PX4 自动 RTL；PX4 已接管则只监控 landed/disarmed。
-  - **配置**：`MissionStateMachineConfig::landing`（`config::LandingConfig`，`landing` 节，
-    14 个 key，其中 `landed_max_agl_m`/`landed_agl_timeout_ms` 为 P5 落地确认门禁用；
-    `enabled=false` 是回滚开关），构造期 `LandingConfig::Validate()` 兜底。
+    - **S13a 保护（2026-11-25 重构精简）**：
+      - 高度一致性校验（原保护 1 与无 hold 入口/交段门禁）已彻底移出 S13a，统一归 `EstimatorGuard` L1/L2 承担（命中直接置 bit14 + 切 `AUTO.LOITER(4/3)` HOLD 并冻结，消除多套阈值打架与漏报 bit14）；
+      - **低空水平漂移（保护 2）**：相对高度 ≤ `descend_slow_zone_m`（默认 **`3.5 m`**，匹配 `0.7×EKF2_RNG_A_HMAX(5.0)`）且（水平误差 > 1.0 m 或地速 > 0.5 m/s）→ 立即交 S13b；
+      - **控制权保持（保护 3）**：无局部位置 / 无高度基准 / 单一高度出口三条都不可用 / 无 Home 水平目标 / Home 落在围栏外，连续 10 拍 → 交 S13b；
+      - **兜底**：`landing.descent_timeout`(120 s) 到点交 S13b；控制权被 PX4 接管则置 `landing_takeover_ = true` 只监控不争控。
+    - **S13b 收口安全红线（2026-11-25 裁决 D5）**：**S13b 彻底删除全部机载主动发 `DISARM(400)` 代码**（以及 `landed_max_agl_m` / `landed_agl_timeout_ms` 逻辑），只监视 `flight.landed_state_valid && flight.landed && !flight.armed` 收口到 S14；触地上锁 100% 交由 PX4 `COM_DISARM_LAND=2.0 s` 或人工完成。
+    - **配置**：`MissionStateMachineConfig::landing`（`config::LandingConfig`，10 键，`descend_slow_zone_m=3.5`，旧版 6 个冗余键解析期静默忽略；`enabled=false` 是回滚开关）。
   - **配置**：`MissionStateMachineConfig::return_home`（`config::ReturnHomeConfig`，
     默认 `enabled=true`；`interception`/`return_home` 两节已接入 JSON 加载）。
     捕网执行器隔离用例显式 `enabled=false`。
@@ -1129,24 +1092,21 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
     冻结为双目测距极限 8m，下限仍占位）；
     V1 返航段可通过测试钩子/测试用例或显式开启配置驱动。多发命中判据/再交战策略
     V2 立项；`MissionStatus` 结果字段暂不新增（用状态+日志）。
-- **估计器降级处置（2026-11-17，降落与估计器保护 P3）**：`EstimatorGuard` 从"看得见
-  但不动作"的观测层接进决策链。命中即**切 POSCTL 悬停 + 停发一切控制意图 + 冻结任务
-  推进**，把飞机交给飞手（设计 §5，实施口径以 §5.6 为准）：
+- **估计器降级处置（2026-11-25 重构）**：`EstimatorGuard` 改为 L1（`kHeightWarning`）/ L2（`kFault`）
+  可升级两级模型，命中统一置 **65013 bit14** + 切 **`AUTO.LOITER(4/3)` HOLD 悬停（校验 ACK/模式）** +
+  停发一切控制意图 + 冻结任务推进（方案见 [`降落与估计器保护重构方案-2026-11-25.md`](../../docs/降落与估计器保护重构方案-2026-11-25.md)）：
 
   | 项 | 实现事实 |
   |---|---|
-  | 接线点 | `Evaluate()` **首行**调 `EvaluateEstimatorGuard(now_ms)`（在拦截设备推进 `UpdateInterceptionDevice()` 之前），每决策拍（100 ms）取最新 `FlightStateSnapshot` 调一次 `EstimatorGuard::Update(state, now_ms, state.armed)`；无快照时直接跳过。`EstimatorGuard` 无内部同步，**只在决策线程调用** |
-  | 判据与锁存 | **5 条判据**（2026-11-19 v2 收窄：STATUSTEXT EKF 关键字 / `ESTIMATOR_STATUS.flags` bit10·bit11 / 局部位置超时 / 单拍跳变 / 两路高度不一致）任一命中 → `estimator_degraded_`（`std::atomic<bool>`）**锁存**；判据模块内部同样锁存，不因后续帧好转自动恢复。清除只有两条：65020 `type=2`「重置任务状态」经 `ResetSortieState()`，或进程重启（`Start()` 走同一份清单） |
-  | 切 POSCTL（一次性） | 已注入命令接口时发 `MAV_CMD_DO_SET_MODE(176)`：`param1=1`（custom mode enabled）/`param2=3`（PX4 主模式 POSCTL）/`param3=0`，其余 0；**入队成功后永不再发**，全程最多一帧。仅当 `SendCommand` 返回 false（命令没离开本机：链路未就绪/队列满）时按 `return_home.command_retry`（默认 1000 ms）重试，**最多 3 次**；3 次都失败打一条 ERROR 交飞手 |
-  | 早返回冻结分支 | 锁存后 `Evaluate()` 在 `UpdateInterceptionDevice()` 之后**早返回**：跳过分配入口/自动起飞时序/电池守卫/任务指令/围栏守卫/目标看门狗/交接等待/引导越界告警/交接/S9-S10 入口与拦截执行/位置与视觉伺服意图/围栏与出区保持意图/热备份/S11~S14 返航降落整链——即**不发任何控制意图、不推进任何状态**；只保留告警位维护（仅 `kWarningNavigationUnavailable`）与 `MissionStatus` 周期发布。拦截设备**自身**时序（ACK/保持/复位）仍按拍推进，被跳过的是拦截**决策** |
-  | 唯一允许的迁移 | `kLanding` 且 `landed_state_valid && landed && !armed` → S14，日志 `任务结束: S14 DISARMED（估计器降级期间收口）`。**不发 DISARM**：判据前提就是位置/高度不可信，`landed` 也是用坏估计判出来的，空中上锁等于摔机；落地后由 PX4 `COM_DISARM_LAND` 或操作员手动上锁，机载只认"已上锁"这个事实 |
-  | 与 P2 保护 1 的优先级 | S13a 期间两路高度差超限会同时命中 P2 保护 1 与 P3 判据（`kHeightMismatch`）。**P8' 起两处语义一致**：保护 1 自己就走"中止降落 + 有界爬升"，不再交 `AUTO.LAND`；若 P3 先锁存，则走估计器降级冻结/②'，同样不交段 |
-  | 能力判断而非装配门禁 | 未注入命令接口（只读运行）：只打一条 WARN，**不锁存、不冻结**；功能内部不读 `enable_control`，只看 `command_sender_ == nullptr` |
-  | 对外可观测 | 新增**非虚** `EstimatorDegraded()`（测试/SITL 断言用，不扩张 `IMissionStateMachine`）；降级状态本期**不进 65013**（设计 Q1），机载 WARN + 10 s 存活摘要是全部出口 |
-  | 配置 | `estimator_guard` 节 **9 键**（`enabled` + 8 个阈值/掩码；2026-11-19 v2 由 13 键收窄），`DroneApplication::BindTopics` 整节注入 `MissionStateMachineConfig::estimator_guard`；`config::EstimatorGuardConfig` → `EstimatorGuardThresholds` 的换算唯一发生在 `mission_state_machine.cpp` 的 `ToEstimatorThresholds()`；`enabled=false` 是唯一回滚开关 |
+  | 接线点 | `Evaluate()` 首行调 `EvaluateEstimatorGuard(now_ms)`，每决策拍（100 ms）传 `FlightStateSnapshot` + `radar_.ToGateParams()` 调 `EstimatorGuard::Update(...)` |
+  | 判据与升级 | L2 瞬时判据（`warn_statustext` / `flags 0xC00` / 局部位置超时 `1000 ms` / 单拍跳变）与 L1 持续判据（雷达优先 `1.5 m` / 真气压 `altitude_monotonic` 回退 `2.5 m`，持续 `3000 ms`）。L1 锁存后仍持续评估 L2，命中即升级为 `kFault` |
+  | 切 HOLD(4/3) + ACK/模式确认 | 已注入命令接口时发 `MAV_CMD_DO_SET_MODE(176)`：`param1=1` / `param2=4`（AUTO） / `param3=3`（LOITER/HOLD）；核对 `COMMAND_ACK(176, ACCEPTED)` 或飞控模式快照 `flight_mode==4 && flight_sub_mode==3`；未确认且未人工接管时按 `return_home.command_retry` 有限重试最多 3 次；L1→L2 升级时若仍未确认且未人工接管允许额外再试 1 次 |
+  | 早返回冻结分支 | 锁存后 `Evaluate()` 停发一切控制意图、不推进任务，仅保留 `EvaluateMissionCommand()`（保证落地 disarm 后 65020 `type=2` 可达）、告警位（含 bit14）与 65013 周期发布；`kLanding && landed && !armed` 正常收口 S14（绝不主动发 `DISARM`） |
+  | 对外可观测 | 非虚接口 `EstimatorDegraded()` 与 `EstimatorGuardSeverity()`（替代原 `EscapeClimbActive()`）；65013 置 bit14（`kWarningEstimatorDegraded`） |
+  | 配置 | `estimator_guard` 节 **10 键**（含新增 `radar_height_mismatch_m=1.5`，`height_mismatch_m=2.5`，`local_position_stale_ms=1000`；删 `escape_*` 旧键静默忽略）；`enabled=false` 唯一回滚开关 |
 - **起飞前门禁（2026-11-18，H 项）**：`EvaluatePreflightGate(now_ms)` 每决策拍评估地面这一层的
   判据并**锁存**，结论供受理 65014 时读取。设计口径见
-  [`降落与估计器保护设计-2026-11-17.md`](../../docs/降落与估计器保护设计-2026-11-17.md) §11.6，
+  [`降落与估计器保护设计-2026-11-17.md`](../../docs/archive/降落与估计器保护设计-2026-11-17.md) §11.6，
   判据表与 PX4 预检的分工见 [`状态机设计.md`](../../docs/状态机设计.md) §6.6：
 
   | 项 | 实现事实 |
@@ -1257,26 +1217,15 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
   后按 PX4 处置继续 DISARM：
   `S13b 落地确认: 矛盾已持续 3010ms（PX4 landed vs 雷达AGL=1.83m > 1.00m），按 PX4 处置继续 DISARM；landing.landed_max_agl_m=0 可关闭该门禁`。
 
-估计器降级处置（2026-11-17 P3；判据模块 `EstimatorGuard` 本身**不打日志**，日志全部在状态机侧）：
+估计器降级处置（2026-11-25 重构；判据模块 `EstimatorGuard` 本身**不打日志**，日志全部在状态机侧）：
 
-- INFO（构造期，一行含全部生效阈值）：
-  `估计器降级处置: 启用（命中即切 POSCTL + 停发意图 + 冻结任务）（z跳变>x.xxm xy跳变>x.xxm
-  两路高度不一致>x.xxm@xxxxms 局部位置超时>xxxms 估计器故障位掩码=0x…）`；关闭时前缀为
-  `估计器降级处置: 关闭（回滚开关 estimator_guard.enabled=false：判据不跑）`。
-- WARN（**每次降级一条**）：② 级为 `估计器降级: 切 POSCTL 悬停，请飞手切 STABILIZED 接管:
-  判据=<判据中文名> 数值=<数值> 判定耗时=<ms>ms 模式命令=已入队（POSCTL 3/0）/入队失败（将重试）
-  state=<状态名>`；②' 级为 `估计器降级（②' 中止降落）: 两路高度不一致（只报差值、不判谁坏），
-  不切 POSCTL（会追错高度），改为有界爬升脱离 …`，爬升结束再打一条
-  `②' 有界爬升结束: 累计上升=…m 用时=…ms（上限 …）…`。
-- WARN（只读运行，**一条**，`estimator_mode_unavailable_logged_` 节流）：
-  `估计器降级判据命中（命令接口未注入：只读运行，不处置）: 判据=… 数值=… armed=0/1`。
-- INFO（每 10 s 一条**冻结存活摘要**）：`估计器降级冻结中: state=… 判据=…
-  已持续=<s>s 模式命令=已入队/未入队（不发意图/不返航/不降落/不上锁）`。
-- ERROR（3 次入队都失败）：`估计器降级: 切 POSCTL 连续 3 次入队失败，模式仍在原状态，
-  请飞手立即接管（STABILIZED）`。
-- INFO（S14 收口）：`任务结束: S14 DISARMED（估计器降级期间收口），拦截结果=已发射/未发射`。
-- 另：`任务状态机创建: …` 与 `任务状态机启动` 两条日志不再带历史遗留的 `shadow=true`
-  前缀（2026-11-17 清理；运行模式语义只由装配层与运行模式文档定义）。
+- INFO（构造期）：`估计器保护配置: 启用（L1/L2 统一置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK、停发意图并冻结任务）（z跳变>..m xy跳变>..m 雷达不一致>..m 真气压不一致>..m@..ms 局部位置超时>..ms 估计器故障位掩码=0x…）`；
+- WARN/ERROR（首次触发一条）：`估计器保护触发 [L1高度预警/L2严重故障]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: 判据=… 数值=… 雷达=… 真气压=… EKF=… 模式命令=… state=…`；
+- ERROR（L1→L2 升级一条）：`估计器保护升级 [L1->L2严重故障]: 判据=… 数值=… 雷达=… 真气压=… EKF=… HOLD确认=… state=…`；
+- INFO（确认或人工接管）：`估计器保护: HOLD(AUTO.LOITER 4/3) 已确认…` / `估计器保护: 检测到人工接管模式（mode=…），停止 HOLD 切模式重试`；
+- ERROR（重试耗尽未确认）：`估计器保护: 切 AUTO.LOITER(HOLD 4/3) 尝试 N 次仍未确认，请飞手立即接管`；
+- WARN（只读运行一条）：`估计器降级判据命中（命令接口未注入：只读运行，不处置）: 级别=… 判据=… 数值=… 雷达=… 真气压=… EKF=… armed=0/1`；
+- INFO（每 10 s 存活摘要）：`估计器保护冻结中 [L1/L2]: state=… 判据=… 已持续=<s>s HOLD确认=是/否 尝试=N/M 飞控模式=…`。
 
 起飞前门禁（2026-11-18 H 项；都是"能不能起飞"级别的安全事件，**不节流**）：
 
@@ -1514,31 +1463,16 @@ ctest --test-dir build --output-on-failure
     设定值、转 S13 仅监控，不再发 AUTO.LAND（176）。
   - `MakeNetActuatorTestConfig` 显式 `return_home.enabled=false`，保持捕网
     执行器用例的 S10 停留/显式离开语义不变。
-- 降落两段（2026-11-17 P2；`MakeLandingDescentTestConfig` = `MakeReturnHomeTestConfig`
-  + 默认 `landing` 节，用例都注入 `SetCommandSender`，因此自动走 S13a→S13b）：
-  - `Landing_DescentReachesHandover`：相对高度 10m → 主降速档意图
-    （reason 低位 12、目标 (Home, −1.2)、`max_speed_mps=0.8`、无前馈、不指定航向、
-    带 bit31）→ 2.5m 切低速档 0.3 → 1.2m 稳定 500ms 后发 176（param2=4/param3=6）
-    → landed+disarmed 收口 S14；
-  - `Landing_BaroMismatchSkipsToPx4`：气压 AGL 5m vs EKF 10m（偏差 5m）持续
-    `baro_mismatch_hold=500ms` → 中止降落（有界爬升）、不发 176（全程只喂 10m 高度，因此 176 只能来自保护）；
-  - `Landing_LowAltitudeDriftSkipsToPx4`：相对高度 2.5m、水平误差 1.2m → 立即交 PX4；
-  - `Landing_DescentTimeout`：相对高度恒 10m（永不满足交段）→ `descent_timeout=10s`
-    前不得发 176，到点后必须交段（配置范围下限 10s，本题按真实时钟等待）；
-  - `Landing_RollbackSwitchKeepsOldPath`：`landing.enabled=false` → 直接发 AUTO.LAND，
-    且**一条** reason=12 的降落意图都不许出现（回滚语义＝2026-11 之前的旧行为）。
-- 估计器降级处置（2026-11-17 P3；`MissionStateMachineTest.EstimatorGuard_*`，快照 helper
-  `MakeEstimatorGuardFlight()` / `PublishEstimatorGuardFlight()` 在既有返航/降落快照上
-  补 `local_position_time_valid/time_ms`，**时间戳必须单调递增**，否则判据首个 armed 拍
-  就会判"局部位置超时"，用例验证的就不再是注入的跳变）：
-  - `EstimatorGuard_DegradedSwitchesToPosctlOnceAndLatches`：局部位置新鲜、上锁、z 单拍
-    0→9 m 跳变 → 锁存 `EstimatorDegraded()`、恰好一条 176（`param1=1`/`param2=3`/
-    `param3=0`，`param4~7=0`）；再连续喂同等跳变仍只有这一条（锁存后不重复切模式）；
-  - `EstimatorGuard_DisarmedDoesNotReact`：未上锁时 0↔9 m 往复 + 末帧缺局部位置时间戳
-    → 不锁存、0 条 176（命令接口已注入，证明"没切模式"不是没地方发，而是判据没动作）；
-  - `EstimatorGuard_FreezesMissionAndStopsIntents`：S13a 中注入 z −10→−19 m 跳变 →
-    状态留在 `kLanding`、1.5 s 内 0 条控制意图、无 `AUTO.LAND(4/6)`（176 只有切 POSCTL
-    的那一条）。
+- 降落两段与安全红线（2026-11-25 重构）：
+  - `Landing_DescentReachesHandover`：10 m 主降速 0.8 m/s → `≤3.5 m` 切低速档 0.3 m/s → 1.2 m 保持 500 ms 发 `AUTO.LAND(4/6)` → `landed && !armed` 收口 S14（全程 0 次 400 DISARM）；
+  - `Landing_HeightMismatchHandledByEstimatorGuardToHold`：S13a 高度不一致由 `EstimatorGuard` 触发 L1，置 65013 bit14 + 切 `AUTO.LOITER(4/3)` HOLD + 停发一切意图（不交 `AUTO.LAND`、不做有界爬升）；
+  - `Landing_NeverSendsDisarmAndClosesOnPx4Disarmed`：S13b 即使 `landed && armed`（无论雷达 2.0 m 或 0.3 m）也绝不发 `DISARM(400)`，仅等 PX4 `COM_DISARM_LAND` 自主上锁（`!armed`）后收口 S14；
+  - `Landing_LowAltitudeDriftSkipsToPx4` / `Landing_DescentTimeout` / `Landing_RollbackSwitchKeepsOldPath`。
+- 估计器保护（2026-11-25 重构）：
+  - `EstimatorGuard_DegradedSwitchesToHoldOnceAfterConfirmAndLatches`：L2 跳变触发 `DO_SET_MODE(4/3)` HOLD + ACK/模式确认后永不再发；
+  - `EstimatorGuard_RetriesHoldUpToThreeTimesWhenUnconfirmed`：未收到 ACK 且未进入 4/3 时按间隔最多发 3 次即停；
+  - `EstimatorGuard_HeightWarningUpgradesToFaultAndAllowsExtraRetry`：L1 高度不一致先切 HOLD + 置 bit14，后续垂直跳变升级为 L2 `kFault` 并允许额外再试 1 次；
+  - `EstimatorGuard_DisarmedDoesNotReact` / `EstimatorGuard_FreezesMissionAndStopsIntents` / `EstimatorGuard_ReportsEstimatorDegradedWarningBit`。
 - **既有用例的工厂统一关闭判据**：`mission_state_machine_test.cpp` 里所有既有
   `MissionStateMachineConfig` 工厂（含派生工厂）都关闭判据——底座工厂里显式写了
   `config.estimator_guard.enabled = false`：它们的快照不模拟 `LOCAL_POSITION_NED`

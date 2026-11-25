@@ -38,9 +38,9 @@ FlightStateSnapshot NormalState(uint64_t stamp_ms) {
     state.home_local_z_valid = true;
     state.home_local_z_m = 0.f;  // 相对高度 = base - local_z = 10m
     state.baro_altitude_valid = true;
-    state.baro_amsl_m = 500.f;
+    state.baro_monotonic_m = 500.f;
     state.baro_takeoff_ref_valid = true;
-    state.baro_takeoff_ref_amsl_m = 490.f;  // 气压 AGL = 10m，与 EKF 一致
+    state.baro_takeoff_ref_monotonic_m = 490.f;  // 气压 AGL = 10m，与 EKF 一致
     state.sensors_status_valid = true;
     state.sensors_present = 0x200007u;  // GYRO|ACCEL|MAG|AHRS
     state.sensors_health = state.sensors_present;
@@ -79,7 +79,7 @@ TEST(EstimatorGuardTest, 正常下降不因单拍位移误报) {
         auto state = NormalState(stamp);
         state.local_z_m = static_cast<float>(z);
         state.vz_mps = 0.8f;  // 向下为正
-        state.baro_amsl_m = 490.f + static_cast<float>(-z);
+        state.baro_monotonic_m = 490.f + static_cast<float>(-z);
         ASSERT_FALSE(guard.Update(state, stamp, true).degraded) << "第 " << i << " 帧误报";
         z += 0.8 * 0.04;
         stamp += 40;
@@ -107,32 +107,47 @@ TEST(EstimatorGuardTest, 水平位置跳变命中但被真实高速位移排除)
     EXPECT_FALSE(fast.Update(second, 2040, true).degraded);
 }
 
-TEST(EstimatorGuardTest, 局部位置遥测超时判降级) {
+TEST(EstimatorGuardTest, 局部位置遥测超时默认1000ms判L2故障) {
     EstimatorGuard guard;
     auto state = NormalState(1000);
-    // 600ms 没更新超过 500ms 门限，且位置值本身没变。
-    const auto result = guard.Update(state, 1600, true);
+    // 默认超时 1000ms：600ms 和 1000ms 都不应触发（抗串口偶发抖动）。
+    EXPECT_FALSE(guard.Update(state, 1600, true).degraded);
+    EXPECT_FALSE(guard.Update(state, 2000, true).degraded);
+    // 1001ms 超过默认 1000ms 门限，一拍命中 L2 kFault。
+    const auto result = guard.Update(state, 2001, true);
     ASSERT_TRUE(result.degraded);
+    EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
     EXPECT_EQ(result.issue, EstimatorIssue::kLocalPositionStale);
 }
 
-TEST(EstimatorGuardTest, 两路高度不一致持续三秒命中) {
+TEST(EstimatorGuardTest, 无雷达时真气压与EKF不一致超2_5m持续三秒命中L1) {
     EstimatorGuard guard;
     uint64_t stamp = 1000;
-    // EKF 说 10m、气压说 1m（EKF 被重置但 z 是"自洽"的缓慢平移，跳变判据抓不到）。
+    // 先验证 2.2m（<= 默认 2.5m 门限）持续 4s 不会误报（放宽至 2.5m 留足气压漂移余量）。
     for (int i = 0; i < 40; ++i) {
         auto state = NormalState(stamp);
-        state.baro_amsl_m = 491.f;  // 气压 AGL = 1m → 差 9m
+        state.baro_monotonic_m = 497.8f;  // 气压 AGL = 7.8m，与 EKF 10m 差 2.2m
+        EXPECT_FALSE(guard.Update(state, stamp, true).degraded);
+        stamp += 100;
+    }
+
+    // EKF 说 10m、真气压说 1m（差 9m > 2.5m）：持续 3000ms 命中 L1 kHeightWarning。
+    const uint64_t diverge_start = stamp;
+    for (int i = 0; i < 40; ++i) {
+        auto state = NormalState(stamp);
+        state.baro_monotonic_m = 491.f;  // 气压 AGL = 1m → 差 9m
         const auto result = guard.Update(state, stamp, true);
         if (result.degraded) {
+            EXPECT_EQ(result.severity, EstimatorSeverity::kHeightWarning);
             EXPECT_EQ(result.issue, EstimatorIssue::kHeightMismatch);
-            EXPECT_GE(stamp, 4000u)
+            EXPECT_EQ(result.height_compare_source, HeightCompareSource::kBaroVsEkf);
+            EXPECT_GE(stamp - diverge_start, 3000u)
                 << "应持续 3000ms 才判，实际在第 " << i << " 帧就报了";
             return;
         }
         stamp += 100;
     }
-    FAIL() << "两路高度差 9m 持续 3.9s 仍未判降级";
+    FAIL() << "两路高度差 9m 持续 3.9s 仍未判 L1 预警";
 }
 
 TEST(EstimatorGuardTest, 高度不一致只报差值不判谁坏) {
@@ -141,7 +156,7 @@ TEST(EstimatorGuardTest, 高度不一致只报差值不判谁坏) {
     EstimatorGuardResult last;
     for (int i = 0; i < 40; ++i) {
         auto state = NormalState(stamp);
-        state.baro_amsl_m = 494.f;  // 气压 AGL = 4m，与 EKF 的 10m 差 6m
+        state.baro_monotonic_m = 494.f;  // 气压 AGL = 4m，与 EKF 的 10m 差 6m
         last = guard.Update(state, stamp, true);
         if (last.degraded) {
             break;
@@ -149,9 +164,147 @@ TEST(EstimatorGuardTest, 高度不一致只报差值不判谁坏) {
         stamp += 100;
     }
     ASSERT_TRUE(last.degraded);
+    EXPECT_EQ(last.severity, EstimatorSeverity::kHeightWarning);
     EXPECT_EQ(last.issue, EstimatorIssue::kHeightMismatch);
+    EXPECT_EQ(last.height_compare_source, HeightCompareSource::kBaroVsEkf);
     // 结果里只有"差多少"，没有"谁坏"：magnitude 是两个高度量的绝对差。
     EXPECT_NEAR(last.magnitude, 6.0, 0.01);
+}
+
+TEST(EstimatorGuardTest, 低空雷达有效时优先使用1_5m门限不可用时回退真气压2_5m) {
+    common::RadarGateParams gate;
+    gate.enabled = true;
+    gate.min_signal_quality = 30;
+    gate.stale_ms = 200;
+
+    // 1) 雷达有效：EKF 4.0m、真气压 4.0m（一致），但雷达 2.0m（差 2.0m > 1.5m）→ 命中 L1（雷达 vs EKF）。
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        EstimatorGuardResult hit;
+        for (int i = 0; i < 40; ++i) {
+            auto state = NormalState(stamp);
+            state.local_z_m = -4.0f;          // EKF 4.0m
+            state.baro_monotonic_m = 494.0f;  // 真气压 4.0m（与 EKF 一致）
+            state.distance_valid = true;
+            state.distance_time_valid = true;
+            state.distance_time_ms = stamp;
+            state.distance_m = 2.0f;          // 雷达 2.0m，差 2.0m > 1.5m
+            state.distance_min_m = 0.2f;
+            state.distance_max_m = 8.0f;
+            state.distance_orientation = common::kDistanceOrientationDownward;
+            state.distance_signal_quality = 0;
+            hit = guard.Update(state, stamp, true, gate);
+            if (hit.degraded) {
+                break;
+            }
+            stamp += 100;
+        }
+        ASSERT_TRUE(hit.degraded);
+        EXPECT_EQ(hit.severity, EstimatorSeverity::kHeightWarning);
+        EXPECT_EQ(hit.issue, EstimatorIssue::kHeightMismatch);
+        EXPECT_EQ(hit.height_compare_source, HeightCompareSource::kRadarVsEkf);
+        EXPECT_NEAR(hit.magnitude, 2.0, 0.01);
+    }
+
+    // 2) 雷达超量程/过期（不可用）：回退真气压 2.5m 门限（差 2.0m 不触发，差 3.0m 触发 kBaroVsEkf）。
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        for (int i = 0; i < 40; ++i) {
+            auto state = NormalState(stamp);
+            state.local_z_m = -10.0f;          // EKF 10.0m
+            state.baro_monotonic_m = 498.0f;   // 真气压 8.0m（差 2.0m <= 2.5m）
+            state.distance_valid = false;      // 高空超量程无测量
+            state.distance_time_valid = true;
+            state.distance_time_ms = stamp;
+            EXPECT_FALSE(guard.Update(state, stamp, true, gate).degraded);
+            stamp += 100;
+        }
+        EstimatorGuardResult hit;
+        for (int i = 0; i < 40; ++i) {
+            auto state = NormalState(stamp);
+            state.local_z_m = -10.0f;          // EKF 10.0m
+            state.baro_monotonic_m = 497.0f;   // 真气压 7.0m（差 3.0m > 2.5m）
+            state.distance_valid = false;
+            state.distance_time_valid = true;
+            state.distance_time_ms = stamp;
+            hit = guard.Update(state, stamp, true, gate);
+            if (hit.degraded) {
+                break;
+            }
+            stamp += 100;
+        }
+        ASSERT_TRUE(hit.degraded);
+        EXPECT_EQ(hit.severity, EstimatorSeverity::kHeightWarning);
+        EXPECT_EQ(hit.height_compare_source, HeightCompareSource::kBaroVsEkf);
+        EXPECT_NEAR(hit.magnitude, 3.0, 0.01);
+    }
+}
+
+TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级为L2故障) {
+    auto trigger_l1 = [](EstimatorGuard& guard, uint64_t& stamp) {
+        for (int i = 0; i < 40; ++i) {
+            auto state = NormalState(stamp);
+            state.baro_monotonic_m = 491.f;  // 气压 AGL 1m vs EKF 10m
+            const auto r = guard.Update(state, stamp, true);
+            if (r.degraded) {
+                ASSERT_EQ(r.severity, EstimatorSeverity::kHeightWarning);
+                ASSERT_EQ(r.issue, EstimatorIssue::kHeightMismatch);
+                return;
+            }
+            stamp += 100;
+        }
+        FAIL() << "前置条件：未能触发 L1";
+    };
+
+    // 1) L1 → L2（EKF 单拍跳变升级）
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        trigger_l1(guard, stamp);
+        stamp += 40;
+        auto jumped = NormalState(stamp);
+        jumped.local_z_m = 1.f;  // 跳变 11m
+        const auto upgraded = guard.Update(jumped, stamp, true);
+        EXPECT_EQ(upgraded.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(upgraded.issue, EstimatorIssue::kVerticalJump);
+        EXPECT_NEAR(upgraded.magnitude, 11.0, 0.01);
+    }
+
+    // 2) L1 → L2（ESTIMATOR_STATUS.flags 升级）
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        trigger_l1(guard, stamp);
+        stamp += 100;
+        auto flagged = NormalState(stamp);
+        flagged.estimator_status_valid = true;
+        flagged.estimator_flags = kEstimatorFlagAccelError;
+        const auto upgraded = guard.Update(flagged, stamp, true);
+        EXPECT_EQ(upgraded.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(upgraded.issue, EstimatorIssue::kEstimatorFlag);
+    }
+
+    // 3) L1 → L2（warn_statustext 升级，且不会被普通 INFO statustext 干扰）
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        trigger_l1(guard, stamp);
+        stamp += 100;
+        auto warn_state = NormalState(stamp);
+        warn_state.statustext_valid = true;
+        warn_state.statustext_severity = 6;  // INFO 留在普通缓冲
+        warn_state.statustext_text = "EKF2 IMU0 is using GPS";
+        warn_state.statustext_time_ms = stamp;
+        warn_state.warn_statustext_valid = true;
+        warn_state.warn_statustext_severity = 4;  // WARNING 保留在独立缓冲
+        warn_state.warn_statustext_text = "[ekf2] primary EKF changed 0 -> 1";
+        warn_state.warn_statustext_time_ms = stamp;
+        const auto upgraded = guard.Update(warn_state, stamp, true);
+        EXPECT_EQ(upgraded.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(upgraded.issue, EstimatorIssue::kStatustext);
+    }
 }
 
 TEST(EstimatorGuardTest, 传感器健康位掉线不再判降级) {
@@ -188,19 +341,21 @@ TEST(EstimatorGuardTest, PX4估计器告警文本触发但INFO不触发) {
     EstimatorGuard guard;
     auto info = NormalState(1000);
     info.statustext_valid = true;
-    info.statustext_severity = 6;  // INFO
+    info.statustext_severity = 6;  // INFO 不进 warn_statustext_*
     info.statustext_text = "EKF2 IMU0 is using GPS";
     info.statustext_time_ms = 1000;
     EXPECT_FALSE(guard.Update(info, 1000, true).degraded);
 
-    // 现场原文：severity=WARNING，含 "primary EKF changed ... (filter fault)"。
+    // 现场原文：severity=WARNING，含 "primary EKF changed ... (filter fault)"，
+    // 走独立高危缓冲 warn_statustext_*。
     auto warning = NormalState(1100);
-    warning.statustext_valid = true;
-    warning.statustext_severity = 4;  // WARNING
-    warning.statustext_text = "[ekf2] primary EKF changed 0 (filter fault) -> 1";
-    warning.statustext_time_ms = 1100;
+    warning.warn_statustext_valid = true;
+    warning.warn_statustext_severity = 4;  // WARNING
+    warning.warn_statustext_text = "[ekf2] primary EKF changed 0 (filter fault) -> 1";
+    warning.warn_statustext_time_ms = 1100;
     const auto result = guard.Update(warning, 1100, true);
     ASSERT_TRUE(result.degraded);
+    EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
     EXPECT_EQ(result.issue, EstimatorIssue::kStatustext);
 }
 
@@ -275,6 +430,18 @@ TEST(EstimatorGuardTest, flags掩码为0时关闭该判据) {
 }
 
 TEST(EstimatorGuardTest, 判据文案非空且可读) {
+    for (auto sev : {EstimatorSeverity::kOk, EstimatorSeverity::kHeightWarning,
+                     EstimatorSeverity::kFault}) {
+        const char* label = EstimatorSeverityLabel(sev);
+        ASSERT_NE(label, nullptr);
+        EXPECT_GT(std::string(label).size(), 0u);
+    }
+    for (auto src : {HeightCompareSource::kNone, HeightCompareSource::kRadarVsEkf,
+                     HeightCompareSource::kBaroVsEkf}) {
+        const char* label = HeightCompareSourceLabel(src);
+        ASSERT_NE(label, nullptr);
+        EXPECT_GT(std::string(label).size(), 0u);
+    }
     for (auto issue : {EstimatorIssue::kNone, EstimatorIssue::kVerticalJump,
                        EstimatorIssue::kHorizontalJump,
                        EstimatorIssue::kEstimatorFlag,

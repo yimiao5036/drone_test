@@ -11,10 +11,11 @@
 - **运行模式**：`config/config.json` 的 `runtime.enable_control=true`（2026-10-30 起为仓库默认，
   现场实测期）＝**控制运行**；改成 `false` 重启即 **只读运行**（只采日志、不下发控制）。
   定义见 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md)。
-- **估计器降级处置**（2026-11-17 P3）：`EstimatorGuard` 判据命中即**锁存** → 切 `POSCTL(3/0)`、
-  停发一切控制意图、冻结任务推进（不自动返航/降落/上锁），恢复只能「重置任务状态」或重启；
-  `estimator_guard.enabled=false` 是唯一回滚开关。见
-  [`docs/降落与估计器保护设计-2026-11-17.md`](docs/降落与估计器保护设计-2026-11-17.md) §5.6。
+- **估计器降级处置**（2026-11-25 重构已落地，方案见 [`docs/降落与估计器保护重构方案-2026-11-25.md`](docs/降落与估计器保护重构方案-2026-11-25.md)）：
+  `EstimatorGuard` 采用 L1 预警（雷达优先 1.5 m / 真气压 `altitude_monotonic` 回退 2.5 m）/ L2 严重故障可升级两级模型，
+  命中任一级别即置 65013 bit14 + 切 `AUTO.LOITER(4/3)`（HOLD 悬停，校验 ACK/模式）+ 停发控制意图 + 冻结任务推进；
+  S13b 绝不主动发 `DISARM`（上锁由 PX4 `COM_DISARM_LAND=2.0 s` 完成）；`estimator_guard.enabled=false` 是回滚开关。
+  旧设计归档于 [`docs/archive/降落与估计器保护设计-2026-11-17.md`](docs/archive/降落与估计器保护设计-2026-11-17.md)。
 - **重置任务状态会重启飞控**（2026-11-17 P4b）：65020 `type=2` 重置 = 清任务状态 + 重启 PX4
   （发 `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN(246)`，飞控约 20~30 s 不可用；S1 SELF_CHECK 等飞控
   回来，超时 65013 bit10）；`mission.reset_reboot_px4=false` 回滚成"只清状态回 S2"。见同一设计文档 §6.7。
@@ -31,7 +32,7 @@
 ```bash
 cmake -S . -B build
 cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure     # 844/844
+ctest --test-dir build --output-on-failure     # 843/843
 python3 tools/check_docs.py                    # 文档基线/链接检查
 ./build/drone_control                          # 生成 logs/0001_xxx.log
 ```

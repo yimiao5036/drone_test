@@ -756,41 +756,6 @@ void LandingConfig::Validate() const {
         throw std::invalid_argument(
             "landing.descent_timeout_ms 必须在 [10000, 300000]");
     }
-    if (!std::isfinite(baro_mismatch_m) || baro_mismatch_m < 0.5 ||
-        baro_mismatch_m > 5.0) {
-        throw std::invalid_argument(
-            "landing.baro_mismatch_m 必须在 [0.5, 5.0]");
-    }
-    if (baro_mismatch_hold.count() < 500 || baro_mismatch_hold.count() > 10000) {
-        throw std::invalid_argument(
-            "landing.baro_mismatch_hold_ms 必须在 [500, 10000]");
-    }
-    // 交叉校验门限必须大于交段高度容差：否则刚进交段判据就会因 baro 噪声
-    // 判"高度源不一致"，永远不会走正常交段路径。
-    if (baro_mismatch_m <= handover_alt_tolerance_m) {
-        throw std::invalid_argument(
-            "landing.baro_mismatch_m 必须大于 landing.handover_alt_tolerance_m");
-    }
-    // 落地确认门禁（2026-11-18 P5）：0 = 关闭；上限 3 m——PX4 land detector 的量级
-    // 在 1 m 附近，门限放到 3 m 等于关掉它。
-    if (!std::isfinite(landed_max_agl_m) || landed_max_agl_m < 0.0 ||
-        landed_max_agl_m > 3.0) {
-        throw std::invalid_argument(
-            "landing.landed_max_agl_m 必须在 [0.0, 3.0]（0 = 关闭该门禁）");
-    }
-    // 兜底等待：太短会在正常触地瞬态里误放行，太长则雷达卡死时任务收不了尾。
-    if (landed_agl_timeout.count() < 500 || landed_agl_timeout.count() > 30000) {
-        throw std::invalid_argument(
-            "landing.landed_agl_timeout_ms 必须在 [500, 30000]");
-    }
-    // 高度源一致性门禁（P8'，2026-11-19 设计 §15.7）：0 表示关闭，用允许 0 的语义；
-    // 上限 10 m 与 estimator_guard.height_mismatch_m 同一数量级。
-    if (!std::isfinite(require_height_consistency_m) ||
-        require_height_consistency_m < 0.0 ||
-        require_height_consistency_m > 10.0) {
-        throw std::invalid_argument(
-            "landing.require_height_consistency_m 必须在 [0.0, 10.0]（0 = 关闭该判据）");
-    }
 }
 
 void EstimatorGuardConfig::Validate() const {
@@ -825,6 +790,11 @@ void EstimatorGuardConfig::Validate() const {
         throw std::invalid_argument(
             "estimator_guard.height_mismatch_m 必须在 [0.5, 10.0]");
     }
+    if (!std::isfinite(radar_height_mismatch_m) || radar_height_mismatch_m < 0.5 ||
+        radar_height_mismatch_m > 10.0) {
+        throw std::invalid_argument(
+            "estimator_guard.radar_height_mismatch_m 必须在 [0.5, 10.0]");
+    }
     // 持续型判据的 hold：下限挡"单帧尖峰即切模式"，上限挡"迟迟不判"。
     if (height_mismatch_hold.count() < 200 ||
         height_mismatch_hold.count() > 15000) {
@@ -838,24 +808,8 @@ void EstimatorGuardConfig::Validate() const {
         throw std::invalid_argument(
             "estimator_guard.local_position_stale_ms 必须在 [100, 5000]");
     }
-    // ②' 有界爬升（P7'）：速度太慢等于没脱离、太快等于一次自主爬升；高度上限
-    // 只允许"离开地面/离开已降落误判"的几米，时间上限保证它不会变成一段飞行。
-    if (!std::isfinite(escape_climb_mps) || escape_climb_mps < 0.2 ||
-        escape_climb_mps > 2.0) {
-        throw std::invalid_argument(
-            "estimator_guard.escape_climb_mps 必须在 [0.2, 2.0]");
-    }
-    if (!std::isfinite(escape_climb_max_m) || escape_climb_max_m < 1.0 ||
-        escape_climb_max_m > 10.0) {
-        throw std::invalid_argument(
-            "estimator_guard.escape_climb_max_m 必须在 [1.0, 10.0]");
-    }
-    if (escape_climb_max.count() < 500 || escape_climb_max.count() > 15000) {
-        throw std::invalid_argument(
-            "estimator_guard.escape_climb_max_ms 必须在 [500, 15000]");
-    }
     // 掩码刻意不做范围校验：0 是合法语义（bad_estimator_flag_mask=0 关闭该判据），
-    // 位值由调用方按 ESTIMATOR_STATUS_FLAGS 定义填写（bit9/bit10 已由 PX4 源码确认）。
+    // 位值由调用方按 ESTIMATOR_STATUS_FLAGS 定义填写（bit10/bit11 已由 PX4 源码确认）。
 }
 
 void MissionConfig::Validate() const {
@@ -1433,7 +1387,9 @@ AppConfig LoadAppConfig(const std::string& path,
             "（发射后必须有返航收口）");
     }
 
-    // 降落两段（landing 节，2026-11-17 P2）：全部可选，缺席回退默认值。
+    // 降落两段（landing 节，2026-11-25 重构）：老配置残留的 baro_mismatch_* /
+    // landed_max_agl_m / landed_agl_timeout_ms / abort_on_mismatch /
+    // require_height_consistency_m 键静默忽略，保持向后兼容。
     const json landing = root.value("landing", json::object());
     config.landing.enabled = landing.value("enabled", config.landing.enabled);
     config.landing.descend_target_ag_m = ReadOptionalPositiveDouble(
@@ -1455,26 +1411,10 @@ AppConfig LoadAppConfig(const std::string& path,
         landing, "handover_hold_ms", config.landing.handover_hold);
     config.landing.descent_timeout = ReadOptionalPositiveMilliseconds(
         landing, "descent_timeout_ms", config.landing.descent_timeout);
-    config.landing.baro_mismatch_m = ReadOptionalPositiveDouble(
-        landing, "baro_mismatch_m", config.landing.baro_mismatch_m);
-    config.landing.baro_mismatch_hold = ReadOptionalPositiveMilliseconds(
-        landing, "baro_mismatch_hold_ms", config.landing.baro_mismatch_hold);
-    // 落地确认门禁（2026-11-18 P5）：0 表示关闭，必须用允许 0 的 helper。
-    config.landing.landed_max_agl_m = ReadOptionalNonNegativeDouble(
-        landing, "landed_max_agl_m", config.landing.landed_max_agl_m);
-    config.landing.landed_agl_timeout = ReadOptionalPositiveMilliseconds(
-        landing, "landed_agl_timeout_ms", config.landing.landed_agl_timeout);
-    // 高度源一致性门禁（P8'，2026-11-19）：abort_on_mismatch=false 回到"立即交 PX4"。
-    config.landing.abort_on_mismatch = landing.value(
-        "abort_on_mismatch", config.landing.abort_on_mismatch);
-    config.landing.require_height_consistency_m = ReadOptionalNonNegativeDouble(
-        landing, "require_height_consistency_m",
-        config.landing.require_height_consistency_m);
     config.landing.Validate();
 
-    // 估计器降级判据与处置（estimator_guard 节，2026-11-17 P3）：全部可选，
-    // 缺席回退 EstimatorGuardThresholds 的默认值。阈值的语义（哪条判据、
-    // 持续多久、掩码极性）见 docs/降落与估计器保护设计-2026-11-17.md §3.3/§5；
+    // 估计器降级判据与处置（estimator_guard 节，2026-11-25 重构）：全部可选，
+    // 缺席回退 EstimatorGuardThresholds 的默认值；老配置残留的 escape_* 键静默忽略。
     // enabled=false 是唯一回滚开关，判据完全不跑。
     const json estimator_guard = root.value("estimator_guard", json::object());
     config.estimator_guard.enabled =
@@ -1493,6 +1433,9 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.height_mismatch_m = ReadOptionalPositiveDouble(
         estimator_guard, "height_mismatch_m",
         config.estimator_guard.height_mismatch_m);
+    config.estimator_guard.radar_height_mismatch_m = ReadOptionalPositiveDouble(
+        estimator_guard, "radar_height_mismatch_m",
+        config.estimator_guard.radar_height_mismatch_m);
     config.estimator_guard.height_mismatch_hold =
         ReadOptionalPositiveMilliseconds(
             estimator_guard, "height_mismatch_hold_ms",
@@ -1505,19 +1448,6 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.bad_estimator_flag_mask = ReadOptionalUint16(
         estimator_guard, "bad_estimator_flag_mask",
         config.estimator_guard.bad_estimator_flag_mask);
-    // ②' 有界脱离爬升（P7'，2026-11-19）：缺省即可用，escape_enabled=false 回滚。
-    config.estimator_guard.escape_enabled =
-        estimator_guard.value("escape_enabled",
-                              config.estimator_guard.escape_enabled);
-    config.estimator_guard.escape_climb_mps = ReadOptionalPositiveDouble(
-        estimator_guard, "escape_climb_mps",
-        config.estimator_guard.escape_climb_mps);
-    config.estimator_guard.escape_climb_max_m = ReadOptionalPositiveDouble(
-        estimator_guard, "escape_climb_max_m",
-        config.estimator_guard.escape_climb_max_m);
-    config.estimator_guard.escape_climb_max = ReadOptionalPositiveMilliseconds(
-        estimator_guard, "escape_climb_max_ms",
-        config.estimator_guard.escape_climb_max);
     config.estimator_guard.Validate();
 
     // 任务级重置动作（mission 节，2026-11-17 P4b）：全部可选，缺席回退默认值。

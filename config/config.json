@@ -89,7 +89,7 @@
             },
             {
                 "message_id": 230,
-                "interval_us": 1000000
+                "interval_us": 200000
             },
             {
                 "message_id": 241,
@@ -184,39 +184,30 @@
         "command_retry_ms": 1000
     },
     "landing": {
-        "_comment": "S13 拆两段（2026-11-17 降落与估计器保护 P2）：S13a 机载 Offboard 受控下降到 descend_target_ag_m（默认 1.2m，全程我们持有控制权、可提前交段），S13b 发 AUTO.LAND(4/6) 交 PX4 触地。降速：≥descend_slow_zone_m 用 descend_speed_mps，低于该高度用 descend_slow_speed_mps。交段判据 = 相对高度 ≤ 目标+容差 && |vz| ≤ handover_vz_mps && 水平误差 ≤ handover_horizontal_m，连续 holding handover_hold_ms。三条保护（§4.5）：①气压 AGL 与 EKF 相对高度差 >baro_mismatch_m 持续 baro_mismatch_hold_ms → 立即交段；②相对高度 ≤descend_slow_zone_m 且（水平误差>1.0m 或地速>0.5m/s）→ 立即交段；③intent 连续 10 拍不可用 → 交段。descent_timeout_ms 到点即交段。enabled=false 为回滚开关：S13 直接发 AUTO.LAND（旧行为）；影子装配(enable_control=false)也走旧行为。",
+        "_comment": "S13 两段降落（2026-11-25 重构）：S13a 机载 Offboard 受控下降到 descend_target_ag_m（1.2m，低空档 <=3.5m 匹配 0.7×EKF2_RNG_A_HMAX=5.0m 切 0.3m/s 慢降），满足交段判据后 S13b 发 AUTO.LAND(4/6) 交 PX4 触地；S13b 绝不主动发 DISARM，上锁交由 PX4 COM_DISARM_LAND=2.0s 或人工完成。高度一致性检查统一归 EstimatorGuard，不再在 S13a 重复设门禁。enabled=false 为回滚开关（S13 直接 AUTO.LAND）。",
         "enabled": true,
         "descend_target_ag_m": 1.2,
         "descend_speed_mps": 0.8,
         "descend_slow_speed_mps": 0.3,
-        "descend_slow_zone_m": 3.0,
+        "descend_slow_zone_m": 3.5,
         "handover_alt_tolerance_m": 0.15,
         "handover_vz_mps": 0.2,
         "handover_horizontal_m": 0.5,
         "handover_hold_ms": 500,
-        "descent_timeout_ms": 120000,
-        "baro_mismatch_m": 1.5,
-        "baro_mismatch_hold_ms": 2000,
-        "landed_max_agl_m": 1.0,
-        "landed_agl_timeout_ms": 3000,
-        "abort_on_mismatch": true,
-        "require_height_consistency_m": 2.0
+        "descent_timeout_ms": 120000
     },
     "estimator_guard": {
-        "_comment": "估计器降级判据与处置（2026-11-19 修订 v2，设计 §15.4/§15.5）。判据只留 5 条：①STATUSTEXT 含 EKF/estimator（WARN 及以上）②ESTIMATOR_STATUS.flags 命中 bad_estimator_flag_mask（bit10 GPS_GLITCH / bit11 ACCEL_ERROR，位语义已由 PX4 源码确认；bit0~bit9 是可用语义）③局部位置遥测超时 ④位置单拍跳变 ⑤气压 AGL 与 EKF 相对高度不一致（只报不一致、不判谁坏）。**不再判**传感器健康位/振动/新息检验比（归 PX4 传感器层与 EKF，机载没有信息权限）。任一判据命中即锁存：切 POSCTL 悬停 + 停发一切控制意图 + 冻结任务推进，等飞手切 STABILIZED 接管（不自动降落/返航/上锁/重试切模式）。enabled=false 是唯一回滚开关。",
+        "_comment": "估计器保护 L1/L2 可升级两级模型（2026-11-25 重构）。L1 预警：低空雷达优先（|雷达AGL-EKF| > radar_height_mismatch_m=1.5m）否则回退真气压（altitude_monotonic，|真气压AGL-EKF| > height_mismatch_m=2.5m）持续 height_mismatch_hold_ms(3000ms)，L1 期间继续评估 L2 判据、命中则升级；L2 严重故障：warn_statustext 含 EKF/estimator、ESTIMATOR_STATUS.flags 命中 bad_estimator_flag_mask(0xC00=bit10 GPS_GLITCH|bit11 ACCEL_ERROR)、局部位置超时(1000ms)、单拍跳变。触发后统一置 65013 bit14、切 AUTO.LOITER(HOLD 4/3) 并核对 ACK/模式、停发控制意图并冻结任务（不再切 POSCTL、不做有界爬升）。enabled=false 是唯一回滚开关。",
         "enabled": true,
         "z_jump_m": 0.5,
         "z_jump_speed_margin_m": 0.1,
         "xy_jump_m": 1.0,
         "xy_jump_speed_margin_m": 0.3,
-        "height_mismatch_m": 2.0,
+        "height_mismatch_m": 2.5,
+        "radar_height_mismatch_m": 1.5,
         "height_mismatch_hold_ms": 3000,
-        "local_position_stale_ms": 500,
-        "bad_estimator_flag_mask": 3072,
-        "escape_enabled": true,
-        "escape_climb_mps": 1.0,
-        "escape_climb_max_m": 5.0,
-        "escape_climb_max_ms": 5000
+        "local_position_stale_ms": 1000,
+        "bad_estimator_flag_mask": 3072
     },
     "preflight_gate": {
         "_comment": "起飞前门禁（2026-11-18 H 项，维护者裁决）。只作用于 65014 任务分配预检：关键传感器（陀螺|加速度计|磁罗盘|AHRS）的 SYS_STATUS 健康位持续 sensor_health_hold_ms 掉线 → 拒绝分配（65015 reason=23 kSensorUnhealthy）。振动只告警不阻断：VIBRATION.vibration_z 是【加速度计高频指标】(m/s/s)，超过 vibration_warn_mps2 打 WARN + 65013 bit12；vibration_block_mps2>0 时才真的拒绝（reason=24 kVibrationHigh）。注意：VIBRATION 三个字段都不来自磁力计（x=陀螺锥动、y=陀螺高频、z=加速度计高频），所以振动不会污染罗盘；振动真正伤的是加速度计与 EKF 姿态/速度。PX4 自身没有振动 arming 门禁，常引用的 30 m/s² 出自ArduPilot 文档，事故当天为 5.24。罗盘方面本门禁只能抓『缺磁/无数据/磁故障』（健康位），抓不到『未校准』——那类由 PX4 在 ARM 时拒绝，我们把 STATUSTEXT 打进日志。",

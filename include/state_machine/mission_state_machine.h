@@ -37,6 +37,7 @@
 #include "config/config.h"
 #include "control/tracking_config.h"
 #include "control/visual_control_law.h"
+#include "state_machine/estimator_guard.h"
 
 namespace drone::communication {
 class IPx4CommandSender;
@@ -99,17 +100,16 @@ struct MissionStateMachineConfig {
     /// 拦截后返航（S11~S14，return_home 配置节）：单发发射结束→算力板位置
     /// 返航→AUTO.LAND→DISARM。默认启用；测试可关闭以隔离捕网执行器语义。
     config::ReturnHomeConfig return_home;
-    /// 降落两段（landing 配置节，2026-11-17 降落与估计器保护 P2）：
-    /// S13a 机载受控下降到 `descend_target_ag_m` → S13b 交 PX4 AUTO.LAND 触地。
+    /// 降落两段（landing 配置节，2026-11-25 重构）：
+    /// S13a 机载受控下降到 `descend_target_ag_m`（低空档 <=3.5m 切 0.3m/s 慢降）→
+    /// S13b 交 PX4 AUTO.LAND 触地（机载绝不主动发 DISARM，等 PX4 COM_DISARM_LAND 上锁）。
     /// 构造期 `LandingConfig::Validate()` 兜底（程序化构造非法值 fail-fast）。
-    /// 是否真走 S13a 只取决于 `enabled` 与命令接口是否注入（`SetCommandSender`）：
-    /// 影子装配不注入命令接口，自然保持"S13 直接 AUTO.LAND"的旧路径。
     config::LandingConfig landing;
-    /// 估计器降级判据与处置（estimator_guard 配置节，2026-11-17 降落与估计器保护 P3）：
-    /// 每拍把最新飞行快照喂 `EstimatorGuard`（`state_machine/estimator_guard.h`），
-    /// 任一判据命中即**锁存**→ 切 `POSCTL` 悬停、停发一切控制意图、冻结任务推进
-    /// （不自动返航/降落/上锁），只等飞手接 `STABILIZED` 处置（设计 §5）。
-    /// `enabled=false` 是回滚开关：判据完全不跑，行为回到 P2。
+    /// 估计器保护（estimator_guard 配置节，2026-11-25 重构）：
+    /// 每拍把最新飞行快照与雷达门禁参数喂给 `EstimatorGuard`（L1/L2 可升级两级），
+    /// 命中即锁存→ 置 65013 bit14、切 `AUTO.LOITER(4/3)`（HOLD 悬停，校验 ACK/模式）、
+    /// 停发一切控制意图并冻结任务推进（不自动返航/降落/上锁）。
+    /// `enabled=false` 是唯一回滚开关。
     config::EstimatorGuardConfig estimator_guard;
     /// 重置动作（mission 配置节，2026-11-17 降落与估计器保护 P4b）：
     /// 65020 `type=2` 受理后"清任务状态 + 重启 PX4"（发 246 param1=1 → S1 SELF_CHECK
@@ -269,21 +269,15 @@ public:
     uint64_t TransitionCount() const override;
     uint64_t ErrorCount() const override;
 
-    /// 估计器降级是否已锁存（P3，2026-11-17；测试/SITL 断言用，不参与控制决策）。
-    /// 判据命中且**已注入命令接口**（控制运行）时为 true；只读运行只告警不冻结，
-    /// 因此这里保持 false。锁存后只有「重置任务状态」（65020 type=2）或程序重启
-    /// 能清除，判据本身不自动恢复（设计 §5.3）。
+    /// 估计器降级是否已锁存（测试/SITL 断言用，不参与控制决策）。
+    /// 判据命中（L1 或 L2）且**已注入命令接口**（控制运行）时为 true；只读运行只告警不冻结，
+    /// 因此这里保持 false。锁存后只有「重置任务状态」（65020 type=2）或程序重启能清除。
     ///
     /// 非虚接口：只给具体实现与测试用，不扩张 `IMissionStateMachine` 契约。
     bool EstimatorDegraded() const;
 
-    /// ②' 级"有界脱离爬升"是否进行中（P7'，2026-11-19；测试/SITL 断言用）。
-    ///
-    /// 只有 `kHeightMismatch`（两路高度缓慢分歧、无跳变）会走这一级：**不切 POSCTL**，
-    /// 而是发一段有时限/限高的上升位置意图（默认 1.0 m/s、≤5 m、≤5 s、每架次一次），
-    /// 结束后转悬停等飞手接管。滚降开关 `estimator_guard.escape_enabled=false`
-    /// 退化为"只冻结、不爬升"。
-    bool EscapeClimbActive() const;
+    /// 当前锁存的估计器保护级别（kOk / L1 kHeightWarning / L2 kFault；测试/SITL 断言用）。
+    EstimatorSeverity EstimatorGuardSeverity() const;
 
     /// PX4 重启等待是否进行中（P4b，2026-11-17；测试/SITL 断言用，不参与控制决策）。
     /// 65020 `type=2` 受理后在 S1 SELF_CHECK 等飞控回来期间为 true：这段时间本机

@@ -902,15 +902,19 @@ private:
     }
 
     // 全局位置：经纬度 1e7，速度 cm/s → m/s。
+    // LOCAL_POSITION_NED（25 Hz）有效且新鲜时不覆写局部 NED 速度，避免两路
+    // 不同步速度交替覆盖影响 EstimatorGuard 的速度补偿跳变判据。
     void HandleGlobalPosition(const mavlink_message_t& message, uint64_t now_ms) {
         mavlink_global_position_int_t position{};
         mavlink_msg_global_position_int_decode(&message, &position);
         state_.latitude_1e7 = position.lat;
         state_.longitude_1e7 = position.lon;
         state_.altitude_mm = position.alt;
-        state_.vx_mps = static_cast<float>(position.vx) / 100.f;
-        state_.vy_mps = static_cast<float>(position.vy) / 100.f;
-        state_.vz_mps = static_cast<float>(position.vz) / 100.f;
+        if (!IsTelemetryFresh(last_local_position_time_ms_, now_ms)) {
+            state_.vx_mps = static_cast<float>(position.vx) / 100.f;
+            state_.vy_mps = static_cast<float>(position.vy) / 100.f;
+            state_.vz_mps = static_cast<float>(position.vz) / 100.f;
+        }
         state_.global_position_valid = true;
         last_global_position_time_ms_ = now_ms;
     }
@@ -946,13 +950,14 @@ private:
         takeoff_ref_pending_ = false;
         SPDLOG_INFO("起飞高度基准已锁定: local_z={:.2f}m（相对高度=EKF 差分）",
                     static_cast<double>(state_.takeoff_ref_local_z_m));
-        // 同一时刻锁气压基准：ALTITUDE.altitude_amsl 只受气压计影响，与 EKF local_z
-        // 不同源，两者相减即"气压 AGL"，用于交叉校验 EKF 是否被重置（2026-11-17 事故）。
-        if (state_.baro_altitude_valid) {
-            state_.baro_takeoff_ref_amsl_m = state_.baro_amsl_m;
+        // 同一时刻锁纯气压基准：ALTITUDE.altitude_monotonic 来自 vehicle_air_data.baro_alt_meter，
+        // 真正独立于 EKF local_z，两者相减即真"气压 AGL"，用于交叉校验 EKF 是否拉偏/重置。
+        if (baro_ref_pending_ && state_.baro_altitude_valid) {
+            state_.baro_takeoff_ref_monotonic_m = state_.baro_monotonic_m;
             state_.baro_takeoff_ref_valid = true;
-            SPDLOG_INFO("起飞气压基准已锁定: amsl={:.2f}m（用于 EKF 高度交叉校验）",
-                        static_cast<double>(state_.baro_takeoff_ref_amsl_m));
+            baro_ref_pending_ = false;
+            SPDLOG_INFO("起飞气压基准已锁定: monotonic={:.2f}m（用于 EKF 高度交叉校验）",
+                        static_cast<double>(state_.baro_takeoff_ref_monotonic_m));
         }
     }
 
@@ -1037,29 +1042,35 @@ private:
     }
 
     // 气压高度（ALTITUDE，141）：与 EKF local_z 不同源，用于交叉校验。
-    // altitude_amsl 只受气压计/QNH 影响，不会被 EKF 坐标重置平移。
+    // PX4 v1.17 `ALTITUDE.hpp` 中 altitude_monotonic = vehicle_air_data.baro_alt_meter
+    // 才是真正独立于 EKF 的纯气压计高度（altitude_amsl 在室外有 GPS 时是 EKF 自身，
+    // 仅作诊断日志保留）。
     void HandleAltitude(const mavlink_message_t& message, uint64_t now_ms) {
         (void)now_ms;
         mavlink_altitude_t altitude{};
         mavlink_msg_altitude_decode(&message, &altitude);
-        if (!std::isfinite(altitude.altitude_amsl)) {
+        if (!std::isfinite(altitude.altitude_monotonic)) {
             return;
         }
         state_.baro_altitude_valid = true;
-        state_.baro_amsl_m = altitude.altitude_amsl;
+        state_.baro_monotonic_m = altitude.altitude_monotonic;
+        if (std::isfinite(altitude.altitude_amsl)) {
+            state_.baro_amsl_m = altitude.altitude_amsl;
+        }
         state_.baro_local_up_m = altitude.altitude_local;
         state_.baro_relative_m = altitude.altitude_relative;
-        // bottom_clearance 由 EKF 的地形估计给出：P5 装雷达后才可靠，负值表示无测量。
+        // bottom_clearance 由 EKF 的地形估计给出：装雷达后才可靠，负值表示无测量。
         state_.baro_bottom_clearance_m = altitude.bottom_clearance;
         // 补抓气压起飞基准：只在解锁后、且 PX4 报的相对高度仍在 5m 以内时进行。
         // 上限 5m 是硬约束——空中补抓会把"当时高度"当成 0，让气压 AGL 与 EKF
         // 永远一致，等于悄悄关掉这条交叉校验。
-        if (baro_ref_pending_ && std::fabs(altitude.altitude_relative) <= 5.f) {
-            state_.baro_takeoff_ref_amsl_m = altitude.altitude_amsl;
+        if (baro_ref_pending_ && std::isfinite(altitude.altitude_relative) &&
+            std::fabs(altitude.altitude_relative) <= 5.f) {
+            state_.baro_takeoff_ref_monotonic_m = altitude.altitude_monotonic;
             state_.baro_takeoff_ref_valid = true;
             baro_ref_pending_ = false;
-            SPDLOG_INFO("起飞气压基准已补抓: amsl={:.2f}m relative={:.2f}m",
-                        static_cast<double>(state_.baro_takeoff_ref_amsl_m),
+            SPDLOG_INFO("起飞气压基准已补抓: monotonic={:.2f}m relative={:.2f}m",
+                        static_cast<double>(state_.baro_takeoff_ref_monotonic_m),
                         static_cast<double>(altitude.altitude_relative));
         }
     }
@@ -1111,10 +1122,15 @@ private:
         state_.statustext_text.assign(text, strnlen(text, sizeof(text)));
         state_.statustext_time_ms = now_ms;
 
-        // INFO/NOTICE 不落盘（PX4 会周期刷 "EKF2 IMU0 is using GPS" 之类）。
+        // INFO/NOTICE 不覆盖 warn_statustext_*，也不落盘（PX4 会周期刷
+        // "EKF2 IMU0 is using GPS" 之类）。
         if (status.severity > MAV_SEVERITY_WARNING) {
             return;
         }
+        state_.warn_statustext_valid = true;
+        state_.warn_statustext_severity = status.severity;
+        state_.warn_statustext_text = state_.statustext_text;
+        state_.warn_statustext_time_ms = now_ms;
         constexpr uint64_t kSameTextIntervalMs = 10000;
         if (state_.statustext_text == last_statustext_log_text_ &&
             now_ms - last_statustext_log_ms_ < kSameTextIntervalMs) {
@@ -1546,6 +1562,13 @@ private:
         state_.baro_takeoff_ref_valid = false;
         state_.vibration_valid = false;
         state_.statustext_valid = false;
+        state_.statustext_severity = 0;
+        state_.statustext_text.clear();
+        state_.statustext_time_ms = 0;
+        state_.warn_statustext_valid = false;
+        state_.warn_statustext_severity = 0;
+        state_.warn_statustext_text.clear();
+        state_.warn_statustext_time_ms = 0;
         state_.distance_valid = false;
         last_statustext_log_text_.clear();
         last_statustext_log_ms_ = 0;
