@@ -1105,11 +1105,22 @@ private:
         (void)mission_assignment_output_.Publish(
             std::make_shared<const common::MissionAssignment>(assignment));
         const uint64_t publish_count = ++mission_assign_publish_count_;
-        SPDLOG_INFO(
-            "任务分配已发布: version={} assignment_id={} target_id={} type={} flags={} valid_for_ms={} count={}",
-            assignment.protocol_version, assignment.assignment_id,
-            assignment.target_id, assignment.interceptor_type,
-            assignment.flags, assignment.valid_for_ms, publish_count);
+        const bool assignment_changed =
+            !last_logged_assignment_valid_ ||
+            last_logged_assignment_id_ != assignment.assignment_id ||
+            last_logged_assignment_target_id_ != assignment.target_id ||
+            last_logged_assignment_flags_ != assignment.flags;
+        if (assignment_changed || ShouldLogThrottled(publish_count)) {
+            last_logged_assignment_valid_ = true;
+            last_logged_assignment_id_ = assignment.assignment_id;
+            last_logged_assignment_target_id_ = assignment.target_id;
+            last_logged_assignment_flags_ = assignment.flags;
+            SPDLOG_INFO(
+                "任务分配已发布: version={} assignment_id={} target_id={} type={} flags={} valid_for_ms={} count={}",
+                assignment.protocol_version, assignment.assignment_id,
+                assignment.target_id, assignment.interceptor_type,
+                assignment.flags, assignment.valid_for_ms, publish_count);
+        }
     }
 
     // 逐字段小端解码 65014 payload；调用方已保证帧长不少于 55 字节。
@@ -2901,6 +2912,10 @@ private:
     uint64_t mission_assign_address_mismatch_count_ = 0;
     uint64_t mission_assign_invalid_count_ = 0;
     uint64_t mission_assign_publish_count_ = 0;
+    bool last_logged_assignment_valid_ = false;
+    uint32_t last_logged_assignment_id_ = 0;
+    uint32_t last_logged_assignment_target_id_ = 0;
+    uint8_t last_logged_assignment_flags_ = 0;
     uint64_t mission_assign_ack_send_count_ = 0;
     uint64_t net_fire_receive_count_ = 0;
     uint64_t net_fire_address_mismatch_count_ = 0;
