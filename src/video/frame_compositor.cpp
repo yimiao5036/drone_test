@@ -78,16 +78,41 @@ struct Nv12Surface {
     }
 };
 
-/// 绘制一个像素（含色）：Y 亮度 + 对应采样 U/V 置为红色。
-/// NV12 红色近似值采用 Y=82、U=90、V=240，框和文字统一为红色。
-inline void PlotPixel(Nv12Surface& s, uint32_t x, uint32_t y) {
+struct Nv12Color {
+    std::uint8_t y;
+    std::uint8_t u;
+    std::uint8_t v;
+};
+
+/// 高饱和红色（limited-range YUV 近似值）：用于检测框与标签实心底栏。
+constexpr Nv12Color kBoxRed{82, 90, 240};
+/// 高亮纯白（纯亮度、中性色度）：画在红色底栏上，避免 NV12 4:2:0 色度模糊。
+constexpr Nv12Color kTextWhite{235, 128, 128};
+
+/// 绘制一个指定颜色像素：写 Y 亮度与对应采样 U/V。
+inline void PlotPixel(Nv12Surface& s, uint32_t x, uint32_t y,
+                      Nv12Color color = kBoxRed) {
     if (x >= s.hor_stride || y >= s.height) {
         return;
     }
-    // 高饱和红色（limited-range YUV 近似值）。
-    *s.Y(x, y) = static_cast<std::byte>(82);
-    *s.U(x, y) = static_cast<std::byte>(90);
-    *s.V(x, y) = static_cast<std::byte>(240);
+    *s.Y(x, y) = static_cast<std::byte>(color.y);
+    *s.U(x, y) = static_cast<std::byte>(color.u);
+    *s.V(x, y) = static_cast<std::byte>(color.v);
+}
+
+/// 填充实心矩形区域（用于标签底栏，提高文字在复杂背景与压缩流下的可读性）。
+void FillRect(Nv12Surface& s, int x0, int y0, int rect_w, int rect_h,
+              Nv12Color color) {
+    const int cx0 = std::max(0, x0);
+    const int cy0 = std::max(0, y0);
+    const int cx1 = std::min(static_cast<int>(s.hor_stride), x0 + rect_w);
+    const int cy1 = std::min(static_cast<int>(s.height), y0 + rect_h);
+    for (int y = cy0; y < cy1; ++y) {
+        for (int x = cx0; x < cx1; ++x) {
+            PlotPixel(s, static_cast<std::uint32_t>(x),
+                      static_cast<std::uint32_t>(y), color);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +174,8 @@ std::uint8_t GlyphByte(char ch, int row) {
 /// @param y0 起点像素 y（文字顶行）
 /// @param text UTF-8 文本（此处仅用 ASCII）
 /// @param scale 放大倍数（每字符占 5*scale 宽 × 7*scale 高）
-void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text, int scale) {
+void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text,
+              int scale, Nv12Color color = kTextWhite) {
     if (scale <= 0) {
         scale = 1;
     }
@@ -163,12 +189,14 @@ void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text, int scale
                 if (bits & (0x10u >> col)) {
                     for (int dy = 0; dy < scale; ++dy) {
                         for (int dx = 0; dx < scale; ++dx) {
-                            const std::uint32_t px = static_cast<std::uint32_t>(
-                                cursor + col * scale + dx);
-                            const std::uint32_t py = static_cast<std::uint32_t>(
-                                y0 + row * scale + dy);
-                            if (px < w && py < h) {
-                                PlotPixel(s, px, py);
+                            const int px_i = cursor + col * scale + dx;
+                            const int py_i = y0 + row * scale + dy;
+                            if (px_i >= 0 && py_i >= 0 &&
+                                static_cast<std::uint32_t>(px_i) < w &&
+                                static_cast<std::uint32_t>(py_i) < h) {
+                                PlotPixel(s, static_cast<std::uint32_t>(px_i),
+                                          static_cast<std::uint32_t>(py_i),
+                                          color);
                             }
                         }
                     }
@@ -177,6 +205,39 @@ void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text, int scale
         }
         cursor += 6 * scale;  // 字符间距 1 列
     }
+}
+
+/// 绘制带实心红底的白字标签：优先紧贴框顶边外侧，顶边空间不足时自动贴到框内左上角，
+/// 并做画面左右/上下钳制，确保大框与贴边目标的标签始终清晰可见。
+void DrawLabelBadge(Nv12Surface& s, std::uint32_t frame_w, float bx, float by,
+                    int box_thick, const std::string& text, int scale) {
+    if (text.empty()) {
+        return;
+    }
+    if (scale <= 0) {
+        scale = 1;
+    }
+    if (box_thick <= 0) {
+        box_thick = 1;
+    }
+    const int text_w = static_cast<int>(text.size()) * 6 * scale - scale;
+    const int text_h = 7 * scale;
+    const int pad_x = 3 * scale;
+    const int pad_y = 2 * scale;
+    const int pill_w = text_w + 2 * pad_x;
+    const int pill_h = text_h + 2 * pad_y;
+    const int max_x = std::max(0, static_cast<int>(frame_w) - pill_w);
+    const int max_y = std::max(0, static_cast<int>(s.height) - pill_h);
+    const int x0 = std::max(0, static_cast<int>(bx));
+    const int y0 = std::max(0, static_cast<int>(by));
+    const int pill_x = std::clamp(x0, 0, max_x);
+    int pill_y = y0 - pill_h;
+    if (pill_y < 0) {
+        // 顶边空间不足（大框或贴顶目标）→ 贴到框内左上角，不掉出底边
+        pill_y = std::clamp(y0 + box_thick, 0, max_y);
+    }
+    FillRect(s, pill_x, pill_y, pill_w, pill_h, kBoxRed);
+    DrawText(s, pill_x + pad_x, pill_y + pad_y, text, scale, kTextWhite);
 }
 
 /// 绘制 NV12 矩形框。
@@ -421,13 +482,9 @@ struct FrameCompositor::Impl {
                 const int conf_pct = static_cast<int>(d.confidence * 100 + 0.5f);
                 std::string text = ClassToken(config.class_names, d.class_id) + " " +
                                    std::to_string(conf_pct) + "%";
-                // 文字画在框左上角外侧（避免遮目标本身）
-                int ty = static_cast<int>(d.bbox_y) - 7 * config.text_scale;
-                if (ty < 0) {
-                    ty = static_cast<int>(d.bbox_y) + static_cast<int>(d.bbox_h) + 2;
-                }
-                DrawText(surface, static_cast<int>(d.bbox_x), ty, text,
-                         config.text_scale);
+                DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
+                               config.box_line_thickness, text,
+                               config.text_scale);
             }
         }
 

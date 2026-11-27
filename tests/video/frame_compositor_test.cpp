@@ -156,8 +156,18 @@ TEST_F(FrameCompositorTest, DetectionAppliedAndIdempotentPublish) {
 }
 
 TEST_F(FrameCompositorTest, UsesConfiguredClassNameAndNormalizesLowercase) {
+    // 宽度 160 以完整容纳 "BALLOON 90%" 标签底栏（scale=1 时宽 71px）
+    video::VideoFrameInfo wide_tmpl;
+    wide_tmpl.width = 160;
+    wide_tmpl.height = 64;
+    wide_tmpl.hor_stride = 192;
+    wide_tmpl.ver_stride = 64;
+    wide_tmpl.format = video::PixelFormat::kYuv420SpNv12;
+    auto wide_pool = std::make_shared<video::VideoFramePool>(2, wide_tmpl);
+
     CompositorConfig config;
     config.pool_capacity = 2;
+    config.text_scale = 1;
     config.class_names = {"balloon"};
     FrameCompositor configured_compositor(config);
     common::Topic<video::FrameHandle> decoded;
@@ -177,9 +187,9 @@ TEST_F(FrameCompositorTest, UsesConfiguredClassNameAndNormalizesLowercase) {
     (void)detections.Emplace(detection);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-    auto frame = source_pool_->Acquire();
+    auto frame = wide_pool->Acquire();
     ASSERT_TRUE(frame.Valid());
-    std::memset(frame.Data(), 128, source_pool_->SlotSize());
+    std::memset(frame.Data(), 128, wide_pool->SlotSize());
     (void)decoded.Emplace(std::move(frame));
 
     ASSERT_TRUE(WaitFor([&configured_compositor] {
@@ -188,11 +198,14 @@ TEST_F(FrameCompositorTest, UsesConfiguredClassNameAndNormalizesLowercase) {
     auto message = output.WaitTakeFor(std::chrono::milliseconds(1000));
     ASSERT_TRUE(message.has_value());
 
-    // "BALLOON" 第三个字符 L 从 x=16 开始，文字顶行为 y=23；该像素不在检测框上。
-    // 若 JSON 配置名未生效、未转大写或 L 字模缺失，此处仍会保持输入亮度 128。
+    // scale=1 时标签底栏高 11px（7+2*2），位于 y=[19,30)、x=[4,75)；
+    // 底栏左上内边距像素 (4,19) 为红底 Y=82；
+    // "BALLOON 90%" 第三个字符 L 从 x=4+3+2*6=19、y=19+2=21 开始，字形笔画为高亮白字 Y=235。
     const auto& annotated = **message;
-    const std::size_t l_top_left = 23u * annotated.Info().hor_stride + 16u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[l_top_left]), 82u);
+    const std::size_t pill_top_left = 19u * annotated.Info().hor_stride + 4u;
+    const std::size_t l_top_left = 21u * annotated.Info().hor_stride + 19u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[pill_top_left]), 82u);
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[l_top_left]), 235u);
     configured_compositor.Stop();
 }
 

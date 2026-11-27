@@ -37,9 +37,9 @@ namespace drone::video {
 struct CompositorConfig {
     std::size_t pool_capacity = 8;     ///< 输出标注帧内存池容量（槽位数）
     std::uint32_t stride_alignment = 64;  ///< 输出帧水平 stride 像素对齐
-    int box_line_thickness = 2;        ///< 检测框线宽（像素）
+    int box_line_thickness = 3;        ///< 检测框线宽（像素）
     bool draw_text = true;             ///< 是否绘制类型 + 置信度文字
-    int text_scale = 1;                ///< 文字放大倍数（每字符像素 = 5*scale x 7*scale）
+    int text_scale = 2;                ///< 文字放大倍数（每字符像素 = 5*scale x 7*scale）
     /// 类别名称表：数组下标即 class_id；越界或空名称显示 OBJ。
     /// 内置点阵支持 ASCII 字母/数字/空格/.-%，小写会自动转大写。
     std::vector<std::string> class_names{"UAV", "OBS"};
