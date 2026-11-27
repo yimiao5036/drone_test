@@ -9248,4 +9248,46 @@ TEST(MissionStateMachineTest, EstimatorGuard_HoldConfirmedByModeSnapshotStopsRet
     machine.Stop();
 }
 
+// 回归用例（2026-11-27 实飞日志 0011）：S13b 下发一次 DO_SET_MODE(AUTO.LAND 4/6)
+// 并确认 PX4 已切入 4/6 后，在落地完成前不得再周期性重复下发 176。
+TEST(MissionStateMachineTest, Landing_AutoLandNotResentAfterConfirmed) {
+    auto config = MakeLandingDescentTestConfig();
+    config.landing.enabled = false;
+    config.return_home.command_retry = 150ms;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 先处于 Offboard 空中状态，再切入 S13 LANDING，触发首次 AUTO.LAND(176)。
+    ASSERT_TRUE(PublishFlight(
+        flight_topic, MakeRadarLandingFlight(-3.0f, 3.0f, /*mode=*/6,
+                                             /*sub_mode=*/0, /*landed=*/false,
+                                             /*armed=*/true)));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 1500ms))
+        << "S13b 进入后应下发首次 AUTO.LAND(176)";
+    const auto sent_before_confirm = CountCommands(sender, 176U);
+    ASSERT_GE(sent_before_confirm, 1U);
+
+    // 飞控切入 AUTO.LAND(4/6) 但尚未接地：持续多个 command_retry 周期不得再重发 176。
+    for (int round = 0; round < 8; ++round) {
+        ASSERT_TRUE(PublishFlight(
+            flight_topic, MakeRadarLandingFlight(-2.0f, 2.0f, /*mode=*/4,
+                                                 /*sub_mode=*/6, /*landed=*/false,
+                                                 /*armed=*/true)));
+        std::this_thread::sleep_for(80ms);
+    }
+    EXPECT_EQ(CountCommands(sender, 176U), sent_before_confirm)
+        << "S13b 确认 PX4 已进入 AUTO.LAND(4/6) 后不得继续重发 176";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
+    machine.Stop();
+}
+
 }  // namespace

@@ -1273,6 +1273,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         StereoRangeResult& out = results[bi];
         const RectBox& rb = rect_boxes[bi];
         if (!rb.valid) {
+            out.reject_reason = StereoRejectReason::kBoxInvalid;
             continue;
         }
         // 腐蚀：左上 +erode、右下 -erode，裁剪到画面（对齐参考实现）
@@ -1281,6 +1282,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const int y1c = ClampInt(RintToInt(rb.y0) + erode, 0, view_h);
         const int y2c = ClampInt(RintToInt(rb.y1) - erode, 0, view_h);
         if (x2 - x1 < 8 || y2c - y1c < 8) {
+            out.reject_reason = StereoRejectReason::kBoxTooSmall;
             continue;
         }
         std::vector<double> inside;
@@ -1298,6 +1300,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             }
         }
         if (static_cast<int>(inside.size()) < cfg.min_points) {
+            out.reject_reason = StereoRejectReason::kInsufficientPoints;
             continue;
         }
         std::sort(inside.begin(), inside.end());
@@ -1314,6 +1317,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         }
         const double d_med = MedianSorted(cluster);
         if (!(d_med > 0.0)) {
+            out.reject_reason = StereoRejectReason::kInvalidDisparity;
             continue;
         }
         const double z_raw = fxb / d_med;

@@ -686,6 +686,8 @@ private:
 
     // 按周期重复发送当前缓存设定值；过期则停止并清缓存。只在心跳连接期间发送。
     // 每 kSetpointStatPeriodMs 汇总一次设定值实际下发速率（只读计数，热路径无锁）。
+    // 空闲静默抑制：地面待命连续无下发（sent==0 且拒绝/错误无新增）时，只打一次归零收口，
+    // 避免待命期每 10 s 重复打印大量 "本次=0 速率=0.0Hz"。
     void ReportSetpointRate(uint64_t now_ms) {
         const uint64_t total = setpoint_send_count_.load(std::memory_order_relaxed);
         const uint64_t rejects =
@@ -693,6 +695,17 @@ private:
         const uint64_t errors = error_count_.load(std::memory_order_relaxed);
         const uint64_t window = now_ms - last_setpoint_stat_ms_;
         const uint64_t sent = total - last_setpoint_stat_count_;
+        const bool activity = sent > 0 ||
+                              rejects != last_setpoint_stat_rejects_ ||
+                              errors != last_setpoint_stat_errors_;
+        last_setpoint_stat_ms_ = now_ms;
+        last_setpoint_stat_count_ = total;
+        last_setpoint_stat_rejects_ = rejects;
+        last_setpoint_stat_errors_ = errors;
+        if (!activity && !last_setpoint_stat_active_) {
+            return;
+        }
+        last_setpoint_stat_active_ = activity;
         const double rate = window > 0 ? static_cast<double>(sent) * 1000.0 /
                                             static_cast<double>(window)
                                       : 0.0;
@@ -700,8 +713,6 @@ private:
             "PX4 设定值下发统计: 窗口={}ms 本次={} 速率={:.1f}Hz 累计={} 拒绝={} "
             "写错误={}",
             window, sent, rate, total, rejects, errors);
-        last_setpoint_stat_ms_ = now_ms;
-        last_setpoint_stat_count_ = total;
     }
 
     void SendSetpointIfDue(uint64_t now_ms) {
@@ -1808,6 +1819,9 @@ private:
     // 设定值速率统计（仅通信线程访问，非原子）。
     uint64_t last_setpoint_stat_ms_ = 0;
     uint64_t last_setpoint_stat_count_ = 0;
+    uint64_t last_setpoint_stat_rejects_ = 0;
+    uint64_t last_setpoint_stat_errors_ = 0;
+    bool last_setpoint_stat_active_ = true;  ///< 启动后首窗打印一次，连续全 0 后静默
     std::atomic<uint64_t> receive_count_{0};
     std::atomic<uint64_t> ack_match_count_{0};
     std::atomic<uint64_t> ack_timeout_count_{0};

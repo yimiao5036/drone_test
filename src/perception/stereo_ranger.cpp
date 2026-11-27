@@ -23,8 +23,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <deque>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -114,6 +116,11 @@ struct StereoRanger::Impl {
     double distance_min_m = 0.0;
     double distance_max_m = 0.0;
     std::uint64_t distance_sample_count = 0;
+    // 摘要窗口内的测距无效原因分类计数（便于区分框过小/特征不足/越界/视差非法）
+    std::uint64_t reject_box_too_small_window = 0;
+    std::uint64_t reject_insufficient_points_window = 0;
+    std::uint64_t reject_box_invalid_window = 0;
+    std::uint64_t reject_invalid_disparity_window = 0;
 
     // ---- 帧缓冲 -------------------------------------------------------------
 
@@ -239,6 +246,23 @@ struct StereoRanger::Impl {
                             clipped_log_count);
                     }
                 }
+            } else {
+                switch (range.reject_reason) {
+                    case StereoRejectReason::kBoxInvalid:
+                        ++reject_box_invalid_window;
+                        break;
+                    case StereoRejectReason::kBoxTooSmall:
+                        ++reject_box_too_small_window;
+                        break;
+                    case StereoRejectReason::kInsufficientPoints:
+                        ++reject_insufficient_points_window;
+                        break;
+                    case StereoRejectReason::kInvalidDisparity:
+                        ++reject_invalid_disparity_window;
+                        break;
+                    case StereoRejectReason::kNone:
+                        break;
+                }
             }
             (void)distance_output.Emplace(std::move(msg));
             ++published_count;
@@ -363,23 +387,43 @@ struct StereoRanger::Impl {
                                       : 0.0;
         const double avg_ms =
             match_call_count > 0 ? match_time_total_ms / match_call_count : 0.0;
+        const bool has_rejects = reject_box_too_small_window > 0 ||
+                                 reject_insufficient_points_window > 0 ||
+                                 reject_box_invalid_window > 0 ||
+                                 reject_invalid_disparity_window > 0;
+        std::string reject_note;
+        if (has_rejects) {
+            char buf[128];
+            std::snprintf(
+                buf, sizeof(buf),
+                " 无效原因(框过小=%llu 点不足=%llu 框越界=%llu 视差非法=%llu)",
+                static_cast<unsigned long long>(reject_box_too_small_window),
+                static_cast<unsigned long long>(reject_insufficient_points_window),
+                static_cast<unsigned long long>(reject_box_invalid_window),
+                static_cast<unsigned long long>(reject_invalid_disparity_window));
+            reject_note = buf;
+        }
         if (distance_sample_count > 0) {
             SPDLOG_INFO("双目测距摘要: 帧={} 匹配帧={} 批次={} 发布={} 有效测距={} "
                         "有效占比={:.1f}% 距离 min/avg/max={:.3f}/{:.3f}/{:.3f}m "
-                        "跳过={} 帧未配={} 截断={} 处理avg={:.2f}ms max={:.2f}ms",
+                        "跳过={} 帧未配={} 截断={} 处理avg={:.2f}ms max={:.2f}ms{}",
                         frames, matched, batch_count.load(), published, available,
                         valid_rate, distance_min_m,
                         distance_sum_m / static_cast<double>(distance_sample_count),
                         distance_max_m, skipped, misses, clipped, avg_ms,
-                        match_time_max_ms);
+                        match_time_max_ms, reject_note);
         } else {
             SPDLOG_INFO("双目测距摘要: 帧={} 匹配帧={} 批次={} 发布={} 有效测距={} "
                         "有效占比={:.1f}% 跳过={} 帧未配={} 截断={} "
-                        "处理avg={:.2f}ms max={:.2f}ms",
+                        "处理avg={:.2f}ms max={:.2f}ms{}",
                         frames, matched, batch_count.load(), published, available,
                         valid_rate, skipped, misses, clipped, avg_ms,
-                        match_time_max_ms);
+                        match_time_max_ms, reject_note);
         }
+        reject_box_too_small_window = 0;
+        reject_insufficient_points_window = 0;
+        reject_box_invalid_window = 0;
+        reject_invalid_disparity_window = 0;
         // 阶段耗时细分（滚动窗口 avg/p95，开发机基准与板上定位热点用）
         const StereoStageLatency stage = core.StageLatency();
         if (stage.remap.window_count > 0) {
@@ -466,6 +510,12 @@ bool StereoRanger::Start() {
     impl_->match_time_max_ms = 0.0;
     impl_->match_call_count = 0;
     impl_->clipped_log_count = 0;
+    impl_->distance_sum_m = 0.0;
+    impl_->distance_sample_count = 0;
+    impl_->reject_box_too_small_window = 0;
+    impl_->reject_insufficient_points_window = 0;
+    impl_->reject_box_invalid_window = 0;
+    impl_->reject_invalid_disparity_window = 0;
     impl_->last_summary_ms = SteadyNowMs();
     // 摘要静默抑制基准：以当前累计计数为起点，首个窗口必打印（§19）
     impl_->summary_base_frames = impl_->core.ProcessedFrameCount();

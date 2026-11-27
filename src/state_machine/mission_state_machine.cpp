@@ -4569,18 +4569,129 @@ private:
         }
     }
 
+    static const char* VisualTargetStateName(common::VisualTargetState state) {
+        switch (state) {
+            case common::VisualTargetState::kSearching:
+                return "SEARCHING";
+            case common::VisualTargetState::kAcquiring:
+                return "ACQUIRING";
+            case common::VisualTargetState::kLocked:
+                return "LOCKED";
+            case common::VisualTargetState::kLost:
+                return "LOST";
+        }
+        return "UNKNOWN";
+    }
+
+    /// 1Hz 打印 S5→S6 视觉交接门禁诊断（仅在收到活跃视觉目标 ACQUIRING/LOCKED 时输出）：
+    /// 现场看到目标框但未进入 S6 时，可直接看出卡在连锁帧数、双目测距、视场余量还是 3D 残差。
+    void MaybeLogHandoverDiag(uint64_t now_ms) {
+        if (!latest_visual_status_.has_value()) {
+            return;
+        }
+        const auto vstate = latest_visual_status_->state;
+        const bool active_visual =
+            vstate == common::VisualTargetState::kAcquiring ||
+            vstate == common::VisualTargetState::kLocked ||
+            consecutive_lock_frames_ > 0;
+        if (!active_visual) {
+            return;
+        }
+        if (now_ms - handover_diag_last_ms_ < 1000) {
+            return;
+        }
+        handover_diag_last_ms_ = now_ms;
+
+        const HandoverInputs in = BuildHandoverInputs(now_ms);
+        std::string blockers;
+        auto add_blocker = [&](const char* item) {
+            if (!blockers.empty()) {
+                blockers += '|';
+            }
+            blockers += item;
+        };
+        if (VisualStatusStale(now_ms)) add_blocker("视觉超龄");
+        if (!HasFreshEstimate(now_ms)) add_blocker("估计失效");
+        if (in.visual.state != common::VisualTargetState::kLocked) {
+            add_blocker("未锁定");
+        }
+        if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames) {
+            add_blocker("连锁不足");
+        }
+        if (!in.distance_valid) {
+            add_blocker("双目无效");
+        } else if (!in.distance_fresh) {
+            add_blocker("双目超龄");
+        }
+        if (std::fabs(in.los_azimuth_deg) + handover_.fow_margin_deg >
+            in.fow_half_azimuth_deg) {
+            add_blocker("方位超视场");
+        }
+        if (std::fabs(in.los_elevation_deg) + handover_.fow_margin_deg >
+            in.fow_half_elevation_deg) {
+            add_blocker("俯仰超视场");
+        }
+        if (!std::isfinite(in.innovation_distance_m)) {
+            add_blocker("残差无效");
+        } else if (in.innovation_distance_m > handover_.innovation_gate_m) {
+            add_blocker("残差超限");
+        }
+        if (blockers.empty()) {
+            blockers = "无";
+        }
+        std::string dist_text = "无效";
+        if (latest_distance_.has_value() && latest_distance_->valid) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2fm%s",
+                          static_cast<double>(latest_distance_->forward_distance_m),
+                          in.distance_fresh ? "" : "(超龄)");
+            dist_text = buf;
+        }
+        std::string innov_text = "--";
+        if (std::isfinite(in.innovation_distance_m)) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2fm/%.1fm",
+                          in.innovation_distance_m, handover_.innovation_gate_m);
+            innov_text = buf;
+        }
+        SPDLOG_INFO(
+            "S5 交接门禁: state={} 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
+            "视线角=({:.1f},{:.1f})°/({:.1f},{:.1f})° 双目={} 残差={} 阻断=[{}]",
+            VisualTargetStateName(in.visual.state), consecutive_lock_frames_,
+            handover_.enter_s6_lock_frames,
+            static_cast<double>(in.visual.confidence),
+            static_cast<double>(in.visual.center_pixel_x),
+            static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
+            in.los_elevation_deg,
+            std::max(0.0, in.fow_half_azimuth_deg - handover_.fow_margin_deg),
+            std::max(0.0, in.fow_half_elevation_deg - handover_.fow_margin_deg),
+            dist_text, innov_text, blockers);
+    }
+
     /// S5→S6：进入条件全部满足且 LOCKED 连续帧数达 handover.enter_s6_lock_frames。
     /// 进入当拍冻结最后位置目标（设计 §2.1，取进入时刻的 TargetState 值），
     /// 此后 S6 驻留期由 EvaluatePositionIntent 逐拍续发该冻结位置意图
     /// （valid_until 滚动），直到首条视觉速度意图发出（S7，Task 9）——
     /// 避免位置意图在交接期超龄 → 控制器刹车 → 再起步（设计 §2.5）。
     void TryEnterVisualHandover(uint64_t now_ms) {
-        if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames) {
+        if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames ||
+            !HandoverEntrySatisfied(now_ms)) {
+            MaybeLogHandoverDiag(now_ms);
             return;
         }
-        if (!HandoverEntrySatisfied(now_ms)) {
-            return;
-        }
+        const HandoverInputs in = BuildHandoverInputs(now_ms);
+        SPDLOG_INFO(
+            "S5→S6 交接判据满足: 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
+            "视线角=({:.1f},{:.1f})° 双目={:.2f}m 残差={:.2f}m",
+            consecutive_lock_frames_, handover_.enter_s6_lock_frames,
+            static_cast<double>(in.visual.confidence),
+            static_cast<double>(in.visual.center_pixel_x),
+            static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
+            in.los_elevation_deg,
+            latest_distance_.has_value()
+                ? static_cast<double>(latest_distance_->forward_distance_m)
+                : 0.0,
+            in.innovation_distance_m);
         s6_lock_baseline_ = consecutive_lock_frames_;
         s6_entered_ms_ = now_ms;
         consecutive_lost_frames_ = 0;
@@ -5246,9 +5357,53 @@ private:
         }
         if (!s7_servo_started_) {
             s7_servo_started_ = true;
+            s7_diag_last_ms_ = now_ms;
             SPDLOG_INFO(
                 "S7 视觉伺服意图启动: type={} vx={:.2f} vy={:.2f} vz={:.2f} "
                 "yaw_rate={:.1f}dps",
+                IntentTypeName(intent->type),
+                static_cast<double>(intent->target_x),
+                static_cast<double>(intent->target_y),
+                static_cast<double>(intent->target_z),
+                static_cast<double>(intent->yaw_rate_dps));
+        } else if (now_ms - s7_diag_last_ms_ >= 1000) {
+            s7_diag_last_ms_ = now_ms;
+            const char* vstate = latest_visual_status_.has_value()
+                                     ? VisualTargetStateName(
+                                           latest_visual_status_->state)
+                                     : "NONE";
+            const double conf = latest_visual_status_.has_value()
+                                    ? static_cast<double>(
+                                          latest_visual_status_->confidence)
+                                    : 0.0;
+            const double cx = latest_visual_status_.has_value()
+                                  ? static_cast<double>(
+                                        latest_visual_status_->center_pixel_x)
+                                  : 0.0;
+            const double cy = latest_visual_status_.has_value()
+                                  ? static_cast<double>(
+                                        latest_visual_status_->center_pixel_y)
+                                  : 0.0;
+            const double bw = latest_distance_.has_value()
+                                  ? static_cast<double>(latest_distance_->bbox_w)
+                                  : 0.0;
+            const double bh = latest_distance_.has_value()
+                                  ? static_cast<double>(latest_distance_->bbox_h)
+                                  : 0.0;
+            std::string dist_text = "--";
+            if (latest_distance_.has_value() && latest_distance_->valid &&
+                DistanceFresh(now_ms)) {
+                char buf[32];
+                std::snprintf(
+                    buf, sizeof(buf), "%.2fm",
+                    static_cast<double>(latest_distance_->forward_distance_m));
+                dist_text = buf;
+            }
+            SPDLOG_INFO(
+                "S7 视觉跟踪摘要: state={} conf={:.2f} 中心=({:.0f},{:.0f}) "
+                "框={:.0f}x{:.0f}px 双目={} type={} v=({:.2f},{:.2f},{:.2f}) "
+                "yaw_rate={:.1f}dps",
+                vstate, conf, cx, cy, bw, bh, dist_text,
                 IntentTypeName(intent->type),
                 static_cast<double>(intent->target_x),
                 static_cast<double>(intent->target_y),
@@ -6156,14 +6311,36 @@ private:
             return;
         }
 
-        // 7) 1Hz 下降摘要：现场核对"降没降、降多快、离目标多远"。
+        // 7) 1Hz 下降摘要：现场核对"降没降、降多快、离目标多远、真气压/雷达对照差多少"。
         if (now_ms - landing_diag_last_ms_ >= kLandingDiagIntervalMs) {
             landing_diag_last_ms_ = now_ms;
+            std::string height_cmp;
+            if (const auto baro = common::BaroAboveTakeoffM(flight);
+                baro.has_value()) {
+                char buf[96];
+                if (geo->ekf_relative_alt_m.has_value()) {
+                    std::snprintf(buf, sizeof(buf),
+                                  " 真气压=%.2fm(差=%+.2fm)", *baro,
+                                  *baro - *geo->ekf_relative_alt_m);
+                } else {
+                    std::snprintf(buf, sizeof(buf), " 真气压=%.2fm", *baro);
+                }
+                height_cmp += buf;
+            }
+            if (radar_.enabled) {
+                if (const auto rng = common::RadarAglM(
+                        flight, now_ms, radar_.ToGateParams());
+                    rng.has_value()) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), " 雷达=%.2fm", *rng);
+                    height_cmp += buf;
+                }
+            }
             SPDLOG_INFO(
-                "S13a 下降摘要: 高度={:.2f}m@{} 目标={:.2f}m 垂速={:.2f}m/s "
+                "S13a 下降摘要: 高度={:.2f}m@{}{} 目标={:.2f}m 垂速={:.2f}m/s "
                 "水平误差={:.2f}m 地速={:.2f}m/s 限速={:.2f}m/s 低空档={}",
                 geo->relative_alt_m,
-                common::HeightSourceText(geo->height_source),
+                common::HeightSourceText(geo->height_source), height_cmp,
                 landing_.descend_target_ag_m,
                 static_cast<double>(flight.vz_mps), geo->horizontal_m,
                 geo->ground_speed_mps, speed_limit, low_zone ? "是" : "否");
@@ -6220,9 +6397,10 @@ private:
                 }
             }
         }
-        // AUTO.LAND 重试（沿用 return_home.command_retry 间隔）。
-        if (now_ms - landing_command_ms_ >=
-            static_cast<uint64_t>(return_home_.command_retry.count())) {
+        // AUTO.LAND 重试（沿用 return_home.command_retry 间隔）；一旦确认接管即停止重发。
+        if (!landing_handover_confirmed_ &&
+            now_ms - landing_command_ms_ >=
+                static_cast<uint64_t>(return_home_.command_retry.count())) {
             const bool queued = command_sender_->SendCommand(
                 kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled, kPx4MainModeAuto,
                 kPx4SubModeAutoLand, 0.f, 0.f, 0.f, 0.f);
@@ -6955,6 +7133,8 @@ private:
     bool landing_px4_reject_warned_ = false;       ///< AUTO.LAND 非 0 ACK 告警只打一次
     uint64_t landing_intent_fail_count_ = 0;       ///< 下降意图停发累计（节流告警）
     uint64_t landing_diag_last_ms_ = 0;            ///< 1Hz 下降摘要节流
+    uint64_t handover_diag_last_ms_ = 0;           ///< 1Hz S5→S6 交接门禁诊断节流
+    uint64_t s7_diag_last_ms_ = 0;                 ///< 1Hz S7 视觉跟踪摘要节流
     uint64_t landing_hold_intent_ms_ = 0;          ///< S13b 保持意图最近发布时刻
     uint64_t intent_sequence_ = 0;
     uint64_t last_intent_publish_ms_ = 0;

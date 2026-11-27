@@ -535,5 +535,37 @@ TEST(StereoRangerCoreTest, RejectsInvalidMatrices) {
     EXPECT_NO_THROW(StereoRangerCore(TestConfig(), testdata::Matrices()));
 }
 
+// ---------------------------------------------------------------------------
+// 拒绝原因分类：框过小 / 有效点数不足 / 正常可用
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, RejectReasonCoversTooSmallAndInsufficientPoints) {
+    const auto ref = MakeRefImage();
+    const auto aux = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    StereoRangerCore core(TestConfig(), IdentityMatrices());
+
+    // 1. 8x8 极小框（实飞背景误检常见尺寸）→ 归类为 kBoxTooSmall
+    const auto too_small =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(100, 100, 108, 108)});
+    ASSERT_EQ(too_small.size(), 1u);
+    EXPECT_FALSE(too_small[0].available);
+    EXPECT_EQ(too_small[0].reject_reason, StereoRejectReason::kBoxTooSmall);
+
+    // 2. 正常尺寸框但关键点不足（< min_points）→ 归类为 kInsufficientPoints
+    core.SetKeypointsOverride({{60.0f, 60.0f}, {80.0f, 80.0f}});
+    const auto few_points =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(20, 20, 300, 220)});
+    ASSERT_EQ(few_points.size(), 1u);
+    EXPECT_FALSE(few_points[0].available);
+    EXPECT_EQ(few_points[0].reject_reason, StereoRejectReason::kInsufficientPoints);
+
+    // 3. 足够关键点 → 可用且 reject_reason 为 kNone
+    core.SetKeypointsOverride(GridKeypoints());
+    const auto ok =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(20, 20, kSynthW - 15, 230)});
+    ASSERT_EQ(ok.size(), 1u);
+    EXPECT_TRUE(ok[0].available);
+    EXPECT_EQ(ok[0].reject_reason, StereoRejectReason::kNone);
+}
+
 }  // namespace
 }  // namespace drone::perception

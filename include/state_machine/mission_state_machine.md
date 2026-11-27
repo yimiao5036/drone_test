@@ -1335,6 +1335,13 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
 - 高频周期（100ms 决策、10Hz 意图重发、S7 逐拍伺服计算）不打印日志；
   交接判据与伺服计算每周期静默评估，只在状态迁移、意图来源切换与降级时打日志；
   重复异常使用第1次和每100次节流。
+- 实飞阶段诊断摘要（2026-11-27 增，均按 1 Hz 节流或单次状态跃迁打印）：
+  - `S13a 下降摘要`（1 Hz INFO）：在原有高度/目标/垂速/水平误差/限速基础上追加
+    `真气压=xx.xxm(差=+x.xxm)`（相对起飞点真气压 AGL 与 EKF 差分之差）及启用雷达时的 `雷达=x.xxm`；
+  - `S5 交接门禁`（1 Hz INFO，仅当 S5 期间存在视觉检测或已建锁时输出）：逐项打印
+    `state/lock/range/fov/innov` 与 `阻断=[...]`，便于排查为何未从 S5 进 S6；首次全部满足时
+    打一条 `S5→S6 交接判据满足` 快照；
+  - `S7 视觉跟踪摘要`（1 Hz INFO）：输出 `state/conf/中心/框/双目/type/v/yaw_rate`，便于复盘视觉锁定与跟踪控制表现。
 
 ## 测试方式
 
@@ -1517,6 +1524,7 @@ ctest --test-dir build --output-on-failure
     仍为真、age ≫ `stale_ms`）→ 退到真气压 AGL 并**继续发布下降意图**（不停发、不误交段）；
     过期/超量程在机载侧的唯一表现就是"没有新帧"，这条用例把它钉死；
   - `Landing_NeverSendsDisarmAndClosesOnPx4Disarmed`：S13b 中 PX4 报 `landed` 且仍 armed（无论雷达 2.0 m 还是 0.3 m）→ **绝不发 `DISARM(400)`**，仅在 PX4 自主上锁（`landed && !armed`）后收口 S14；
+  - `Landing_AutoLandNotResentAfterConfirmed`（2026-11-27 回归）：S13b 下发首次 `AUTO.LAND(176)` 并确认 PX4 进入 `4/6` 后，在落地完成前不再周期性重发 `176`；
   - `PreflightGate_RadarRequiredRejectsWhenNoReading`：`radar.preflight_required=true` 且
     持续没有 `DISTANCE_SENSOR` → hold 后 65013 bit13（8192）亮、65014 回
     `rejected/kRadarUnavailable(25)`、**保持 S2 READY、零落飞控命令**；

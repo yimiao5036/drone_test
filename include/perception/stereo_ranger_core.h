@@ -117,10 +117,20 @@ struct StereoStageLatency {
     common::LatencySummary aggregate;  ///< 逐框近端簇聚合 + EMA
 };
 
+/// 单框测距不可用时的细化原因（供摘要日志定位“太远/纹理不足/框过小”）。
+enum class StereoRejectReason {
+    kNone = 0,               ///< 有效（available=true）或预热/黑帧整帧跳过
+    kBoxInvalid,             ///< 校正后检测框越界或无效
+    kBoxTooSmall,            ///< 向内腐蚀后尺寸 < 8×8 px
+    kInsufficientPoints,     ///< 框内有效匹配点数 < min_points（太远 >8m 或弱纹理）
+    kInvalidDisparity,       ///< 中位视差非正
+};
+
 /// 单框测距结果（校正图＝基准图像素坐标系；米制字段不可用时为 NaN）。
 struct StereoRangeResult {
     bool available = false;  ///< 近端簇点数 ≥ min_points（匹配与聚合成功）
     bool clipped = false;    ///< 中位视差顶到搜索上限（距离可能更近，仅告警）
+    StereoRejectReason reject_reason = StereoRejectReason::kNone;  ///< 不可用原因
     double z_m = 0.0;        ///< 前向距离 Z（米，EMA 平滑后）
     double euclid_m = 0.0;   ///< 直线距离（按平滑后 Z 重算）
     double x_m = 0.0;        ///< 基准相机系横向（右为正，按平滑后 Z 重算）

@@ -1105,13 +1105,11 @@ private:
         (void)mission_assignment_output_.Publish(
             std::make_shared<const common::MissionAssignment>(assignment));
         const uint64_t publish_count = ++mission_assign_publish_count_;
-        if (ShouldLogThrottled(publish_count)) {
-            SPDLOG_INFO(
-                "任务分配已发布: version={} assignment_id={} target_id={} type={} flags={} valid_for_ms={} count={}",
-                assignment.protocol_version, assignment.assignment_id,
-                assignment.target_id, assignment.interceptor_type,
-                assignment.flags, assignment.valid_for_ms, publish_count);
-        }
+        SPDLOG_INFO(
+            "任务分配已发布: version={} assignment_id={} target_id={} type={} flags={} valid_for_ms={} count={}",
+            assignment.protocol_version, assignment.assignment_id,
+            assignment.target_id, assignment.interceptor_type,
+            assignment.flags, assignment.valid_for_ms, publish_count);
     }
 
     // 逐字段小端解码 65014 payload；调用方已保证帧长不少于 55 字节。
@@ -1474,12 +1472,10 @@ private:
             fence_assembly_vertices_.clear();
             fence_assembly_vertices_.reserve(frame.vertex_count);
             const uint64_t start_count = ++fence_assembly_start_count_;
-            if (ShouldLogThrottled(start_count)) {
-                SPDLOG_INFO(
-                    "围栏区域分帧开始: zone={}/{} 帧数={} 顶点={} count={}",
-                    frame.zone_id, frame.version, frame.frame_count,
-                    frame.vertex_count, start_count);
-            }
+            SPDLOG_INFO(
+                "围栏区域分帧开始: zone={}/{} 帧数={} 顶点={} count={}",
+                frame.zone_id, frame.version, frame.frame_count,
+                frame.vertex_count, start_count);
         } else if (!fence_assembly_active_) {
             // 非 0 帧先到：没有可拼装的半成品（丢帧/被别的区域抢占），丢弃。
             const uint64_t orphan_count = ++fence_assembly_mismatch_count_;
@@ -1603,13 +1599,11 @@ private:
         (void)fence_zone_output_.Publish(
             std::make_shared<const common::FenceZone>(zone));
         const uint64_t publish_count = ++fence_publish_count_;
-        if (ShouldLogThrottled(publish_count)) {
-            SPDLOG_INFO(
-                "围栏区域已发布: version={} zone={}/{} 顶点={} 动作={} count={}",
-                zone.protocol_version, zone.zone_id, zone.version,
-                zone.vertices.size(), static_cast<int>(zone.action),
-                publish_count);
-        }
+        SPDLOG_INFO(
+            "围栏区域已发布: version={} zone={}/{} 顶点={} 动作={} count={}",
+            zone.protocol_version, zone.zone_id, zone.version,
+            zone.vertices.size(), static_cast<int>(zone.action),
+            publish_count);
     }
 
     void ResetFenceAssembly() {
