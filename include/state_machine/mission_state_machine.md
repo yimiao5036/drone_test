@@ -410,16 +410,15 @@ S14 落地上锁补 `completed`、S16 任务故障补 `rejected/mission_fault`�
 [`../config/配置管理.md`](../config/配置管理.md)「preflight_gate」，判据与 PX4 预检的分工见
 [`../../docs/状态机设计.md`](../../docs/状态机设计.md) §6.6。
 
-**测距雷达与单一高度出口（2026-11-18 P5 软件侧；硬件后到）**：装下视雷达后，低空多了一个
+**测距雷达与单一高度出口（2026-11-18 P5 软件侧，2026-11-25 重构对齐；硬件后到）**：装下视雷达后，低空多了一个
 **完全不经 EKF** 的物理量（离地距离）。本模块所有"相对高度"读数统一走
 `common::AboveTakeoffM()`（`include/common/types.h`）：`radar.enabled=false` 时**只用 EKF
-差分**（与 P5 之前逐位一致）；`true` 时按 **雷达 AGL → 气压 AGL → EKF 差分**逐级退化，
-三路都不可用则返回 `nullopt`、**绝不填 0 或 `max_distance`**。使用点是 S13a 交段判据与
-保护 1/2、S13b 落地确认。另有两处门禁：`radar.preflight_required=true` 时受理 65014 前
+差分**（与 P5 之前逐位一致）；`true` 时按 **雷达 AGL → 真气压 AGL（`altitude_monotonic`）→ EKF 差分**逐级退化，
+三路都不可用则返回 `nullopt`、**绝不填 0 或 `max_distance`**。使用点是 S13a 交段判据、保护 2（低空水平漂移）
+以及 `EstimatorGuard` L1 雷达高度对比（`radar_height_mismatch_m=1.5 m`）。起飞前门禁：`radar.preflight_required=true` 时受理 65014 前
 要求雷达**在报数**（收到过 `DISTANCE_SENSOR` 且时效 ≤ `radar.stale_ms`，**不判量程**——
-地面上本来就在盲区），否则回 `reason=25 kRadarUnavailable` + 65013 **bit13**；
-`landing.landed_max_agl_m>0` 且 `radar.enabled=true` 时，PX4 报 `landed` 仍要求独立高度见证
-≤ 该值才发 DISARM。配置与回滚见 [`../config/配置管理.md`](../config/配置管理.md)「radar」，
+地面上本来就在盲区），否则回 `reason=25 kRadarUnavailable` + 65013 **bit13**。
+**S13b 安全红线（2026-11-25 裁决 D5）**：旧版 `landing.landed_max_agl_m` / `landed_agl_timeout_ms` 落地确认门禁与全部机载主动 `DISARM(400)` 代码均已删除，触地上锁 100% 交由 PX4 `COM_DISARM_LAND=2.0 s` 或人工完成。配置与回滚见 [`../config/配置管理.md`](../config/配置管理.md)「radar」，
 设计口径见 [`../../docs/状态机设计.md`](../../docs/状态机设计.md) §6.7。
 
 ## 接口与数据流
@@ -1199,23 +1198,17 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
   信号质量低于门槛 / 不是向下安装）；
 - INFO：`S13a 交段判据满足（高度=..m@<高度源> 垂速=..m/s 水平误差=..m 保持=..ms），发 AUTO.LAND（4/6）交 PX4`、
   `S13b AUTO.LAND 命令已入队（下降已交 PX4）`、`S13 交段确认: PX4 已接管降落（AUTO.LAND），停止发布 intent…`、
-  `S13a→S13b: PX4 已在 AUTO.LAND（4/6），停止发布下降意图`；
-- WARN：三条保护与兜底各一条（都是安全事件，逐条不节流）：
+  `S13a→S13b: PX4 已在 AUTO.LAND（4/6），停止发布下降意图`、
+  `S13b 已检测到 PX4 landed（仍 armed），机载不主动发 DISARM，等待 PX4 COM_DISARM_LAND 或人工上锁`（首次一条）；
+- WARN：保护与兜底各一条（都是安全事件，逐条不节流）：
   `S13a 跳过: Home 水平目标不在围栏区域内…`、
-  `S13a 高度源交叉校验失败: <在用源>=..m <对照源>=..m 偏差=..m 持续..ms（门限../..），中止降落（不交 PX4）`
-  （对照源随在用高度源切换：雷达↔气压、气压↔EKF、EKF↔气压）、
   `S13a 低空水平漂移: 相对高度=..m 水平误差=..m 地速=../s（门限 1.0m / 0.5m/s）`、
   `S13a 下降超时（..ms，相对高度仍有 ..m）`、
   `S13a 连续 .. 拍无法发布下降意图`、
   `S13a PX4 已离开 Offboard 且非 AUTO.LAND（mode=../..），停止下降与命令重试`、
   `PX4 拒绝 AUTO.LAND（DO_SET_MODE result=..）`（首次一条）；
 - WARN（节流）：`S13a 下降意图停发: 局部位置/高度基准/Home 水平目标不可用（连续 .. 拍）累计=..`。
-- WARN（落地确认门禁，节流，**仅 `radar.enabled=true` 且 `landed_max_agl_m>0`**）：
-  `S13b 落地确认: PX4 报 landed，但高度见证（雷达AGL）为 1.83m > 1.00m，暂不发 DISARM（累计 N 拍）`
-  ——PX4 说已落地、独立高度见证说还悬着，先别上锁（上锁即砍推力）；
-- ERROR（同一条门禁的兜底，**一条**）：矛盾持续超过 `landing.landed_agl_timeout_ms`（默认 3000ms）
-  后按 PX4 处置继续 DISARM：
-  `S13b 落地确认: 矛盾已持续 3010ms（PX4 landed vs 雷达AGL=1.83m > 1.00m），按 PX4 处置继续 DISARM；landing.landed_max_agl_m=0 可关闭该门禁`。
+- 说明：原 S13a 高度一致性校验（保护 1）已移入 `EstimatorGuard` L1（日志见下方「估计器降级处置」）；原 S13b 落地确认门禁与机载主动 `DISARM` 已于 2026-11-25 裁决 D5 删除。
 
 估计器降级处置（2026-11-25 重构；判据模块 `EstimatorGuard` 本身**不打日志**，日志全部在状态机侧）：
 
@@ -1469,17 +1462,19 @@ ctest --test-dir build --output-on-failure
   - `Landing_NeverSendsDisarmAndClosesOnPx4Disarmed`：S13b 即使 `landed && armed`（无论雷达 2.0 m 或 0.3 m）也绝不发 `DISARM(400)`，仅等 PX4 `COM_DISARM_LAND` 自主上锁（`!armed`）后收口 S14；
   - `Landing_LowAltitudeDriftSkipsToPx4` / `Landing_DescentTimeout` / `Landing_RollbackSwitchKeepsOldPath`。
 - 估计器保护（2026-11-25 重构）：
-  - `EstimatorGuard_DegradedSwitchesToHoldOnceAfterConfirmAndLatches`：L2 跳变触发 `DO_SET_MODE(4/3)` HOLD + ACK/模式确认后永不再发；
-  - `EstimatorGuard_RetriesHoldUpToThreeTimesWhenUnconfirmed`：未收到 ACK 且未进入 4/3 时按间隔最多发 3 次即停；
-  - `EstimatorGuard_HeightWarningUpgradesToFaultAndAllowsExtraRetry`：L1 高度不一致先切 HOLD + 置 bit14，后续垂直跳变升级为 L2 `kFault` 并允许额外再试 1 次；
-  - `EstimatorGuard_DisarmedDoesNotReact` / `EstimatorGuard_FreezesMissionAndStopsIntents` / `EstimatorGuard_ReportsEstimatorDegradedWarningBit`。
+  - `EstimatorGuard_DegradedSwitchesToHoldOnceAfterAckAndLatches`：L2 跳变触发 `DO_SET_MODE(4/3)` HOLD + 收到 ACCEPTED ACK 后永不再发；
+  - `EstimatorGuard_HoldRetriesUpToThreeTimesWhenUnconfirmed`：未收到 ACK 且未进入 4/3 时按间隔最多发 3 次即停；
+  - `EstimatorGuard_HoldConfirmedByModeSnapshotStopsRetry`：即使未收到 ACK，只要飞控模式快照已进入 `4/3` 即确认并停止重试；
+  - `EstimatorGuard_L1SwitchesToHoldSetsBit14AndNoClimb`：L1 高度不一致触发置 65013 bit14 + 切 `AUTO.LOITER(4/3)` HOLD + 停发意图（不做有界爬升、不发 POSCTL）；
+  - `EstimatorGuard_L1UpgradesToL2AndRetriesHoldIfUnconfirmed`：L1 高度不一致先切 HOLD + 置 bit14，后续垂直跳变升级为 L2 `kFault` 并允许额外再试 1 次；
+  - `EstimatorGuard_DisarmedDoesNotReact` / `EstimatorGuard_FreezesMissionAndStopsIntents` / `ResetGuard_ClearsEstimatorDegradationAfterLanding`。
 - **既有用例的工厂统一关闭判据**：`mission_state_machine_test.cpp` 里所有既有
   `MissionStateMachineConfig` 工厂（含派生工厂）都关闭判据——底座工厂里显式写了
   `config.estimator_guard.enabled = false`：它们的快照不模拟 `LOCAL_POSITION_NED`
   新鲜度（P1 才新增的字段），判据会在第一拍误判"局部位置超时"并冻结，与这些用例要
   验证的东西无关。**新写用例要测降级必须显式打开判据**，并按
-  `MakeEstimatorGuardFlight()` 那组 helper 给快照填时间戳；判据逻辑本身仍由
-  `estimator_guard_test` 13 条覆盖，接线由上面 3 条覆盖。
+  `MakeEstimatorGuardFlight()` 那组 helper 给快照填时间戳；判据逻辑本身由
+  `estimator_guard_test` **16 条**覆盖，状态机接线由上面 7 条 `EstimatorGuard_*` + `ResetGuard_ClearsEstimatorDegradationAfterLanding` 覆盖。
 - 只跑估计器降级这组用例（两条等价）：
 
   ```bash
@@ -1512,19 +1507,16 @@ ctest --test-dir build --output-on-failure
   ./build/mission_state_machine_test --gtest_filter='*PreflightGate_*'
   ```
 
-- 测距雷达（2026-11-18 P5；`MissionStateMachineTest.Radar_*` / `Landing_*Evidence*` /
+- 测距雷达与 S13b 无主动 DISARM（2026-11-18 P5，2026-11-25 重构对齐；`MissionStateMachineTest.Radar_*` / `Landing_NeverSendsDisarm*` /
   `PreflightGate_Radar*`，快照 helper `MakeRadarLandingFlight()` 在
   `MakeReturnHomeFlight` 基线之上补齐单一高度出口所需字段——**雷达帧时间戳取当前单调时钟**，
   否则会立即被判"测距数据过期"而测不出想测的分支）：
   - `Radar_DescentHandoverUsesRadarAglNotEkf`：构造"EKF 说 5.0m、雷达与气压都说 1.2m"的分歧
     快照 → **必须走交段**（若还在吃 EKF 则永远不交段）；
   - `Radar_OutOfRangeFallsBackToBaroAndCrossChecks`：雷达帧停在 5 s 前（`distance_time_valid`
-    仍为真、age ≫ `stale_ms`）→ 退到气压 AGL 并**继续发布下降意图**（不停发、不误交段）；
+    仍为真、age ≫ `stale_ms`）→ 退到真气压 AGL 并**继续发布下降意图**（不停发、不误交段）；
     过期/超量程在机载侧的唯一表现就是"没有新帧"，这条用例把它钉死；
-  - `Landing_HigherThanEvidenceDoesNotDisarmImmediately`：S13b 中 PX4 报 `landed` 且仍
-    armed，雷达高度见证 2.0m > `landed_max_agl_m`(1.0m) → **不发 DISARM**（先不上锁）；
-  - `Landing_DisarmsWhenEvidenceAgrees`：同样 `landed`+仍上锁，但见证 0.6m ≤ 1.0m →
-    认账并发 DISARM；
+  - `Landing_NeverSendsDisarmAndClosesOnPx4Disarmed`：S13b 中 PX4 报 `landed` 且仍 armed（无论雷达 2.0 m 还是 0.3 m）→ **绝不发 `DISARM(400)`**，仅在 PX4 自主上锁（`landed && !armed`）后收口 S14；
   - `PreflightGate_RadarRequiredRejectsWhenNoReading`：`radar.preflight_required=true` 且
     持续没有 `DISTANCE_SENSOR` → hold 后 65013 bit13（8192）亮、65014 回
     `rejected/kRadarUnavailable(25)`、**保持 S2 READY、零落飞控命令**；
@@ -1534,8 +1526,8 @@ ctest --test-dir build --output-on-failure
   只跑这一组：
 
   ```bash
-  ctest --test-dir build -R 'Radar_|PreflightGate_Radar|Landing_.*Evidence' --output-on-failure
-  ./build/mission_state_machine_test --gtest_filter='*Radar_*:*PreflightGate_Radar*:*Evidence*'
+  ctest --test-dir build -R 'Radar_|PreflightGate_Radar|Landing_NeverSendsDisarm' --output-on-failure
+  ./build/mission_state_machine_test --gtest_filter='*Radar_*:*PreflightGate_Radar*:*NeverSendsDisarm*'
   ```
 
   纯类型层的退化链/拒绝原因由独立目标 `height_source_test` 覆盖（不启线程、不依赖状态机）：
@@ -1760,26 +1752,21 @@ ctest --test-dir build --output-on-failure
   `信号质量低于门槛`（`min_signal_quality` 与实测值；不给质量的雷达恒 0=未知，不受约束）、
   `超出量程`、`未收到测距数据`（`radar.enabled` 关了？链路没订上 132？）。
   **这是设计内的逐级退化，不是故障**——雷达没了退气压、再退 EKF，不会中断降落。
-- **S13b 迟迟不发 DISARM / 一直停在 `kLanding`**（`radar.enabled=true` 时）：先看
-  `S13b 落地确认: PX4 报 landed，但高度见证（…）=…m > …m，暂不发 DISARM`——说明 PX4 的
-  land detector 说已落地，而我们的独立高度见证（首选雷达 AGL）说还悬着（典型是雷达卡在某个
-  读数、或地形/安装偏差让 AGL 偏大）。矛盾超过 `landing.landed_agl_timeout_ms`（默认 3000ms）
-  会按 PX4 处置继续 DISARM 并打 ERROR，不会永久卡住。要临时绕过：`landing.landed_max_agl_m=0`
-  （关掉该门禁）。**注意能力边界**：这条拦不住 PX4 自己在 `AUTO.LAND` 里判落地砍推力。
+- **S13b 落地后一直停在 `kLanding`**：这是设计——2026-11-25 裁决 D5 起，S13b **绝不主动发 `DISARM(400)`**，日志会出现 `S13b 已检测到 PX4 landed（仍 armed），机载不主动发 DISARM，等待 PX4 COM_DISARM_LAND 或人工上锁`。检查 PX4 参数 `COM_DISARM_LAND`（推荐 `2.0 s`）是否生效，或由飞手人工上锁；一旦 `!armed`，状态机立即收口到 S14。
 - **飞行中雷达掉数据，65013 bit13 却不亮**：这是设计——bit13 只在**地面待命 + 预检期间**
-  置位；飞行中高度出口退化到气压/EKF 是安全方向，不是故障（见
+  置位；飞行中高度出口退化到真气压/EKF 是安全方向，不是故障（见
   [`estimator_guard.md`](estimator_guard.md)「为什么不加 LASER_POSITION」）。
 - **降落后想回到"直接 AUTO.LAND"**：`landing.enabled=false`（回滚开关，重启生效）。
   只读运行（未注入命令接口）本来就发不出降落意图，自然等于旧路径。
-- **日志出现 `估计器降级:` 但飞机没换模式**：先看这条 WARN 的 `模式命令=`——
-  `入队失败（将重试）` 表示 `SendCommand` 返回 false（命令没离开本机：链路未就绪/队列满），
-  会按 `return_home.command_retry` 重试最多 3 次，3 次都失败会打 ERROR
-  `切 POSCTL 连续 3 次入队失败…请飞手立即接管（STABILIZED）`；再查
-  `command_sender_ == nullptr`（只读运行，此时只有 `命令接口未注入：只读运行，不处置` 的
-  WARN、没有命中 WARN），最后查 PX4 串口/链路（对照 `docs/故障排查手册.md` §17.11）。
+- **日志出现 `估计器保护触发` 但飞机没换模式**：先看该条日志的 `模式命令=`——
+  `入队失败（将重试）` 表示 `SendCommand` 返回 false（命令没离开本机：链路未就绪/队列满）；
+  即使入队成功，状态机也会校验 `COMMAND_ACK(result=0)` 或飞控模式快照进入 `4/3`，未确认时按 `return_home.command_retry` 重试最多 3 次（L1→L2 升级时若仍未确认且未人工接管可再试 1 次），重试耗尽会打 ERROR
+  `估计器保护: 切 AUTO.LOITER(HOLD 4/3) 连续 N 次未确认/入队失败…请飞手立即接管`；再查
+  `command_sender_ == nullptr`（只读运行，此时只有 `估计器保护判据命中（命令接口未注入：只读运行，不处置）` 的
+  WARN），最后查 PX4 串口/链路（对照 `docs/故障排查手册.md` §17.11）。
 - **想临时关掉降级判据**：`config/config.json` 的 `estimator_guard.enabled=false`
-  （重启生效，唯一回滚开关）。关掉后判据完全不跑：不告警、不切模式、不冻结，
-  调度行为回到 P2（S13a 的三条保护仍在，但**不再兜 EKF 跳变/传感器失效**）。
+  （重启生效，唯一回滚开关）。关掉后判据完全不跑：不告警、不置 bit14、不切 HOLD、不冻结，
+  S13a 仍保留低空水平漂移/控制权保持/超时保护，但**不再兜 EKF 跳变/高度不一致/传感器失效**。
 - **降级后任务卡住不动、不返航也不降落**：这是设计，不是卡死——冻结期间跳过
   电池守卫/围栏/看门狗/返航/降落全部逻辑（低电也不会自动返航），处置完全交给飞手。
   **恢复入口是「重置任务状态」（65020 `type=2`），不是重启机载程序**：冻结分支里仍处理
