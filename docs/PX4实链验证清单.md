@@ -425,9 +425,9 @@ G5 原定是**第一次真机室外飞行**，已于 2026-10-28（遥控）/ 10-
 3. **全程不应出现** `估计器降级` WARN，且机载日志中「真气压 AGL（`altitude_monotonic`）vs EKF 相对高度」差值稳定在 `< 1.5 m`；若真触发 L1/L2，确认 65013 bit14 置位且飞控切入 `AUTO.LOITER(4/3)` HOLD（不再切 POSCTL、不再有界爬升）；
 4. S13a 降至 `≤3.5 m` 切 `0.3 m/s` 慢降 → `1.2 m` 经雷达 AGL 交 `AUTO.LAND` → 触地 2 s 后由 PX4 `COM_DISARM_LAND` 自主上锁（机载 S13b 全程 0 次主动 `DISARM`）→ S14 收口。
 
-**G5-2（另立，不在本次复飞范围）**：视觉跟踪与拦截——双目锁定、S7 伺服到 `d_exp=6m`、
+**G5-2（另立，不在本次复飞范围）**：视觉跟踪与拦截——双目锁定、S7 伺服到 `d_exp=4m`、
 S9 射程窗口、187 发射。需 `interception.enabled=true` + `interception_device` 真机装配。
-`d_exp_m=6.0` 与 `interception.max_range_m=8.0` 已落在同一窗口（2026-11-11 调整），
+`d_exp_m=4.0` 与 `interception.max_range_m=8.0` 已落在同一窗口（2026-11-30 由 6.0 调整为 4.0），
 再单独立清单。
 
 **安全红线**（与 §7.3 一致，复飞同样适用）：无桨不测；地面站看不到信号不起飞；
