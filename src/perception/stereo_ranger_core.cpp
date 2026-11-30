@@ -195,75 +195,8 @@ void SourceToRectPoint(const double k[9], const double d[5], const double r[9],
     *v_rect = p[5] * ry * inv_z + p[6];
 }
 
-// 8 位灰度 Sobel 3×3 梯度（边界 1px 留 0）。
-void SobelGradients(const std::uint8_t* img, int width, int height, int stride,
-                    std::vector<double>* gx, std::vector<double>* gy) {
-    const std::size_t count = static_cast<std::size_t>(width) * height;
-    gx->assign(count, 0.0);
-    gy->assign(count, 0.0);
-    for (int y = 1; y + 1 < height; ++y) {
-        const std::uint8_t* up = img + static_cast<std::size_t>(y - 1) * stride;
-        const std::uint8_t* mid = img + static_cast<std::size_t>(y) * stride;
-        const std::uint8_t* down = img + static_cast<std::size_t>(y + 1) * stride;
-        for (int x = 1; x + 1 < width; ++x) {
-            const double tl = up[x - 1], tc = up[x], tr = up[x + 1];
-            const double ml = mid[x - 1], mr = mid[x + 1];
-            const double bl = down[x - 1], bc = down[x], br = down[x + 1];
-            const std::size_t idx = static_cast<std::size_t>(y) * width + x;
-            (*gx)[idx] = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
-            (*gy)[idx] = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
-        }
-    }
-}
-
-// 矩形和（积分图）：blockSize 窗口；越界部分按 0 贡献。
-// 缓冲区由调用方复用（assign 不缩容，跨帧不再反复分配 MB 级数组）。
-class BoxSumIntegral {
-public:
-    BoxSumIntegral(const std::vector<double>& src, int width, int height,
-                   std::vector<double>* scratch)
-        : width_(width), height_(height), integral_(scratch) {
-        integral_->assign(static_cast<std::size_t>(width + 1) * (height + 1),
-                          0.0);
-        std::vector<double>& integral = *integral_;
-        for (int y = 0; y < height; ++y) {
-            double row_sum = 0.0;
-            for (int x = 0; x < width; ++x) {
-                row_sum += src[static_cast<std::size_t>(y) * width + x];
-                integral[static_cast<std::size_t>(y + 1) * (width + 1) + (x + 1)] =
-                    integral[static_cast<std::size_t>(y) * (width + 1) + (x + 1)] +
-                    row_sum;
-            }
-        }
-    }
-
-    /// 以 (cx,cy) 为中心、半宽 half 的窗口和（越界部分按 0）。
-    double Sum(int cx, int cy, int half) const {
-        const std::vector<double>& integral = *integral_;
-        const int x0 = ClampInt(cx - half, 0, width_);
-        const int x1 = ClampInt(cx + half + 1, 0, width_);
-        const int y0 = ClampInt(cy - half, 0, height_);
-        const int y1 = ClampInt(cy + half + 1, 0, height_);
-        const std::size_t w = static_cast<std::size_t>(width_ + 1);
-        return integral[static_cast<std::size_t>(y1) * w + x1] -
-               integral[static_cast<std::size_t>(y0) * w + x1] -
-               integral[static_cast<std::size_t>(y1) * w + x0] +
-               integral[static_cast<std::size_t>(y0) * w + x0];
-    }
-
-private:
-    int width_;
-    int height_;
-    std::vector<double>* integral_;
-};
-
 /// Shi-Tomasi 内部临时缓冲（组件复用；避免每帧重复分配 MB 级数组）。
 struct CornerScratch {
-    std::vector<double> gx;
-    std::vector<double> gy;
-    std::vector<double> ixx;
-    std::vector<double> iyy;
-    std::vector<double> ixy;
     std::vector<double> eigen;
     std::vector<double> integral_x;
     std::vector<double> integral_y;
@@ -274,9 +207,9 @@ struct CornerScratch {
 /// Shi-Tomasi 角点（等价 goodFeaturesToTrack 语义：Sobel3×3 → blockSize5 矩阵和
 /// → 最小特征值 → 3×3 局部极大 → 质量降序 → minDistance 贪心抑制 → 掩膜过滤）。
 /// 返回行带局部坐标（按质量降序）。
-/// 性能要点（2026-10-10）：临时缓冲复用（scratch）；最小特征值/候选只在
-/// 掩膜包围盒 ±(half+1) 区域内计算——区域外不存在候选、区域包含全部掩膜
-/// 像素，故 max_eigen/阈值/候选集合与全带计算完全一致，仅省算力。
+/// 性能要点（2026-10-10 / 2026-11-30）：临时缓冲复用；Sobel 与三路 double 积分图
+/// 单次融合遍历、仅覆盖掩膜包围盒 ±half 子窗口（省去 5 张全带中间数组并消除
+/// ROI 外计算），最小特征值与阈值/候选集合与全带计算逐位等价。
 std::vector<std::pair<float, float>> DetectCornersShiTomasi(
     const std::uint8_t* img, const std::uint8_t* mask, int width, int height,
     int stride, int block_size, double quality, int min_distance,
@@ -295,42 +228,91 @@ std::vector<std::pair<float, float>> DetectCornersShiTomasi(
         return result;
     }
 
-    SobelGradients(img, width, height, stride, &scratch->gx, &scratch->gy);
-
-    const std::size_t count = static_cast<std::size_t>(width) * height;
-    std::vector<double>& gx = scratch->gx;
-    std::vector<double>& gy = scratch->gy;
-    scratch->ixx.resize(count);
-    scratch->iyy.resize(count);
-    scratch->ixy.resize(count);
-    std::vector<double>& ixx = scratch->ixx;
-    std::vector<double>& iyy = scratch->iyy;
-    std::vector<double>& ixy = scratch->ixy;
-    for (std::size_t i = 0; i < count; ++i) {
-        ixx[i] = gx[i] * gx[i];
-        iyy[i] = gy[i] * gy[i];
-        ixy[i] = gx[i] * gy[i];
+    // 积分图子窗口：覆盖 [rx0-half, rx1+half) × [ry0-half, ry1+half)，
+    // 与全带积分图在 [rx0, rx1) × [ry0, ry1) 内任意 blockSize 窗口和逐位等价。
+    const int sub_x0 = ClampInt(rx0 - half, 0, width);
+    const int sub_x1 = ClampInt(rx1 + half, sub_x0, width);
+    const int sub_y0 = ClampInt(ry0 - half, 0, height);
+    const int sub_y1 = ClampInt(ry1 + half, sub_y0, height);
+    const int sub_w = sub_x1 - sub_x0;
+    const int sub_h = sub_y1 - sub_y0;
+    if (sub_w <= 0 || sub_h <= 0) {
+        return result;
     }
-    const BoxSumIntegral sx(ixx, width, height, &scratch->integral_x);
-    const BoxSumIntegral sy(iyy, width, height, &scratch->integral_y);
-    const BoxSumIntegral sxy(ixy, width, height, &scratch->integral_xy);
 
-    scratch->eigen.assign(count, 0.0);
-    std::vector<double>& eigen = scratch->eigen;
+    const std::size_t iw = static_cast<std::size_t>(sub_w + 1);
+    const std::size_t icount = iw * static_cast<std::size_t>(sub_h + 1);
+    scratch->integral_x.assign(icount, 0.0);
+    scratch->integral_y.assign(icount, 0.0);
+    scratch->integral_xy.assign(icount, 0.0);
+    double* int_x = scratch->integral_x.data();
+    double* int_y = scratch->integral_y.data();
+    double* int_xy = scratch->integral_xy.data();
+
+    for (int ly = 0; ly < sub_h; ++ly) {
+        const int y = sub_y0 + ly;
+        const bool y_interior = (y >= 1 && y + 1 < height);
+        const std::uint8_t* up =
+            y_interior ? img + static_cast<std::size_t>(y - 1) * stride : nullptr;
+        const std::uint8_t* mid =
+            y_interior ? img + static_cast<std::size_t>(y) * stride : nullptr;
+        const std::uint8_t* down =
+            y_interior ? img + static_cast<std::size_t>(y + 1) * stride : nullptr;
+        const std::size_t prev_row = static_cast<std::size_t>(ly) * iw;
+        const std::size_t cur_row = prev_row + iw;
+        double row_sx = 0.0;
+        double row_sy = 0.0;
+        double row_sxy = 0.0;
+        for (int lx = 0; lx < sub_w; ++lx) {
+            const int x = sub_x0 + lx;
+            if (y_interior && x >= 1 && x + 1 < width) {
+                const double tl = up[x - 1], tc = up[x], tr = up[x + 1];
+                const double ml = mid[x - 1], mr = mid[x + 1];
+                const double bl = down[x - 1], bc = down[x], br = down[x + 1];
+                const double gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+                const double gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+                row_sx += gx * gx;
+                row_sy += gy * gy;
+                row_sxy += gx * gy;
+            }
+            const std::size_t col = static_cast<std::size_t>(lx + 1);
+            int_x[cur_row + col] = int_x[prev_row + col] + row_sx;
+            int_y[cur_row + col] = int_y[prev_row + col] + row_sy;
+            int_xy[cur_row + col] = int_xy[prev_row + col] + row_sxy;
+        }
+    }
+
+    auto box_sum = [iw, sub_w, sub_h, sub_x0, sub_y0](
+                       const double* integral, int cx, int cy, int h) {
+        const int x0 = ClampInt(cx - h - sub_x0, 0, sub_w);
+        const int x1 = ClampInt(cx + h + 1 - sub_x0, 0, sub_w);
+        const int y0 = ClampInt(cy - h - sub_y0, 0, sub_h);
+        const int y1 = ClampInt(cy + h + 1 - sub_y0, 0, sub_h);
+        return integral[static_cast<std::size_t>(y1) * iw + x1] -
+               integral[static_cast<std::size_t>(y0) * iw + x1] -
+               integral[static_cast<std::size_t>(y1) * iw + x0] +
+               integral[static_cast<std::size_t>(y0) * iw + x0];
+    };
+
+    const std::size_t sub_count = static_cast<std::size_t>(sub_w) * sub_h;
+    scratch->eigen.assign(sub_count, 0.0);
+    double* eigen = scratch->eigen.data();
     double max_eigen = 0.0;
     for (int y = ry0; y < ry1; ++y) {
+        const std::size_t eig_row = static_cast<std::size_t>(y - sub_y0) * sub_w;
+        const std::size_t mask_row = static_cast<std::size_t>(y) * width;
         for (int x = rx0; x < rx1; ++x) {
-            const std::size_t idx = static_cast<std::size_t>(y) * width + x;
-            const double a = sx.Sum(x, y, half);
-            const double c = sy.Sum(x, y, half);
-            const double b = sxy.Sum(x, y, half);
+            const double a = box_sum(int_x, x, y, half);
+            const double c = box_sum(int_y, x, y, half);
+            const double b = box_sum(int_xy, x, y, half);
             const double mid = 0.5 * (a + c);
             const double root =
                 std::sqrt(std::max(0.25 * (a - c) * (a - c) + b * b, 0.0));
-            eigen[idx] = mid - root;
+            const double val = mid - root;
+            eigen[eig_row + static_cast<std::size_t>(x - sub_x0)] = val;
             // 阈值基准只统计掩膜内像素（对齐 OpenCV minMaxLoc(..., mask)）
-            if ((mask == nullptr || mask[idx] != 0) && eigen[idx] > max_eigen) {
-                max_eigen = eigen[idx];
+            if ((mask == nullptr || mask[mask_row + x] != 0) && val > max_eigen) {
+                max_eigen = val;
             }
         }
     }
@@ -351,24 +333,27 @@ std::vector<std::pair<float, float>> DetectCornersShiTomasi(
     const int cy0 = std::max(ry0, half + 1);
     const int cy1 = std::min(ry1, height - half - 1);
     for (int y = cy0; y < cy1; ++y) {
+        const std::size_t mask_row = static_cast<std::size_t>(y) * width;
+        const int sy_loc = y - sub_y0;
         for (int x = cx0; x < cx1; ++x) {
-            const std::size_t idx = static_cast<std::size_t>(y) * width + x;
-            if (mask != nullptr && mask[idx] == 0) {
+            if (mask != nullptr && mask[mask_row + x] == 0) {
                 continue;
             }
-            const double value = eigen[idx];
+            const int sx_loc = x - sub_x0;
+            const double value =
+                eigen[static_cast<std::size_t>(sy_loc) * sub_w + sx_loc];
             if (value < threshold) {
                 continue;
             }
             bool is_max = true;
             for (int dy = -1; dy <= 1 && is_max; ++dy) {
+                const double* nrow =
+                    eigen + static_cast<std::size_t>(sy_loc + dy) * sub_w;
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) {
                         continue;
                     }
-                    const std::size_t n =
-                        static_cast<std::size_t>(y + dy) * width + (x + dx);
-                    if (eigen[n] > value) {
+                    if (nrow[sx_loc + dx] > value) {
                         is_max = false;
                         break;
                     }
@@ -385,26 +370,27 @@ std::vector<std::pair<float, float>> DetectCornersShiTomasi(
                          return a.value > b.value;
                      });
 
-    // minDistance 贪心抑制（矩形半径）
+    // minDistance 贪心抑制（矩形半径，复用 sub_w×sub_h 局部抑制图）
     const int md = std::max(min_distance, 1);
-    scratch->suppressed.assign(count, 0);
-    std::vector<std::uint8_t>& suppressed = scratch->suppressed;
+    scratch->suppressed.assign(sub_count, 0);
+    std::uint8_t* suppressed = scratch->suppressed.data();
     for (const Candidate& c : candidates) {
-        const std::size_t idx = static_cast<std::size_t>(c.y) * width + c.x;
-        if (suppressed[idx] != 0) {
+        const int sx_loc = c.x - sub_x0;
+        const int sy_loc = c.y - sub_y0;
+        if (suppressed[static_cast<std::size_t>(sy_loc) * sub_w + sx_loc] != 0) {
             continue;
         }
         result.emplace_back(static_cast<float>(c.x), static_cast<float>(c.y));
         if (static_cast<int>(result.size()) >= max_corners) {
             break;
         }
-        const int y0 = std::max(0, c.y - md);
-        const int y1 = std::min(height - 1, c.y + md);
-        const int x0 = std::max(0, c.x - md);
-        const int x1 = std::min(width - 1, c.x + md);
+        const int y0 = std::max(0, sy_loc - md);
+        const int y1 = std::min(sub_h - 1, sy_loc + md);
+        const int x0 = std::max(0, sx_loc - md);
+        const int x1 = std::min(sub_w - 1, sx_loc + md);
         for (int y = y0; y <= y1; ++y) {
             std::uint8_t* row =
-                suppressed.data() + static_cast<std::size_t>(y) * width;
+                suppressed + static_cast<std::size_t>(y) * sub_w;
             for (int x = x0; x <= x1; ++x) {
                 row[x] = 1;
             }
@@ -479,72 +465,120 @@ inline std::uint64_t CensusPixelClamped(const std::uint8_t* const* row_ptr,
     code |= static_cast<std::uint64_t>(row_ptr[row_idx][x + (off)] >= center) \
             << (bit_index)
 
-/// Census 变换（win×win 邻域，>= 判据，跳过中心；边界复制延拓）。
-/// 输出行对应全局 y ∈ [row0, row1)。
-/// 性能要点（2026-10-10 板上前 42ms→ 优化）：源行指针按输出行只算一次；
-/// 内部列 x ∈ [r, width−r) 无列裁剪分支（只比较、移位、或）；win=7 全展开。
-std::vector<std::uint64_t> CensusTransform(const std::uint8_t* img, int width,
-                                           int img_height, int stride, int win,
-                                           int row0, int row1) {
+inline std::uint64_t CensusPixelFast7(const std::uint8_t* const* row_ptr, int x) {
+    const int center = row_ptr[3][x];
+    std::uint64_t code = 0;
+    DRONE_CENSUS_BIT(0, -3, 0);  DRONE_CENSUS_BIT(0, -2, 1);
+    DRONE_CENSUS_BIT(0, -1, 2);  DRONE_CENSUS_BIT(0, 0, 3);
+    DRONE_CENSUS_BIT(0, 1, 4);   DRONE_CENSUS_BIT(0, 2, 5);
+    DRONE_CENSUS_BIT(0, 3, 6);
+    DRONE_CENSUS_BIT(1, -3, 7);  DRONE_CENSUS_BIT(1, -2, 8);
+    DRONE_CENSUS_BIT(1, -1, 9);  DRONE_CENSUS_BIT(1, 0, 10);
+    DRONE_CENSUS_BIT(1, 1, 11);  DRONE_CENSUS_BIT(1, 2, 12);
+    DRONE_CENSUS_BIT(1, 3, 13);
+    DRONE_CENSUS_BIT(2, -3, 14); DRONE_CENSUS_BIT(2, -2, 15);
+    DRONE_CENSUS_BIT(2, -1, 16); DRONE_CENSUS_BIT(2, 0, 17);
+    DRONE_CENSUS_BIT(2, 1, 18);  DRONE_CENSUS_BIT(2, 2, 19);
+    DRONE_CENSUS_BIT(2, 3, 20);
+    DRONE_CENSUS_BIT(3, -3, 21); DRONE_CENSUS_BIT(3, -2, 22);
+    DRONE_CENSUS_BIT(3, -1, 23);
+    DRONE_CENSUS_BIT(3, 1, 24);  DRONE_CENSUS_BIT(3, 2, 25);
+    DRONE_CENSUS_BIT(3, 3, 26);
+    DRONE_CENSUS_BIT(4, -3, 27); DRONE_CENSUS_BIT(4, -2, 28);
+    DRONE_CENSUS_BIT(4, -1, 29); DRONE_CENSUS_BIT(4, 0, 30);
+    DRONE_CENSUS_BIT(4, 1, 31);  DRONE_CENSUS_BIT(4, 2, 32);
+    DRONE_CENSUS_BIT(4, 3, 33);
+    DRONE_CENSUS_BIT(5, -3, 34); DRONE_CENSUS_BIT(5, -2, 35);
+    DRONE_CENSUS_BIT(5, -1, 36); DRONE_CENSUS_BIT(5, 0, 37);
+    DRONE_CENSUS_BIT(5, 1, 38);  DRONE_CENSUS_BIT(5, 2, 39);
+    DRONE_CENSUS_BIT(5, 3, 40);
+    DRONE_CENSUS_BIT(6, -3, 41); DRONE_CENSUS_BIT(6, -2, 42);
+    DRONE_CENSUS_BIT(6, -1, 43); DRONE_CENSUS_BIT(6, 0, 44);
+    DRONE_CENSUS_BIT(6, 1, 45);  DRONE_CENSUS_BIT(6, 2, 46);
+    DRONE_CENSUS_BIT(6, 3, 47);
+    return code;
+}
+
+/// 单像素按需 Census（用于参考图稀疏关键点缓存，与整行变换逐位等价）。
+inline std::uint64_t CensusPixelAt(const std::uint8_t* img, int width,
+                                   int img_height, int stride, int win, int r,
+                                   int x, int y) {
+    const std::uint8_t* row_ptr[7];
+    for (int i = 0; i < win; ++i) {
+        row_ptr[i] = img + static_cast<std::size_t>(
+                               ClampInt(y + i - r, 0, img_height - 1)) * stride;
+    }
+    if (win == 7 && x >= 3 && x + 3 < width) {
+        return CensusPixelFast7(row_ptr, x);
+    }
+    return CensusPixelClamped(row_ptr, win, r, x, width);
+}
+
+/// 按行区间计算 Census 到复用缓冲（仅计算 row_x0[y]..row_x1[y] 覆盖的列，
+/// 未触及行与列直接跳过；与全带计算在所有被访问像素上逐位等价）。
+void CensusTransformRowSpans(const std::uint8_t* img, int width, int img_height,
+                             int stride, int win, const int* row_x0,
+                             const int* row_x1,
+                             std::vector<std::uint64_t>* out) {
     const int r = win / 2;
-    const int rows = row1 - row0;
-    std::vector<std::uint64_t> out(static_cast<std::size_t>(rows) * width, 0);
-    const int x_lo = ClampInt(r, 0, width);
-    const int x_hi = ClampInt(width - r, x_lo, width);
-    for (int y = row0; y < row1; ++y) {
+    out->resize(static_cast<std::size_t>(img_height) * width);
+    const int inner_lo = ClampInt(r, 0, width);
+    const int inner_hi = ClampInt(width - r, inner_lo, width);
+    for (int y = 0; y < img_height; ++y) {
+        const int span_x0 = ClampInt(row_x0[y], 0, width);
+        const int span_x1 = ClampInt(row_x1[y], span_x0, width);
+        if (span_x0 >= span_x1) {
+            continue;
+        }
         const std::uint8_t* row_ptr[7];
         for (int i = 0; i < win; ++i) {
             row_ptr[i] = img + static_cast<std::size_t>(
                                    ClampInt(y + i - r, 0, img_height - 1)) * stride;
         }
-        std::uint64_t* dst =
-            out.data() + static_cast<std::size_t>(y - row0) * width;
+        std::uint64_t* dst = out->data() + static_cast<std::size_t>(y) * width;
         if (win == 7) {
-            for (int x = x_lo; x < x_hi; ++x) {
-                const int center = row_ptr[3][x];
-                std::uint64_t code = 0;
-                DRONE_CENSUS_BIT(0, -3, 0);  DRONE_CENSUS_BIT(0, -2, 1);
-                DRONE_CENSUS_BIT(0, -1, 2);  DRONE_CENSUS_BIT(0, 0, 3);
-                DRONE_CENSUS_BIT(0, 1, 4);   DRONE_CENSUS_BIT(0, 2, 5);
-                DRONE_CENSUS_BIT(0, 3, 6);
-                DRONE_CENSUS_BIT(1, -3, 7);  DRONE_CENSUS_BIT(1, -2, 8);
-                DRONE_CENSUS_BIT(1, -1, 9);  DRONE_CENSUS_BIT(1, 0, 10);
-                DRONE_CENSUS_BIT(1, 1, 11);  DRONE_CENSUS_BIT(1, 2, 12);
-                DRONE_CENSUS_BIT(1, 3, 13);
-                DRONE_CENSUS_BIT(2, -3, 14); DRONE_CENSUS_BIT(2, -2, 15);
-                DRONE_CENSUS_BIT(2, -1, 16); DRONE_CENSUS_BIT(2, 0, 17);
-                DRONE_CENSUS_BIT(2, 1, 18);  DRONE_CENSUS_BIT(2, 2, 19);
-                DRONE_CENSUS_BIT(2, 3, 20);
-                DRONE_CENSUS_BIT(3, -3, 21); DRONE_CENSUS_BIT(3, -2, 22);
-                DRONE_CENSUS_BIT(3, -1, 23);
-                DRONE_CENSUS_BIT(3, 1, 24);  DRONE_CENSUS_BIT(3, 2, 25);
-                DRONE_CENSUS_BIT(3, 3, 26);
-                DRONE_CENSUS_BIT(4, -3, 27); DRONE_CENSUS_BIT(4, -2, 28);
-                DRONE_CENSUS_BIT(4, -1, 29); DRONE_CENSUS_BIT(4, 0, 30);
-                DRONE_CENSUS_BIT(4, 1, 31);  DRONE_CENSUS_BIT(4, 2, 32);
-                DRONE_CENSUS_BIT(4, 3, 33);
-                DRONE_CENSUS_BIT(5, -3, 34); DRONE_CENSUS_BIT(5, -2, 35);
-                DRONE_CENSUS_BIT(5, -1, 36); DRONE_CENSUS_BIT(5, 0, 37);
-                DRONE_CENSUS_BIT(5, 1, 38);  DRONE_CENSUS_BIT(5, 2, 39);
-                DRONE_CENSUS_BIT(5, 3, 40);
-                DRONE_CENSUS_BIT(6, -3, 41); DRONE_CENSUS_BIT(6, -2, 42);
-                DRONE_CENSUS_BIT(6, -1, 43); DRONE_CENSUS_BIT(6, 0, 44);
-                DRONE_CENSUS_BIT(6, 1, 45);  DRONE_CENSUS_BIT(6, 2, 46);
-                DRONE_CENSUS_BIT(6, 3, 47);
-                dst[x] = code;
-            }
-            for (int x = 0; x < x_lo; ++x) {
+            const int fast_lo = std::max(span_x0, inner_lo);
+            const int fast_hi = std::min(span_x1, inner_hi);
+            for (int x = span_x0; x < fast_lo; ++x) {
                 dst[x] = CensusPixelClamped(row_ptr, 7, 3, x, width);
             }
-            for (int x = x_hi; x < width; ++x) {
+            for (int x = fast_lo; x < fast_hi; ++x) {
+                dst[x] = CensusPixelFast7(row_ptr, x);
+            }
+            for (int x = std::max(fast_hi, span_x0); x < span_x1; ++x) {
                 dst[x] = CensusPixelClamped(row_ptr, 7, 3, x, width);
             }
         } else {
-            for (int x = 0; x < width; ++x) {
+            for (int x = span_x0; x < span_x1; ++x) {
                 dst[x] = CensusPixelClamped(row_ptr, win, r, x, width);
             }
         }
     }
+}
+
+/// Census 变换（win×win 邻域，>= 判据，跳过中心；边界复制延拓；供单测对拍）。
+std::vector<std::uint64_t> CensusTransform(const std::uint8_t* img, int width,
+                                           int img_height, int stride, int win,
+                                           int row0, int row1) {
+    const int rows = row1 - row0;
+    std::vector<std::uint64_t> full;
+    std::vector<int> rx0(static_cast<std::size_t>(img_height), width);
+    std::vector<int> rx1(static_cast<std::size_t>(img_height), 0);
+    for (int y = row0; y < row1; ++y) {
+        rx0[static_cast<std::size_t>(y)] = 0;
+        rx1[static_cast<std::size_t>(y)] = width;
+    }
+    CensusTransformRowSpans(img, width, img_height, stride, win, rx0.data(),
+                            rx1.data(), &full);
+    if (row0 == 0 && rows == img_height) {
+        return full;
+    }
+    std::vector<std::uint64_t> out(static_cast<std::size_t>(rows) * width, 0);
+    const std::size_t offset = static_cast<std::size_t>(row0) * width;
+    std::copy(full.begin() + static_cast<std::ptrdiff_t>(offset),
+              full.begin() +
+                  static_cast<std::ptrdiff_t>(offset + out.size()),
+              out.begin());
     return out;
 }
 
@@ -628,7 +662,11 @@ struct StereoRangerCore::Impl {
     std::vector<std::uint8_t> band_aux;
     std::vector<std::uint8_t> band_mask;
     std::vector<std::uint64_t> census_ref;
+    std::vector<std::uint32_t> census_ref_stamp;
+    std::uint32_t census_ref_epoch = 0;
     std::vector<std::uint64_t> census_aux;
+    std::vector<int> aux_row_x0;
+    std::vector<int> aux_row_x1;
     std::vector<std::uint64_t> ref_window;  // N × win²
     std::vector<int> win_row;               // N × win²（census 行，带内局部）
     std::vector<int> win_col;               // N × win²（参考列，已裁剪）
@@ -911,13 +949,15 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         return results;
     }
 
-    // ---- 2.5 列裁剪（与全幅逐像素等价的推导）----
-    // 窗口与代价只访问以下列：参考窗口 = 关键点 ±wr（关键点必在框内）；
-    // 目标窗口 = 参考列 − ceil(disp_max)；census 邻域 = 上述列再 ±r。
-    // 取 [max(0, x0 − 2r − ceil(disp_max)), min(W, x1 + 2r)) 即覆盖全部访问，
-    // 且任一被访问列的 census 邻域要么真实落在带内、要么与全幅在同一画面边缘
-    // 处裁剪，故列裁剪不改变任何结果（仅省去带宽外的算力）。
+    // ---- 2.5 基准/辅助独立列裁剪（与全幅逐像素等价）----
+    // 辅助图（右目）需覆盖 [box_x0 - 2r - ceil(disp_max), box_x1 + 2r)；
+    // 基准图（左目）不需向左扩展 disp_max，只需覆盖检测框（及测试注入关键点）±
+    // (hr + 2r + 1) 与 Shi-Tomasi 邻域（≥8px），在 240px ROI 下省去 ~36% 左目像素。
     const int max_shift = static_cast<int>(std::ceil(cfg.disp_max_px));
+    const int min_shift = static_cast<int>(std::floor(cfg.disp_min_px));
+    const int hr = cfg.lr_tol_px > 0.0
+                       ? static_cast<int>(std::ceil(cfg.lr_tol_px)) + 2
+                       : 0;
     int box_x0 = view_w;
     int box_x1 = 0;
     for (const RectBox& rb : rect_boxes) {
@@ -927,16 +967,32 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         box_x0 = std::min(box_x0, static_cast<int>(std::lround(rb.x0)));
         box_x1 = std::max(box_x1, static_cast<int>(std::lround(rb.x1)));
     }
-    const int crop_x0 = ClampInt(box_x0 - 2 * cr - max_shift, 0, view_w - 1);
-    const int crop_x1 = ClampInt(box_x1 + 2 * cr, 0, view_w);
-    const int crop_w = crop_x1 - crop_x0;
-    if (crop_w <= 0) {
+    int ref_box_x0 = box_x0;
+    int ref_box_x1 = box_x1;
+    for (const auto& kp : impl_->keypoints_override) {
+        const int kx = RintToInt(kp.first);
+        ref_box_x0 = std::min(ref_box_x0, kx);
+        ref_box_x1 = std::max(ref_box_x1, kx);
+    }
+    const int aux_x0 = ClampInt(ref_box_x0 - 2 * cr - max_shift, 0, view_w - 1);
+    const int aux_x1 = ClampInt(ref_box_x1 + 2 * cr, aux_x0 + 1, view_w);
+    const int aux_w = aux_x1 - aux_x0;
+    const int ref_margin = std::max(8, hr + 2 * cr + 1);
+    const int ref_x0 = ClampInt(ref_box_x0 - ref_margin, 0, view_w - 1);
+    int ref_x1 = ClampInt(ref_box_x1 + ref_margin, ref_x0 + 1, view_w);
+    // 左边缘防御：当关键点靠左边缘（px < disp_max）时，LR 回搜的 xr 会在 aux_x0=0 处
+    // 截断，回推列 xr+disp 最大可达 max_shift；此时补齐 ref_x1 以保持与全幅逐位一致。
+    if (ref_box_x0 < max_shift) {
+        ref_x1 = std::max(ref_x1, ClampInt(max_shift + ref_margin, ref_x0 + 1, view_w));
+    }
+    const int ref_w = ref_x1 - ref_x0;
+    if (aux_w <= 0 || ref_w <= 0) {
         return results;
     }
 
-    // ---- 3. 行带 remap（基准/辅助，双线性；列裁剪范围内）+ 黑帧检查 ----
-    impl_->band_ref.resize(static_cast<std::size_t>(band_h) * crop_w);
-    impl_->band_aux.resize(static_cast<std::size_t>(band_h) * crop_w);
+    // ---- 3. 行带 remap（基准/辅助按各自列区间双线性采样）+ 黑帧检查 ----
+    impl_->band_ref.resize(static_cast<std::size_t>(band_h) * ref_w);
+    impl_->band_aux.resize(static_cast<std::size_t>(band_h) * aux_w);
     double mean_sum = 0.0;
     for (int ly = 0; ly < band_h; ++ly) {
         const int y = band_y0 + ly;
@@ -949,19 +1005,23 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const float* mya =
             impl_->map_aux_y.data() + static_cast<std::size_t>(y) * view_w;
         std::uint8_t* dr =
-            impl_->band_ref.data() + static_cast<std::size_t>(ly) * crop_w;
+            impl_->band_ref.data() + static_cast<std::size_t>(ly) * ref_w;
         std::uint8_t* da =
-            impl_->band_aux.data() + static_cast<std::size_t>(ly) * crop_w;
-        for (int x = crop_x0; x < crop_x1; ++x) {
-            const int lx = x - crop_x0;
-            dr[lx] = static_cast<std::uint8_t>(std::lround(SampleBilinearFast(
-                ref.data, ref.width, ref.height, ref.stride, mxr[x], myr[x])));
-            da[lx] = static_cast<std::uint8_t>(std::lround(SampleBilinearFast(
-                aux.data, aux.width, aux.height, aux.stride, mxa[x], mya[x])));
-            mean_sum += dr[lx];
+            impl_->band_aux.data() + static_cast<std::size_t>(ly) * aux_w;
+        for (int x = ref_x0; x < ref_x1; ++x) {
+            const std::uint8_t v = static_cast<std::uint8_t>(std::lround(
+                SampleBilinearFast(ref.data, ref.width, ref.height, ref.stride,
+                                   mxr[x], myr[x])));
+            dr[x - ref_x0] = v;
+            mean_sum += v;
+        }
+        for (int x = aux_x0; x < aux_x1; ++x) {
+            da[x - aux_x0] = static_cast<std::uint8_t>(std::lround(
+                SampleBilinearFast(aux.data, aux.width, aux.height, aux.stride,
+                                   mxa[x], mya[x])));
         }
     }
-    const double band_mean = mean_sum / (static_cast<double>(band_h) * crop_w);
+    const double band_mean = mean_sum / (static_cast<double>(band_h) * ref_w);
     if (collect) {
         impl_->stage_remap.Add(
             std::chrono::duration<double, std::milli>(
@@ -972,9 +1032,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         return results;
     }
 
-    // ---- 4. 联合掩膜（带内局部坐标：行 −band_y0，列 −crop_x0）----
-    impl_->band_mask.assign(static_cast<std::size_t>(band_h) * crop_w, 0);
-    int mask_x0 = crop_w;
+    // ---- 4. 联合掩膜（基准带局部坐标：行 −band_y0，列 −ref_x0）----
+    impl_->band_mask.assign(static_cast<std::size_t>(band_h) * ref_w, 0);
+    int mask_x0 = ref_w;
     int mask_x1 = 0;
     int mask_y0 = band_h;
     int mask_y1 = 0;
@@ -982,8 +1042,8 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         if (!rb.valid) {
             continue;
         }
-        const int x0 = ClampInt(static_cast<int>(std::lround(rb.x0)) - crop_x0, 0, crop_w);
-        const int x1 = ClampInt(static_cast<int>(std::lround(rb.x1)) - crop_x0, 0, crop_w);
+        const int x0 = ClampInt(static_cast<int>(std::lround(rb.x0)) - ref_x0, 0, ref_w);
+        const int x1 = ClampInt(static_cast<int>(std::lround(rb.x1)) - ref_x0, 0, ref_w);
         const int y0 =
             ClampInt(static_cast<int>(std::lround(rb.y0)) - band_y0, 0, band_h);
         const int y1 =
@@ -996,7 +1056,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         }
         for (int ly = y0; ly < y1; ++ly) {
             std::uint8_t* row =
-                impl_->band_mask.data() + static_cast<std::size_t>(ly) * crop_w;
+                impl_->band_mask.data() + static_cast<std::size_t>(ly) * ref_w;
             for (int x = x0; x < x1; ++x) {
                 row[x] = 1;
             }
@@ -1016,15 +1076,15 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const int max_corners =
             std::max(cfg.max_points_per_target * std::max(box_count, 1) * 4, 16);
         const auto local = DetectCornersShiTomasi(
-            impl_->band_ref.data(), impl_->band_mask.data(), crop_w, band_h,
-            crop_w, /*block_size=*/5, /*quality=*/0.01, /*min_distance=*/8,
+            impl_->band_ref.data(), impl_->band_mask.data(), ref_w, band_h,
+            ref_w, /*block_size=*/5, /*quality=*/0.01, /*min_distance=*/8,
             max_corners,
             /*region=*/mask_x0, mask_x1, mask_y0, mask_y1,
             &impl_->corner_scratch);
         std::vector<std::pair<float, float>> global;
         global.reserve(local.size());
         for (const auto& p : local) {
-            global.emplace_back(p.first + static_cast<float>(crop_x0),
+            global.emplace_back(p.first + static_cast<float>(ref_x0),
                                 p.second + static_cast<float>(band_y0));
         }
         keypoints = SpreadByGrid(global,
@@ -1042,28 +1102,66 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
     std::vector<bool> point_valid(keypoints.size(), false);
 
     if (n > 0) {
-        // ---- 6. Census（直接在已校正行带上计算；行/列越界按复制延拓裁剪）----
-        // 列范围为裁剪区间 [crop_x0, crop_x1)：被访问列的邻域或真实在带内、
-        // 或与全幅在同一画面边缘处裁剪（见 §2.5 推导），结果与全幅一致。
+        // ---- 6. 稀疏 Census：aux 按关键点覆盖行/列区间计算，ref 按需延迟计算+帧戳缓存 ----
         const auto t_census0 = std::chrono::steady_clock::now();
-        impl_->census_ref = CensusTransform(impl_->band_ref.data(), crop_w, band_h,
-                                            crop_w, cfg.census_win, 0, band_h);
-        impl_->census_aux = CensusTransform(impl_->band_aux.data(), crop_w, band_h,
-                                            crop_w, cfg.census_win, 0, band_h);
-        if (collect) {
-            impl_->stage_census.Add(
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t_census0).count());
-        }
-
         const int k = cfg.census_win * cfg.census_win;
         const int wr = cr;
+        const int win_side = cfg.census_win;
+
+        const std::size_t ref_pixels = static_cast<std::size_t>(band_h) * ref_w;
+        impl_->census_ref.resize(ref_pixels);
+        if (impl_->census_ref_stamp.size() < ref_pixels) {
+            impl_->census_ref_stamp.assign(ref_pixels, 0);
+            impl_->census_ref_epoch = 0;
+        }
+        if (++impl_->census_ref_epoch == 0) {
+            impl_->census_ref_stamp.assign(impl_->census_ref_stamp.size(), 0);
+            impl_->census_ref_epoch = 1;
+        }
+        const std::uint32_t cur_epoch = impl_->census_ref_epoch;
+        auto get_ref_census = [&](int ly, int lx) -> std::uint64_t {
+            const std::size_t idx = static_cast<std::size_t>(ly) * ref_w + lx;
+            if (impl_->census_ref_stamp[idx] != cur_epoch) {
+                impl_->census_ref[idx] = CensusPixelAt(
+                    impl_->band_ref.data(), ref_w, band_h, ref_w,
+                    cfg.census_win, cr, lx, ly);
+                impl_->census_ref_stamp[idx] = cur_epoch;
+            }
+            return impl_->census_ref[idx];
+        };
+
+        // 辅助图按行统计被关键点实际访问的列区间，未覆盖行与左右余量零计算。
+        impl_->aux_row_x0.assign(static_cast<std::size_t>(band_h), aux_w);
+        impl_->aux_row_x1.assign(static_cast<std::size_t>(band_h), 0);
+        std::vector<int> kp_px(static_cast<std::size_t>(n));
+        std::vector<int> kp_py(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const int px = ClampInt(RintToInt(keypoints[i].first), ref_x0, ref_x1 - 1);
+            const int py = ClampInt(RintToInt(keypoints[i].second) - band_y0, 0, band_h - 1);
+            kp_px[static_cast<std::size_t>(i)] = px;
+            kp_py[static_cast<std::size_t>(i)] = py;
+            const int c0 = ClampInt(px - wr - max_shift - aux_x0, 0, aux_w - 1);
+            const int c1 = ClampInt(px + wr - min_shift - aux_x0 + 1, c0 + 1, aux_w);
+            const int y_lo = std::max(0, py - wr);
+            const int y_hi = std::min(band_h - 1, py + wr);
+            for (int ly = y_lo; ly <= y_hi; ++ly) {
+                impl_->aux_row_x0[static_cast<std::size_t>(ly)] =
+                    std::min(impl_->aux_row_x0[static_cast<std::size_t>(ly)], c0);
+                impl_->aux_row_x1[static_cast<std::size_t>(ly)] =
+                    std::max(impl_->aux_row_x1[static_cast<std::size_t>(ly)], c1);
+            }
+        }
+        CensusTransformRowSpans(impl_->band_aux.data(), aux_w, band_h, aux_w,
+                                cfg.census_win, impl_->aux_row_x0.data(),
+                                impl_->aux_row_x1.data(), &impl_->census_aux);
+
+        // 预提取关键点参考窗口（同时触发 ref 稀疏 Census 填充）
         impl_->ref_window.resize(static_cast<std::size_t>(n) * k);
         impl_->win_row.resize(static_cast<std::size_t>(n) * k);
         impl_->win_col.resize(static_cast<std::size_t>(n) * k);
         for (int i = 0; i < n; ++i) {
-            const int px = ClampInt(RintToInt(keypoints[i].first), crop_x0, crop_x1 - 1);
-            const int py = ClampInt(RintToInt(keypoints[i].second) - band_y0, 0, band_h - 1);
+            const int px = kp_px[static_cast<std::size_t>(i)];
+            const int py = kp_py[static_cast<std::size_t>(i)];
             std::uint64_t* win =
                 impl_->ref_window.data() + static_cast<std::size_t>(i) * k;
             int* bases = impl_->win_row.data() + static_cast<std::size_t>(i) * k;
@@ -1071,46 +1169,59 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             int slot = 0;
             for (int oy = -wr; oy <= wr; ++oy) {
                 const int ny = ClampInt(py + oy, 0, band_h - 1);
-                // base = 行索引起点 − crop_x0，与该列的全局号相加即得带内索引
-                const int base = ny * crop_w - crop_x0;
+                const int aux_base = ny * aux_w - aux_x0;
                 for (int ox = -wr; ox <= wr; ++ox) {
-                    const int nx = ClampInt(px + ox, crop_x0, crop_x1 - 1);
-                    bases[slot] = base;
+                    const int nx = ClampInt(px + ox, ref_x0, ref_x1 - 1);
+                    bases[slot] = aux_base;
                     cols[slot] = nx;
-                    win[slot] = impl_->census_ref[base + nx];
+                    win[slot] = get_ref_census(ny, nx - ref_x0);
                     ++slot;
                 }
             }
         }
+        if (collect) {
+            impl_->stage_census.Add(
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_census0).count());
+        }
 
-        // 目标图代价：列平移 di、行不变、二次裁剪（对齐参考实现；裁剪下界换成
-        // 列裁剪区间——由 §2.5 推导，被访问列恒在该区间内，故与全幅语义一致）
-        auto target_costs = [&](const int* disps, int count,
-                                const std::uint64_t* target_census,
-                                std::vector<double>* out) {
-            out->assign(static_cast<std::size_t>(n) * count, 0.0);
-            for (int c = 0; c < count; ++c) {
-                const int di = disps[c];
-                for (int i = 0; i < n; ++i) {
-                    const std::uint64_t* win =
-                        impl_->ref_window.data() + static_cast<std::size_t>(i) * k;
-                    const int* bases =
-                        impl_->win_row.data() + static_cast<std::size_t>(i) * k;
-                    const int* cols =
-                        impl_->win_col.data() + static_cast<std::size_t>(i) * k;
-                    int sum = 0;
-                    for (int slot = 0; slot < k; ++slot) {
-                        const int nx = ClampInt(cols[slot] - di, crop_x0, crop_x1 - 1);
-                        const std::uint64_t t = target_census[bases[slot] + nx];
-                        sum += Popcount64(win[slot] ^ t);
+        // 单关键点单视差代价：窗口完全落在 aux 内部时走连续无分支快路径，
+        // 边界点回退精确逐槽裁剪（与全幅语义逐位等价）。
+        const std::uint64_t* aux_census = impl_->census_aux.data();
+        auto point_cost = [&](int i, int di) -> int {
+            const std::uint64_t* win =
+                impl_->ref_window.data() + static_cast<std::size_t>(i) * k;
+            const int px = kp_px[static_cast<std::size_t>(i)];
+            const int py = kp_py[static_cast<std::size_t>(i)];
+            const int tx0 = px - wr - di;
+            if (py >= wr && py + wr < band_h && px >= ref_x0 + wr &&
+                px + wr < ref_x1 && tx0 >= aux_x0 &&
+                tx0 + win_side <= aux_x1) {
+                const int lx0 = tx0 - aux_x0;
+                const std::uint64_t* wptr = win;
+                int sum = 0;
+                for (int oy = -wr; oy <= wr; ++oy) {
+                    const std::uint64_t* trow =
+                        aux_census + static_cast<std::size_t>(py + oy) * aux_w +
+                        lx0;
+                    for (int ox = 0; ox < win_side; ++ox) {
+                        sum += Popcount64(wptr[ox] ^ trow[ox]);
                     }
-                    (*out)[static_cast<std::size_t>(i) * count + c] =
-                        static_cast<double>(sum);
+                    wptr += win_side;
                 }
+                return sum;
             }
+            const int* bases = impl_->win_row.data() + static_cast<std::size_t>(i) * k;
+            const int* cols = impl_->win_col.data() + static_cast<std::size_t>(i) * k;
+            int sum = 0;
+            for (int slot = 0; slot < k; ++slot) {
+                const int nx = ClampInt(cols[slot] - di, aux_x0, aux_x1 - 1);
+                sum += Popcount64(win[slot] ^ aux_census[bases[slot] + nx]);
+            }
+            return sum;
         };
 
-        // ---- 7. 粗搜索（stride）----
+        // ---- 7. 粗搜索（stride；逐点内循环保 L1 命中，免粗代价矩阵分配）----
         const auto t_match0 = std::chrono::steady_clock::now();
         const double d0 = cfg.disp_min_px;
         const double d1 = cfg.disp_max_px;
@@ -1128,146 +1239,130 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         for (std::size_t c = 0; c < coarse.size(); ++c) {
             coarse_rounded[c] = RintToInt(coarse[c]);
         }
-        std::vector<double> coarse_cost;
-        target_costs(coarse_rounded.data(), static_cast<int>(coarse.size()),
-                     impl_->census_aux.data(), &coarse_cost);
-        std::vector<double> d_coarse(n);
+        std::vector<double> d_coarse(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) {
-            int best = 0;
-            double best_cost =
-                coarse_cost[static_cast<std::size_t>(i) * coarse.size()];
+            int best_c = 0;
+            int best_cost = point_cost(i, coarse_rounded[0]);
             for (std::size_t c = 1; c < coarse.size(); ++c) {
-                const double cost =
-                    coarse_cost[static_cast<std::size_t>(i) * coarse.size() + c];
+                const int cost = point_cost(i, coarse_rounded[c]);
                 if (cost < best_cost) {  // 严格小于：并列取先出现（同 np.argmin）
                     best_cost = cost;
-                    best = static_cast<int>(c);
+                    best_c = static_cast<int>(c);
                 }
             }
-            d_coarse[i] = coarse[best];
+            d_coarse[static_cast<std::size_t>(i)] = coarse[static_cast<std::size_t>(best_c)];
         }
 
-        // ---- 8. 精搜索（±halfwidth，step=1）+ 抛物线亚像素 + 唯一性 ----
+        // ---- 8. 精搜索（仅算每点自身 ±halfwidth 的 2h+1 个候选）+ 亚像素 + 唯一性 ----
         const int fine_n = 2 * cfg.fine_halfwidth + 1;
-        std::vector<double> fine_disp(static_cast<std::size_t>(n) * fine_n, 0.0);
-        std::vector<int> fine_rounded(static_cast<std::size_t>(n) * fine_n, 0);
+        std::vector<double> ratio(keypoints.size(), 0.0);
+        std::vector<double> fc(static_cast<std::size_t>(fine_n));
+        std::vector<double> fdisp(static_cast<std::size_t>(fine_n));
         for (int i = 0; i < n; ++i) {
+            int prev_di = std::numeric_limits<int>::min();
+            double prev_cost = 0.0;
             for (int j = 0; j < fine_n; ++j) {
                 const double cand = std::max(
-                    d0, std::min(d1, d_coarse[i] + (j - cfg.fine_halfwidth)));
-                fine_disp[static_cast<std::size_t>(i) * fine_n + j] = cand;
-                fine_rounded[static_cast<std::size_t>(i) * fine_n + j] =
-                    RintToInt(cand);
+                    d0, std::min(d1, d_coarse[static_cast<std::size_t>(i)] +
+                                         (j - cfg.fine_halfwidth)));
+                fdisp[static_cast<std::size_t>(j)] = cand;
+                const int di = RintToInt(cand);
+                if (j > 0 && di == prev_di) {
+                    fc[static_cast<std::size_t>(j)] = prev_cost;
+                } else {
+                    prev_di = di;
+                    prev_cost = static_cast<double>(point_cost(i, di));
+                    fc[static_cast<std::size_t>(j)] = prev_cost;
+                }
             }
-        }
-        std::vector<double> fine_cost(static_cast<std::size_t>(n) * fine_n, 0.0);
-        {
-            std::vector<int> uniq(fine_rounded.begin(), fine_rounded.end());
-            std::sort(uniq.begin(), uniq.end());
-            uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-            std::vector<double> uniq_cost;
-            target_costs(uniq.data(), static_cast<int>(uniq.size()),
-                         impl_->census_aux.data(), &uniq_cost);
-            for (std::size_t p = 0; p < fine_rounded.size(); ++p) {
-                const std::size_t pos = static_cast<std::size_t>(
-                    std::lower_bound(uniq.begin(), uniq.end(),
-                                     fine_rounded[p]) - uniq.begin());
-                fine_cost[p] = uniq_cost[
-                    static_cast<std::size_t>(p / fine_n) * uniq.size() + pos];
-            }
-        }
-        std::vector<double> ratio(keypoints.size(), 0.0);
-        for (int i = 0; i < n; ++i) {
-            const double* fc = fine_cost.data() + static_cast<std::size_t>(i) * fine_n;
             int best = 0;
             for (int j = 1; j < fine_n; ++j) {
-                if (fc[j] < fc[best]) {
+                if (fc[static_cast<std::size_t>(j)] < fc[static_cast<std::size_t>(best)]) {
                     best = j;
                 }
             }
             const int km = ClampInt(best - 1, 0, fine_n - 1);
             const int kp = ClampInt(best + 1, 0, fine_n - 1);
-            const double denom = fc[km] - 2.0 * fc[best] + fc[kp];
+            const double denom =
+                fc[static_cast<std::size_t>(km)] -
+                2.0 * fc[static_cast<std::size_t>(best)] +
+                fc[static_cast<std::size_t>(kp)];
             double sub = 0.0;
             if (std::abs(denom) > 1e-9) {
-                sub = 0.5 * (fc[km] - fc[kp]) / denom;
+                sub = 0.5 *
+                      (fc[static_cast<std::size_t>(km)] -
+                       fc[static_cast<std::size_t>(kp)]) /
+                      denom;
             }
             sub = std::max(-1.0, std::min(1.0, sub));
-            disp[i] = std::max(
-                d0, std::min(d1, fine_disp[static_cast<std::size_t>(i) * fine_n + best] + sub));
+            disp[static_cast<std::size_t>(i)] = std::max(
+                d0, std::min(d1, fdisp[static_cast<std::size_t>(best)] + sub));
             // 唯一性：峰位 ±2 之外的次优代价 / 最优代价
             double second = std::numeric_limits<double>::infinity();
             for (int j = 0; j < fine_n; ++j) {
                 if (std::abs(j - best) <= 2) {
                     continue;
                 }
-                second = std::min(second, fc[j]);
+                second = std::min(second, fc[static_cast<std::size_t>(j)]);
             }
-            ratio[i] = second > 0.0
-                           ? second / std::max(fc[best], 1e-6)
-                           : std::numeric_limits<double>::infinity();
+            ratio[static_cast<std::size_t>(i)] =
+                second > 0.0
+                    ? second / std::max(fc[static_cast<std::size_t>(best)], 1e-6)
+                    : std::numeric_limits<double>::infinity();
         }
 
-        // ---- 9. 左右一致性（回搜索 x_L = x_R + d）----
+        // ---- 9. 左右一致性（回搜索 x_L = x_R + d，延迟按需计算 ref Census）----
         std::vector<bool> lr_ok(keypoints.size(), true);
         std::vector<double> lr_best_back(keypoints.size(), kNaN);
         if (cfg.lr_tol_px > 0.0) {
-            std::vector<std::uint64_t> back_window(static_cast<std::size_t>(n) * k);
-            std::vector<int> back_row(static_cast<std::size_t>(n) * k);
-            std::vector<int> back_col(static_cast<std::size_t>(n) * k);
+            const int back_n = 2 * hr + 1;
+            std::vector<std::uint64_t> back_win(static_cast<std::size_t>(k));
+            std::vector<int> back_y(static_cast<std::size_t>(k));
+            std::vector<int> back_x(static_cast<std::size_t>(k));
             for (int i = 0; i < n; ++i) {
                 const int xr = ClampInt(
-                    RintToInt(keypoints[i].first) - RintToInt(disp[i]), crop_x0,
-                    crop_x1 - 1);
-                const int py = ClampInt(
-                    RintToInt(keypoints[i].second) - band_y0, 0, band_h - 1);
-                std::uint64_t* win =
-                    back_window.data() + static_cast<std::size_t>(i) * k;
-                int* bases = back_row.data() + static_cast<std::size_t>(i) * k;
-                int* cols = back_col.data() + static_cast<std::size_t>(i) * k;
+                    kp_px[static_cast<std::size_t>(i)] -
+                        RintToInt(disp[static_cast<std::size_t>(i)]),
+                    aux_x0, aux_x1 - 1);
+                const int py = kp_py[static_cast<std::size_t>(i)];
                 int slot = 0;
                 for (int oy = -wr; oy <= wr; ++oy) {
                     const int ny = ClampInt(py + oy, 0, band_h - 1);
-                    const int base = ny * crop_w - crop_x0;
+                    const int aux_base = ny * aux_w - aux_x0;
                     for (int ox = -wr; ox <= wr; ++ox) {
-                        const int nx = ClampInt(xr + ox, crop_x0, crop_x1 - 1);
-                        bases[slot] = base;
-                        cols[slot] = nx;
-                        win[slot] = impl_->census_aux[base + nx];
+                        const int nx = ClampInt(xr + ox, aux_x0, aux_x1 - 1);
+                        back_y[static_cast<std::size_t>(slot)] = ny;
+                        back_x[static_cast<std::size_t>(slot)] = nx;
+                        back_win[static_cast<std::size_t>(slot)] =
+                            aux_census[aux_base + nx];
                         ++slot;
                     }
                 }
-            }
-            const int hr = static_cast<int>(std::ceil(cfg.lr_tol_px)) + 2;
-            const int back_n = 2 * hr + 1;
-            for (int i = 0; i < n; ++i) {
-                const std::uint64_t* win =
-                    back_window.data() + static_cast<std::size_t>(i) * k;
-                const int* bases =
-                    back_row.data() + static_cast<std::size_t>(i) * k;
-                const int* cols =
-                    back_col.data() + static_cast<std::size_t>(i) * k;
                 double best_cost = std::numeric_limits<double>::infinity();
                 double best_back = kNaN;
                 for (int j = 0; j < back_n; ++j) {
-                    const double cand =
-                        std::max(d0, std::min(d1, disp[i] + (j - hr)));
-                    // 语义加号：引擎内做 x - d，传 -d 即得 x_R + d
-                    const int di = -RintToInt(cand);
+                    const double cand = std::max(
+                        d0, std::min(d1, disp[static_cast<std::size_t>(i)] + (j - hr)));
+                    const int d_back = RintToInt(cand);
                     int sum = 0;
-                    for (int slot = 0; slot < k; ++slot) {
-                        const int nx = ClampInt(cols[slot] - di, crop_x0, crop_x1 - 1);
-                        const std::uint64_t t = impl_->census_ref[bases[slot] + nx];
-                        sum += Popcount64(win[slot] ^ t);
+                    for (int s = 0; s < k; ++s) {
+                        const int nx = ClampInt(
+                            back_x[static_cast<std::size_t>(s)] + d_back,
+                            ref_x0, ref_x1 - 1);
+                        const std::uint64_t t = get_ref_census(
+                            back_y[static_cast<std::size_t>(s)], nx - ref_x0);
+                        sum += Popcount64(back_win[static_cast<std::size_t>(s)] ^ t);
                     }
                     if (static_cast<double>(sum) < best_cost) {
                         best_cost = static_cast<double>(sum);
                         best_back = cand;
                     }
                 }
-                lr_best_back[i] = best_back;
-                lr_ok[i] = std::isfinite(best_back) &&
-                           std::abs(disp[i] - best_back) <= cfg.lr_tol_px;
+                lr_best_back[static_cast<std::size_t>(i)] = best_back;
+                lr_ok[static_cast<std::size_t>(i)] =
+                    std::isfinite(best_back) &&
+                    std::abs(disp[static_cast<std::size_t>(i)] - best_back) <=
+                        cfg.lr_tol_px;
             }
         }
 

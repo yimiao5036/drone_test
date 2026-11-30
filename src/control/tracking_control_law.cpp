@@ -190,8 +190,12 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     if (distance_available) {
         no_distance_active_ = false;  // 任一有效距离帧重置 kExit 计时
         // Δd = d − d_exp：d > d_exp 前向接近，d < d_exp 减速/后退（§6.2）
+        // 先按非对称速度边界钳位再送入加速度限幅器，防止 vx_limiter_ 内部状态卷绕超过
+        // retreat_velocity_limit_mps 导致切入无距离分支时泄漏超限退速。
         const double delta_d = snapshot.target_distance_m - cfg_.distance.d_exp_m;
-        const double vx_raw = distance_pid_.Update(delta_d, dt_s);
+        const double vx_raw = Clamp(distance_pid_.Update(delta_d, dt_s),
+                                    -cfg_.distance.retreat_velocity_limit_mps,
+                                    cfg_.distance.approach_velocity_limit_mps);
         const double slewed = vx_limiter_.Limit(vx_raw, dt_s);  // 加速度限幅（§8）
         out.vx_mps = Clamp(slewed, -cfg_.distance.retreat_velocity_limit_mps,
                            cfg_.distance.approach_velocity_limit_mps);
@@ -205,9 +209,12 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                 vx_limiter_.Reset(0.0);
                 break;
             case NoDistanceAction::kSlowApproach:
-                // 限速接近：缓速前向，同样经加速度限幅
-                out.vx_mps = vx_limiter_.Limit(
-                    cfg_.distance.no_distance_approach_limit_mps, dt_s);
+                // 限速接近：缓速前向，同样经加速度限幅与速度边界钳位
+                out.vx_mps = Clamp(
+                    vx_limiter_.Limit(
+                        cfg_.distance.no_distance_approach_limit_mps, dt_s),
+                    -cfg_.distance.retreat_velocity_limit_mps,
+                    cfg_.distance.approach_velocity_limit_mps);
                 break;
             case NoDistanceAction::kExit:
                 // 退出近距操作：双目有效域外无距离是常态（D4 远场定速接近），
@@ -225,8 +232,11 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                     out.degraded_reason = DegradedReason::kNoDistanceExit;
                     return FinishAndLog("持续无距离达门限，退出近距操作");
                 }
-                out.vx_mps = vx_limiter_.Limit(
-                    cfg_.distance.no_distance_approach_limit_mps, dt_s);
+                out.vx_mps = Clamp(
+                    vx_limiter_.Limit(
+                        cfg_.distance.no_distance_approach_limit_mps, dt_s),
+                    -cfg_.distance.retreat_velocity_limit_mps,
+                    cfg_.distance.approach_velocity_limit_mps);
                 break;
         }
     }

@@ -37,7 +37,11 @@
 `MissionStateMachineConfig.visual_profile` 装配，配置为`MissionStateMachineConfig.tracking`，
 即`visual_tracking`节整节注入），逐拍组装控制快照（视觉稳定性状态 + 双目测距 +
 `FlightStateSnapshot`姿态）计算并发布`control_source=1`的速度航向意图（NED 速度，
-`reason_code`带 bit31 控制权请求位）。输出→意图映射约定：
+`reason_code`带 bit31 控制权请求位）。2026-11-30 起：距离订阅容量增至 8，S7 控制律快照
+使用最近有效测距缓存 `last_valid_distance_`（仅 `valid && receive_time_ms > 0` 更新，
+超龄由控制律 `distance_stale_ms` 收口，交接重置时清空），避免偶发单帧 `valid=false`
+引起 S7 速度输出闪烁；S5→S6 交接、S7→S5 `distance_lost_ms` 退出与 S9 射程门禁仍严格
+读取实时 `latest_distance_`，不放宽安全退出判据。输出→意图映射约定：
 
 | 控制律输出 | 映射意图 |
 |---|---|

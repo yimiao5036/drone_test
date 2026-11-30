@@ -75,7 +75,15 @@ Topic<FlightStateSnapshot>─┘   （S7 跟随状态机 10Hz 决策拍；观测
   `TrackingConfig::Validate()`（主点必须在画面内、PID 非负、滤波系数∈[0,1) 等）。
   开关 `runtime.enable_visual_tracking`（依赖 enable_visual_monitor + enable_video）。
 - **节拍线程**：固定周期 sleep_until，严重滞后（>500ms）重置节拍基准防追帧
-  空转；输入订阅容量 1 + kDropOldest，每拍排空取最新。
+  空转；视觉与姿态订阅容量 1 + kDropOldest，每拍排空取最新；**距离订阅容量 8 +
+  kDropOldest**（2026-11-30），仅用 `valid && receive_time_ms > 0` 更新最近有效距离缓存，
+  摘要同步按 `distance_stale_ms` 判定有效性——避免同一节拍多框或偶发单帧 `valid=false`
+  （如双目帧未配）把距今 `< distance_stale_ms` 的新鲜有效距离立即顶成无效，持续失距仍由
+  `distance_stale_ms` 统一收口。
+- **后退速度前置限幅（2026-11-30）**：距离 PID 因前进/后退上限不对称（默认 `+3.0 / -1.0 m/s`），
+  `vx_raw` 在进入 `vx_limiter_.Limit()` 前先钳制到 `[-retreat_velocity_limit_mps, +approach_velocity_limit_mps]`
+  （无距离降级支路 `kSlowApproach`/`kExit` 出口亦防御性限幅），防止近距负向 PID 超过后退上限把
+  限幅器内部状态拉过 `-1.0 m/s` 并在瞬态失距时越界输出。
 - **装配**：DroneApplication 在 visual_monitor 之后创建/启动/停止；
   姿态输入可选（px4_link 存在才接）。
 
@@ -93,11 +101,11 @@ Topic<FlightStateSnapshot>─┘   （S7 跟随状态机 10Hz 决策拍；观测
 `tests/control/`（CMake 统一注册，链接 drone_control_core）：
 
 - 移植用例：pid/rate_limiter/staleness/frame_transform/tracking_control_law
-  （25 例，超龄/刹车/Coast/航向两式/垂直/距离降级/限幅/NED 旋转）；
+  （26 例，超龄/刹车/Coast/航向两式/垂直/距离降级/非对称前后限幅防饱和/NED 旋转）；
 - 新增：line_of_sight 内参式（含标定实测量值：cy=532 处 α=0、画面中心
   360 → α≈−9.68°）；tracking_config Validate 边界；visual_tracking_shadow
-  （未接线启动失败、虚拟姿态两态、仅 kLocked 输出、kLost→刹车、
-  超龄→kNone+降级码、reason_code/控制源字段）。
+  （12 例：未接线启动失败、虚拟姿态两态、仅 kLocked 输出、kLost→刹车、
+  超龄→kNone+降级码、reason_code/控制源字段、偶发单帧 valid=false 保持新鲜有效距离）。
 
 ```bash
 ctest --test-dir build -R 'ControlLaw|PixelToAngle|VisualTrackingShadow|TrackingConfig' --output-on-failure

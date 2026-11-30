@@ -269,8 +269,15 @@ struct VisualTrackingShadow::Impl {
 
             DrainLatest(visual_sub, last_status, has_status);
             DrainLatest(flight_sub, last_flight, has_flight);
-            // 未接线时 distance_sub 为空 Subscription，TryTake 恒 nullopt，安全
-            DrainLatest(distance_sub, last_distance, has_distance);
+            // 未接线时 distance_sub 为空 Subscription，TryTake 恒 nullopt，安全；
+            // 仅用有效测距更新缓存，避免偶发单帧 valid=false（如帧未配）把 100ms 前的
+            // 有效距离立即覆盖成无效；持续无有效测距由 distance_stale_ms 统一收口。
+            while (auto msg = distance_sub.TryTake()) {
+                if ((*msg)->valid && (*msg)->header.receive_time_ms > 0) {
+                    last_distance = **msg;
+                    has_distance = true;
+                }
+            }
 
             const ControlSnapshot snapshot = BuildSnapshot(now_ms);
             last_out = law.Update(snapshot, now_ms);
@@ -281,7 +288,13 @@ struct VisualTrackingShadow::Impl {
             (void)intent_output.Publish(std::move(intent));
             intent_count.fetch_add(1);
 
-            const bool distance_present = has_distance && last_distance.valid;
+            const bool distance_present =
+                has_distance && last_distance.valid &&
+                last_distance.header.receive_time_ms > 0 &&
+                (now_ms -
+                 static_cast<std::int64_t>(
+                     last_distance.header.receive_time_ms)) <=
+                    tracking_config.control.distance_stale_ms;
             SummaryFingerprint summary_now;
             summary_now.mode = last_out.mode;
             summary_now.valid = last_out.valid;
@@ -365,8 +378,10 @@ bool VisualTrackingShadow::Start() {
             1, common::Topic<common::FlightStateSnapshot>::OverflowPolicy::kDropOldest);
     }
     if (impl_->distance_topic != nullptr) {
+        // 容量 8 + 丢最旧：同一节拍内可能连续发布多框/多帧（有效与无效交替），
+        // 避免单槽队列让紧随其后的 valid=false 在消费前顶掉 valid=true。
         impl_->distance_sub = impl_->distance_topic->Subscribe(
-            1, common::Topic<common::StereoTargetDistance>::OverflowPolicy::kDropOldest);
+            8, common::Topic<common::StereoTargetDistance>::OverflowPolicy::kDropOldest);
     }
     impl_->running.store(true);
     impl_->thread = std::thread([this] { impl_->Run(); });

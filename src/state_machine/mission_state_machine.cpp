@@ -660,7 +660,8 @@ public:
             if (all_estimation_bound) {
                 estimated_subscription_ = estimated_topic_->Subscribe(2);
                 visual_status_subscription_ = visual_status_topic_->Subscribe(2);
-                distance_subscription_ = distance_topic_->Subscribe(2);
+                // 容量 8：同一节拍内可能连续发布多框/多帧测距，避免后续 valid=false 挤掉有效测距。
+                distance_subscription_ = distance_topic_->Subscribe(8);
                 estimation_inputs_active_ = true;
             }
         } catch (const std::exception& error) {
@@ -1067,6 +1068,9 @@ private:
         }
         while (auto message = distance_subscription_.TryTake()) {
             latest_distance_ = **message;
+            if ((*message)->valid && (*message)->header.receive_time_ms > 0) {
+                last_valid_distance_ = **message;
+            }
         }
         // 任务分配（65014）：队列里只保留最新一条，由 EvaluateAssignmentEntry
         // 在 S2 处理一次后清空（每条消息只回一条 65015，不按决策周期重发）。
@@ -4536,6 +4540,7 @@ private:
         s6_entered_ms_ = 0;
         s7_entered_ms_ = 0;
         distance_lost_since_ms_.reset();
+        last_valid_distance_.reset();
         if (frozen_position_target_.has_value()) {
             SPDLOG_INFO("交接段收口: 停止冻结位置续发/视觉伺服意图");
         }
@@ -5439,13 +5444,16 @@ private:
             snapshot.track_time_ms = static_cast<int64_t>(
                 latest_visual_status_->header.receive_time_ms);
         }
-        if (latest_distance_.has_value() && latest_distance_->valid &&
-            latest_distance_->header.receive_time_ms > 0) {
+        // S7 视觉伺服控制律消费最近一次有效双目距离，避免偶发单帧 valid=false（如帧未配）
+        // 立刻打断距离通道 PID；持续无有效测距由控制律 distance_stale_ms（500ms）与
+        // 状态机 distance_lost_ms（3000ms）双重收口。
+        if (last_valid_distance_.has_value() && last_valid_distance_->valid &&
+            last_valid_distance_->header.receive_time_ms > 0) {
             snapshot.target_distance_m =
-                static_cast<double>(latest_distance_->forward_distance_m);
+                static_cast<double>(last_valid_distance_->forward_distance_m);
             snapshot.distance_valid = true;
             snapshot.distance_time_ms = static_cast<int64_t>(
-                latest_distance_->header.receive_time_ms);
+                last_valid_distance_->header.receive_time_ms);
         }
         if (latest_flight_.has_value()) {
             snapshot.attitude_present = latest_flight_->attitude_valid &&
@@ -7145,6 +7153,7 @@ private:
     // ---- 引导点一阶低通（approach.guide_lowpass_ms，2026-11-02）----
     // 旧位置引导点低通状态已随 ApplyApproachPolicy 删除（2026-11-11）。
     std::optional<common::TargetState> last_intent_target_;  ///< 上次发布意图对应的目标内容
+    std::optional<common::StereoTargetDistance> last_valid_distance_;  ///< S7 控制律最近有效测距缓存（防单帧闪断）
 
     common::Topic<common::ControlIntent> intent_output_;
     common::Topic<common::MissionStatus> status_output_;

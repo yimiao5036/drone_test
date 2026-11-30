@@ -348,4 +348,37 @@ TEST_F(VisualTrackingShadowTest, SummarySuppressedWhenContentUnchanged) {
     shadow_->Stop();
 }
 
+TEST_F(VisualTrackingShadowTest, TransientInvalidDistanceKeepsFreshValidDistance) {
+    // 回归用例（2026-11-30 实机日志）：偶发单帧 valid=false 不得把距今 < distance_stale_ms
+    // 的有效距离立即顶成无效（避免每 100ms 距离闪烁与控制抖动）。
+    auto tracking = MakeTrackingConfig();
+    tracking.control.distance_stale_ms = 500;
+    tracking.distance.d_exp_m = 4.0;
+    tracking.distance.kp = 0.5;
+    tracking.distance.ki = 0.0;
+    tracking.distance.kd = 0.0;
+    tracking.accel_limit.ax_mps2 = 100.0;
+    shadow_ = std::make_unique<VisualTrackingShadow>(tracking, MakeShadowConfig());
+    shadow_->SetVisualInput(status_topic_);
+    shadow_->SetDistanceInput(distance_topic_);
+    auto sub = shadow_->IntentOutput().Subscribe(64);
+    intent_sub_ = std::move(sub);
+    ASSERT_TRUE(shadow_->Start());
+
+    // 先喂一条有效距离 1.0m（< d_exp=4.0 → 后退 vx=-1.0），紧接着穿插 valid=false，
+    // 在 200ms (< 500ms) 内应继续使用有效距离输出后退，而不是跳回 kSlowApproach(+0.5)。
+    PublishDistance(distance_topic_, true, 1.0f);
+    for (int i = 0; i < 6; ++i) {
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, false, 0.f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    const auto found = TakeLatestIntent();
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->type, ControlIntentType::kVelocityHeading);
+    EXPECT_LT(found->target_x, 0.0f)
+        << "有效距离仍在 distance_stale_ms 内，单帧 valid=false 不得立刻退回前向慢凑";
+    shadow_->Stop();
+}
+
 }  // namespace

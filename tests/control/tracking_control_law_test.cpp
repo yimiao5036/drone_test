@@ -247,6 +247,39 @@ TEST(TrackingControlLawTest, DistanceRetreatClampedWhenTooClose) {
     EXPECT_NEAR(out.vx_mps, -1.0, 1e-9);
 }
 
+TEST(TrackingControlLawTest, RetreatLimiterDoesNotWindUpPastLimitOnDistanceDrop) {
+    // 回归用例（2026-11-30 实机日志）：近距连续后退时 vx_limiter_ 不得卷绕超退速上限，
+    // 下一拍临时失去双目距离切 kSlowApproach 时，vx 必须从 -1.0 附近回拉而不得出现 -1.5m/s。
+    auto cfg = MakeConfig();
+    cfg.distance.d_exp_m = 4.0;
+    cfg.distance.kp = 0.5;
+    cfg.distance.ki = 0.05;
+    cfg.distance.kd = 0.0;
+    cfg.distance.approach_velocity_limit_mps = 3.0;
+    cfg.distance.retreat_velocity_limit_mps = 1.0;
+    cfg.distance.no_distance_action = NoDistanceAction::kSlowApproach;
+    cfg.distance.no_distance_approach_limit_mps = 0.5;
+    cfg.accel_limit.ax_mps2 = 2.0;
+
+    TrackingControlLaw law(cfg);
+    std::int64_t t = 1000;
+    for (int i = 0; i < 20; ++i, t += 50) {
+        auto snap = MakeSnapshot(t);
+        snap.target_distance_m = 0.7;  // Δd = -3.3 → PID 原始值远超 -1.0
+        snap.distance_valid = true;
+        snap.distance_time_ms = t;
+        const auto out = law.Update(snap, t);
+        EXPECT_GE(out.vx_mps, -cfg.distance.retreat_velocity_limit_mps - 1e-9);
+    }
+
+    auto drop = MakeSnapshot(t);
+    drop.distance_valid = false;
+    const auto out_drop = law.Update(drop, t);
+    EXPECT_GE(out_drop.vx_mps, -cfg.distance.retreat_velocity_limit_mps - 1e-9)
+        << "无距离分支不得因限幅器卷绕漏出超限后退速度";
+    EXPECT_NEAR(out_drop.vx_mps, -0.9, 1e-6);  // -1.0 + 2.0 * 0.05s = -0.9
+}
+
 TEST(TrackingControlLawTest, NoDistanceHoldZerosVx) {
     TrackingControlLaw law(MakeConfig());  // 缺省 kHold
     auto snap = MakeSnapshot(1000);
