@@ -1755,6 +1755,12 @@ AppConfig LoadAppConfig(const std::string& path,
                             config.stereo_ranger.black_frame_mean_threshold);
     config.stereo_ranger.bbox_erode_px =
         stereo_ranger.value("bbox_erode_px", config.stereo_ranger.bbox_erode_px);
+    config.stereo_ranger.max_roi_width =
+        stereo_ranger.value("max_roi_width", config.stereo_ranger.max_roi_width);
+    config.stereo_ranger.max_roi_height =
+        stereo_ranger.value("max_roi_height", config.stereo_ranger.max_roi_height);
+    config.stereo_ranger.min_roi_size =
+        stereo_ranger.value("min_roi_size", config.stereo_ranger.min_roi_size);
     config.stereo_ranger.min_points = ReadOptionalPositiveInt(
         stereo_ranger, "min_points", config.stereo_ranger.min_points);
     config.stereo_ranger.near_pct =

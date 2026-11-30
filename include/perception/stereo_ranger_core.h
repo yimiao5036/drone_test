@@ -73,6 +73,11 @@ struct StereoRangerConfig {
     int warmup_frames = 15;              ///< 预热帧数（曝光/增益收敛），其间不匹配
     double black_frame_mean_threshold = 2.0;  ///< 行带均值低于该值按黑帧跳过
 
+    // ---- 测距 ROI 裁剪（2026-11-30：大框居中封顶 + 极小框跳过；0=不限）----
+    int max_roi_width = 0;   ///< 测距 ROI 最大宽（px，原始左图坐标，超出居中裁剪）；0=不限
+    int max_roi_height = 0;  ///< 测距 ROI 最大高（px，原始左图坐标，超出居中裁剪）；0=不限
+    int min_roi_size = 0;    ///< 测距最小原框边长（px，宽或高小于该值直接判 kBoxTooSmall）；0=不限
+
     // ---- 聚合（bbox 近端簇）----
     int bbox_erode_px = 5;     ///< bbox 向内腐蚀（剔除前后景混合边缘）
     int min_points = 30;       ///< 近端簇有效点数下限；不足判不可用

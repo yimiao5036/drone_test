@@ -75,7 +75,8 @@ Topic<FrameHandle> kDecodedFrameRight（辅助图=SBS左半,NV12）   ─┘    
 `disp_min_px=8.0`（约 7.9m）、`disp_max_px=160.0`（约 0.40m）、`coarse_stride=2`、
 `fine_halfwidth=6`、`uniqueness_ratio=1.05`、`lr_tol_px=1.0`、`census_win=7`、
 `max_points_per_target=80`、`grid_cells=4`、`warmup_frames=15`、
-`black_frame_mean_threshold=2.0`、`bbox_erode_px=5`、`min_points=30`、`near_pct=90.0`、
+`black_frame_mean_threshold=2.0`、`bbox_erode_px=5`、`max_roi_width=240`、`max_roi_height=240`、
+`min_roi_size=28`（结构体默认 `0`=不限，生产/SITL 显式开启三段式 ROI 裁剪）、`min_points=30`、`near_pct=90.0`、
 `near_tol_px=3.0`、`smooth_alpha=0.4`、`collect_detailed_latency=true`（诊断开关，开发
 阶段开、生产定型后置 false，见下）、`input_queue_capacity=2`、`frame_buffer_depth=4`、
 `pair_window_ms=20`、`settle_ms=50`、`summary_log_interval_ms=10000`。
@@ -134,7 +135,13 @@ Topic 一览：
   → `near_pct=90` 分位 `d_near` → 聚 `d ≥ d_near − 3px` 的近端簇（簇内不足退回全体）
   → 簇内**中位数** → `Z = fxB/d_med`；X/Y 用腐蚀后框中心与 `P_ref`；
   IQR = p75−p25 作置信度。百分位为 numpy 语义（线性插值）。
-- **帧间平滑**：按 `(class_id, x1//40, y1//40)` 分桶 EMA（`smooth_alpha=0.4`）；
+- **三段式测距 ROI（2026-11-30 增）**：原始左目框映射前先按 `min_roi_size` 与
+  `max_roi_width/height` 分段：① 宽或高 `< min_roi_size`（生产 `28 px`）直接判 `kBoxTooSmall`
+  跳过（不进 remap/census/匹配，过滤极小误检并省算力）；② 宽或高超出 `max_roi_width/height`
+  （生产 `240×240 px`）时以 YOLO 框中心居中裁剪定尺寸 ROI（锁住机身核心、避开四角背景并把近距大框
+  最坏算力封顶）；③ 介于两者之间保持原 YOLO 框尺寸正常测距。三个字段置 `0` 即可回滚为不限。
+- **帧间平滑**：按 `(class_id, cx//40, cy//40)` 原始框中心分桶 EMA（`smooth_alpha=0.4`，
+  2026-11-30 由左上角改为框中心以抗 YOLO 框尺寸抖动）；
   X/Y/欧氏距离按平滑后 Z 重算（`scale = Z_f/Z_raw`），保证自洽。
 - **截断告警**：`d_med ≥ disp_max − 2` 置截断标志（摘要计数 + 节流 WARN），
   提示距离可能更近（量程近端 0.4m 顶格）。
@@ -177,11 +184,11 @@ Topic 一览：
                                     # 裁剪两条路径逐像素对独立规格实现）、
                                     # 边缘关键点跨编码分界匹配、列裁剪等价（窄框 vs
                                     # 全宽框逐位一致）、合成视差场复原/近端簇/截断/EMA、
-                                    # 预热与黑帧跳过、拒绝原因分类（StereoRejectReason）、配置与矩阵校验
+                                    # 预热与黑帧跳过、拒绝原因分类（StereoRejectReason）、三段式 ROI 裁剪与中心 EMA 分桶、配置与矩阵校验
   ./build/stereo_ranger_test        # 组件：接线校验、settle/新序号闭合、每框一条、
                                     # 右帧缺失降级、Stop 幂等与重启、
                                     # 摘要静默抑制（静默不打印/活动恢复打印）
-  ctest --test-dir build --output-on-failure     # 基线 845/845
+  ctest --test-dir build --output-on-failure     # 基线 847/847
   ./build/stereo_ranger_bench 30    # 性能基准（开发机；输出各阶段 avg/p95，内部自动开诊断）
   ./build/stereo_ranger_bench 30 --no-stats   # 同上但关诊断（=生产默认），用于 A/B 诊断开销
   ```

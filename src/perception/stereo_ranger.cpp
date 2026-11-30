@@ -472,10 +472,12 @@ StereoRanger::StereoRanger(StereoRangerConfig config,
                            StereoRectifyMatrices matrices)
     : impl_(std::make_unique<Impl>(std::move(config), matrices)) {
     SPDLOG_INFO("双目测距v2创建: shadow=true 基准图=SBS右半(物理左目) "
-                "fx_rect={:.2f}px 基线={:.3f}mm fxB={:.2f}m·px 视差=[{:.0f},{:.0f}]px",
+                "fx_rect={:.2f}px 基线={:.3f}mm fxB={:.2f}m·px 视差=[{:.0f},{:.0f}]px "
+                "ROI=[min:{},max:{}x{}]px",
                 impl_->matrices.fx_rect_px, impl_->matrices.baseline_m * 1000.0,
                 impl_->matrices.fxb_m_px, impl_->config.disp_min_px,
-                impl_->config.disp_max_px);
+                impl_->config.disp_max_px, impl_->config.min_roi_size,
+                impl_->config.max_roi_width, impl_->config.max_roi_height);
 }
 
 StereoRanger::~StereoRanger() { Stop(); }

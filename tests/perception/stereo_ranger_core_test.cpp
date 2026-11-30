@@ -516,6 +516,16 @@ TEST(StereoRangerCoreTest, ConfigValidationRejectsInvalidValues) {
     cfg = TestConfig();
     cfg.coarse_stride = 0;
     expect_throw(cfg);
+    cfg = TestConfig();
+    cfg.max_roi_width = -1;
+    expect_throw(cfg);
+    cfg = TestConfig();
+    cfg.min_roi_size = -1;
+    expect_throw(cfg);
+    cfg = TestConfig();
+    cfg.min_roi_size = 40;
+    cfg.max_roi_width = 32;  // 小于 min_roi_size
+    expect_throw(cfg);
     EXPECT_NO_THROW(TestConfig().Validate());
 }
 
@@ -565,6 +575,77 @@ TEST(StereoRangerCoreTest, RejectReasonCoversTooSmallAndInsufficientPoints) {
     ASSERT_EQ(ok.size(), 1u);
     EXPECT_TRUE(ok[0].available);
     EXPECT_EQ(ok[0].reject_reason, StereoRejectReason::kNone);
+}
+
+// ---------------------------------------------------------------------------
+// 三段式测距 ROI：大框居中封顶 / 中框原尺寸测距 / 极小框直接跳过（不进入匹配）
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, RoiClampCropsLargeBoxToCenterAndSkipsSmallBox) {
+    const auto ref = MakeRefImage();
+    // 构造中心 [420, 580) 视差 d=12，两侧外部视差 d=24（更近干扰）；
+    // 大框 [100, 900) 若不居中裁剪，近端簇会被外部 d=24 拉偏；居中封顶 160x120 后只剩 d=12。
+    std::vector<int> disp_for_col(kSynthW, 24);
+    for (int x = 420; x < 580; ++x) {
+        disp_for_col[x] = 12;
+    }
+    const auto aux = MakeAuxImage(disp_for_col);
+
+    StereoRangerConfig cfg = TestConfig();
+    cfg.max_roi_width = 160;
+    cfg.max_roi_height = 120;
+    cfg.min_roi_size = 28;
+    StereoRangerCore core(cfg, IdentityMatrices());
+
+    // 1. 极小框（24×40 < min_roi_size=28）→ 直接跳过，不触发匹配计数
+    const auto small_res =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(480, 100, 504, 140)});
+    ASSERT_EQ(small_res.size(), 1u);
+    EXPECT_FALSE(small_res[0].available);
+    EXPECT_EQ(small_res[0].reject_reason, StereoRejectReason::kBoxTooSmall);
+    EXPECT_EQ(core.MatchedFrameCount(), 0u);
+
+    // 2. 大框（800×220，中心 (500, 120)）→ 居中封顶为 160×120，仅采样中心 d=12 区域
+    const auto large_res =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(100, 10, 900, 230)});
+    ASSERT_EQ(large_res.size(), 1u);
+    ASSERT_TRUE(large_res[0].available);
+    EXPECT_NEAR(large_res[0].disparity_px, 12.0, 0.35);
+    EXPECT_NEAR(large_res[0].center_x_rect, 500.0, 2.0);
+    EXPECT_NEAR(large_res[0].center_y_rect, 120.0, 2.0);
+    EXPECT_EQ(core.MatchedFrameCount(), 1u);
+
+    // 3. 中框（120×100，介于 min/max 之间）→ 保持原框正常测距
+    const auto mid_res =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(440, 70, 560, 170)});
+    ASSERT_EQ(mid_res.size(), 1u);
+    ASSERT_TRUE(mid_res[0].available);
+    EXPECT_NEAR(mid_res[0].disparity_px, 12.0, 0.35);
+}
+
+// ---------------------------------------------------------------------------
+// EMA 中心分桶：同一目标框尺寸抖动（左上角大幅移动、中心不变）仍复用同一 EMA 桶
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, EmaBucketUsesBoxCenterWhenSizeJitters) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.smooth_alpha = 0.4;
+    const auto ref = MakeRefImage();
+    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 8));
+    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 16));
+    StereoRangerCore core(cfg, IdentityMatrices());
+
+    // 帧 1：中心 (500, 120)，尺寸 120×100（左上 440,70）
+    const auto first =
+        core.Process(ViewSynth(ref), ViewSynth(aux_far), {MakeBox(440, 70, 560, 170)});
+    ASSERT_TRUE(first[0].available);
+    const double z_far = first[0].z_m;
+    const double z_near = IdentityMatrices().fxb_m_px / 16.0;
+
+    // 帧 2：中心仍为 (500, 120)，尺寸抖动为 240×180（左上 380,30，跨过 40px 网格）
+    const auto second =
+        core.Process(ViewSynth(ref), ViewSynth(aux_near), {MakeBox(380, 30, 620, 210)});
+    ASSERT_TRUE(second[0].available);
+    EXPECT_NEAR(second[0].z_m, 0.4 * z_near + 0.6 * z_far, 0.05)
+        << "按中心分桶后，框尺寸抖动不应重置 EMA";
 }
 
 }  // namespace

@@ -580,6 +580,17 @@ void StereoRangerConfig::Validate() const {
     require(black_frame_mean_threshold >= 0.0, "black_frame_mean_threshold",
             "不得为负");
     require(bbox_erode_px >= 0, "bbox_erode_px", "不得为负");
+    require(max_roi_width >= 0, "max_roi_width", "不得为负");
+    require(max_roi_height >= 0, "max_roi_height", "不得为负");
+    require(min_roi_size >= 0, "min_roi_size", "不得为负");
+    if (max_roi_width > 0 && min_roi_size > 0) {
+        require(max_roi_width >= min_roi_size, "max_roi_width",
+                "不得小于 min_roi_size");
+    }
+    if (max_roi_height > 0 && min_roi_size > 0) {
+        require(max_roi_height >= min_roi_size, "max_roi_height",
+                "不得小于 min_roi_size");
+    }
     require(min_points >= 1, "min_points", "必须 ≥1");
     require(near_pct > 0.0 && near_pct <= 100.0, "near_pct", "取值 (0,100]");
     require(near_tol_px >= 0.0, "near_tol_px", "不得为负");
@@ -791,10 +802,37 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
     std::vector<RectBox> rect_boxes(boxes.size());
     for (std::size_t i = 0; i < boxes.size(); ++i) {
         const common::DetectionResult& b = boxes[i];
-        const double x0 = b.bbox_x;
-        const double y0 = b.bbox_y;
-        const double x1 = b.bbox_x + b.bbox_w;
-        const double y1 = b.bbox_y + b.bbox_h;
+        if (!std::isfinite(b.bbox_x) || !std::isfinite(b.bbox_y) ||
+            !std::isfinite(b.bbox_w) || !std::isfinite(b.bbox_h) ||
+            !(b.bbox_w > 0.0f) || !(b.bbox_h > 0.0f)) {
+            results[i].reject_reason = StereoRejectReason::kBoxInvalid;
+            continue;
+        }
+        // 极小框下限：宽或高低于 min_roi_size 直接跳过测距（省 remap/census 算力并滤小误检）
+        if (cfg.min_roi_size > 0 &&
+            (b.bbox_w < static_cast<float>(cfg.min_roi_size) ||
+             b.bbox_h < static_cast<float>(cfg.min_roi_size))) {
+            results[i].reject_reason = StereoRejectReason::kBoxTooSmall;
+            continue;
+        }
+        // 大框居中封顶：超出 max_roi_width/height 时以 YOLO 框中心定尺寸裁剪，
+        // 锁住机身核心、避开四角背景并将最坏单帧算力封顶；中等框保持原 YOLO 框大小。
+        double roi_w = static_cast<double>(b.bbox_w);
+        double roi_h = static_cast<double>(b.bbox_h);
+        const double raw_cx = static_cast<double>(b.bbox_x) + 0.5 * roi_w;
+        const double raw_cy = static_cast<double>(b.bbox_y) + 0.5 * roi_h;
+        if (cfg.max_roi_width > 0 &&
+            roi_w > static_cast<double>(cfg.max_roi_width)) {
+            roi_w = static_cast<double>(cfg.max_roi_width);
+        }
+        if (cfg.max_roi_height > 0 &&
+            roi_h > static_cast<double>(cfg.max_roi_height)) {
+            roi_h = static_cast<double>(cfg.max_roi_height);
+        }
+        const double x0 = raw_cx - 0.5 * roi_w;
+        const double y0 = raw_cy - 0.5 * roi_h;
+        const double x1 = raw_cx + 0.5 * roi_w;
+        const double y1 = raw_cy + 0.5 * roi_h;
         const double probes[8][2] = {
             {x0, y0},
             {x1, y0},
@@ -1273,7 +1311,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         StereoRangeResult& out = results[bi];
         const RectBox& rb = rect_boxes[bi];
         if (!rb.valid) {
-            out.reject_reason = StereoRejectReason::kBoxInvalid;
+            if (out.reject_reason == StereoRejectReason::kNone) {
+                out.reject_reason = StereoRejectReason::kBoxInvalid;
+            }
             continue;
         }
         // 腐蚀：左上 +erode、右下 -erode，裁剪到画面（对齐参考实现）
@@ -1328,11 +1368,15 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const double iqr = PercentileSorted(cluster, 75.0) -
                            PercentileSorted(cluster, 25.0);
 
-        // EMA（键：类别 + 原始框 x1/y1 的 40px 粗格；截断取整同参考实现）
+        // EMA（键：类别 + 原始框中心 cx/cy 的 40px 粗格，抗 YOLO 框尺寸抖动）
         double z = z_raw;
         if (cfg.smooth_alpha > 0.0) {
-            const int gx = static_cast<int>(boxes[bi].bbox_x) / 40;
-            const int gy = static_cast<int>(boxes[bi].bbox_y) / 40;
+            const double raw_cx = static_cast<double>(boxes[bi].bbox_x) +
+                                  0.5 * static_cast<double>(boxes[bi].bbox_w);
+            const double raw_cy = static_cast<double>(boxes[bi].bbox_y) +
+                                  0.5 * static_cast<double>(boxes[bi].bbox_h);
+            const int gx = static_cast<int>(raw_cx) / 40;
+            const int gy = static_cast<int>(raw_cy) / 40;
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(boxes[bi].class_id & 0xFFu) << 40) ^
                 (static_cast<std::uint64_t>(gx & 0xFFFFF) << 20) ^
