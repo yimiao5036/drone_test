@@ -1354,7 +1354,7 @@ private:
         const auto radar_agl =
             common::RadarAglM(flight, now_ms, radar_.ToGateParams());
         const auto baro_agl = common::BaroAboveTakeoffM(flight);
-        const auto ekf_agl = common::EkfAboveTakeoffM(flight);
+        const auto ekf_agl = common::EkfAboveTakeoffLockedM(flight);
         return "雷达=" + fmt(radar_agl) + " 真气压=" + fmt(baro_agl) +
                " EKF=" + fmt(ekf_agl);
     }

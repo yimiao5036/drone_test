@@ -59,7 +59,7 @@ guard.Reset();         // 重置任务状态 / 程序重启时清锁存
 - **L1 可升级到 L2，L2 不可降级**。当高度缓慢分歧先锁存 `kHeightWarning`（L1）后，后续每一拍仍评估全部 L2 判据，一旦出现 9 m 跳变、`ACCEL_ERROR` 或 `STATUSTEXT` 告警立即升级为 `kFault`（L2）并更新 `issue`/`magnitude`/`since_ms`。
 - **单拍跳变要扣掉速度位移**。`HandleGlobalPosition()` 已不再覆写新鲜的 `LOCAL_POSITION_NED` 速度（R1），确保速度补偿公式稳定准确。
 - **只看"新的一帧"**。跳变比较以 `local_position_time_ms` 前进为触发条件，避免同帧重复判定。
-- **`kHeightMismatch` 只回答"差多少"和"哪两路在比"，不回答"谁坏"**。`ALTITUDE.altitude_monotonic` 是 PX4 `vehicle_air_data.baro_alt_meter` 纯气压计高度，不会被 EKF 重置整体平移；`RadarAglM()` 是下视激光雷达物理离地距离。`HeightCompareSource`（`kRadarVsEkf` / `kBaroVsEkf`）随结果返回供状态机打印日志。
+- **`kHeightMismatch` 只回答"差多少"和"哪两路在比"，不回答"谁坏"**。`ALTITUDE.altitude_monotonic` 是 PX4 `vehicle_air_data.baro_alt_meter` 纯气压计高度，不会被 EKF 重置整体平移；`RadarAglM()` 是下视激光雷达物理离地距离；**2026-12-02 实飞日志 0006 修复**：EKF 侧改走 `common::EkfAboveTakeoffLockedM()`，优先使用解锁瞬间与 `baro_takeoff_ref_monotonic_m` 同刻锁定的 `takeoff_ref_local_z_m`（未锁时回退 `home_local_z_m`），避免空中 PX4 重设 `HOME_POSITION` 平移 `home_local_z_m` 暂时掩盖真实 EKF 高度漂移。`HeightCompareSource`（`kRadarVsEkf` / `kBaroVsEkf`）随结果返回供状态机打印日志。
 - **默认掩码 `0xC00`**：bit10 `GPS_GLITCH` 与 bit11 `ACCEL_ERROR` 是 PX4 v1.17 的故障位（`ekf_helper.cpp::get_ekf_soln_status()`）；bit0~bit9 是"可用/可用性"语义，**绝不能**当故障位。设为 0 可关闭该判据。
 - **不做的事**：不判 `SYS_STATUS` 健康位、不看 `vibration_*`、不用新息检验比（这些归 PX4 或地面起飞前门禁）。
 
@@ -80,7 +80,7 @@ cmake --build build -j$(nproc)
 # 或 ctest --test-dir build -R estimator_guard --output-on-failure
 ```
 
-`tests/state_machine/estimator_guard_test.cpp` 覆盖 **16 条**：
+`tests/state_machine/estimator_guard_test.cpp` 覆盖 **17 条**（含 2026-12-02 回归：`空中Home重设平移不掩盖真气压与EKF起飞基准分歧`）：
 
 - 未上锁时 9 m 跳变不判（地面重置无害）；
 - 高度跳变**一帧**命中（L2 `kFault`），量级正确；

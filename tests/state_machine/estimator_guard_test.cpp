@@ -454,5 +454,39 @@ TEST(EstimatorGuardTest, 判据文案非空且可读) {
     }
 }
 
+// 回归用例（2026-12-02 实飞日志 0006）：解锁起飞瞬间同刻锁定了 takeoff_ref_local_z_m
+// 与 baro_takeoff_ref_monotonic_m；空中 GPS 高度漂移导致真机被抬高（真气压 AGL 9.6m
+// 而 EKF 相对起飞仅 4.61m），同时 PX4 重设 HOME_POSITION 平移 home_local_z_m（14.94m）
+// 使 home.z - local_z 表面上等于 9.6m。交叉校验必须以 takeoff_ref_local_z_m 对齐，
+// 不被 home_local_z_m 平移掩盖，持续 3s 命中 L1。
+TEST(EstimatorGuardTest, 空中Home重设平移不掩盖真气压与EKF起飞基准分歧) {
+    EstimatorGuard guard;
+    uint64_t stamp = 1000;
+    EstimatorGuardResult hit;
+    for (int i = 0; i < 40; ++i) {
+        auto state = NormalState(stamp);
+        state.takeoff_ref_valid = true;
+        state.takeoff_ref_local_z_m = 9.95f;
+        state.local_z_m = 5.34f;  // 相对起飞 EKF = 9.95 - 5.34 = 4.61m
+        // PX4 空中重设 HOME_POSITION，使 home_local_z_m - local_z_m = 14.94 - 5.34 = 9.60m
+        state.home_local_z_valid = true;
+        state.home_local_z_m = 14.94f;
+        state.baro_takeoff_ref_valid = true;
+        state.baro_takeoff_ref_monotonic_m = 273.37f;
+        state.baro_altitude_valid = true;
+        state.baro_monotonic_m = 282.97f;  // 真气压 AGL = 9.60m（差 4.99m > 2.5m）
+        hit = guard.Update(state, stamp, true);
+        if (hit.degraded) {
+            break;
+        }
+        stamp += 100;
+    }
+    ASSERT_TRUE(hit.degraded) << "home_local_z_m 平移不得掩盖起飞锁定基准与真气压的 5m 分歧";
+    EXPECT_EQ(hit.severity, EstimatorSeverity::kHeightWarning);
+    EXPECT_EQ(hit.issue, EstimatorIssue::kHeightMismatch);
+    EXPECT_EQ(hit.height_compare_source, HeightCompareSource::kBaroVsEkf);
+    EXPECT_NEAR(hit.magnitude, 4.99, 0.02);
+}
+
 }  // namespace
 }  // namespace drone::state_machine

@@ -576,6 +576,26 @@ inline std::optional<double> EkfAboveTakeoffM(const FlightStateSnapshot& state) 
     return *base_z - static_cast<double>(state.local_z_m);
 }
 
+/// 估计器保护交叉校验专用 EKF 相对起飞高度（向上为正，2026-12-02 实飞日志 0006 修复）：
+/// 优先使用解锁起飞瞬间与 `baro_takeoff_ref_monotonic_m` 同刻锁定的 `takeoff_ref_local_z_m`，
+/// 避免空中 PX4 重设 `HOME_POSITION` 平移 `home_local_z_m` 从而掩盖真实 EKF 垂向漂移；
+/// 未锁起飞基准时（如空中重连或单测仅填 `home_local_z_m`）回退 `home_local_z_m`。
+inline std::optional<double> EkfAboveTakeoffLockedM(
+    const FlightStateSnapshot& state) {
+    if (!state.local_position_valid) {
+        return std::nullopt;
+    }
+    if (state.takeoff_ref_valid) {
+        return static_cast<double>(state.takeoff_ref_local_z_m) -
+               static_cast<double>(state.local_z_m);
+    }
+    if (state.home_local_z_valid) {
+        return static_cast<double>(state.home_local_z_m) -
+               static_cast<double>(state.local_z_m);
+    }
+    return std::nullopt;
+}
+
 /// 单一高度出口的结果。
 struct AboveTakeoffHeight {
     double agl_m = 0.0;  ///< 向上为正

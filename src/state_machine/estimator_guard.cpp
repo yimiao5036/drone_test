@@ -218,8 +218,11 @@ EstimatorGuardResult EstimatorGuard::Update(
 
     // 5) 高度不一致：低空雷达优先（radar_height_mismatch_m 默认 1.5m），
     //    高空/无雷达回退真气压 AGL（altitude_monotonic，height_mismatch_m 默认 2.5m）。
+    //    EKF 侧优先用解锁同刻锁定的 takeoff_ref_local_z_m（EkfAboveTakeoffLockedM），
+    //    与 baro_takeoff_ref_monotonic_m 同基准对齐，防止空中 HOME_POSITION 重设平移
+    //    home_local_z_m 掩盖真实 EKF 高度漂移（2026-12-02 实飞日志 0006）。
     //    只回答"不一致、差多少、对比哪两路"，不猜测谁坏。
-    const auto ekf_alt = common::EkfAboveTakeoffM(state);
+    const auto ekf_alt = common::EkfAboveTakeoffLockedM(state);
     bool mismatch = false;
     double divergence = 0.0;
     HeightCompareSource compare_source = HeightCompareSource::kNone;
