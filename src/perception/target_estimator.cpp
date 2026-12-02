@@ -77,6 +77,9 @@ void VisualFusionConfig::Validate() const {
         min_confidence > 1.0) {
         throw std::invalid_argument("视觉融合置信度下限必须在[0,1]");
     }
+    if (!std::isfinite(max_innovation_m) || max_innovation_m < 0.0) {
+        throw std::invalid_argument("视觉融合最大水平创新门限必须为非负有限数");
+    }
     if (!std::isfinite(mount.roll_deg) || !std::isfinite(mount.pitch_deg) ||
         !std::isfinite(mount.yaw_deg) || !std::isfinite(mount.x_m) ||
         !std::isfinite(mount.y_m) || !std::isfinite(mount.z_m)) {
@@ -193,6 +196,7 @@ struct TargetEstimator::Impl {
     uint64_t visual_reject_out_of_order = 0;
     uint64_t visual_reject_ambiguous_frame = 0;
     uint64_t visual_reject_low_confidence = 0;
+    uint64_t visual_reject_innovation = 0;
     uint64_t visual_reject_attitude = 0;
     uint64_t visual_reject_local_position = 0;
     uint64_t visual_reject_flight_stale = 0;
@@ -562,17 +566,35 @@ struct TargetEstimator::Impl {
         const double dt_seconds =
             static_cast<double>(obs_time_ms - state_time_ms) *
             kMillisecondsToSeconds;
+        // 先用只读 PredictedState 计算观测历元处的水平创新距离：
+        // 若超过 max_innovation_m 门限，在修改滤波器之前直接拒收野值，
+        // 避免半路误检把卡尔曼状态拽偏（实飞日志 0010：23m 半路 0.65m 误检急刹），
+        // 且不污染 state_time_ms 与 visual_innovation_m 诊断值。
+        const auto predicted = filter.PredictedState(dt_seconds);
+        if (!predicted.horizontal_valid) {
+            Reject("线性卡尔曼预测失败");
+            return;
+        }
+        const double innovation_m =
+            std::hypot(ned->north_m - predicted.north_m,
+                       ned->east_m - predicted.east_m);
+        if (config.visual.max_innovation_m > 0.0 &&
+            innovation_m > config.visual.max_innovation_m) {
+            const uint64_t count = ++visual_reject_innovation;
+            ++error_count;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN(
+                    "目标估计视觉观测已拒绝: reason=水平创新超门限(野值) "
+                    "innovation={:.2f}m max={:.2f}m z={:.2f}m conf={:.2f} count={}",
+                    innovation_m, config.visual.max_innovation_m, z_m,
+                    static_cast<double>(msg.confidence), count);
+            }
+            return;
+        }
         if (!filter.Predict(dt_seconds)) {
             Reject("线性卡尔曼预测失败");
             return;
         }
-        // 创新（更新前）：观测历元处预测位置到观测位置的水平距离。
-        // 交接判据的创新门限依赖该值判断"视觉锁定与卡尔曼航迹是否同一目标"，
-        // 必须在 Update 之前取预测态（更新后差异会被滤波修正吃掉）。
-        const auto predicted = filter.State();
-        const double innovation_m =
-            std::hypot(ned->north_m - predicted.north_m,
-                       ned->east_m - predicted.east_m);
         if (!filter.Update(measurement)) {
             Reject("线性卡尔曼更新失败");
             return;

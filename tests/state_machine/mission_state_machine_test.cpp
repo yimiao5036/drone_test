@@ -840,6 +840,40 @@ TEST(MissionStateMachineTest, HandoverAbortsWhenLockLostInHandover) {
                     .has_value());
 }
 
+// 回归用例（2026-12-02 实飞日志 0010）：S6 驻留期 30Hz 双目测距偶发 1 帧 valid=false
+// （如单帧点不足），在 distance_stale_ms 有效窗内不得立刻把 S6 撤回 S5 清零连锁，
+// 后续收到新 LOCKED 帧应正常推进 S6→S7；持续无有效测距超龄后仍应拒绝交接。
+TEST(MissionStateMachineTest,
+     HandoverToleratesSingleInvalidDistanceFrameWithinStaleWindow) {
+    HandoverFixture f(MakeHandoverTestConfig(/*handover_timeout=*/2000ms,
+                                             /*distance_lost=*/3000ms,
+                                             /*visual_stale=*/5000ms,
+                                             /*distance_stale=*/500ms));
+    ASSERT_TRUE(f.started);
+    f.DriveToGpsApproach();
+
+    for (uint64_t frame = 1; frame <= 2; ++frame) {
+        f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked, frame));
+    }
+    // 进入 S6 当拍刷新有效测距，模拟 30Hz 双目在 S5→S6 瞬间刚产出有效距离
+    f.PublishDistance(true);
+    f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked, 3));
+    ASSERT_TRUE(WaitForState(f.status_subscription,
+                             common::MissionState::kVisualHandover)
+                    .has_value());
+
+    // 驻留期注入 1 帧 valid=false（在 500ms 新鲜窗内）：不得撤回 S5
+    f.PublishDistance(false);
+    EXPECT_EQ(f.machine->CurrentState(), common::MissionState::kVisualHandover);
+
+    // 视觉再推进一帧 LOCKED → 正常进入 S7 VISUAL_TRACKING
+    f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked, 4));
+    EXPECT_TRUE(WaitForState(f.status_subscription,
+                             common::MissionState::kVisualTracking)
+                    .has_value())
+        << "distance_stale_ms 窗内的单帧 valid=false 不应打断 S6→S7 交接";
+}
+
 // 未注入估计器诊断接口时不放行交接：创新门限无法核验，保守保持 S5（并记 ERROR）。
 TEST(MissionStateMachineTest, HandoverRequiresEstimatorDiagnostics) {
     HandoverFixture f(/*inject_diagnostics=*/false);

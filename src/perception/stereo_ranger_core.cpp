@@ -1080,20 +1080,24 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             const int rh = RintToInt(rb.y1) - RintToInt(rb.y0);
             min_box_dim = std::min(min_box_dim, std::min(rw, rh));
         }
-        // 中远距小目标框适配（2026-12-02 实飞日志 0006）：
-        // 大框（短边 ≥ 100px）维持 min_distance=8 与参考实现逐位一致；
-        // 小框（如 52x30px）按短边缩减角点间距至 5/3px，打破 8px 间距下几何上限仅 ~12 点的瓶颈。
+        // 中远距小目标框适配（2026-12-02 实飞日志 0006/0010）：
+        // 大框（短边 ≥ 100px）维持 block_size=5、min_distance=8 与参考实现逐位一致；
+        // 小框按短边分档缩减角点间距至 5/3/2px，并在短边 < 48px 时改用 block_size=3
+        //（5×5 平滑核在 30×18px 小框内局部极大值间隔过宽，会导致几何提点上限不足）。
         int corner_min_dist = 8;
-        if (min_box_dim < 60) {
+        if (min_box_dim < 32) {
+            corner_min_dist = 2;
+        } else if (min_box_dim < 60) {
             corner_min_dist = 3;
         } else if (min_box_dim < 100) {
             corner_min_dist = 5;
         }
+        const int corner_block_size = (min_box_dim < 48) ? 3 : 5;
         const int max_corners =
             std::max(cfg.max_points_per_target * std::max(box_count, 1) * 4, 16);
         const auto local = DetectCornersShiTomasi(
             impl_->band_ref.data(), impl_->band_mask.data(), ref_w, band_h,
-            ref_w, /*block_size=*/5, /*quality=*/0.01,
+            ref_w, /*block_size=*/corner_block_size, /*quality=*/0.01,
             /*min_distance=*/corner_min_dist, max_corners,
             /*region=*/mask_x0, mask_x1, mask_y0, mask_y1,
             &impl_->corner_scratch);
@@ -1448,7 +1452,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             continue;
         }
         constexpr int kSmallBoxAreaThreshold = 6000;
-        constexpr int kSmallBoxMinPointsFloor = 8;
+        constexpr int kSmallBoxMinPointsFloor = 5;
         const int inner_area = (x2 - x1) * (y2c - y1c);
         int effective_min_points = cfg.min_points;
         if (inner_area < kSmallBoxAreaThreshold &&

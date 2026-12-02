@@ -23,6 +23,9 @@ struct VisualFusionConfig {
     std::chrono::milliseconds flight_state_max_age_ms{150};  ///< PX4 快照超龄门禁
     double disparity_std_px = 0.5;  ///< σ 模型：视差误差 std（σ_z=z²·σ_d/fxb）
     double min_confidence = 0.0;    ///< 观测置信度下限（0=不过滤）
+    /// 视觉观测与预测水平创新门限（米，0=不过滤；2026-12-02 实飞日志 0010 新增）：
+    /// 超过该门限按野值拒绝（不更新卡尔曼状态），避免半路近距误检把 S5 目标拽偏急刹。
+    double max_innovation_m = 0.0;
     double fxb_m_px = 0.0;  ///< 深度系数，装配期从双目校正矩阵拷贝（单一真源）；
                             ///< enabled=true 时必须为正，否则 Validate 拒绝
     VisualMountExtrinsics mount;  ///< 相机安装外参；默认全 0=准直安装假设（未标定）

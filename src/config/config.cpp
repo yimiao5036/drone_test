@@ -1224,6 +1224,8 @@ AppConfig LoadAppConfig(const std::string& path,
         visual_fusion, "disparity_std_px", visual_cfg.disparity_std_px);
     visual_cfg.min_confidence = ReadOptionalNonNegativeDouble(
         visual_fusion, "min_confidence", visual_cfg.min_confidence);
+    visual_cfg.max_innovation_m = ReadOptionalNonNegativeDouble(
+        visual_fusion, "max_innovation_m", visual_cfg.max_innovation_m);
     visual_cfg.mount.roll_deg =
         visual_fusion.value("mount_roll_deg", visual_cfg.mount.roll_deg);
     visual_cfg.mount.pitch_deg =

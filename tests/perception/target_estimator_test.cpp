@@ -459,6 +459,15 @@ struct FusionFixture {
         }
     }
 
+    explicit FusionFixture(TargetEstimatorConfig custom_config)
+        : config(std::move(custom_config)), estimator(config) {
+        estimator.SetGroundTargetInput(ground);
+        estimator.SetFlightStateInput(flight);
+        if (config.visual.enabled) {
+            estimator.SetVisualDistanceInput(visual);
+        }
+    }
+
     void PublishFlight() {
         ASSERT_TRUE(flight.Publish(
             std::make_shared<const common::FlightStateSnapshot>(
@@ -1021,6 +1030,39 @@ TEST(TargetEstimatorFusionTest, InnovationDiagnosticsReflectsObservationOffset) 
     f.estimator.Stop();
     EXPECT_GT(second, 0.0);
     EXPECT_LT(second, first);
+}
+
+// 回归用例（2026-12-02 实飞日志 0010）：S5 接近途中出现 22m 野值近距误检（z=0.65m）时，
+// 配置 max_innovation_m > 0 必须拒收野值、不修改卡尔曼位置也不污染创新诊断值；
+// 随后门限内的真实目标视觉观测应正常融合并收敛。
+TEST(TargetEstimatorFusionTest, InnovationGateRejectsOutlierWithoutCorruptingFilter) {
+    TargetEstimatorConfig cfg = MakeFusionConfig();
+    cfg.visual.max_innovation_m = 6.0;
+    FusionFixture f(cfg);
+    ASSERT_TRUE(f.estimator.Start());
+    f.InitByGroundTarget();  // 初始化于 NED 原点 (0, 0)
+    ASSERT_TRUE(f.WaitGroundUpdates(1));
+    const uint64_t errors_before = f.estimator.ErrorCount();
+
+    // 1. 注入 20m 外野值（超 max_innovation_m=6.0）→ 拒绝、不拉偏滤波器、创新仍 NaN
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(1, 20.0F));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(f.estimator.VisualUpdateCount(), 0U);
+    EXPECT_GT(f.estimator.ErrorCount(), errors_before);
+    EXPECT_TRUE(std::isnan(f.estimator.LastVisualInnovationM()));
+    EXPECT_NEAR(f.estimator.LastState().pos_x_m, 0.0F, 0.5F);
+
+    // 2. 注入门限内观测（z=3.0m ≤ 6.0m）→ 正常融合，且不会因野值误推进 state_time_ms
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(2, 3.0F));
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    f.estimator.Stop();
+    EXPECT_NEAR(f.estimator.LastVisualInnovationM(), 3.0, 0.5);
+    EXPECT_GT(f.estimator.LastState().pos_x_m, 1.5F);
 }
 
 TEST(TargetEstimatorFusionTest, FarObservationPullsWeakerThanNear) {

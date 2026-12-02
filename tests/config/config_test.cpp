@@ -637,6 +637,8 @@ TEST(ConfigTest, VisualFusionParsesAndCopiesFxb) {
     EXPECT_NEAR(config.target_estimator.visual.fxb_m_px, 63.5665, 1e-3);
     // 子组默认值（生产配置显式给出 mount 全 0 = 准直安装假设）
     EXPECT_DOUBLE_EQ(config.target_estimator.visual.disparity_std_px, 0.5);
+    EXPECT_DOUBLE_EQ(config.target_estimator.visual.min_confidence, 0.4);
+    EXPECT_DOUBLE_EQ(config.target_estimator.visual.max_innovation_m, 6.0);
     EXPECT_DOUBLE_EQ(config.target_estimator.visual.mount.yaw_deg, 0.0);
 }
 
@@ -686,6 +688,15 @@ TEST(ConfigTest, VisualFusionRejectsInvalidValues) {
         value["target_estimator"]["visual"]["min_confidence"] = 1.5;
         const auto path =
             WriteTemporaryConfig(value, "drone_config_fusion_conf_invalid.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    {
+        json value = ReadSourceConfig();
+        value["target_estimator"]["visual"]["max_innovation_m"] = -1.0;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_fusion_innov_invalid.json");
         EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                      std::invalid_argument);
         std::filesystem::remove(path);

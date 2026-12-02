@@ -682,6 +682,24 @@ TEST(StereoRangerCoreTest, SmallBoxAdaptsCornerDensityAndMinPoints) {
     ASSERT_EQ(too_few.size(), 1u);
     EXPECT_FALSE(too_few[0].available);
     EXPECT_EQ(too_few[0].reject_reason, StereoRejectReason::kInsufficientPoints);
+
+    // 3. 30×18px 扁平小目标框（实飞日志 0010 中远距多旋翼典型尺寸，min_roi_size=16）：
+    //    短边 < 32px 切 2px 角点间距后应正常出距，同时 14×12px 极小误检仍判 kBoxTooSmall。
+    cfg.min_roi_size = 16;
+    StereoRangerCore core_flat(cfg, IdentityMatrices());
+    const auto flat_res =
+        core_flat.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(485, 111, 515, 129)});
+    ASSERT_EQ(flat_res.size(), 1u);
+    ASSERT_TRUE(flat_res[0].available)
+        << "30×18px 扁平小框应正常出距，reject="
+        << static_cast<int>(flat_res[0].reject_reason)
+        << " cluster=" << flat_res[0].cluster_points;
+    EXPECT_NEAR(flat_res[0].disparity_px, 12.0, 0.4);
+    const auto tiny_res =
+        core_flat.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(490, 114, 504, 126)});
+    ASSERT_EQ(tiny_res.size(), 1u);
+    EXPECT_FALSE(tiny_res[0].available);
+    EXPECT_EQ(tiny_res[0].reject_reason, StereoRejectReason::kBoxTooSmall);
 }
 
 }  // namespace

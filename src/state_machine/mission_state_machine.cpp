@@ -4674,11 +4674,12 @@ private:
             blockers = "无";
         }
         std::string dist_text = "无效";
-        if (latest_distance_.has_value() && latest_distance_->valid) {
+        if (last_valid_distance_.has_value() && last_valid_distance_->valid) {
             char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.2fm%s",
-                          static_cast<double>(latest_distance_->forward_distance_m),
-                          in.distance_fresh ? "" : "(超龄)");
+            std::snprintf(
+                buf, sizeof(buf), "%.2fm%s",
+                static_cast<double>(last_valid_distance_->forward_distance_m),
+                in.distance_fresh ? "" : "(超龄)");
             dist_text = buf;
         }
         std::string innov_text = "--";
@@ -4725,8 +4726,8 @@ private:
             static_cast<double>(in.visual.center_pixel_x),
             static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
             in.los_elevation_deg,
-            latest_distance_.has_value()
-                ? static_cast<double>(latest_distance_->forward_distance_m)
+            last_valid_distance_.has_value()
+                ? static_cast<double>(last_valid_distance_->forward_distance_m)
                 : 0.0,
             in.innovation_distance_m);
         s6_lock_baseline_ = consecutive_lock_frames_;
@@ -4833,13 +4834,27 @@ private:
         return !DistanceFresh(now_ms);
     }
 
-    /// 测距接收是否新鲜（存在且未超龄；valid 单独判定，供进入判据两字段使用）。
+    /// 测距接收是否新鲜（存在且未超龄；valid 单独判定，供 S7 失效计时使用）。
     bool DistanceFresh(uint64_t now_ms) const {
         if (!latest_distance_) {
             return false;
         }
         return !control::StalenessChecker::IsStale(
             static_cast<int64_t>(latest_distance_->header.receive_time_ms),
+            static_cast<int64_t>(now_ms), distance_stale_ms_);
+    }
+
+    /// 最近一次有效双目测距是否新鲜（2026-12-02 实飞日志 0010 修复）：
+    /// 与 S7 BuildVisualIntent 保持同一防抖口径，避免 30Hz 双目测距偶发 1 帧
+    /// valid=false 瞬间把 S5→S6 / S6→S7 交接踢回并清零连锁计数；持续无有效测距
+    /// 超过 distance_stale_ms（500ms）后仍按超龄拒绝。
+    bool LastValidDistanceFresh(uint64_t now_ms) const {
+        if (!last_valid_distance_ || !last_valid_distance_->valid ||
+            last_valid_distance_->header.receive_time_ms == 0) {
+            return false;
+        }
+        return !control::StalenessChecker::IsStale(
+            static_cast<int64_t>(last_valid_distance_->header.receive_time_ms),
             static_cast<int64_t>(now_ms), distance_stale_ms_);
     }
 
@@ -4886,7 +4901,10 @@ private:
                     static_cast<double>(in.visual.center_pixel_y)) *
                 kRadToDeg;
         }
-        if (latest_distance_) {
+        if (last_valid_distance_.has_value() && last_valid_distance_->valid) {
+            in.distance_valid = true;
+            in.distance_fresh = LastValidDistanceFresh(now_ms);
+        } else if (latest_distance_) {
             in.distance_valid = latest_distance_->valid;
             in.distance_fresh = DistanceFresh(now_ms);
         }
