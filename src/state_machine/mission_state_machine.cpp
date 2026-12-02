@@ -287,13 +287,28 @@ struct HandoverInputs {
     common::VisualTargetStatus visual;  ///< 最新视觉稳定性状态（state/置信度/中心）
     bool distance_valid = false;        ///< 双目距离有效（StereoTargetDistance.valid）
     bool distance_fresh = false;        ///< 双目距离未超龄（receive_time + 超龄阈值）
-    double los_azimuth_deg = 0.0;       ///< 视线方位角（像素中心 + 标定内参）
-    double los_elevation_deg = 0.0;     ///< 视线俯仰角（下正）
-    double fow_half_azimuth_deg = 0.0;  ///< 视场水平半角（内参推）
-    double fow_half_elevation_deg = 0.0;///< 视场垂直半角（内参推）
+    double los_azimuth_deg = 0.0;       ///< 视线方位角（左负右正，像素中心 + 标定内参）
+    double los_elevation_deg = 0.0;     ///< 视线俯仰角（上负下正）
+    double fow_half_left_deg = 0.0;     ///< 视场左侧半角（atan(cx / fx)，正值）
+    double fow_half_right_deg = 0.0;    ///< 视场右侧半角（atan((W - cx) / fx)，正值）
+    double fow_half_up_deg = 0.0;       ///< 视场上方半角（atan(cy / fy)，正值）
+    double fow_half_down_deg = 0.0;     ///< 视场下方半角（atan((H - cy) / fy)，正值）
     double innovation_distance_m =
         std::numeric_limits<double>::quiet_NaN();  ///< 视觉观测与预测水平距离
 };
+
+/// 水平/垂直四边非对称视场余量判定（2026-12-02 实飞日志 0006 修复）：
+/// 相机主点偏下（cy_px=532.07@720p）时上方半角约 26.7°、下方仅 10.6°，
+/// 必须按四边各自边缘独立扣除 fow_margin_deg，不得拿短边当对称半角误杀画面中部目标。
+bool AzimuthExceedsFov(const HandoverInputs& in, double margin_deg) {
+    return (in.los_azimuth_deg < -(in.fow_half_left_deg - margin_deg)) ||
+           (in.los_azimuth_deg > (in.fow_half_right_deg - margin_deg));
+}
+
+bool ElevationExceedsFov(const HandoverInputs& in, double margin_deg) {
+    return (in.los_elevation_deg < -(in.fow_half_up_deg - margin_deg)) ||
+           (in.los_elevation_deg > (in.fow_half_down_deg - margin_deg));
+}
 
 /// 交接进入判据（S5→S6 的必要条件，全部满足才放行；连续帧迟滞由调用方计数）。
 /// 纯函数便于单测与 Task 9 复用；不满足即返回 false，不区分原因（原因由调用方
@@ -307,15 +322,11 @@ bool HandoverEntryConditionsMet(const HandoverInputs& in,
     if (!in.distance_valid || !in.distance_fresh) {
         return false;
     }
-    // 视线角余量：目标视线角距视场边缘至少 fow_margin_deg
-    // （内参式视线角以标定主点为基准，视场按主点对称半角建模：
-    //  垂直半角取 (H−cy) 侧，对上侧偏保守，宁可晚交接不可交接即丢目标）
-    if (std::fabs(in.los_azimuth_deg) + cfg.fow_margin_deg >
-        in.fow_half_azimuth_deg) {
+    // 视线角余量：目标视线角距四边真实视场边缘均至少 fow_margin_deg
+    if (AzimuthExceedsFov(in, cfg.fow_margin_deg)) {
         return false;
     }
-    if (std::fabs(in.los_elevation_deg) + cfg.fow_margin_deg >
-        in.fow_half_elevation_deg) {
+    if (ElevationExceedsFov(in, cfg.fow_margin_deg)) {
         return false;
     }
     // 创新门限：NaN（无有效视觉创新）不得当作"一致"放行
@@ -519,16 +530,24 @@ public:
                 "interception.enabled=true 时 return_home.enabled 必须为 true"
                 "（发射后必须有返航收口）");
         }
-        // 视场半角由内参推（主点非画面中心，见 control/tracking_config.h）：
-        // 水平取 (W−cx) 侧、垂直取 (H−cy) 侧，构造期固化。
+        // 视场四边半角由标定内参精确推算（主点非画面中心，见 control/tracking_config.h）：
+        // 水平左 cx / 右 (W−cx)，垂直上 cy / 下 (H−cy)，构造期固化，避免用短边对称截断。
         const double width = static_cast<double>(config.tracking.camera.image_width);
         const double height =
             static_cast<double>(config.tracking.camera.image_height);
-        fow_half_azimuth_deg_ =
+        fow_half_left_deg_ =
+            std::atan(config.tracking.camera.cx_px /
+                      config.tracking.camera.fx_px) *
+            kRadToDeg;
+        fow_half_right_deg_ =
             std::atan((width - config.tracking.camera.cx_px) /
                       config.tracking.camera.fx_px) *
             kRadToDeg;
-        fow_half_elevation_deg_ =
+        fow_half_up_deg_ =
+            std::atan(config.tracking.camera.cy_px /
+                      config.tracking.camera.fy_px) *
+            kRadToDeg;
+        fow_half_down_deg_ =
             std::atan((height - config.tracking.camera.cy_px) /
                       config.tracking.camera.fy_px) *
             kRadToDeg;
@@ -536,12 +555,12 @@ public:
             "任务状态机创建: intent_valid_for_ms={} "
             "handover(enter_s6_lock_frames={} exit_lost_frames={} timeout_ms={} "
             "fow_margin_deg={:.1f} innovation_gate_m={:.1f}) "
-            "fov_half(az={:.2f}deg el={:.2f}deg) servo_profile={} servo={:.1f}Hz",
+            "fov_half(L={:.2f}/R={:.2f} U={:.2f}/D={:.2f}deg) servo_profile={} servo={:.1f}Hz",
             intent_valid_for_ms_, handover_.enter_s6_lock_frames,
             handover_.exit_lost_frames,
             handover_timeout_ms_, handover_.fow_margin_deg,
-            handover_.innovation_gate_m, fow_half_azimuth_deg_,
-            fow_half_elevation_deg_,
+            handover_.innovation_gate_m, fow_half_left_deg_,
+            fow_half_right_deg_, fow_half_up_deg_, fow_half_down_deg_,
             control::VisualProfileName(visual_law_->Profile()),
             tracking_config_.control.frequency_hz);
         // 降落两段（2026-11-25 重构）：启动日志打印生效参数。
@@ -2832,6 +2851,18 @@ private:
                                      common::MissionCommandReason::kMissionFault);
             return;
         }
+        // 估计器保护冻结（2026-12-02 实飞日志 0006 暴露）：L1/L2 已切 HOLD 并停发一切控制意图，
+        // 机载不再执行自动返航；必须显式拒绝 65020 type=1，避免假受理并切 S12 误导地面站。
+        // 恢复只能人工接管落地后走 65020 type=2（kResetState，前面已独立分派）。
+        if (EstimatorFreezeActive()) {
+            SPDLOG_WARN(
+                "任务指令（主动返航）已拒绝: 估计器保护冻结中（不返航，请人工接管）"
+                " command_id={} state={}",
+                command.command_id, static_cast<int>(state));
+            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
+                                     common::MissionCommandReason::kMissionFault);
+            return;
+        }
         // 已在返航：不重复中止、不重启爬升，但把它当成“继续返航”——重置停滞
         // 诊断计时并回执受理（2026-11-04：S12 已取消总时长超时，操作员仍需要
         // 一个明确的“我在等你回来”入口；旧行为是回 kCompleted，Web 提示
@@ -4628,12 +4659,10 @@ private:
         } else if (!in.distance_fresh) {
             add_blocker("双目超龄");
         }
-        if (std::fabs(in.los_azimuth_deg) + handover_.fow_margin_deg >
-            in.fow_half_azimuth_deg) {
+        if (AzimuthExceedsFov(in, handover_.fow_margin_deg)) {
             add_blocker("方位超视场");
         }
-        if (std::fabs(in.los_elevation_deg) + handover_.fow_margin_deg >
-            in.fow_half_elevation_deg) {
+        if (ElevationExceedsFov(in, handover_.fow_margin_deg)) {
             add_blocker("俯仰超视场");
         }
         if (!std::isfinite(in.innovation_distance_m)) {
@@ -4661,15 +4690,18 @@ private:
         }
         SPDLOG_INFO(
             "S5 交接门禁: state={} 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
-            "视线角=({:.1f},{:.1f})°/({:.1f},{:.1f})° 双目={} 残差={} 阻断=[{}]",
+            "视线角=({:.1f},{:.1f})°/([-{:.1f},+{:.1f}],[-{:.1f},+{:.1f}])° "
+            "双目={} 残差={} 阻断=[{}]",
             VisualTargetStateName(in.visual.state), consecutive_lock_frames_,
             handover_.enter_s6_lock_frames,
             static_cast<double>(in.visual.confidence),
             static_cast<double>(in.visual.center_pixel_x),
             static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
             in.los_elevation_deg,
-            std::max(0.0, in.fow_half_azimuth_deg - handover_.fow_margin_deg),
-            std::max(0.0, in.fow_half_elevation_deg - handover_.fow_margin_deg),
+            std::max(0.0, in.fow_half_left_deg - handover_.fow_margin_deg),
+            std::max(0.0, in.fow_half_right_deg - handover_.fow_margin_deg),
+            std::max(0.0, in.fow_half_up_deg - handover_.fow_margin_deg),
+            std::max(0.0, in.fow_half_down_deg - handover_.fow_margin_deg),
             dist_text, innov_text, blockers);
     }
 
@@ -4839,8 +4871,10 @@ private:
     /// 视场半角为构造期固化的内参推断值，创新值取自估计器诊断接口。
     HandoverInputs BuildHandoverInputs(uint64_t now_ms) const {
         HandoverInputs in;
-        in.fow_half_azimuth_deg = fow_half_azimuth_deg_;
-        in.fow_half_elevation_deg = fow_half_elevation_deg_;
+        in.fow_half_left_deg = fow_half_left_deg_;
+        in.fow_half_right_deg = fow_half_right_deg_;
+        in.fow_half_up_deg = fow_half_up_deg_;
+        in.fow_half_down_deg = fow_half_down_deg_;
         if (latest_visual_status_) {
             in.visual = *latest_visual_status_;
             in.los_azimuth_deg =
@@ -6902,8 +6936,10 @@ private:
     /// 标定内参换算器与视场半角（构造期固化；热路径零分配）。
     control::PixelToAngle azimuth_converter_;
     control::PixelToAngle elevation_converter_;
-    double fow_half_azimuth_deg_ = 0.0;
-    double fow_half_elevation_deg_ = 0.0;
+    double fow_half_left_deg_ = 0.0;
+    double fow_half_right_deg_ = 0.0;
+    double fow_half_up_deg_ = 0.0;
+    double fow_half_down_deg_ = 0.0;
     /// 交接层独立迟滞计数（仅决策线程访问；与 VisualTargetMonitor 内部
     /// acquire_lock_frames 判据是两套口径，不得混用）。
     uint64_t consecutive_lock_frames_ = 0;

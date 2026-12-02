@@ -735,6 +735,44 @@ TEST(MissionStateMachineTest, HandoverRejectsTargetNearFovEdge) {
                     .has_value());
 }
 
+// 回归用例（2026-12-02 实飞日志 0006）：左目主点偏下（cy_px=532.07@720p），
+// 上侧真实半角约 26.7°、下侧约 10.1°；四边非对称视场余量判定应拒绝贴近上边/下边
+// 的目标，但放行 y=419（el≈-6.4°，处于画面中部）的目标进入 S6。
+TEST(MissionStateMachineTest,
+     HandoverAllowsUpperMiddleTargetWithAsymmetricVerticalFov) {
+    HandoverFixture f;
+    ASSERT_TRUE(f.started);
+    f.DriveToGpsApproach();
+
+    // 1) 贴近上边缘（y=40 → el≈-25.0°，距上边界 26.7° 不足 5°）→ 拒绝
+    for (uint64_t frame = 1; frame <= 4; ++frame) {
+        f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked,
+                                         frame, 620.0F, 40.0F));
+    }
+    EXPECT_FALSE(WaitForState(f.status_subscription,
+                              common::MissionState::kVisualHandover, 250ms)
+                     .has_value());
+    EXPECT_EQ(f.machine->CurrentState(), common::MissionState::kGpsApproach);
+
+    // 2) 贴近下边缘（y=680 → el≈+8.0°，距下边界 10.1° 不足 5°）→ 拒绝
+    for (uint64_t frame = 5; frame <= 8; ++frame) {
+        f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked,
+                                         frame, 620.0F, 680.0F));
+    }
+    EXPECT_FALSE(WaitForState(f.status_subscription,
+                              common::MissionState::kVisualHandover, 250ms)
+                     .has_value());
+    EXPECT_EQ(f.machine->CurrentState(), common::MissionState::kGpsApproach);
+
+    // 3) 画面中部偏上（实飞日志同坐标 x=420, y=419 → az≈-10.8°, el≈-6.1°）→ 放行进入 S6
+    f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked, 9,
+                                     420.0F, 419.0F));
+    EXPECT_TRUE(WaitForState(f.status_subscription,
+                             common::MissionState::kVisualHandover)
+                    .has_value())
+        << "四边非对称视场下 y=419 距上边余量 >20°，不应被误判俯仰超视场";
+}
+
 // S6 驻留超时：进入 S6 后视觉链未再推进新帧（首条视觉指令未生效）→ 回 S5。
 TEST(MissionStateMachineTest, HandoverTimeoutReturnsToGpsApproach) {
     // 超时 300ms 先于视觉/测距超龄（5s）发生，确保走超时路径而非超龄撤销路径
@@ -9287,6 +9325,63 @@ TEST(MissionStateMachineTest, Landing_AutoLandNotResentAfterConfirmed) {
     EXPECT_EQ(CountCommands(sender, 176U), sent_before_confirm)
         << "S13b 确认 PX4 已进入 AUTO.LAND(4/6) 后不得继续重发 176";
     EXPECT_EQ(machine.CurrentState(), common::MissionState::kLanding);
+    machine.Stop();
+}
+
+// 回归用例（2026-12-02 实飞日志 0006）：估计器保护冻结期间收到地面站 65020 type=1
+// 主动返航时，必须直接拒绝（kRejected + kMissionFault），不得假受理并切入 S12 RETURN_HOME。
+TEST(MissionStateMachineTest, EstimatorGuard_RejectsReturnHomeCommandWhileFrozen) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    common::Topic<common::MissionCommand> command_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeHoldGuardTestConfig(150ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetMissionCommandInput(command_topic);
+    machine.SetCommandSender(&sender);
+    auto ack_subscription = machine.MissionCommandAckOutput().Subscribe(8);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 先处于空中 S5 GPS_APPROACH，再触发估计器保护冻结（z 单拍 9m 跳变）。
+    const uint64_t t0 = TestMonotonicMs();
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -5.f, t0));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kGpsApproach);
+    std::this_thread::sleep_for(120ms);
+    ASSERT_EQ(machine.CurrentState(), common::MissionState::kGpsApproach);
+
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -14.f, t0 + 100));
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 1500ms));
+    ASSERT_TRUE(machine.EstimatorDegraded());
+
+    // 冻结期间下发 65020 type=1 主动返航：必须回 kRejected + kMissionFault 且保持原态。
+    common::MissionCommand return_cmd;
+    return_cmd.protocol_version = 1;
+    return_cmd.command_id = 706478081U;
+    return_cmd.type = common::MissionCommandType::kReturnHome;
+    ASSERT_GT(command_topic
+                  .Publish(std::make_shared<const common::MissionCommand>(
+                      return_cmd))
+                  .delivered_count,
+              0U);
+
+    std::optional<common::MissionCommandAck> received_ack;
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline && !received_ack.has_value()) {
+        if (auto msg = ack_subscription.TryTake()) {
+            received_ack = **msg;
+            break;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_TRUE(received_ack.has_value()) << "冻结期间收到 65020 必须返回 65021 回执";
+    EXPECT_EQ(received_ack->command_id, return_cmd.command_id);
+    EXPECT_EQ(received_ack->result, common::MissionCommandResult::kRejected);
+    EXPECT_EQ(received_ack->reason, common::MissionCommandReason::kMissionFault);
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kGpsApproach)
+        << "估计器冻结期间不得假受理主动返航并切入 RETURN_HOME";
     machine.Stop();
 }
 

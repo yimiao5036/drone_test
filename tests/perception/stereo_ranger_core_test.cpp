@@ -648,5 +648,41 @@ TEST(StereoRangerCoreTest, EmaBucketUsesBoxCenterWhenSizeJitters) {
         << "按中心分桶后，框尺寸抖动不应重置 EMA";
 }
 
+// ---------------------------------------------------------------------------
+// 中远距小目标框适配（2026-12-02 实飞日志 0006）：
+// 52×30px 框走真实 Shi-Tomasi 提点与自适应腐蚀/最少点数后应稳定出距，
+// 同时有效点低于下限（< 8 点）的纯低纹理框仍拒绝为 kInsufficientPoints。
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, SmallBoxAdaptsCornerDensityAndMinPoints) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.bbox_erode_px = 5;
+    cfg.min_points = 30;
+    cfg.min_roi_size = 28;
+    const auto ref = MakeRefImage();
+    const auto aux = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    StereoRangerCore core(cfg, IdentityMatrices());
+
+    // 1. 52×30px 实飞典型小框（不注入关键点，走真实 Shi-Tomasi）：应正常出距
+    const auto small_res =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(474, 105, 526, 135)});
+    ASSERT_EQ(small_res.size(), 1u);
+    ASSERT_TRUE(small_res[0].available)
+        << "52×30px 小框适配后应正常出距，reject="
+        << static_cast<int>(small_res[0].reject_reason)
+        << " cluster=" << small_res[0].cluster_points;
+    EXPECT_EQ(small_res[0].reject_reason, StereoRejectReason::kNone);
+    EXPECT_GE(small_res[0].cluster_points, 8);
+    EXPECT_NEAR(small_res[0].disparity_px, 12.0, 0.35);
+
+    // 2. 同尺寸小框但仅给 4 个关键点（低于下限 8 点）→ 仍归类为 kInsufficientPoints
+    core.SetKeypointsOverride(
+        {{485.0f, 115.0f}, {495.0f, 115.0f}, {505.0f, 125.0f}, {515.0f, 125.0f}});
+    const auto too_few =
+        core.Process(ViewSynth(ref), ViewSynth(aux), {MakeBox(474, 105, 526, 135)});
+    ASSERT_EQ(too_few.size(), 1u);
+    EXPECT_FALSE(too_few[0].available);
+    EXPECT_EQ(too_few[0].reject_reason, StereoRejectReason::kInsufficientPoints);
+}
+
 }  // namespace
 }  // namespace drone::perception

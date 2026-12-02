@@ -1070,15 +1070,31 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         keypoints = impl_->keypoints_override;
     } else {
         int box_count = 0;
+        int min_box_dim = std::numeric_limits<int>::max();
         for (const RectBox& rb : rect_boxes) {
-            box_count += rb.valid ? 1 : 0;
+            if (!rb.valid) {
+                continue;
+            }
+            ++box_count;
+            const int rw = RintToInt(rb.x1) - RintToInt(rb.x0);
+            const int rh = RintToInt(rb.y1) - RintToInt(rb.y0);
+            min_box_dim = std::min(min_box_dim, std::min(rw, rh));
+        }
+        // 中远距小目标框适配（2026-12-02 实飞日志 0006）：
+        // 大框（短边 ≥ 100px）维持 min_distance=8 与参考实现逐位一致；
+        // 小框（如 52x30px）按短边缩减角点间距至 5/3px，打破 8px 间距下几何上限仅 ~12 点的瓶颈。
+        int corner_min_dist = 8;
+        if (min_box_dim < 60) {
+            corner_min_dist = 3;
+        } else if (min_box_dim < 100) {
+            corner_min_dist = 5;
         }
         const int max_corners =
             std::max(cfg.max_points_per_target * std::max(box_count, 1) * 4, 16);
         const auto local = DetectCornersShiTomasi(
             impl_->band_ref.data(), impl_->band_mask.data(), ref_w, band_h,
-            ref_w, /*block_size=*/5, /*quality=*/0.01, /*min_distance=*/8,
-            max_corners,
+            ref_w, /*block_size=*/5, /*quality=*/0.01,
+            /*min_distance=*/corner_min_dist, max_corners,
             /*region=*/mask_x0, mask_x1, mask_y0, mask_y1,
             &impl_->corner_scratch);
         std::vector<std::pair<float, float>> global;
@@ -1400,7 +1416,6 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
     const double fy = mat.p_ref[5];
     const double cx = mat.p_ref[2];
     const double cy = mat.p_ref[6];
-    const int erode = cfg.bbox_erode_px;
 
     for (std::size_t bi = 0; bi < boxes.size(); ++bi) {
         StereoRangeResult& out = results[bi];
@@ -1411,6 +1426,18 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             }
             continue;
         }
+        // 小框自适应腐蚀与最少点数（2026-12-02 实飞日志 0006）：
+        // 大框（短边 ≥ 50px 且腐蚀后面积 ≥ 6000 px²）严格维持 cfg.bbox_erode_px 与
+        // cfg.min_points，保证与参考实现及黄金测试逐位一致；中远距小框（如 52x30px）
+        // 按短边 10% 上限缩减腐蚀（保留 ≥1px 剔除背景边）、最少点数按面积线性缩放到
+        // 下限 min(cfg.min_points, 8)，避免几何上限低于 30 点而整段无距。
+        const int rect_w = RintToInt(rb.x1) - RintToInt(rb.x0);
+        const int rect_h = RintToInt(rb.y1) - RintToInt(rb.y0);
+        const int min_dim = std::min(rect_w, rect_h);
+        const int erode =
+            cfg.bbox_erode_px > 0
+                ? std::min(cfg.bbox_erode_px, std::max(2, min_dim / 10))
+                : 0;
         // 腐蚀：左上 +erode、右下 -erode，裁剪到画面（对齐参考实现）
         const int x1 = ClampInt(RintToInt(rb.x0) + erode, 0, view_w);
         const int x2 = ClampInt(RintToInt(rb.x1) - erode, 0, view_w);
@@ -1419,6 +1446,19 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         if (x2 - x1 < 8 || y2c - y1c < 8) {
             out.reject_reason = StereoRejectReason::kBoxTooSmall;
             continue;
+        }
+        constexpr int kSmallBoxAreaThreshold = 6000;
+        constexpr int kSmallBoxMinPointsFloor = 8;
+        const int inner_area = (x2 - x1) * (y2c - y1c);
+        int effective_min_points = cfg.min_points;
+        if (inner_area < kSmallBoxAreaThreshold &&
+            cfg.min_points > kSmallBoxMinPointsFloor) {
+            const int scaled = static_cast<int>(
+                std::lround(static_cast<double>(cfg.min_points) *
+                            static_cast<double>(inner_area) /
+                            static_cast<double>(kSmallBoxAreaThreshold)));
+            effective_min_points =
+                ClampInt(scaled, kSmallBoxMinPointsFloor, cfg.min_points);
         }
         std::vector<double> inside;
         inside.reserve(keypoints.size());
@@ -1434,7 +1474,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                 inside.push_back(disp[i]);
             }
         }
-        if (static_cast<int>(inside.size()) < cfg.min_points) {
+        if (static_cast<int>(inside.size()) < effective_min_points) {
             out.reject_reason = StereoRejectReason::kInsufficientPoints;
             continue;
         }
@@ -1447,7 +1487,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                 cluster.push_back(d);
             }
         }
-        if (static_cast<int>(cluster.size()) < cfg.min_points) {
+        if (static_cast<int>(cluster.size()) < effective_min_points) {
             cluster = inside;  // 近端簇太小：目标可能充满 bbox，退回全体
         }
         const double d_med = MedianSorted(cluster);

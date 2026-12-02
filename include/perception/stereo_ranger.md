@@ -133,10 +133,15 @@ Topic 一览：
 - **关键点**：Shi-Tomasi（blockSize=5、quality=0.01、minDistance=8、3×3 局部极大、
   按质量降序 + minDistance 贪心抑制）+ **4×4 网格轮转**取点，每目标 ≤80。
   与 OpenCV `goodFeaturesToTrack` 非逐位一致（见「测试方式」的隔离设计）。
-- **聚合（bbox 近端簇）**：框向内腐蚀 5px → 取框内有效匹配点（< `min_points` 判不可用）
+- **聚合（bbox 近端簇）**：框向内腐蚀 `erode` → 取框内有效匹配点（< `effective_min_points` 判不可用）
   → `near_pct=90` 分位 `d_near` → 聚 `d ≥ d_near − 3px` 的近端簇（簇内不足退回全体）
   → 簇内**中位数** → `Z = fxB/d_med`；X/Y 用腐蚀后框中心与 `P_ref`；
   IQR = p75−p25 作置信度。百分位为 numpy 语义（线性插值）。
+- **中远距小目标框自适应（2026-12-02 实飞日志 0006 修复）**：大框（短边 ≥ 100 px / 腐蚀后面积 ≥ 6000 px²）
+  严格维持 `min_distance=8`、`cfg.bbox_erode_px=5`、`cfg.min_points=30`（与参考实现及全部黄金测试逐位一致）；
+  中远距小框（如 3~7 m 处 `52×30 px` 目标）自动缩减 Shi-Tomasi 最小点距（短边 `< 100` 用 5 px、`< 60` 用 3 px）、
+  按短边 10% 上限缩减腐蚀（`cfg.bbox_erode_px > 0` 时保留 ≥2 px 剔除背景边），并按腐蚀后面积线性缩放最少点数至下限
+  `min(cfg.min_points, 8)`，解决小框在固定 8 px 点距和 30 点门限下几何上限不足而整段 `kInsufficientPoints` 的问题。
 - **三段式测距 ROI（2026-11-30 增）**：原始左目框映射前先按 `min_roi_size` 与
   `max_roi_width/height` 分段：① 宽或高 `< min_roi_size`（生产 `28 px`）直接判 `kBoxTooSmall`
   跳过（不进 remap/census/匹配，过滤极小误检并省算力）；② 宽或高超出 `max_roi_width/height`
@@ -190,7 +195,7 @@ Topic 一览：
   ./build/stereo_ranger_test        # 组件：接线校验、settle/新序号闭合、每框一条、
                                     # 右帧缺失降级、Stop 幂等与重启、
                                     # 摘要静默抑制（静默不打印/活动恢复打印）
-  ctest --test-dir build --output-on-failure     # 基线 849/849
+  ctest --test-dir build --output-on-failure     # 基线 852/852
   ./build/stereo_ranger_bench 30    # 性能基准（开发机；输出各阶段 avg/p95，内部自动开诊断）
   ./build/stereo_ranger_bench 30 --no-stats   # 同上但关诊断（=生产默认），用于 A/B 诊断开销
   ```

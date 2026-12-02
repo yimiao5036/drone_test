@@ -25,7 +25,8 @@
 
 | 迁移 | 判据 |
 |---|---|
-| S5→S6 | 视觉 `LOCKED` 连续帧 ≥ `enter_s6_lock_frames` + 双目距离有效且未超龄 + 视线角距视场边缘 ≥ `fow_margin_deg` + 视觉观测与卡尔曼预测创新 ≤ `innovation_gate_m`（四项同时满足） |
+| S5→S6 | 视觉 `LOCKED` 连续帧 ≥ `enter_s6_lock_frames` + 双目距离有效且未超龄 + 视线角距四边真实视场边缘（左 `atan(cx/fx)` / 右 `atan((W-cx)/fx)` / 上 `atan(cy/fy)` / 下 `atan((H-cy)/fy)`，2026-12-02 改为四边非对称，避免主点偏下时用下侧短边误杀画面中部目标）均 ≥ `fow_margin_deg` + 视觉观测与卡尔曼预测创新 ≤ `innovation_gate_m`（四项同时满足） |
+| 65020 主动返航（冻结守卫） | 2026-12-02 实飞日志 0006 修复：`EstimatorFreezeActive()` 冻结期间收到 `65020 type=1` 主动返航直接回 `kRejected/kMissionFault` 且不切 S12（避免假受理误导地面站）；`type=2` 落地重置入口保持放行 |
 | S6→S7 | 进入判据持续满足 **且** 视觉链再推进一条新的 `LOCKED` 帧（交接期不断流） |
 | S6→S5 | 进入判据任一失效（撤销交接）；或驻留超 `timeout_ms`（首条视觉指令未生效，防卡死） |
 | S7→S5 | 四条独立路径任一成立：① 视觉状态消息断流超视觉新鲜度阈值（`visual_stale`）；② 测距失效（invalid 或超龄）连续达 `distance_lost_ms`；③ 视觉 `LOST` 连续帧 ≥ `exit_lost_frames`（进入/退出门限不同构成迟滞，防状态抖动）；④ 伺服未启动超时——S7 驻留超 `timeout_ms` 仍未见首条有效视觉意图（控制律持续降级，如姿态超龄），防冻结位置续发无限续期 |
