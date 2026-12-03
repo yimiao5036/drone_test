@@ -1862,6 +1862,149 @@ TEST(ConfigTest, RejectsOutOfRangeFenceDefaultZoneId) {
     std::filesystem::remove(path);
 }
 
+// 2026-12-03 JSON 瘦身：`extends` 配置继承（深度合并、相对路径、防环）。
+namespace {
+
+/// 把 value 写到 dir/name，返回完整路径。
+std::filesystem::path WriteJsonFile(const std::filesystem::path& dir,
+                                    const char* name, const json& value) {
+    std::filesystem::create_directories(dir);
+    const auto path = dir / name;
+    std::ofstream output(path);
+    output << value.dump(2);
+    return path;
+}
+
+}  // namespace
+
+TEST(ConfigTest, ExtendsInheritsParentAndOverridesOnlyChildKeys) {
+    // 子配置只写差异项；其余全部继承父配置，且必须走完全相同的解析/校验路径。
+    const auto dir =
+        std::filesystem::temp_directory_path() / "drone_config_extends_ok";
+    std::filesystem::remove_all(dir);
+    json parent = ReadSourceConfig();
+    parent["runtime"]["enable_control"] = false;
+    parent["interception"]["max_range_m"] = 6.5;
+    WriteJsonFile(dir, "parent.json", parent);
+
+    json child = json::object();
+    child["extends"] = "parent.json";
+    child["interception"]["max_range_m"] = 7.5;
+    const auto child_path = WriteJsonFile(dir, "child.json", child);
+    CopyRectifyMatricesBeside(child_path);
+
+    const auto config =
+        drone::config::LoadAppConfig(child_path.string(), "/opt/drone");
+    // 子配置覆盖生效
+    EXPECT_DOUBLE_EQ(config.interception.max_range_m, 7.5);
+    // 父配置的其余键被继承（enable_control 来自父配置的 false）
+    EXPECT_FALSE(config.runtime.enable_control);
+    EXPECT_TRUE(config.runtime.enable_px4);
+    EXPECT_EQ(config.controller.period.count(), 50);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ConfigTest, ExtendsDeepMergesNestedObjects) {
+    // 嵌套对象逐键递归：子只覆盖个别叶子，父的兄弟键必须保留。
+    const auto dir =
+        std::filesystem::temp_directory_path() / "drone_config_extends_deep";
+    std::filesystem::remove_all(dir);
+    json parent = ReadSourceConfig();
+    parent["fence"]["default_half_side_m"] = 60.0;
+    parent["fence"]["default_alt_max_m"] = 45.0;
+    WriteJsonFile(dir, "parent.json", parent);
+
+    json child = json::object();
+    child["extends"] = "parent.json";
+    child["fence"]["default_alt_max_m"] = 33.0;
+    const auto child_path = WriteJsonFile(dir, "child.json", child);
+    CopyRectifyMatricesBeside(child_path);
+
+    const auto config =
+        drone::config::LoadAppConfig(child_path.string(), "/opt/drone");
+    EXPECT_DOUBLE_EQ(config.fence.default_alt_max_m, 33.0);   // 子覆盖
+    EXPECT_DOUBLE_EQ(config.fence.default_half_side_m, 60.0); // 父保留
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ConfigTest, ExtendsChainsMultipleLevels) {
+    // 父配置自己也可以带 extends（最多 4 层）。
+    const auto dir =
+        std::filesystem::temp_directory_path() / "drone_config_extends_chain";
+    std::filesystem::remove_all(dir);
+    json grand = ReadSourceConfig();
+    grand["handover"]["arrival_radius_m"] = 3.5;
+    WriteJsonFile(dir, "grand.json", grand);
+
+    json mid = json::object();
+    mid["extends"] = "grand.json";
+    mid["handover"]["arrival_vertical_m"] = 1.5;
+    WriteJsonFile(dir, "mid.json", mid);
+
+    json leaf = json::object();
+    leaf["extends"] = "mid.json";
+    leaf["handover"]["fow_margin_deg"] = 7.0;
+    const auto leaf_path = WriteJsonFile(dir, "leaf.json", leaf);
+    CopyRectifyMatricesBeside(leaf_path);
+
+    const auto config =
+        drone::config::LoadAppConfig(leaf_path.string(), "/opt/drone");
+    EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 3.5);
+    EXPECT_DOUBLE_EQ(config.handover.arrival_vertical_m, 1.5);
+    EXPECT_DOUBLE_EQ(config.handover.fow_margin_deg, 7.0);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ConfigTest, ExtendsRejectsMissingParent) {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "drone_config_extends_missing";
+    std::filesystem::remove_all(dir);
+    json child = json::object();
+    child["extends"] = "does_not_exist.json";
+    const auto child_path = WriteJsonFile(dir, "child.json", child);
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(child_path.string(), "/opt/drone"),
+                 std::runtime_error);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ConfigTest, ExtendsRejectsNonStringValue) {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "drone_config_extends_bad_type";
+    std::filesystem::remove_all(dir);
+    json child = json::object();
+    child["extends"] = 42;
+    const auto child_path = WriteJsonFile(dir, "child.json", child);
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(child_path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ConfigTest, ExtendsRejectsCycleOverDepthLimit) {
+    // 自引用：a.json extends a.json，靠层级上限判死并给可定位的错误。
+    const auto dir =
+        std::filesystem::temp_directory_path() / "drone_config_extends_cycle";
+    std::filesystem::remove_all(dir);
+    json self = json::object();
+    self["extends"] = "self.json";
+    const auto path = WriteJsonFile(dir, "self.json", self);
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
+    // 仓库内 SITL 配置走 extends：合并结果必须与主配置口径一致（能加载、能过校验），
+    // 且关键差异项（SITL 传输、射程窗口）来自子配置。
+    const auto sitl = std::string(TEST_SOURCE_DIR) +
+                      "/config/px4_sitl_assignment.json";
+    const auto config = drone::config::LoadAppConfig(sitl, "/opt/drone");
+    EXPECT_EQ(config.px4.transport, "udp");
+    EXPECT_TRUE(config.runtime.enable_control);
+}
+
 TEST(ZoneStoreTest, MissingFileIsSilentNullopt) {
     const auto path =
         std::filesystem::temp_directory_path() / "drone_zone_absent.json";

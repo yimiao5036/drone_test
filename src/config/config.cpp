@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -40,6 +41,78 @@ json LoadJson(const std::string& path) {
     } catch (const std::exception& error) {
         throw std::runtime_error("配置文件解析失败: " + std::string(error.what()));
     }
+}
+
+// ============================================================================
+// 配置继承（`extends`，2026-12-03 JSON 瘦身）
+//
+// 动机：`config/px4_sitl_*.json` 把主配置整段抄了一遍（`px4_sitl_assignment.json`
+// 315 个叶子配置项里 **302 个与 config.json 完全相同**，只有 12 个值不同），
+// 改一处生产参数要同步改 4 份文件，漏改就会「SITL 通过、实机不对」。
+//
+// 语义（只做最小必要规则，不引入 JSON Pointer/数组补丁这类复杂机制）：
+//   - `"extends": "<路径>"` 声明父配置，路径**相对声明该键的文件所在目录**解析；
+//   - 深度合并：两侧都是 JSON 对象时逐键递归，子优先；数组与标量**整体替换**；
+//   - 父配置本身也可以带 `extends`（最多 4 层，防环）；
+//   - 合并结果里不保留 `extends` 键；
+//   - 父文件缺失/不是对象/类型非法一律 fail-fast，不做静默回退（配置错就启动失败）。
+// ============================================================================
+
+constexpr int kMaxExtendsDepth = 4;
+
+// 深度合并：overlay 覆盖 base。任一侧不是对象时整体取 overlay。
+json MergeJsonOverlay(json base, const json& overlay) {
+    if (!base.is_object() || !overlay.is_object()) {
+        return overlay;
+    }
+    for (auto it = overlay.begin(); it != overlay.end(); ++it) {
+        const auto existing = base.find(it.key());
+        if (existing != base.end()) {
+            *existing = MergeJsonOverlay(std::move(*existing), it.value());
+        } else {
+            base[it.key()] = it.value();
+        }
+    }
+    return base;
+}
+
+// 展开 extends 链，返回合并后的完整配置对象。
+json ExpandExtends(json value, const std::string& self_path, int depth) {
+    if (!value.is_object()) {
+        return value;
+    }
+    const auto extends_it = value.find("extends");
+    if (extends_it == value.end()) {
+        return value;
+    }
+    if (!extends_it->is_string() || extends_it->get<std::string>().empty()) {
+        throw std::invalid_argument(
+            "配置 " + self_path + " 的 extends 必须是非空字符串路径");
+    }
+    if (depth >= kMaxExtendsDepth) {
+        throw std::invalid_argument(
+            "配置 " + self_path + " 的 extends 嵌套超过 " +
+            std::to_string(kMaxExtendsDepth) +
+            " 层（疑似循环继承），请检查继承链");
+    }
+    const std::string parent_rel = extends_it->get<std::string>();
+    const std::filesystem::path self_dir =
+        std::filesystem::path(self_path).parent_path();
+    const std::string parent_path = (self_dir / parent_rel).string();
+    value.erase("extends");
+    json parent = ExpandExtends(LoadJson(parent_path), parent_path, depth + 1);
+    if (!parent.is_object()) {
+        throw std::invalid_argument(
+            "配置 " + self_path + " 的 extends 目标根必须是 JSON 对象: " +
+            parent_path);
+    }
+    return MergeJsonOverlay(std::move(parent), value);
+}
+
+// 读取配置文件并解析 extends 继承链。
+json LoadJsonWithExtends(const std::string& path) {
+    // 先确认原始文件存在/可解析，错误信息指向用户真正给的那个路径。
+    return ExpandExtends(LoadJson(path), path, 0);
 }
 
 // 读取 1~255 之间的整数（常用于 MAVLink system/component ID 与数据位）。
@@ -1083,7 +1156,9 @@ std::string ResolveConfigPath(const std::string& executable_directory,
 // 资源相对路径（模型、日志目录）按可执行文件目录解析。
 AppConfig LoadAppConfig(const std::string& path,
                         const std::string& executable_directory) {
-    const json root = LoadJson(path);
+    // `extends` 继承在这里一次性展开：后续所有代码只看合并后的完整对象，
+    // 因此各配置节的解析逻辑完全不需要知道继承的存在（2026-12-03 JSON 瘦身）。
+    const json root = LoadJsonWithExtends(path);
     AppConfig config;
 
     // 日志配置：输出目录与等级。
