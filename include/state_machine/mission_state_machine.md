@@ -598,13 +598,13 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
     只是不再据此动作。**65018 区域内容变化（含同 id 新 version）时必须复位
     `fence_depth_violated_`**：否则新区域会沿用旧回界阈值、把本在容差内的点
     持续判越界（2026-11-12 复审；用例 `FenceViolationClearNeedsHysteresis` 覆盖）。
-  - 高度带语义（2026-10-30 现场日志 0078 修正，**2026-11-04 换基准**）：`altitude_reference=1`
+  - 高度带语义（2026-10-30 现场日志 0078 修正，2026-11-04 换基准，**2026-12-03 实飞 0012 修正优先级**）：`altitude_reference=1`
     （相对起飞点，原"相对 Home"）的高度由 **EKF 差分**给出——
     `相对高度基准 − local_z_m`，基准统一取 `common::RelativeAltitudeBaseZ()`：
-    **优先 `HOME_POSITION.z`**（PX4 在 EKF 漂移超 `2×EPH/2×EPV` 时重设 Home，基准随
-    局部坐标系一起平移，对 EKF 高度重置免疫、与 PX4 任务相对高度同源），
-    `HOME_POSITION` 未到达时退化到解锁上升沿抓取的 `takeoff_ref_local_z_m`
-    （见 `include/communication/px4_link.md`）；地面恒 0，不吃 GNSS 海拔漂移；
+    **优先解锁上升沿锁定的 `takeoff_ref_local_z_m`**（避免空中 PX4 刷新 `HOME_POSITION` 把
+    `home_local_z_m` 拉偏 6~7.5m 导致 REL 虚高、围栏误判与 S13a 不交段；真正的 EKF z 跳变由
+    `EstimatorGuard` >0.50m L2 切 HOLD 拦截），未解锁（地面待命）或空中重连尚未锁起飞快照时
+    退化到 `HOME_POSITION.z`（见 `include/communication/px4_link.md`）；地面恒 0，不吃 GNSS 海拔漂移；
     该基准**一律不判下限**（有效下限恒 0）——高度从地面起算，起飞必然穿过 0→设定值，而
     S3/S4 在围栏动作生效态、防抖只有 `violation_debounce_ms`（1.5s），旧实现
     （`alt_min=5m`）会让地面静止就被判 `kViolated`、解锁后立刻中止返航；地面站表单
@@ -1072,10 +1072,10 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
       !landing_takeover_`。命令接口是否注入就是"能不能发控制"的唯一事实依据
       （生产只在 `enable_control=true` 时注入），**不另设装配门禁字段**，也不在
       状态机内重复判断 `enable_control`。
-    - **几何口径**（2026-11-18 P5 起改为**单一高度出口**）：决策用高度 =
+    - **几何口径**（2026-11-18 P5 起改为**单一高度出口**，2026-12-03 实飞 0012 基准优先级修正）：决策用高度 =
       `common::AboveTakeoffM()`（`include/common/types.h`）——`radar.enabled=false` 时等价于
-      旧的 EKF 差分（`RelativeAltitudeBaseZ() − local_z`，基准 HOME_POSITION.z 优先、退化到
-      起飞快照、再退化到 `HomeLocalNed().down_m`，**与 P5 之前逐位一致**），
+      EKF 差分（`RelativeAltitudeBaseZ() − local_z`，基准起飞锁定快照 `takeoff_ref_local_z_m` 优先、
+      未锁时退化到 `HOME_POSITION.z`、再退化到 `HomeLocalNed().down_m`），
       `=true` 时为 **雷达 AGL → 气压 AGL → EKF 差分**逐级退化；三条都不可用则本函数返回
       `nullopt`、按保护 3 计数（**绝不用 0 代替**）。`ComputeLandingGeometry()` 额外把
       EKF 差分留一份（`ekf_relative_alt_m`）供交叉校验，并记下本次用的 `HeightSource` 与
@@ -1084,10 +1084,11 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
     - **交段判据**：相对高度 ≤ `descend_target_ag_m + handover_alt_tolerance_m`(0.15)
       且 `|vz| ≤ handover_vz_mps`(0.2) 且 `水平误差 ≤ handover_horizontal_m`(0.5)，
       连续保持 `handover_hold`(500ms)。判据里的"相对高度"就是上面那个**决策高度**。
-    - **S13a 保护（2026-11-25 重构精简）**：
+    - **S13a 保护（2026-11-25 重构精简，2026-12-03 增落地兜底）**：
       - 高度一致性校验（原保护 1 与无 hold 入口/交段门禁）已彻底移出 S13a，统一归 `EstimatorGuard` L1/L2 承担（命中直接置 bit14 + 切 `AUTO.LOITER(4/3)` HOLD 并冻结，消除多套阈值打架与漏报 bit14）；
       - **低空水平漂移（保护 2）**：相对高度 ≤ `descend_slow_zone_m`（默认 **`3.5 m`**，匹配 `0.7×EKF2_RNG_A_HMAX(5.0)`）且（水平误差 > 1.0 m 或地速 > 0.5 m/s）→ 立即交 S13b；
       - **控制权保持（保护 3）**：无局部位置 / 无高度基准 / 单一高度出口三条都不可用 / 无 Home 水平目标 / Home 落在围栏外，连续 10 拍 → 交 S13b；
+      - **已触地兜底（2026-12-03 实飞 0012）**：若 PX4 已报 `landed_state_valid && landed && armed` 但仍停在 S13a 或 Offboard 未确认交段（如高度偏置/地形偏高导致提前触地），立即退 S13a 停发一切 Offboard 意图并走 S13b 发 `DO_SET_MODE(AUTO.LAND 4/6)`（仍严守裁决 D5，绝不主动发 `DISARM`）；
       - **兜底**：`landing.descent_timeout`(120 s) 到点交 S13b；控制权被 PX4 接管则置 `landing_takeover_ = true` 只监控不争控。
     - **S13b 收口安全红线（2026-11-25 裁决 D5）**：**S13b 彻底删除全部机载主动发 `DISARM(400)` 代码**（以及 `landed_max_agl_m` / `landed_agl_timeout_ms` 逻辑），只监视 `flight.landed_state_valid && flight.landed && !flight.armed` 收口到 S14；触地上锁 100% 交由 PX4 `COM_DISARM_LAND=2.0 s` 或人工完成。
     - **配置**：`MissionStateMachineConfig::landing`（`config::LandingConfig`，10 键，`descend_slow_zone_m=3.5`，旧版 6 个冗余键解析期静默忽略；`enabled=false` 是回滚开关）。

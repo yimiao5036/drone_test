@@ -353,5 +353,32 @@ TEST(RadarAliveTest, InvalidMeasurementDoesNotHideAliveLink) {
         << "同一帧在高度出口必须因『无测量』被拒（两种口径的分工）";
 }
 
+// 回归用例（2026-12-03 实飞 0012）：解锁起飞后锁定 takeoff_ref_local_z_m=-5.25m，
+// 空中 PX4 刷新 HOME_POSITION 把 home_local_z_m 拉偏到 +2.00m（+7.25m 漂移），
+// 落地后 local_z=-5.04m。RelativeAltitudeBaseZ 必须优先取锁定的 takeoff_ref_local_z_m，
+// 未解锁（takeoff_ref_valid=false）时才退化到 home_local_z_m。
+TEST(RadarHeightSourceTest, RelativeAltitudeBaseZPrefersLockedTakeoffRefOverDriftingHome) {
+    FlightStateSnapshot state;
+    state.local_position_valid = true;
+    state.local_z_m = -5.04f;
+    state.home_local_z_valid = true;
+    state.home_local_z_m = 2.00f;
+
+    // 地面未解锁：尚未锁起飞快照 → 退化到 home_local_z_m。
+    state.takeoff_ref_valid = false;
+    ASSERT_TRUE(common::RelativeAltitudeBaseZ(state).has_value());
+    EXPECT_DOUBLE_EQ(*common::RelativeAltitudeBaseZ(state), 2.0);
+
+    // 解锁后已锁起飞快照 → 优先 takeoff_ref_local_z_m，不被空中 Home 漂移拉偏。
+    state.takeoff_ref_valid = true;
+    state.takeoff_ref_local_z_m = -5.25f;
+    ASSERT_TRUE(common::RelativeAltitudeBaseZ(state).has_value());
+    EXPECT_NEAR(*common::RelativeAltitudeBaseZ(state), -5.25, 1e-5);
+    const auto ekf_agl = EkfAboveTakeoffM(state);
+    ASSERT_TRUE(ekf_agl.has_value());
+    EXPECT_NEAR(*ekf_agl, -0.21, 1e-4)
+        << "落地后相对起飞高度应接近 0m，不得因 home_local_z_m 漂移虚报 7m";
+}
+
 }  // namespace
 }  // namespace drone

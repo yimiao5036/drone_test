@@ -1234,8 +1234,8 @@ private:
     }
 
     // Home 点：经纬度 1e7、MSL 高度与 EKF 局部高度（NED z）；到达后保持有效直到断连。
-    // home.z 参与相对起飞点高度计算（`common::RelativeAltitudeBaseZ`）——PX4 会在
-    // EKF 位置相对 Home 漂移超阈值时重设 Home，此时 z 与本条一起平移，差分自愈。
+    // home.z 作为 `common::RelativeAltitudeBaseZ` 在未锁起飞快照（地面待命/空中重连）
+    // 时的退化基准；解锁起飞后基准锁定为 `takeoff_ref_local_z_m`，避免空中 Home 刷新拉偏相对高度。
     void HandleHomePosition(const mavlink_message_t& message) {
         mavlink_home_position_t home{};
         mavlink_msg_home_position_decode(&message, &home);

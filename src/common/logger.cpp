@@ -147,7 +147,8 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
     // 设为全局默认 logger，业务代码直接用 SPDLOG_* 宏
     spdlog::set_default_logger(logger);
 
-    // 定期冲刷，防止崩溃时日志丢失过多
+    // WARN 及以上立刻冲刷，INFO 等级由定期冲刷兜底，减少异常退出时关键事件日志丢失
+    logger->flush_on(spdlog::level::warn);
     spdlog::flush_every(std::chrono::seconds(kFlushIntervalSeconds));
 
     SPDLOG_INFO("异步文件日志已初始化: {} (等级={})", file_path.string(),

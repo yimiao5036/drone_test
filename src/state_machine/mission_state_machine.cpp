@@ -6122,7 +6122,7 @@ private:
     // 提前交段），S13b 才交给 PX4 的 land detector 完成触地。
 
     /// 降落段几何量（S13a/S13b 共用）。相对高度口径与围栏/65011 一致：
-    /// `RelativeAltitudeBaseZ() − local_z`（HOME_POSITION.z 优先，退化到起飞快照），
+    /// `RelativeAltitudeBaseZ() − local_z`（起飞锁定快照优先，未锁时退化到 HOME_POSITION.z），
     /// 与 S12 返航同一出口，不在降落段另写一套。
     struct LandingGeometry {
         common::Vec2Ned home_xy;    ///< 水平目标（起飞原点优先，Home 经纬度兜底）
@@ -6442,10 +6442,11 @@ private:
             landing_handover_confirmed_ = true;
         }
         // 确认前保持控制权：发布"原高度保持"意图（目标高度取当前 local_z，
-        // 不再推进到交段高度——保护触发时不该继续硬降）。只在两段流程下发：
-        // 回滚开关 landing.enabled=false 时不产生任何降落位置意图（保持 2026-11
-        // 之前的语义）；纯影子装配在建 S13b 前就因"命令接口未注入"返回，同样不发。
-        if (landing_.enabled && !landing_handover_confirmed_) {
+        // 不再推进到交段高度——保护触发时不该继续硬降）。只在两段流程且尚未触地时
+        // 下发：已触地（landed_state_valid && landed）则立刻停发意图，避免在地面
+        // 继续推保持高度；回滚开关 landing.enabled=false 时不产生任何降落位置意图。
+        const bool already_landed = flight.landed_state_valid && flight.landed;
+        if (landing_.enabled && !landing_handover_confirmed_ && !already_landed) {
             if (const auto geo = ComputeLandingGeometry(flight, now_ms);
                 geo.has_value()) {
                 if (now_ms - landing_hold_intent_ms_ >=
@@ -6522,6 +6523,24 @@ private:
                 if (!flight.armed) {
                     TransitionTo(common::MissionState::kDisarmed,
                                  "PX4 已确认 landed + disarmed，任务结束");
+                    return;
+                }
+                // 落地兜底（2026-12-03 实飞 0012）：若已触地（landed）但仍停在 S13a
+                // 或尚未交出 Offboard（例如高度偏置/地形起伏导致未达 1.2m 就触地），
+                // 不得直接 return 把飞机留在 Offboard，必须立即退 S13a 并切 AUTO.LAND(4/6)，
+                // 让 PX4 接管降落并在 COM_DISARM_LAND 后自主上锁（依然绝不主动发 DISARM）。
+                const bool still_offboard =
+                    flight.flight_mode == kPx4FlightMainModeOffboard &&
+                    flight.flight_sub_mode == kPx4FlightSubModeOffboard;
+                if (landing_descent_phase_) {
+                    SPDLOG_WARN(
+                        "S13a 检测到 PX4 已报 landed（仍 armed，mode={}/{}），"
+                        "立即停发下降意图并转 S13b 交 PX4 AUTO.LAND（4/6）",
+                        flight.flight_mode, flight.flight_sub_mode);
+                    EnterLandingHandover();
+                }
+                if (still_offboard && !landing_handover_confirmed_ && !landing_takeover_) {
+                    EvaluateLandingHandover(now_ms, flight);
                     return;
                 }
                 // 守住安全红线（裁决 D5）：机载在降落段绝不主动发 DISARM，避免空中

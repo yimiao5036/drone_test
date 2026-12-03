@@ -273,10 +273,12 @@ struct FlightStateSnapshot {
     bool takeoff_ref_valid = false;
     float takeoff_ref_local_z_m = 0.f;
     /// Home 点的 EKF 局部高度（MAVLink HOME_POSITION.z，NED，向下为正）。
-    /// 相对起飞点高度的**首选基准**：PX4 在 EKF 位置相对 Home 漂移超过 2×EPH/EPV
-    /// 时会在 commander/HomePosition 里自动重设 Home，该字段随之整体平移，
-    /// 因此差分 `home_local_z_m − local_z_m` 对 EKF 坐标重置免疫（自愈）；
-    /// `takeoff_ref_local_z_m` 只是 HOME_POSITION 未到时的退化基准。
+    /// 2026-12-03 实飞（0012）确认：EKF2_HGT_REF=0（气压定高）飞行时，local_z
+    /// 保持平滑准确，但 PX4 空中仍会随 GNSS/Home 更新把 HOME_POSITION.z 拉偏
+    /// 6~7.5m，若优先用 home_local_z_m 会导致落地后 REL 仍报 5.8~6.1m、S13a
+    /// 无法达交段高度。因此 `RelativeAltitudeBaseZ()` 起飞后**优先取解锁瞬间锁定
+    /// 的 `takeoff_ref_local_z_m`**，`home_local_z_m` 仅作未解锁（地面）或空中重连
+    /// 时的退化基准；真正的 EKF z 跳变由 `EstimatorGuard`（>0.50m L2）拦截进 HOLD。
     /// 取基准统一走 `RelativeAltitudeBaseZ()`，不要在别处各写一遍。
     bool home_local_z_valid = false;
     float home_local_z_m = 0.f;
@@ -390,18 +392,19 @@ struct FlightStateSnapshot {
     uint64_t distance_time_ms = 0;           ///< 最近一帧 DISTANCE_SENSOR 单调时钟（时效判据）
 };
 
-/// 相对起飞点高度基准（NED z，向下为正），供围栏判据、飞控钳制、65011 下传共用：
-/// 1. 优先 HOME_POSITION.z——PX4 会在 EKF 漂移超阈值时重设 Home，基准随坐标系整体
-///    平移，`基准 − local_z` 因此对 EKF 高度重置免疫（与 PX4 任务相对高度的自愈一致）；
-/// 2. 退化到解锁瞬间抓取的 local_z 快照（HOME_POSITION 未到 / 旧固件）；
+/// 相对起飞点高度基准（NED z，向下为正），供围栏判据、S12/S13、飞控钳制、65011 下传共用：
+/// 1. 优先解锁瞬间抓取的 `takeoff_ref_local_z_m`——避免空中 PX4 刷新 `HOME_POSITION`
+///    把 `home_local_z_m` 拉偏 6~7.5m（2026-12-03 实飞 0012）导致 REL 虚高与 S13a 不交段；
+///    真正的 EKF z 重置跳变由 `EstimatorGuard`（>0.50m L2）直接切 HOLD 保护；
+/// 2. 未解锁（地面待命）或空中重连尚未锁起飞快照时，退化到 `HOME_POSITION.z`；
 /// 3. 都不可用返回 nullopt——调用方按“只判水平、不下发相对高度”处理。
 inline std::optional<double> RelativeAltitudeBaseZ(
     const FlightStateSnapshot& state) {
-    if (state.home_local_z_valid) {
-        return static_cast<double>(state.home_local_z_m);
-    }
     if (state.takeoff_ref_valid) {
         return static_cast<double>(state.takeoff_ref_local_z_m);
+    }
+    if (state.home_local_z_valid) {
+        return static_cast<double>(state.home_local_z_m);
     }
     return std::nullopt;
 }

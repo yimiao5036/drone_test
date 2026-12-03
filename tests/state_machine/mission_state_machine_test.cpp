@@ -2598,6 +2598,129 @@ TEST(MissionStateMachineTest, Landing_RollbackSwitchKeepsOldPath) {
     machine.Stop();
 }
 
+// 回归用例（2026-12-03 实飞 0012）：S13a 仍在 Offboard 且相对高度读数仍高于 1.2m，
+// 但 PX4 已报 landed=true && armed=true（如高度偏置或地形偏高提前触地）。
+// 机载必须立刻退出 S13a 停发下降意图并下发 DO_SET_MODE(AUTO.LAND 4/6)，绝不把飞机
+// 留在 Offboard 里，同时严守裁决 D5（绝不主动发 DISARM 400）。
+TEST(MissionStateMachineTest, Landing_S13aLandedStillArmedHandsOverToAutoLand) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeLandingDescentTestConfig());
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto status_subscription = machine.StatusOutput().Subscribe(16);
+    auto intent_subscription = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 先在空中 6m 进入 S13a，确认未触地时不发 AUTO.LAND。
+    ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
+                                         MakeReturnHomeFlight(0.f, 0.f, -6.0f)))
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+    ASSERT_TRUE(WaitForLandingIntentIf(
+                    intent_subscription,
+                    [](const common::ControlIntent& intent) {
+                        return (intent.reason_code & 0xFFU) == 12U;
+                    })
+                    .has_value())
+        << "进入 S13a 后应先发布下降意图";
+    EXPECT_EQ(CountCommands(sender, 176U), 0U);
+
+    // 清空已发意图，模拟高度仍虚报 6m 但 PX4 已报 landed=true && armed=true 且仍在 Offboard。
+    while (intent_subscription.WaitTakeFor(10ms)) {
+    }
+    ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
+                                         MakeReturnHomeFlight(0.f, 0.f, -6.0f, 0, 0, 0,
+                                                              /*armed=*/true,
+                                                              /*landed=*/true, 6, 0)))
+                    .accepted);
+
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 2000ms))
+        << "S13a 检测到 PX4 landed(仍 armed/Offboard) 必须立刻发 AUTO.LAND(4/6)";
+    {
+        bool found_auto_land = false;
+        for (const auto& call : sender.History()) {
+            if (call.command == 176U) {
+                found_auto_land = true;
+                EXPECT_FLOAT_EQ(call.params[0], 1.0f);
+                EXPECT_FLOAT_EQ(call.params[1], 4.0f);
+                EXPECT_FLOAT_EQ(call.params[2], 6.0f);
+            }
+        }
+        EXPECT_TRUE(found_auto_land);
+    }
+    EXPECT_EQ(CountCommands(sender, 400U), 0U)
+        << "即使 landed && armed 也不得主动发 DISARM(400)";
+
+    // 已触地交段期间不得再推任何 Offboard 下降/保持意图。
+    std::this_thread::sleep_for(250ms);
+    while (auto message = intent_subscription.WaitTakeFor(10ms)) {
+        const auto& intent = **message;
+        EXPECT_FALSE(intent.type == common::ControlIntentType::kPositionGuide &&
+                     (intent.reason_code & 0xFFU) == 12U)
+            << "已触地转 S13b 后不得继续发布 Offboard 意图";
+    }
+
+    // PX4 切到 AUTO.LAND(4/6) 并在 COM_DISARM_LAND 后上锁 → S14。
+    ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
+                                         MakeReturnHomeFlight(0.f, 0.f, -6.0f, 0, 0, 0,
+                                                              /*armed=*/false,
+                                                              /*landed=*/true, 4, 6)))
+                    .accepted);
+    ASSERT_TRUE(WaitForState(status_subscription,
+                             common::MissionState::kDisarmed, 2500ms)
+                    .has_value());
+    machine.Stop();
+}
+
+// 回归用例（2026-12-03 实飞 0012）：起飞锁 takeoff_ref_local_z_m=-5.25m，
+// 空中 PX4 刷新 HOME_POSITION 把 home_local_z_m 漂移到 +2.00m（+7.25m）。
+// 飞机降到离起飞点 1.2m（local_z=-6.45m）时，S13a 必须按锁定的 takeoff_ref_local_z_m
+// 判定到达交段高度并下发 AUTO.LAND，不得被 home_local_z_m 漂移卡死在 8.45m。
+TEST(MissionStateMachineTest, Landing_S13aIgnoresInFlightHomeAltitudeDrift) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeLandingDescentTestConfig());
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto make_drifted_flight = [](float local_z) {
+        auto flight = MakeReturnHomeFlight(0.1f, 0.f, local_z);
+        flight.takeoff_ref_valid = true;
+        flight.takeoff_ref_local_z_m = -5.25f;
+        flight.home_local_z_valid = true;
+        flight.home_local_z_m = 2.00f;  // 空中漂移 +7.25m
+        return flight;
+    };
+
+    ASSERT_TRUE(flight_topic.Publish(
+                    std::make_shared<const common::FlightStateSnapshot>(
+                        make_drifted_flight(-15.25f)))  // 相对起飞 10m
+                    .accepted);
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    // 降到离起飞点 1.2m（local_z = -5.25 - 1.20 = -6.45m），保持 >=500ms → 应正常交段。
+    for (int round = 0; round < 12; ++round) {
+        ASSERT_TRUE(flight_topic.Publish(
+                        std::make_shared<const common::FlightStateSnapshot>(
+                            make_drifted_flight(-6.45f)))
+                        .accepted);
+        std::this_thread::sleep_for(80ms);
+    }
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 3000ms))
+        << "起飞快照已锁定时，空中 home_local_z_m 漂移不得阻塞 S13a 交段";
+    machine.Stop();
+}
+
 // ---------------------------------------------------------------------------
 // S9/S10 生产入口（2026-10-19）：LOCKED 连续帧 + 测距窗口 + Offboard/armed/
 // 姿态/位置有效 + 命令接口就绪 → S9 → 自动授权 → S10 发射。
@@ -4858,9 +4981,9 @@ TEST(MissionStateMachineTest, FenceAltitudeUsesTakeoffReference) {
     DrainAcks(harness.ack_subscription);
 }
 
-/// 相对高度基准优先 HOME_POSITION.z：PX4 在 EKF 位置漂移超阈值时会重设 Home，
-/// 基准与 local_z 同属一个局部坐标系、一起平移，差分因此对 EKF 高度重置免疫。
-/// 用例还顺手证明“冻结在解锁瞬间的 takeoff 快照”不再是首选（否则第二阶段会误判）。
+/// 相对高度基准优先起飞锁定快照 `takeoff_ref_local_z_m`（2026-12-03 实飞 0012 修正）：
+/// 空中 PX4 刷新 `HOME_POSITION` 会把 `home_local_z_m` 拉偏 6~7.5m，而 `local_z` 仍连续平滑；
+/// 已锁起飞快照时围栏高度不得被 `home_local_z_m` 漂移拉偏；未锁起飞快照时才退化到 `home_local_z_m`。
 TEST(MissionStateMachineTest, FenceAltitudeFollowsHomeReanchor) {
     auto config = MakeFenceTestConfig();
     config.fence.enabled = false;  // 只验证判定与 65019，不执行中止动作
@@ -4877,7 +5000,7 @@ TEST(MissionStateMachineTest, FenceAltitudeFollowsHomeReanchor) {
     std::this_thread::sleep_for(60ms);
     ASSERT_TRUE(DriveToGpsApproach(harness, 1));
 
-    // 阶段一：Home 的 EKF 局部 z=-21m、当前 z=-23m → 相对起飞 2m，未超上限。
+    // 阶段一：起飞锁定基准 -21m、当前 z=-23m → 相对起飞 2m，未超上限 10m。
     auto base = MakeFenceOffboardFlight(5.0f, 5.0f, -23.0f);
     base.home_local_z_valid = true;
     base.home_local_z_m = -21.0f;
@@ -4901,33 +5024,34 @@ TEST(MissionStateMachineTest, FenceAltitudeFollowsHomeReanchor) {
     EXPECT_FALSE(saw_violated(400ms))
         << "相对起飞 2m 未超上限 10m，不得判越界";
 
-    // 阶段二：模拟 EKF 高度重置后 PX4 重设 Home——Home 与 local_z 同时平移 15m
-    // （Home -21→-6、z -23→-8），相对高度仍是 2m。此时旧的解锁快照仍是 -21，
-    // 若还按快照算会得到 -21-(-8)=13m 而误判越界，因此这一阶段区分了两种基准。
-    auto shifted = MakeFenceOffboardFlight(5.0f, 5.0f, -8.0f);
-    shifted.home_local_z_valid = true;
-    shifted.home_local_z_m = -6.0f;
-    shifted.takeoff_ref_valid = true;
-    shifted.takeoff_ref_local_z_m = -21.0f;  // 故意保留旧快照
+    // 阶段二：模拟 0012 现场——空中 PX4 刷新 HOME_POSITION 使 home_local_z_m 漂移
+    // +15m（-21→-6），而飞机实际仍在 z=-23m（相对起飞 2m）。若误用 home_local_z_m
+    // 会算出 -6-(-23)=17m 误判越界；优先使用锁定的 takeoff_ref_local_z_m 则保持 2m 不误判。
+    auto drifted_home = MakeFenceOffboardFlight(5.0f, 5.0f, -23.0f);
+    drifted_home.home_local_z_valid = true;
+    drifted_home.home_local_z_m = -6.0f;
+    drifted_home.takeoff_ref_valid = true;
+    drifted_home.takeoff_ref_local_z_m = -21.0f;
     ASSERT_TRUE(harness.flight_topic
                     .Publish(std::make_shared<const common::FlightStateSnapshot>(
-                        shifted))
+                        drifted_home))
                     .accepted);
     EXPECT_FALSE(saw_violated(400ms))
-        << "Home 重设后基准应随之平移，相对起飞 2m 不得判越界";
+        << "已锁起飞基准时，空中 HOME_POSITION.z 漂移不得导致围栏误判越界";
 
-    // 阶段三：同一基准下抬到相对 12m → 超上限 10m，应判越界。
-    auto too_high = MakeFenceOffboardFlight(5.0f, 5.0f, -18.0f);
-    too_high.home_local_z_valid = true;
-    too_high.home_local_z_m = -6.0f;
-    too_high.takeoff_ref_valid = true;
-    too_high.takeoff_ref_local_z_m = -21.0f;
+    // 阶段三：起飞基准未锁定（如空中重连）时退化到 home_local_z_m=-6m，
+    // 抬到 z=-18m（相对 12m > 上限 10m）应判越界。
+    auto fallback_too_high = MakeFenceOffboardFlight(5.0f, 5.0f, -18.0f);
+    fallback_too_high.home_local_z_valid = true;
+    fallback_too_high.home_local_z_m = -6.0f;
+    fallback_too_high.takeoff_ref_valid = false;
+    fallback_too_high.takeoff_ref_local_z_m = -21.0f;
     ASSERT_TRUE(harness.flight_topic
                     .Publish(std::make_shared<const common::FlightStateSnapshot>(
-                        too_high))
+                        fallback_too_high))
                     .accepted);
     EXPECT_TRUE(saw_violated(2000ms))
-        << "Home 重设后相对起飞 12m 超上限 10m，应判越界";
+        << "未锁起飞基准时应退化到 home_local_z_m，相对 12m 超上限 10m 应判越界";
     DrainAcks(harness.ack_subscription);
 }
 

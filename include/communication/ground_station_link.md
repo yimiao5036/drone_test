@@ -87,9 +87,10 @@ Px4Link::StateOutput()
 - `FlightStateSnapshot`订阅队列默认容量2，满时丢最旧状态，避免电台拥塞积压旧遥测。
 - 只在对应有效标志为真时发送姿态、位置、GPS、电池和Home消息；无效数据不伪造成有效零值。
 - `FlightStateSnapshot`只有动力电池总压，没有单体电压，因此总压放在`SYS_STATUS.voltage_battery`；`BATTERY_STATUS.voltages[]`保持未知，禁止把总压误当成首节电芯电压。
-- `GLOBAL_POSITION_INT.relative_alt` **自 2026-11-04 起改用 EKF 差分**：`(相对高度基准 − local_z_m) × 1000`，
-  基准由 `common::RelativeAltitudeBaseZ()` 决定——优先 `HOME_POSITION.z`（PX4 重设 Home 时
-  随之平移，EKF 高度重置自愈），退化到解锁上升沿抓取的 `takeoff_ref_local_z_m`；
+- `GLOBAL_POSITION_INT.relative_alt` **自 2026-11-04 起改用 EKF 差分（2026-12-03 优先级修正）**：`(相对高度基准 − local_z_m) × 1000`，
+  基准由 `common::RelativeAltitudeBaseZ()` 决定——优先解锁上升沿锁定的 `takeoff_ref_local_z_m`
+  （避免空中 PX4 刷新 `HOME_POSITION` 把 `home_local_z_m` 拉偏 6~7.5m 导致落地 REL 虚高），
+  未解锁或空中重连时退化到 `HOME_POSITION.z`；
   都不可用时发 0，不再用 `MSL − HOME_POSITION.alt`（那个会被 GNSS 海拔漂移带偏，
   见 `docs/故障排查手册.md` §17.9.1）。`alt` 仍是 `MSL`（EKF 绝对海拔），两者口径不同，
   地面站不要互相换算。

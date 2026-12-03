@@ -234,23 +234,20 @@ bits 24..31 → flight_sub_mode（sub mode）
   `px4_link_smoke --probe-message-interval 49`（见 `tools/px4_link_smoke.md` §2.4）。
 - RC：链路有效性、在线状态和 RSSI，不自动等同人工接管；
 - 固件：`flight_sw_version`、语义版本、capabilities；
-- **起飞高度基准**（2026-11-04 新增）：`takeoff_ref_valid/takeoff_ref_local_z_m`——
+- **起飞高度基准**（2026-11-04 新增，**2026-12-03 实飞 0012 升为首选基准**）：`takeoff_ref_valid/takeoff_ref_local_z_m`——
   在 HEARTBEAT 的**解锁上升沿**（`armed` false→true）抓一次 `state_.local_z_m` 作为
   "相对高度 0"；若当时还没有 `LOCAL_POSITION_NED`，置 `takeoff_ref_pending_`，
   等 `HandleLocalPosition()` 到达时补抓（`CaptureTakeoffReference()`）。链路失效
-  （`InvalidateVolatileState()`）清空基准，下次解锁重新抓。**该基准只是兜底**：
-  首选见下一条 `home_local_z`。用途：围栏高度判定、飞控高度钳制与 65011
-  `relative_alt` 下传统一走 `common::RelativeAltitudeBaseZ()`（EKF 差分），
-  不再用两个 GNSS 绝对海拔相减（`ned_ref_alt − local_z − home_alt`），后者会被
-  Home 海拔漂移带偏，见 `docs/故障排查手册.md` §17.9.1。
+  （`InvalidateVolatileState()`）清空基准，下次解锁重新抓。用途：围栏高度判定、
+  S12/S13、飞控高度钳制与 `GLOBAL_POSITION_INT.relative_alt` 下传统一走
+  `common::RelativeAltitudeBaseZ()`（EKF 差分，**优先取已锁定的 `takeoff_ref_local_z_m`**，
+  避免空中 PX4 刷新 `HOME_POSITION` 把 `home_local_z_m` 拉偏 6~7.5m；真正的 EKF z 跳变由
+  `EstimatorGuard` >0.50m L2 拦截），不再用两个 GNSS 绝对海拔相减，见 `docs/故障排查手册.md` §17.9.1。
 - **Home 局部高度**（2026-11-04 新增）：`home_local_z_valid/home_local_z_m`——
-  从 `HOME_POSITION.z` 解析（EKF 局部 NED 高度，不是 `altitude`）。它是"相对起飞点
-  高度"的**首选基准**：PX4 在 EKF 位置相对 Home 漂移超过 `2×EPH/2×EPV` 时会重设
-  Home（`commander/HomePosition` 的 `hasMovedFromCurrentHomeLocation()`），该字段
-  与 `local_z` 同属一个局部坐标系、一起平移，因此差分对 EKF 高度重置免疫（自愈），
-  与 PX4 任务相对高度同源。取值统一走 `common::RelativeAltitudeBaseZ()`：先 Home
-  `z`、再 `takeoff_ref`、都无则 `nullopt`（调用方按"只判水平/不下发相对高度"处理）。
-  链路失效一并清空。
+  从 `HOME_POSITION.z` 解析（EKF 局部 NED 高度，不是 `altitude`）。在未解锁（地面待命）
+  或空中重连尚未锁起飞快照时作为 `common::RelativeAltitudeBaseZ()` 的**退化基准**；
+  取值顺序：先 `takeoff_ref_local_z_m`、再 `home_local_z_m`、都无则 `nullopt`
+  （调用方按"只判水平/不下发相对高度"处理）。链路失效一并清空。
 
 - **估计器与传感器健康遥测**（2026-11-17 新增，对应
   `docs/archive/降落与估计器保护设计-2026-11-17.md` §3）：2026-11-17 10:24 现场 EKF 全状态

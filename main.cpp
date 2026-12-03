@@ -23,8 +23,10 @@ extern "C" {
 namespace {
 
 std::atomic<bool> g_stop{false};
+std::atomic<int> g_stop_signal{0};
 
-void OnSignal(int) {
+void OnSignal(int signal_number) {
+    g_stop_signal.store(signal_number, std::memory_order_release);
     g_stop.store(true, std::memory_order_release);
 }
 
@@ -80,10 +82,12 @@ int main(int argc, char** argv) {
 
         std::signal(SIGINT, OnSignal);
         std::signal(SIGTERM, OnSignal);
+        std::signal(SIGHUP, OnSignal);
 
         drone::application::DroneApplication application(std::move(config));
         if (!application.Start()) {
             SPDLOG_ERROR("正式主程序启动失败：没有可运行模块");
+            spdlog::shutdown();
             return 2;
         }
 
@@ -92,10 +96,15 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 
+        SPDLOG_INFO("正式主程序收到退出信号: signal={}，开始有序停止",
+                    g_stop_signal.load(std::memory_order_acquire));
         application.Stop();
+        SPDLOG_INFO("正式主程序已停止，刷新日志后退出");
+        spdlog::shutdown();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "正式主程序启动失败: " << error.what() << std::endl;
+        spdlog::shutdown();
         return 1;
     }
 }
