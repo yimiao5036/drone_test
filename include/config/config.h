@@ -146,7 +146,7 @@ struct HandoverConfig {
     uint32_t exit_lost_frames = 30;     // S7 退出：LOST 连续帧数（必须 > enter_s6_lock_frames）
     /// S7 退出：双目测距失效（invalid 或超龄）连续达该时长即回退——覆盖
     /// "测距丢失但视觉仍锁定"的收口（no_distance_action 不触发 kExit 的档位）
-    std::chrono::milliseconds distance_lost_ms{3000};
+    std::chrono::milliseconds distance_lost_ms{1000};
     // ---- 到点判定与"到点后视觉未识别"等待（2026-11-05，S5 到点不告警）----
     // 目标看门狗只在目标失效时计时；目标以 5Hz 持续送达时它永不启动，
     // 于是"飞到目标点上方悬停、视觉一直没锁定"没有任何提示。以下四组参数

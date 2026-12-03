@@ -816,7 +816,7 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(1000));
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
     EXPECT_EQ(config.handover.exit_lost_frames, 30u);
-    EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(3000));
+    EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
 }
 
 TEST(ConfigTest, ControllerAndApproachFallBackToDefaultsWhenAbsent) {
@@ -2003,6 +2003,57 @@ TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
     const auto config = drone::config::LoadAppConfig(sitl, "/opt/drone");
     EXPECT_EQ(config.px4.transport, "udp");
     EXPECT_TRUE(config.runtime.enable_control);
+}
+
+// 2026-12-03 视觉距离通道 PID 整定护栏（配合 config.json 参数调整）。
+// 目标：把"靠经验和嘴说"的三条约束变成回归断言，防止以后随手调参把接近段调成危险值。
+TEST(ConfigTest, VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority) {
+    const auto config =
+        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+    const auto& distance = config.visual_tracking.distance;
+    const double accel = config.visual_tracking.accel_limit.ax_mps2;
+    ASSERT_GT(accel, 0.0);
+
+    // 测距有效域上界：z = fxb / disp，取 fxb 与 disp_min_px 的配置值（单一真源）。
+    // 超出该距离走 no_distance_action（定速接近 0.5 m/s），不再受此 PID 控制。
+    ASSERT_GT(config.stereo_rectify.fxb_m_px, 0.0);
+    ASSERT_GT(config.stereo_ranger.disp_min_px, 0.0);
+    const double range_max_m =
+        config.stereo_rectify.fxb_m_px / config.stereo_ranger.disp_min_px;
+    const double e_max = range_max_m - distance.d_exp_m;
+    ASSERT_GT(e_max, 0.0) << "保持距离超过双目有效域，距离通道永远吃不到误差";
+
+    // ① 制动包络（纯 P 自限性）：v = kp·e 时 v²/(2a) ≤ e ⟺ kp²·e ≤ 2a。
+    //    违反后 kp 越大越刹不住——实机表现为冲过保持距离、随后 D 项急刹振荡。
+    EXPECT_LE(distance.kp * distance.kp * e_max, 2.0 * accel)
+        << "kp=" << distance.kp << " 在最大误差 " << e_max
+        << "m 下超出加速度制动包络（ax=" << accel << " m/s²）";
+
+    // ② 积分必须真能起作用：ki·integral_limit 就是积分项满幅。
+    //    低于 P 满幅的 25% 时积分只是噪声量级，ki/integral_limit 两个键等于摆设。
+    const double p_full = distance.kp * e_max;
+    const double i_full = distance.ki * distance.integral_limit;
+    EXPECT_GE(i_full, 0.25 * p_full)
+        << "积分项满幅 " << i_full << " m/s 过低（P 满幅 " << p_full
+        << " m/s），积分无法消除稳态误差";
+
+    // ③ 接近速度上限必须高于 P+I 满幅，否则上限才是实际主导，"配置名不副实"。
+    EXPECT_GE(distance.approach_velocity_limit_mps, p_full + i_full)
+        << "approach_velocity_limit_mps="
+        << distance.approach_velocity_limit_mps
+        << " 小于 P+I 满幅 " << p_full + i_full << " m/s，接近段会被错误截顶";
+
+    // ④ 两层测距时效判据不得重叠：控制律先按 distance_stale_ms 判"这一帧不新鲜"
+    //    并切到 no_distance_action（0.5 m/s 定速），状态机再按 distance_lost_ms 判
+    //    "彻底不可用、退出 S7 回 S5"。若两者相等或倒挂，刚判超龄就立刻退 S7，
+    //    层间没有缓冲，S7↔S5 会在量程边界抖动。要求至少 2 倍余量。
+    const double stale_ms =
+        static_cast<double>(config.visual_tracking.control.distance_stale_ms);
+    EXPECT_GE(static_cast<double>(config.handover.distance_lost_ms.count()),
+              stale_ms * 2.0)
+        << "handover.distance_lost_ms=" << config.handover.distance_lost_ms.count()
+        << "ms 与 visual_tracking.control.distance_stale_ms=" << stale_ms
+        << "ms 之间没有足够层级余量";
 }
 
 TEST(ZoneStoreTest, MissingFileIsSilentNullopt) {

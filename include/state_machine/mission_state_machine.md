@@ -1891,7 +1891,7 @@ ctest --test-dir build --output-on-failure
   `timeout_ms` 超时）；若日志是"进入判据失效"则按上一行四项排查。
 - 停在 S7 不退出：按四条退出路径逐项查——① 视觉状态消息是否仍在到达
   （断流超 `visual_stale` 会立即退出，日志 reason="视觉状态断流超龄"）；
-  ② 测距是否 `valid=true` 且未超龄（失效连续达 `distance_lost_ms` 会退出，
+  ② 测距是否 `valid=true` 且未超龄（失效连续达 `distance_lost_ms`=1000 ms 会退出，
   reason="双目测距失效达距离丢失门限"）；③ `LOST` 连续帧数是否未达
   `exit_lost_frames`（进入门限约 1s、退出门限约 3s 属设计迟滞）；
   ④ 伺服是否已启动（首条视觉意图发出前驻留超 `timeout_ms` 会按
@@ -2009,7 +2009,7 @@ ctest --test-dir build --output-on-failure
     `LastValidDistanceFresh(now_ms)` 并用 `last_valid_distance_->forward_distance_m` 取射程，
     双目 30 Hz 偶发一帧 `valid=false` 不再让 S9 当拍退出回 S7（原 `S7→S9→S7` 振荡会让
     拦截授权计时被反复清零）。`DistanceLost()` **保持**「看最新一帧」口径：它的下游是
-    `handover.distance_lost_ms`（生产 3000 ms）计时器，本身已抗单帧闪断，再叠加最近有效窗口
+    `handover.distance_lost_ms`（生产 1000 ms）计时器，本身已抗单帧闪断，再叠加最近有效窗口
     会把退出门限放宽到 3.5 s 以上，S7 该退不退反而拖长带病追击。
   - **S12 水平巡航锁定目标高度（P2-2④）**：新增 `std::optional<double> return_cruise_z_`，
     首次转入水平巡航时把当时的目标高度锁住，整段按它修正；高度掉回 `return_altitude_m`
