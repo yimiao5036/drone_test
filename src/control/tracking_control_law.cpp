@@ -68,6 +68,7 @@ PidParams BuildDistancePidParams(const TrackingConfig& cfg) {
                               cfg.distance.retreat_velocity_limit_mps);
     p.min_output_limit = -cfg.distance.retreat_velocity_limit_mps;
     p.max_output_limit = cfg.distance.approach_velocity_limit_mps;
+    p.integral_separation_error = cfg.distance.integral_separation_m;
     return p;
 }
 
@@ -161,8 +162,33 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // ---- ④ 像素坐标 → 视线角（§4.1 水平 β / §5.1 垂直 α） ----
     // 内参式：偏移自主点（标定 cx/cy）量起，右正/下正；PixelToAngle 内部
     // 完成 (pixel − c)/f + atan。
-    const double beta_deg = pixel_to_beta_.Convert(snapshot.track.center_x) * kRadToDeg;
-    const double alpha_deg = pixel_to_alpha_.Convert(snapshot.track.center_y) * kRadToDeg;
+    const double beta_rad = pixel_to_beta_.Convert(snapshot.track.center_x);
+    const double alpha_cam_rad = pixel_to_alpha_.Convert(snapshot.track.center_y);
+    const double beta_deg = beta_rad * kRadToDeg;
+    // 视线俯仰角**去姿态耦合**（2026-12-04 数据驱动修复，详见 §7.2）：
+    // 相机固连机体，像素角 α_cam 里混入了机体俯仰。把它们按 (右/下/前) → 机体 FRD
+    // → 局部 NED 旋转后取真实俯仰角（下正，与既有符号一致）。
+    // SITL 实测证据：减速时 pitch 回正使 α 由 −0.8° 跳到 +6.9°，vz 给出 +0.69 m/s，
+    // 1.2 s 把 1 m 悬停压到 0.29 m，触发整定包线安全回收——纯 P(α_cam) 无法区分
+    // "目标真在下方"与"机体抬头导致目标落在画面下方"。
+    // 相机系(右/下/前) → 机体 FRD(前/右/下)：(bx,by,bz) = (cam_z, cam_x, cam_y)，
+    // 取单位前向 cam_z=1，故机体向量为 (1, tanβ, tanα_cam)；
+    // R = Rz(yaw)·Ry(pitch)·Rx(roll)（与 perception::VisualCameraToLocalNed 同一约定）。
+    const double tan_beta = std::tan(beta_rad);
+    const double tan_alpha = std::tan(alpha_cam_rad);
+    const double cr = std::cos(snapshot.roll_rad);
+    const double sr = std::sin(snapshot.roll_rad);
+    const double cp = std::cos(snapshot.pitch_rad);
+    const double sp = std::sin(snapshot.pitch_rad);
+    const double cyw = std::cos(snapshot.yaw_rad);
+    const double syw = std::sin(snapshot.yaw_rad);
+    const double ned_n = cyw * cp + (cyw * sp * sr - syw * cr) * tan_beta +
+                         (cyw * sp * cr + syw * sr) * tan_alpha;
+    const double ned_e = syw * cp + (syw * sp * sr + cyw * cr) * tan_beta +
+                         (syw * sp * cr - cyw * sr) * tan_alpha;
+    const double ned_d = -sp + cp * sr * tan_beta + cp * cr * tan_alpha;
+    const double alpha_deg =
+        std::atan2(ned_d, std::hypot(ned_n, ned_e)) * kRadToDeg;
 
     // ---- ⑤ 水平航向通道（§4.2：增益 → slew → 角速度限幅） ----
     if (cfg_.heading.mode == HeadingMode::kRate) {
@@ -205,12 +231,27 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // 先按非对称速度边界钳位再送入加速度限幅器，防止 vx_limiter_ 内部状态卷绕超过
         // retreat_velocity_limit_mps 导致切入无距离分支时泄漏超限退速。
         const double delta_d = snapshot.target_distance_m - cfg_.distance.d_exp_m;
+        // 制动包络（2026-12-04 数据驱动）：可用制动距离就是剩余误差 |Δd|，
+        // 因此本拍允许的合速度不得超过 √(2·ax·|Δd|)。这与 P 增益是**两条独立防线**：
+        // P 靠增益线性收缩，包络给的是物理可达上界；远距放行、近端强制收敛，
+        // 不依赖 D 项"刹车"（实测 D 只有 −0.2 m/s，作用有限）。
+        // 注意：只有当 |Δd| > 2·ax 时包络才真正低于 P 项（即 >6 m），
+        // 所以在生产误差域（|Δd| ≤ 3.95 m）内它不改变既有行为。
+        const double envelope_mps =
+            std::sqrt(2.0 * cfg_.accel_limit.ax_mps2 * std::fabs(delta_d));
+        const double forward_cap =
+            std::min(cfg_.distance.approach_velocity_limit_mps, envelope_mps);
+        const double retreat_cap =
+            std::min(cfg_.distance.retreat_velocity_limit_mps, envelope_mps);
         const double vx_raw = Clamp(distance_pid_.Update(delta_d, dt_s),
-                                    -cfg_.distance.retreat_velocity_limit_mps,
-                                    cfg_.distance.approach_velocity_limit_mps);
+                                    -retreat_cap, forward_cap);
+        // 2026-12-04：把本拍误差与三项分解带出去（整定 CSV 用）。放在 Clamp 之后：
+        // PID 内部的 raw/output 是未再钳位的值，最外层这个 Clamp 是控制律自己的
+        // 非对称速度边界，两者口径要分开记录。
+        out.distance_pid_terms = distance_pid_.LastTerms();
         const double slewed = vx_limiter_.Limit(vx_raw, dt_s);  // 加速度限幅（§8）
-        out.vx_mps = Clamp(slewed, -cfg_.distance.retreat_velocity_limit_mps,
-                           cfg_.distance.approach_velocity_limit_mps);
+        out.vx_mps = Clamp(slewed, -retreat_cap, forward_cap);
+        out.distance_pid_terms.output = out.vx_mps;  // 最终下发值（含 slew）
     } else {
         // 无可用目标距离：2026-12-03 P1-07 清空 PID 完整状态（含微分历史），
         // 避免无距离闪烁恢复瞬间用旧误差差分产生 D 项尖峰。

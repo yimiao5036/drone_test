@@ -18,6 +18,8 @@
 
 #include <cstdint>
 
+#include "control/pid_controller.h"
+
 namespace drone::control {
 
 /// 视觉追踪样本：主工程视觉链路（VisualTargetStatus）到控制律的适配类型。
@@ -100,6 +102,13 @@ struct ControlOutput {
     // ---- 状态标注 ----
     DegradedReason degraded_reason = DegradedReason::kNone;  // 降级原因
     bool coast_active = false;  // 本周期处于 Coast（is_predicted==true，§6.4）
+
+    // ---- 距离通道 PID 分解（2026-12-04，整定/排查用） ----
+    /// 只有本拍距离可用且真正进了 PID 才 valid=true；无距离/降级/刹车路径下
+    /// valid=false（此时三项保持上一次值，不得据此判断闭环行为）。
+    /// 调参必须看这组数：`error` 是"实际距离 − 期望距离"，`p/i/d_term` 是三项各自
+    /// 贡献的 m/s，`raw` 是三项合成、`output` 是限幅后真正下发的速度。
+    PidTerms distance_pid_terms;
 };
 
 }  // namespace drone::control

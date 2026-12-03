@@ -1,4 +1,4 @@
-﻿{
+{
     "log": {
         "dir": "logs/",
         "level": "info"
@@ -31,19 +31,20 @@
         },
         "distance": {
             "d_exp_m": 10.0,
-            "kp": 0.5,
-            "ki": 0.05,
+            "kp": 1.0,
+            "ki": 0.4,
             "kd": 0.1,
-            "integral_limit": 2.0,
-            "derivative_filter_coef": 0.2,
-            "approach_velocity_limit_mps": 3.0,
+            "integral_limit": 3.0,
+            "derivative_filter_coef": 0.6,
+            "integral_separation_m": 1.0,
+            "approach_velocity_limit_mps": 10.0,
             "retreat_velocity_limit_mps": 1.0,
             "no_distance_action": "slow_approach",
             "no_distance_approach_limit_mps": 0.5,
             "no_distance_exit_grace_ms": 3000
         },
         "accel_limit": {
-            "ax_mps2": 2.0,
+            "ax_mps2": 3.0,
             "ay_mps2": 2.0,
             "az_mps2": 1.5
         },
@@ -77,21 +78,64 @@
         "setpoint_timeout_ms": 500,
         "setpoint_queue_capacity": 4,
         "command_queue_capacity": 16,
-        "one_shot_message_requests": [148, 242, 49],
+        "one_shot_message_requests": [
+            148,
+            242,
+            49
+        ],
         "message_interval_requests": [
-            {"message_id": 1, "interval_us": 1000000},
-            {"message_id": 24, "interval_us": 200000},
-            {"message_id": 30, "interval_us": 100000},
-            {"message_id": 32, "interval_us": 100000},
-            {"message_id": 33, "interval_us": 200000},
-            {"message_id": 65, "interval_us": 200000},
-            {"message_id": 147, "interval_us": 1000000},
-            {"message_id": 245, "interval_us": 500000},
-            {"message_id": 49, "interval_us": 1000000},
-            {"message_id": 141, "interval_us": 200000},
-            {"message_id": 230, "interval_us": 200000},
-            {"message_id": 241, "interval_us": 1000000},
-            {"message_id": 132, "interval_us": 100000}
+            {
+                "message_id": 1,
+                "interval_us": 1000000
+            },
+            {
+                "message_id": 24,
+                "interval_us": 200000
+            },
+            {
+                "message_id": 30,
+                "interval_us": 100000
+            },
+            {
+                "message_id": 32,
+                "interval_us": 100000
+            },
+            {
+                "message_id": 33,
+                "interval_us": 200000
+            },
+            {
+                "message_id": 65,
+                "interval_us": 200000
+            },
+            {
+                "message_id": 147,
+                "interval_us": 1000000
+            },
+            {
+                "message_id": 245,
+                "interval_us": 500000
+            },
+            {
+                "message_id": 49,
+                "interval_us": 1000000
+            },
+            {
+                "message_id": 141,
+                "interval_us": 200000
+            },
+            {
+                "message_id": 230,
+                "interval_us": 200000
+            },
+            {
+                "message_id": 241,
+                "interval_us": 1000000
+            },
+            {
+                "message_id": 132,
+                "interval_us": 100000
+            }
         ],
         "serial": {
             "device": "/dev/ttyS1",
@@ -111,5 +155,8 @@
             "write_timeout_ms": 100
         },
         "reconnect_interval_ms": 1000
+    },
+    "handover": {
+        "distance_lost_ms": 3000
     }
 }

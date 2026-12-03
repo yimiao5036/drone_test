@@ -22,14 +22,24 @@ PidController::PidController(const PidParams& params) : params_(params) {}
 
 double PidController::Update(double error, double dt_s) {
     if (dt_s <= 0.0) {
-        return last_output_;  // 异常节拍保护：保持上次输出
+        // 异常节拍保护：保持上次输出；本拍没有真正计算，分解标记为无效，
+        // 避免整定 CSV 把"沿用上一拍"误读成"本拍三项算出来就是这样"。
+        last_terms_.valid = false;
+        return last_output_;
     }
 
-    // ---- 积分：候选值先钳位（积分限幅） ----
-    double integral_candidate = integral_ + error * dt_s;
-    if (params_.integral_limit > 0.0) {
-        integral_candidate =
-            Clamp(integral_candidate, -params_.integral_limit, params_.integral_limit);
+    // ---- 积分：候选值先钳位（积分限幅）+ 积分分离（大误差冻结累积） ----
+    const bool integrate_allowed =
+        params_.integral_separation_error <= 0.0 ||
+        std::fabs(error) <= params_.integral_separation_error;
+    double integral_candidate = integral_;
+    if (integrate_allowed) {
+        integral_candidate = integral_ + error * dt_s;
+        if (params_.integral_limit > 0.0) {
+            integral_candidate = Clamp(integral_candidate,
+                                       -params_.integral_limit,
+                                       params_.integral_limit);
+        }
     }
 
     // ---- 微分：一阶低通滤波（系数 ∈ [0,1)，0 = 不滤波） ----
@@ -71,6 +81,18 @@ double PidController::Update(double error, double dt_s) {
     } else {
         last_output_ = raw;
     }
+
+    // ---- 三项分解（2026-12-04，整定/排查用；热路径仅写几个 double） ----
+    last_terms_.valid = true;
+    last_terms_.error = error;
+    last_terms_.p_term = params_.kp * error;
+    last_terms_.i_term = integral_term;
+    last_terms_.d_term = params_.kd * derivative;
+    last_terms_.integral = integral_;
+    last_terms_.raw = raw;
+    last_terms_.output = last_output_;
+    last_terms_.saturated_high = saturated_high;
+    last_terms_.saturated_low = saturated_low;
     return last_output_;
 }
 
@@ -84,6 +106,7 @@ void PidController::Reset() {
     filtered_derivative_ = 0.0;
     last_output_ = 0.0;
     has_prev_error_ = false;
+    last_terms_ = PidTerms{};  // 复位后不得留下上一次闭环的三项分解
 }
 
 }  // namespace drone::control

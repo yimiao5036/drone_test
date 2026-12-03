@@ -472,4 +472,38 @@ TEST(TrackingControlLawTest, StaleDegradationResetsPidAndLimiters) {
         << "超龄降级恢复后首拍速度必须从 0 重新爬坡，不得沿用降级前限幅器残值";
 }
 
+
+// ---- 视线俯仰角去姿态耦合（2026-12-04，数据驱动修复） ----
+// SITL 实测：减速时机体俯仰回正 8°，纯像素角 α 从 −0.8° 跳到 +6.9°，
+// vz 给出 +0.69 m/s，1.2 s 把 1 m 悬停压到 0.29 m 并触发整定包线安全回收。
+// 修法后 α 由相机系经当前姿态旋到 NED 再取俯仰，机体姿态不再污染高度通道。
+TEST(TrackingControlLawTest, ElevationIsDecoupledFromBodyPitch) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.vertical.vz_gain_mps_per_deg = 1.0;  // 放大到 1 m/s/°，便于用 vz 反推 α
+    cfg.vertical.vz_limit_mps = 100.0;
+    TrackingControlLaw law(cfg);
+
+    // 水平姿态 + 目标在画面下方 100px（α_cam ≈ +11.31°，下正）→ vz 应向下。
+    auto level = MakeSnapshot(1000);
+    level.track.center_y = 600.0;
+    const auto out_level = law.Update(level, 1000);
+    ASSERT_EQ(out_level.mode, ControlMode::kVelocityHeading);
+    EXPECT_NEAR(out_level.vz_mps, std::atan(0.2) * kRadToDeg, 1e-6)
+        << "水平姿态下 α 必须等于像素角（回归：解耦不得改变既有符号/标度）";
+
+    // 机体低头 pitch=−13°（机头下压）：相机光轴本身就低于水平 13°。
+    // 目标在画面里只比光轴低 α_cam≈+1.69°，但**真实**视线俯仰角是
+    // 13° + 1.69° = 14.69°（目标在水平面下方）。去耦后 vz 必须给出 14.69，
+    // 而不是像素角那 1.69——这正是"抬头/低头被误当成目标上下移动"的病根。
+    TrackingControlLaw law2(cfg);
+    auto pitched = MakeSnapshot(1000);
+    pitched.pitch_rad = -13.0 * kDegToRad;   // 机头下压 13°
+    pitched.track.center_y = 500.0 + 500.0 * std::tan(1.69 * kDegToRad);  // α_cam≈+1.69°
+    const auto out_pitched = law2.Update(pitched, 1000);
+    ASSERT_EQ(out_pitched.mode, ControlMode::kVelocityHeading);
+    // 期望 α_ned = 13° + 1.69° = 14.69°（下正）→ vz ≈ +14.69
+    EXPECT_NEAR(out_pitched.vz_mps, 14.69, 0.35)
+        << "俯仰必须被正确补偿：机头下压 13° 叠加像素角 +1.69° ⇒ 真实俯仰角 ≈ +14.69°";
+}
+
 }  // namespace

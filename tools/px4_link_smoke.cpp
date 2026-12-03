@@ -4799,7 +4799,10 @@ public:
                     "intent_ff_valid_mask,intent_ff_vx_mps,intent_ff_vy_mps,"
                     "intent_ff_vz_mps,setpoint_ff_valid_mask,setpoint_ff_vx_mps,"
                     "setpoint_ff_vy_mps,setpoint_ff_vz_mps,lag_north_m,"
-                    "target_velocity_north_mps\n";
+                    "target_velocity_north_mps,"
+                    // 2026-12-04：距离通道 PID 三项分解（调参唯一依据）
+                    "pid_valid,distance_error_m,pid_p_mps,pid_i_mps,pid_d_mps,"
+                    "pid_integral,pid_raw_mps,pid_saturated\n";
             out_.flush();
         }
     }
@@ -4810,7 +4813,8 @@ public:
                   const drone::common::FlightStateSnapshot& self, bool have_self,
                   bool tracked, double d_exp_m,
                   const drone::common::ControlIntent* intent,
-                  const drone::common::Px4Setpoint* setpoint) {
+                  const drone::common::Px4Setpoint* setpoint,
+                  const drone::control::PidTerms& pid) {
         if (!out_.is_open()) {
             return;
         }
@@ -4878,7 +4882,18 @@ public:
         const double lag_north = have_self
             ? rig.target_north_m() - static_cast<double>(self.local_x_m)
             : std::numeric_limits<double>::quiet_NaN();
-        out_ << lag_north << ',' << rig.target_velocity_north_mps() << '\n';
+        out_ << lag_north << ',' << rig.target_velocity_north_mps() << ',';
+        // 距离通道 PID 三项分解（2026-12-04）：pid_valid=0 表示本拍没进距离通道
+        // （无测距/降级/刹车/不在 S7），此时其余列是上一次的值，不可用于判断闭环。
+        out_ << (pid.valid ? 1 : 0);
+        if (pid.valid) {
+            out_ << ',' << pid.error << ',' << pid.p_term << ',' << pid.i_term << ','
+                 << pid.d_term << ',' << pid.integral << ',' << pid.raw << ','
+                 << ((pid.saturated_high || pid.saturated_low) ? 1 : 0);
+        } else {
+            out_ << ",,,,,,,";
+        }
+        out_ << '\n';
         out_.flush();
     }
 
@@ -5774,7 +5789,8 @@ private:
                       latest_, have_snapshot_, current_tracked_,
                       tracking_.distance.d_exp_m,
                       have_intent_ ? &latest_intent_ : nullptr,
-                      have_setpoint_ ? &latest_setpoint_ : nullptr);
+                      have_setpoint_ ? &latest_setpoint_ : nullptr,
+                      machine_.LastVisualDistancePidTerms());
     }
 
     // ---- 引导/接管（stage3A 纪律，与 G3 同款） ----

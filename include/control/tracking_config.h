@@ -88,6 +88,10 @@ struct TrackingDistanceGroupConfig {
     double kd = 0.0;                // PID 微分
     double integral_limit = 0.0;    // 积分项限幅
     double derivative_filter_coef = 0.0;  // 微分一阶低通系数 ∈ [0,1)：0=不滤波
+    /// 积分分离门限（米，0=关闭）：|Δd| 超过该值时冻结积分累积。
+    /// 2026-12-04 SITL 实测：远距大误差下条件积分不触发（输出未饱和），
+    /// 积分一路打满后在过冲段残留 +0.7~0.8 m/s 反向拖慢恢复，过冲 1.59 m。
+    double integral_separation_m = 0.0;
     double approach_velocity_limit_mps = 3.0;  // 接近速度限幅（米/秒，§8）
     double retreat_velocity_limit_mps = 1.0;   // 后退速度限幅（米/秒，§8）
     // 默认定速接近（D4 远场策略）：双目有效域外无距离是常态，退出仅留给

@@ -451,6 +451,7 @@
             "kd": 0.1,
             "integral_limit": 3.0,
             "derivative_filter_coef": 0.6,
+            "integral_separation_m": 1.0,
             "approach_velocity_limit_mps": 10.0,
             "retreat_velocity_limit_mps": 1.0,
             "no_distance_action": "slow_approach",

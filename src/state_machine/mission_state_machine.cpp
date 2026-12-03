@@ -875,6 +875,13 @@ public:
         return px4_reboot_pending_.load(std::memory_order_acquire);
     }
 
+    /// 最近一拍 S7 距离通道 PID 三项分解（2026-12-04；整定/排查用）。
+    /// 只有 S7 决策线程写，外部在整定装置里按 20Hz 读，属"最新值诊断"，
+    /// 与 Topic 快照同样不做严格同步。
+    const control::PidTerms& LastVisualDistancePidTerms() const {
+        return last_visual_distance_terms_;
+    }
+
     /// 估计器降级是否已锁存（线程安全读取；供外层转发与测试/SITL 断言）。
     /// 只有"判据命中 + 已注入命令接口"才为 true：只读运行只告警不冻结，恒为 false。
     bool EstimatorDegraded() const {
@@ -5717,6 +5724,8 @@ private:
 
         const auto output =
             visual_law_->Update(snapshot, static_cast<int64_t>(now_ms));
+        // 2026-12-04：缓存本拍距离通道 PID 分解，供外部整定装置读取（不参与决策）。
+        last_visual_distance_terms_ = output.distance_pid_terms;
         last_degraded_reason_ = output.degraded_reason;
         if (!output.valid) {
             return std::nullopt;
@@ -7305,6 +7314,8 @@ private:
     /// 视觉伺服降级停发计数（节流日志）与最近降级原因。
     uint64_t servo_degraded_count_ = 0;
     control::DegradedReason last_degraded_reason_ = control::DegradedReason::kNone;
+    /// 最近一拍 S7 距离通道 PID 三项分解（2026-12-04；整定/排查用）。
+    control::PidTerms last_visual_distance_terms_{};
     /// 热备份核对（Task 9）：上次核对时刻、断粮状态与断粮计数（节流日志）。
     uint64_t hot_backup_check_ms_ = 0;
     bool hot_backup_starved_ = false;
@@ -7609,6 +7620,9 @@ EstimatorSeverity MissionStateMachine::EstimatorGuardSeverity() const {
 }
 bool MissionStateMachine::Px4RebootPending() const {
     return impl_->Px4RebootPending();
+}
+const control::PidTerms& MissionStateMachine::LastVisualDistancePidTerms() const {
+    return impl_->LastVisualDistancePidTerms();
 }
 void MissionStateMachine::ForceStateForTest(common::MissionState state) {
     impl_->ForceStateForTest(state);

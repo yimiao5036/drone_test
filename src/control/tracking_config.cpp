@@ -50,6 +50,10 @@ void TrackingConfig::Validate() const {
         throw std::invalid_argument(
             "visual_tracking.distance.kp/ki/kd/integral_limit 不得为负");
     }
+    if (distance.integral_separation_m < 0.0) {
+        throw std::invalid_argument(
+            "visual_tracking.distance.integral_separation_m 不得为负（0=关闭）");
+    }
     if (distance.derivative_filter_coef < 0.0 ||
         distance.derivative_filter_coef >= 1.0) {
         throw std::invalid_argument(

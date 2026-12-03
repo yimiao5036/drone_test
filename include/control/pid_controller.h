@@ -30,6 +30,27 @@ struct PidParams {
     // 优先于对称 output_limit 生效，使 anti-windup 在非对称接近/后退限幅下精确触发。
     double min_output_limit = 0.0;
     double max_output_limit = 0.0;
+    /// 积分分离门限（2026-12-04 数据驱动，0 = 关闭）：`|error|` 超过该值时**冻结**
+    /// 积分累积（已积累的保留），回到门限内再继续。
+    /// 为什么必须有：条件积分（anti-windup）只在**输出饱和**时生效，而远距大误差下
+    /// 输出远未到限幅（实测 raw=9.1 / 上限 10），于是积分照样一路打满，
+    /// 过冲后仍残留 +0.7~+0.8 m/s 顶着前进——SITL 实测过冲 1.59 m 的主因。
+    double integral_separation_error = 0.0;
+};
+
+/// 单拍 PID 分解（诊断/整定用，2026-12-04）：把"误差 → 三项 → 合成 → 限幅后输出"
+/// 全链路暴露出来。调参时只有这一组数能回答"是 P 不够、I 被限死、还是 D 在抖"。
+struct PidTerms {
+    bool valid = false;   ///< 本拍是否真正参与计算（false = 未调用/dt 非正/被复位）
+    double error = 0.0;      ///< 本拍误差 e
+    double p_term = 0.0;     ///< kp·e
+    double i_term = 0.0;     ///< ki·∫e（∫e 已钳位）
+    double d_term = 0.0;     ///< kd·de/dt（已低通）
+    double integral = 0.0;   ///< 钳位后的 ∫e 累计值（判断饱和与否）
+    double raw = 0.0;        ///< 三项合成、限幅前
+    double output = 0.0;     ///< 限幅后输出（= Update 返回值）
+    bool saturated_high = false;  ///< raw > max_out
+    bool saturated_low = false;   ///< raw < min_out
 };
 
 /// 位置式 PID 控制器
@@ -50,6 +71,9 @@ public:
     /// 上次输出（只读）
     double LastOutput() const { return last_output_; }
 
+    /// 最近一拍的三项分解（整定/排查用；见 PidTerms 注释）
+    const PidTerms& LastTerms() const { return last_terms_; }
+
 private:
     PidParams params_;
 
@@ -58,6 +82,7 @@ private:
     double filtered_derivative_ = 0.0; // 低通后的微分值
     double last_output_ = 0.0;         // 上次输出
     bool has_prev_error_ = false;      // 是否存在有效微分历史
+    PidTerms last_terms_{};            // 最近一拍的三项分解
 };
 
 }  // namespace drone::control

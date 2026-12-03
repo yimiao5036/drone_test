@@ -284,6 +284,16 @@ public:
     /// **不发任何控制意图与命令**（246 重发除外），只维护 65013。
     bool Px4RebootPending() const;
 
+    /// 最近一拍 S7 距离通道 PID 的三项分解（2026-12-04；SITL 整定/排查用，
+    /// 不参与控制决策）。`valid=false` 表示本拍没进距离通道（无测距、降级、
+    /// 刹车或不在 S7），此时各字段是上一次的值，不得据此判断闭环行为。
+    ///
+    /// 为什么放在状态机上而不是控制律上：S7 的 `TrackingControlLaw` 由状态机独占，
+    /// 外部（`px4_link_smoke` 整定装置）只能拿到 `ControlIntent`——而"误差/P/I/D
+    /// 各是多少"是调参的唯一依据，必须能从外部读到。非虚接口，不扩张
+    /// `IMissionStateMachine` 契约。
+    const control::PidTerms& LastVisualDistancePidTerms() const;
+
     // ---- 测试入口（生产装配不可达） ----
     /// 强制提交一次状态迁移（单测/SITL 验收入口；Start 后调用，由决策线程消费
     /// 触发/完成动作）。与生产路径共用 TransitionTo 统一迁移挂点（判定语义见
