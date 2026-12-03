@@ -537,3 +537,7 @@ ctest --test-dir build -R FlightController --output-on-failure
   使用同一单调时钟源（`steady_clock` 毫秒）；未打 `receive_time_ms` 时
   控制器补接收时刻，但 `valid_until_ms=0` 会被判立即过期。
 - 拒绝/限幅日志节流：第 1 次与每满 100 次才打印，计数接口为准。
+- **动态前瞻引导与设定值有效期（2026-12-03 P0-11）**：
+  - `PublishPosition` 在位置意图携带有效速度前馈（`enable_position_velocity_feedforward && !fence_target_clamped` 且对应轴前馈位有效，如 S5 动态前瞻点 / S4 爬升斜坡）时，仍保留相位硬速限 `cap` 防止目标跳变，但跳过静态航点减速曲线 `√(2·a·d)`，避免引导点滞后于速度前馈引发位置环与速度前馈对抗；
+  - 引导状态追踪低 8 位原因码（`reason_code & 0xFFU`），同源同型切换子阶段（如 S5 追击 `7` → 原地保持 `9` / 返航 `8` / S13a 下降 `12`）时立即以当前实际局部位置重新锚定；无有效局部位置时保持 `guide_valid_=false`；
+  - `Publish()` 输出 `Px4Setpoint.header.valid_for_ms = max(config_.intent_timeout, config_.period * 2)`，避免 `period_ms=50` 下 `100 ms` 截断 `px4.setpoint_timeout_ms`（回归用例 `FeedforwardLookaheadSkipsStaticBrakingAndReasonChangeReanchors`）。

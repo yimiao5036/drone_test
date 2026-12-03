@@ -1964,3 +1964,9 @@ ctest --test-dir build --output-on-failure
   命令已发出、PX4 既不拒也不上锁，等满 `takeoff.arm_timeout`，属链路/时序问题。
   看到 6 去加大超时或 force arm 是错的方向。
 - 后续恢复完整自动链时，不能直接从`READY`跳到`GPS_APPROACH`输出控制；必须补齐`ARMING/TAKEOFF`门禁、SITL、拆桨台架验证和运行模式（`enable_control`）安全确认。
+- **2026-12-03 P0 安全硬伤回归防线（P0-1 / P0-5 / P0-6 / P0-7 / P0-10）**：
+  - **估计器保护尊重飞手人工接管（P0-1）**：`UpdateEstimatorHoldModeCommand()` 发现飞控处于人工模式（`IsPx4ManualTakeoverMode`：`MANUAL/ALTCTL/POSCTL/ACRO/STABILIZED/RATTITUDE`）时直接确认不再发送或重发 `AUTO.LOITER(176)` 抢回控制权；
+  - **残留锁存重置与 S4 离地中止封口（P0-5）**：`ExecuteResetStateCommand()` 在 `BOOT/SELF_CHECK/READY` 仅当不存在任何残留锁存（`EstimatorDegraded()`、`takeoff_unavailable_latched_`、`px4_reboot_pending_`、活跃分配或已离地架次）时才走 `kCompleted` 幂等早退；`AbortTakeoff()` 对 S4 已离地后再次触地中止统一封口至 `S14 DISARMED`，避免静默退回 `S2 READY` 二次解锁；
+  - **S4 爬升超调单向判据（P0-6）**：`climbing` 判据为单向 `local_z_m > goal_z + handover_m`，超调高于目标高度后立即撤掉向上垂直速度前馈；
+  - **空中任务态人工接管即时让权与禁射（P0-7）**：`EvaluateAirborneTakeoverGuard()` 在控制运行且处于 `S5/S6/S7/S9/S10` 期间一旦飞控离开 Offboard 或上锁，立即停发意图、撤销控制权（`control_authority=0`）、阻止 `187` 发射并转入被动 `S13 LANDING` 观察收口；
+  - **S3/S4 围栏越界地面安全中止（P0-10）**：接受 `65014` 时清零 `fence_violation_since_ms_`，且 `S3/S4` 期间无论围栏动作为何（含 `kHold`/`kReturn`）均统一路由至 `AbortTakeoff` 在地面中止，不切 `S12 RETURN_HOME`。

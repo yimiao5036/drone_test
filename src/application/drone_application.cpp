@@ -144,6 +144,9 @@ void DroneApplication::BuildComponents() {
         state_machine_config.actuator = config_.actuator;
         state_machine_config.interception = config_.interception;
         state_machine_config.return_home = config_.return_home;
+        // 多边形围栏（fence 节）整节同源注入：enabled/zone_cache_path/越界深度容差/
+        // 贴边保持/默认围栏参数等全部由 config.json 透传给状态机（2026-12-03 P0-2 修复）。
+        state_machine_config.fence = config_.fence;
         // 降落两段（landing 节，2026-11-25 重构）整节同源注入。是否真走 S13a 由
         // `landing.enabled` 与命令接口是否注入共同决定；S13b 绝不主动发 DISARM。
         state_machine_config.landing = config_.landing;

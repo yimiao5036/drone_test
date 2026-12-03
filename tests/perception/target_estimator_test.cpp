@@ -1065,6 +1065,60 @@ TEST(TargetEstimatorFusionTest, InnovationGateRejectsOutlierWithoutCorruptingFil
     EXPECT_GT(f.estimator.LastState().pos_x_m, 1.5F);
 }
 
+// 回归用例（2026-12-03 P0-8）：视觉融合把旧目标 state_time_ms 推前至接近 now，
+// 随后切换新目标 target_id=2 且首包带 80ms 数传延迟（obs_time < 旧 state_time）。
+// 必须先重置滤波器再判乱序，且初始化时强制写入 state_time_ms，绝不锁死在 0 导致
+// 新目标后续观测全部因 dt > 10s 被卡尔曼拒收。
+TEST(TargetEstimatorFusionTest, TargetSwitchAfterVisualUpdateDoesNotLockStateTimeToZero) {
+    TargetEstimatorConfig cfg = MakeFusionConfig();
+    FusionFixture f(cfg);
+    ASSERT_TRUE(f.estimator.Start());
+    f.InitByGroundTarget();  // target_id = 1
+    ASSERT_TRUE(f.WaitGroundUpdates(1));
+
+    // 1. 视觉更新推前旧目标 state_time_ms 至接近当前时刻
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(1, 3.0F));
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+
+    // 2. 切换新目标 target_id=2，首包带 80ms 传输延迟（obs_time < 旧 state_time）
+    const uint64_t now1 = NowMs();
+    common::GroundStationTarget target2;
+    target2.header.receive_time_ms = now1;
+    target2.header.valid_for_ms = 2000;
+    target2.header.health = 1;
+    target2.ground_station_boot_id = 77;
+    target2.update_seq = 10;
+    target2.target_id = 2;
+    target2.latitude_1e7 = 300000000;
+    target2.longitude_1e7 = 1200000000;
+    target2.altitude_mm = 100000;
+    target2.transport_age_ms = 80;
+    target2.validity_flags = 1U;
+    ASSERT_TRUE(f.ground
+                    .Publish(std::make_shared<const common::GroundStationTarget>(target2))
+                    .accepted);
+    ASSERT_TRUE(f.WaitGroundUpdates(2));
+
+    // 3. 发送新目标第 2 包（正常递进）：若 state_time_ms 锁死为 0，dt > 10s 会拒收
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    target2.header.receive_time_ms = NowMs();
+    target2.update_seq = 11;
+    target2.transport_age_ms = 20;
+    target2.latitude_1e7 = 300000500;
+    ASSERT_TRUE(f.ground
+                    .Publish(std::make_shared<const common::GroundStationTarget>(target2))
+                    .accepted);
+    ASSERT_TRUE(f.WaitGroundUpdates(3))
+        << "切换新目标后第 2 包地面站观测必须被正常接收（不得因 state_time_ms=0 永久拒收）";
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const auto state = f.estimator.LastState();
+    f.estimator.Stop();
+    EXPECT_TRUE(state.valid);
+    EXPECT_EQ(state.target_id, 2U);
+}
+
 TEST(TargetEstimatorFusionTest, FarObservationPullsWeakerThanNear) {
     // σ_z = z²·σ_d/fxb 随距离平方增长：同样的更新次数下远距观测拉力弱
     auto run_scenario = [](float z_m) {

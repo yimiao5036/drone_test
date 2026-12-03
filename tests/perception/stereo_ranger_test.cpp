@@ -352,5 +352,39 @@ TEST(StereoRangerTest, SummarySuppressedDuringSilenceAndResumesWithActivity) {
     f.ranger.Stop();
 }
 
+// 回归用例（2026-12-03 P0-9）：warmup_frames 必须按相机输入帧计数而非检测批次数计数——
+// 巡航期间无检测框但已收到 >= warmup_frames 帧图像后，首次发现目标的首帧必须立即出距。
+TEST(StereoRangerTest, WarmupCountsCameraFramesNotDetectionBatches) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.warmup_frames = 3;
+    Fixture f(std::move(cfg));
+    auto out_sub = f.ranger.DistanceOutput().Subscribe(4);
+    ASSERT_TRUE(f.ranger.Start());
+
+    const auto ref = LoadBin("stereo_ref.bin");
+    const auto aux = LoadBin("stereo_aux.bin");
+    // 先连续推 3 帧左右图像（无任何检测框）完成相机预热
+    for (int i = 0; i < 3; ++i) {
+        const std::int64_t ts = 1000 + i * 33;
+        (void)f.PublishFrame(f.left_pool, f.left_topic, ref, ts);
+        (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts);
+        std::this_thread::sleep_for(15ms);
+    }
+
+    // 第 4 帧首次出现目标检测框 → 应立即出有效测距，不被 warmup_frames 丢弃
+    const std::uint64_t seq = f.PublishFrame(f.left_pool, f.left_topic, ref, 1100);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, 1100);
+    auto box = MakeBox(20, 20, kViewWidth - 15, kViewHeight - 5);
+    box.frame_sequence = seq;
+    (void)f.detection_topic.Emplace(box);
+
+    const auto msg = out_sub.WaitTakeFor(2s);
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_TRUE((*msg)->valid)
+        << "相机已收满 warmup_frames 帧后，首次发现目标首帧必须立即出有效测距";
+    EXPECT_GT((*msg)->forward_distance_m, 0.0f);
+    f.ranger.Stop();
+}
+
 }  // namespace
 }  // namespace drone::perception

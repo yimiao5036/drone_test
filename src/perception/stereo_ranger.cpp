@@ -56,7 +56,15 @@ struct StereoRanger::Impl {
     Impl(StereoRangerConfig value, StereoRectifyMatrices value_matrices)
         : config(std::move(value)),
           matrices(value_matrices),
-          core(config, matrices) {}
+          core(MakeCoreConfig(config), matrices) {}
+
+    /// 相机预热帧数由组件层按接收到的相机帧数判定（2026-12-03 P0-9 修复）：
+    /// 若交给 StereoRangerCore 按检测到目标的批次数计数，巡航期间 processed_frames 恒为 0，
+    /// 飞行中首次发现目标的前 15 帧测距会全部被丢弃。core 内部置 0，保留独立核心单测语义。
+    static StereoRangerConfig MakeCoreConfig(StereoRangerConfig cfg) {
+        cfg.warmup_frames = 0;
+        return cfg;
+    }
 
     StereoRangerConfig config;
     StereoRectifyMatrices matrices;
@@ -96,6 +104,8 @@ struct StereoRanger::Impl {
     // 以下状态为消费线程独占，无需加锁。
     std::deque<FrameEntry> left_frames;
     std::deque<FrameEntry> right_frames;
+    std::uint64_t received_left_frames = 0;
+    std::uint64_t warmup_skipped_batches = 0;
     std::optional<Batch> open_batch;
     std::deque<Batch> ready_batches;
     std::uint64_t publish_sequence = 0;
@@ -138,6 +148,7 @@ struct StereoRanger::Impl {
 
     void DrainFrames() {
         while (auto msg = left_sub.TryTake()) {
+            ++received_left_frames;
             PushFrame(left_frames, std::move(*msg));
         }
         while (auto msg = right_sub.TryTake()) {
@@ -286,6 +297,15 @@ struct StereoRanger::Impl {
                       const FrameEntry& right) {
         const video::VideoFrameInfo& left_info = left.message->Info();
         const video::VideoFrameInfo& right_info = right.message->Info();
+        if (config.warmup_frames > 0 &&
+            received_left_frames <= static_cast<std::uint64_t>(config.warmup_frames)) {
+            ++warmup_skipped_batches;
+            const std::vector<StereoRangeResult> empty(batch.boxes.size());
+            PublishMessages(batch, empty,
+                            static_cast<std::int64_t>(left_info.timestamp_ms));
+            batch_count.fetch_add(1);
+            return;
+        }
         const GrayImageView ref{
             reinterpret_cast<const std::uint8_t*>(left.message->Data()),
             static_cast<int>(left_info.width), static_cast<int>(left_info.height),
@@ -506,6 +526,8 @@ bool StereoRanger::Start() {
         common::Topic<video::FrameHandle>::OverflowPolicy::kDropOldest);
     impl_->left_frames.clear();
     impl_->right_frames.clear();
+    impl_->received_left_frames = 0;
+    impl_->warmup_skipped_batches = 0;
     impl_->open_batch.reset();
     impl_->ready_batches.clear();
     impl_->match_time_total_ms = 0.0;

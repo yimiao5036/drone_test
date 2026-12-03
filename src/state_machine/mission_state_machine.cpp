@@ -778,6 +778,7 @@ public:
         last_cancel_action_ms_.reset();
         // 拦截后返航段状态复位：不得沿用上一轮发射/返航记忆。
         interception_fired_ = false;
+        airborne_offboard_observed_ = false;
         return_climb_phase_ = true;
         return_px4_takeover_ = false;
         return_home_wait_logged_ = false;
@@ -1234,6 +1235,11 @@ private:
         // 任务态自然跳过。指令只对空中任务态生效（S3~S11）。
         EvaluateMissionCommand(now_ms);
 
+        // 空中任务段（S5/S6/S7/S9/S10）飞手接管/失锁监测（2026-12-03 P0-7）：
+        // 飞手在空中切手动或飞控离开 Offboard/上锁时立刻停发 bit31 控制意图并退入
+        // 被动降落监控，避免 10 Hz 续发意图抢控或在 S10 切手动后仍发射捕网。
+        EvaluateAirborneTakeoverGuard();
+
         // 围栏守卫（2026-10-29）：电池之后、目标看门狗之前——越界是几何安全
         // 事件，优先级低于电池中止、高于目标看门狗；当拍中止后后续判定自然跳过。
         EvaluateFenceGuard(now_ms);
@@ -1505,6 +1511,16 @@ private:
         if (in_hold) {
             estimator_mode_confirmed_ = true;
             SPDLOG_INFO("估计器保护: 飞控已确认处于 AUTO.LOITER(HOLD 4/3)，停止发送切模式命令");
+            return;
+        }
+        // 2026-12-03 P0-1 修复：飞手已切入手动接管模式（MANUAL/ALTCTL/POSCTL/ACRO/STABILIZED）时
+        // 绝不再发切 AUTO.LOITER(HOLD 4/3) 与飞手争控，只保留 bit14 告警与任务冻结。
+        if (IsPx4ManualTakeoverMode(flight.flight_mode)) {
+            estimator_mode_confirmed_ = true;
+            SPDLOG_WARN(
+                "估计器保护: 飞控处于飞手手动接管模式（mode={}/{}），"
+                "不再下发切 AUTO.LOITER(HOLD 4/3) 与飞手争控（仅保留 bit14 与任务冻结）",
+                flight.flight_mode, flight.flight_sub_mode);
             return;
         }
         if (estimator_mode_attempts_ > 0) {
@@ -2169,6 +2185,9 @@ private:
                     static_cast<double>(assignment_tracker_.OriginX()),
                     static_cast<double>(assignment_tracker_.OriginY()),
                     static_cast<double>(assignment_tracker_.OriginZ()));
+        // 2026-12-03 P0-10：新任务受理时清空 S2 地面累计的围栏越界防抖计时，
+        // 避免地面已累计的时长在进入 S3 首拍瞬间触发越界中止。
+        fence_violation_since_ms_.reset();
         TransitionTo(common::MissionState::kArming, "接受任务分配");
     }
 
@@ -2434,12 +2453,13 @@ private:
                 takeoff_.height_m;
             const double handover_m =
                 std::max(kClimbHandoverMeters, takeoff_.z_tolerance_m);
+            // NED 向上为负（2026-12-03 P0-6 修复）：仅仍在目标下方（local_z_m > goal_z + handover_m）
+            // 时叠加向上爬升前馈；若向上过冲超过 goal_z，绝不再给 -climb_rate_mps 向上前馈
+            // 形成正反馈锁死在目标上方直至起飞超时。
             const bool climbing =
                 flight.local_position_valid &&
-                std::fabs(static_cast<double>(flight.local_z_m) - goal_z) >
-                    handover_m;
-            // 末段（进入到达判据范围内）直接盯目标高度，避免逐拍爬升值落后于
-            // 实际高度时，位置环还在追一个更低的旧目标。
+                static_cast<double>(flight.local_z_m) > goal_z + handover_m;
+            // 末段或向上过冲直接盯目标高度，撤掉向上前馈。
             const float climb_cmd_z =
                 climbing ? takeoff_z_cmd_ : static_cast<float>(goal_z);
             PublishTakeoffIntent(
@@ -2950,11 +2970,17 @@ private:
                                      common::MissionCommandReason::kMissionFault);
             return;
         }
-        // 已在就绪/自检：幂等完成。不重复 ResetSortieState（避免把刚记下的 65015
-        // 结果与 tracker 终态记忆再清一次），更不重启飞控。
-        if (state == common::MissionState::kReady ||
-            state == common::MissionState::kSelfCheck ||
-            state == common::MissionState::kBoot) {
+        // 已在就绪/自检且无任何残留锁存/活动分配：幂等完成。
+        // 2026-12-03 P0-5 修复：若 S1/S2 存在估计器冻结、起飞不确定锁存、重启等待超时
+        // 或活动/已消耗分配，绝不得早退吞掉 65020 type=2，必须走完整地面重置流程。
+        const bool has_residual_latch =
+            EstimatorDegraded() || takeoff_unavailable_latched_ ||
+            px4_reboot_pending_ || assignment_tracker_.HasActiveAssignment() ||
+            assignment_tracker_.ConsumedAirborneMission();
+        if (!has_residual_latch &&
+            (state == common::MissionState::kReady ||
+             state == common::MissionState::kSelfCheck ||
+             state == common::MissionState::kBoot)) {
             SPDLOG_INFO("任务指令（重置状态）: 已在 S1/S2，回执完成 state={}",
                         static_cast<int>(state));
             PublishMissionCommandAck(command, common::MissionCommandResult::kCompleted,
@@ -3483,6 +3509,14 @@ private:
         }
         const common::FenceAction action =
             fence_.follow_zone_action ? polygon.action : fence_.violation_action;
+        const auto current_state = CurrentState();
+        // 2026-12-03 P0-10 修复：S3/S4 起飞阶段不允许叠加围栏 kHold（会破坏 bootstrap），
+        // 也不允许未离地直接切 S12 拉起爬升，所有动作统一走 AbortForFence → AbortTakeoff 分流。
+        if (current_state == common::MissionState::kArming ||
+            current_state == common::MissionState::kTakeoff) {
+            AbortForFence(polygon, distance_m, violation_ms, action);
+            return;
+        }
         switch (action) {
             case common::FenceAction::kHold:
                 // 原地保持：不中止任务，位置意图改由本拍末尾的保持意图接管。
@@ -3512,6 +3546,17 @@ private:
     void AbortForFence(const common::FencePolygonNed& polygon, double distance_m,
                        uint32_t violation_ms,
                        common::FenceAction action = common::FenceAction::kReturn) {
+        const auto current_state = CurrentState();
+        if (current_state == common::MissionState::kArming ||
+            current_state == common::MissionState::kTakeoff) {
+            SPDLOG_WARN(
+                "围栏越界中止（起飞段分流）: zone={}/{} 距边界={:.2f}m 持续={}ms state={}",
+                polygon.zone_id, polygon.version, distance_m, violation_ms,
+                MissionStateName(current_state));
+            AbortTakeoff(common::MissionAssignmentReason::kFenceViolation,
+                         "起飞段围栏越界");
+            return;
+        }
         if (mission_abort_latched_ || fence_abort_latched_) {
             return;
         }
@@ -4035,10 +4080,77 @@ private:
             (armed || TakeoffArmCommandAccepted())) {
             SendTakeoffDisarmOnce();
         }
+        // 2026-12-03 P0-5 修复：若 S4 已离地（consumed_=true）后又落回地面，
+        // AbortOnGround() 会静默空操作；必须将 tracker 推进至终态并收口 kDisarmed，
+        // 避免状态机退回 kReady 而 tracker 仍停在 kTakingOff 造成状态撕裂死锁。
+        if (assignment_tracker_.ConsumedAirborneMission()) {
+            assignment_tracker_.AbortAirborne();
+            assignment_tracker_.Terminal();
+            RememberTakeoffAbort(reason);
+            TransitionTo(common::MissionState::kDisarmed,
+                         "起飞中止（已离地后回落地面），收口至 DISARMED");
+            PublishTakeoffAbortAck(reason);
+            return;
+        }
         assignment_tracker_.AbortOnGround();
         RememberTakeoffAbort(reason);
         TransitionTo(common::MissionState::kReady, "起飞中止（地面），回到 READY");
         PublishTakeoffAbortAck(reason);
+    }
+
+    /// 空中任务段（S5/S6/S7/S9/S10）飞手接管 / 离开 Offboard / 失锁监测（2026-12-03 P0-7）：
+    /// 仅在控制运行（已注入命令接口）且进入过 Offboard 或存在活动分配时生效，
+    /// 一旦检测到 !armed 或 !Offboard，立即停发全部控制意图并转 S13 被动监控收口。
+    void EvaluateAirborneTakeoverGuard() {
+        if (command_sender_ == nullptr || !latest_flight_.has_value()) {
+            return;
+        }
+        const auto& flight = *latest_flight_;
+        if (!flight.connected) {
+            return;
+        }
+        const auto state = CurrentState();
+        const bool is_takeoff_or_task =
+            state == common::MissionState::kTakeoff ||
+            state == common::MissionState::kGpsApproach ||
+            state == common::MissionState::kVisualHandover ||
+            state == common::MissionState::kVisualTracking ||
+            state == common::MissionState::kInterceptReady ||
+            state == common::MissionState::kInterceptExecuting;
+        if (is_takeoff_or_task && flight.armed && IsPx4Offboard(flight)) {
+            airborne_offboard_observed_ = true;
+        }
+        const bool is_task_state =
+            state == common::MissionState::kGpsApproach ||
+            state == common::MissionState::kVisualHandover ||
+            state == common::MissionState::kVisualTracking ||
+            state == common::MissionState::kInterceptReady ||
+            state == common::MissionState::kInterceptExecuting;
+        if (!is_task_state) {
+            return;
+        }
+        if (!airborne_offboard_observed_ && !assignment_tracker_.HasActiveAssignment()) {
+            return;
+        }
+        if (flight.armed && IsPx4Offboard(flight)) {
+            return;
+        }
+        SPDLOG_WARN(
+            "任务中 PX4 已离开 Offboard 或已上锁（state={} armed={} mode={}/{}），"
+            "立即停发控制意图并转被动降落监控",
+            MissionStateName(state), flight.armed, flight.flight_mode,
+            flight.flight_sub_mode);
+        StopPositionIntent("任务中飞手/PX4 接管或已上锁，停发意图");
+        servo_intent_active_ = false;
+        last_intent_publish_ms_ = 0;
+        ResetTargetHold();
+        return_px4_takeover_ = true;
+        landing_takeover_ = true;
+        if (assignment_tracker_.HasActiveAssignment()) {
+            assignment_tracker_.AbortAirborne();
+        }
+        TransitionTo(common::MissionState::kLanding,
+                     "任务中 PX4 离开 Offboard 或已上锁，停止意图等待收口");
     }
 
     /// 地面中止的 DISARM：只尝试一次，不重试（本次飞行解锁流程已失败）。
@@ -5647,6 +5759,15 @@ private:
             HandleMissionFault("S10 期间 PX4 连接断开");
             return;
         }
+        // 2026-12-03 P0-7：实飞/分配任务期间若飞手切手动或已上锁，严禁继续发 187 发射捕网。
+        if ((airborne_offboard_observed_ || assignment_tracker_.HasActiveAssignment()) &&
+            (!latest_flight_->armed || !IsPx4Offboard(*latest_flight_))) {
+            SPDLOG_WARN(
+                "S10 取消发射：PX4 已离开 Offboard 或已上锁（armed={} mode={}/{}）",
+                latest_flight_->armed, latest_flight_->flight_mode,
+                latest_flight_->flight_sub_mode);
+            return;
+        }
         if (intercept_device_->Ready() && intercept_device_->RemainingUses() > 0) {
             if (intercept_device_->Execute()) {
                 interception_fired_ = true;
@@ -6773,7 +6894,8 @@ private:
         if (estimator_degraded_ || return_px4_takeover_ || landing_takeover_) {
             return false;
         }
-        switch (CurrentState()) {
+        const auto current_state = CurrentState();
+        switch (current_state) {
             case common::MissionState::kBoot:
             case common::MissionState::kSelfCheck:
             case common::MissionState::kReady:
@@ -6782,6 +6904,16 @@ private:
                 return false;
             default:
                 break;
+        }
+        // 2026-12-03 P0-7：离开 S3 预热进入空中状态后，若飞控离线/未解锁/已离开 Offboard，不再谎报在控。
+        // S3 ARMING 阶段本身处于 Offboard 预热期（尚未切 Offboard/解锁），不在此列。
+        if (current_state != common::MissionState::kArming &&
+            latest_flight_.has_value() &&
+            (airborne_offboard_observed_ || assignment_tracker_.HasActiveAssignment())) {
+            if (!latest_flight_->connected || !latest_flight_->armed ||
+                !IsPx4Offboard(*latest_flight_)) {
+                return false;
+            }
         }
         return now_ms >= last_intent_publish_ms_ &&
                now_ms - last_intent_publish_ms_ <= intent_valid_for_ms_;
@@ -7167,6 +7299,8 @@ private:
     bool mission_faulted_ = false;
     // ---- 拦截后返航（S11~S14，2026-10-19）----
     bool interception_fired_ = false;       ///< 单发触发命令已入队（S10→S11 依据）
+    /// 空中控制任务曾观测到 armed + Offboard（用于区分实飞与纯测试钩子，2026-12-03 P0-7）。
+    bool airborne_offboard_observed_ = false;
     bool return_climb_phase_ = true;        ///< S12：先爬升到 5m（若不足）
     bool return_px4_takeover_ = false;      ///< S12 中 PX4 离开 Offboard（停止争控）
     bool return_home_wait_logged_ = false;  ///< Home/锚点无效告警已打印

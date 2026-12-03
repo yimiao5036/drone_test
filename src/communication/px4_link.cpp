@@ -442,6 +442,9 @@ private:
             mavlink_.Reset();
             state_ = common::FlightStateSnapshot{};
             last_heartbeat_time_ms_ = 0;
+            heartbeat_seen_ = false;
+            takeoff_ref_pending_ = false;
+            baro_ref_pending_ = false;
             ResetTelemetryTimes();
             InvalidateBatteryParameters();
             ClearCommands();
@@ -862,13 +865,16 @@ private:
 
         last_heartbeat_time_ms_ = now_ms;
         state_.connected = true;
-        // 解锁上升沿抓取起飞基准（2026-11-04）：相对高度改由 EKF 局部高度差分
-        // 计算，基准必须在解锁那一刻取，之后 local_z 的绝对偏置（锚点比地面高
-        // 数米）也不影响差分。上一次上锁后的旧基准在建链/解锁时一并失效。
+        // 解锁上升沿抓取起飞基准（2026-11-04；2026-12-03 P0-3 修复空中重连误锁）：
+        // 只有在已观测过前置心跳（heartbeat_seen_）且 armed 由 false→true 跃变时，
+        // 才视为地面解锁上升沿；空中串口重连/进程重启收到的首条心跳即使 armed=true，
+        // 也不得把空中高度锁成 0 m 基准（此时由 HOME_POSITION.z 退化兜底）。
+        const bool was_heartbeat_seen = heartbeat_seen_;
         const bool was_armed = state_.armed;
+        heartbeat_seen_ = true;
         state_.armed =
             (heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) != 0;
-        if (state_.armed && !was_armed) {
+        if (state_.armed && !was_armed && was_heartbeat_seen) {
             state_.takeoff_ref_valid = false;
             takeoff_ref_pending_ = true;
             // 气压基准可能比解锁晚到（ALTITUDE 5Hz）：允许在解锁后一小段时间内补抓，
@@ -951,9 +957,15 @@ private:
     }
 
     // 抓取起飞基准（解锁上升沿或其后第一帧局部位置）。
-    // 只取一次：pending 在成功写入后清零；未上锁时不应有 pending。
+    // 只取一次：pending 在成功写入后清零；若 PX4 已明确报空中（!landed），拒绝锁基准。
     void CaptureTakeoffReference() {
         if (!takeoff_ref_pending_ || !state_.local_position_valid) {
+            return;
+        }
+        if (state_.landed_state_valid && !state_.landed) {
+            takeoff_ref_pending_ = false;
+            baro_ref_pending_ = false;
+            SPDLOG_WARN("放弃锁定起飞高度基准：飞控已处于空中（!landed），避免误把空中高度锁为 0m");
             return;
         }
         state_.takeoff_ref_local_z_m = state_.local_z_m;
@@ -1050,6 +1062,7 @@ private:
         state_.sensors_present = status.onboard_control_sensors_present;
         state_.sensors_health = status.onboard_control_sensors_health;
         state_.sensors_enabled = status.onboard_control_sensors_enabled;
+        last_sensors_status_time_ms_ = now_ms;
     }
 
     // 气压高度（ALTITUDE，141）：与 EKF local_z 不同源，用于交叉校验。
@@ -1057,13 +1070,13 @@ private:
     // 才是真正独立于 EKF 的纯气压计高度（altitude_amsl 在室外有 GPS 时是 EKF 自身，
     // 仅作诊断日志保留）。
     void HandleAltitude(const mavlink_message_t& message, uint64_t now_ms) {
-        (void)now_ms;
         mavlink_altitude_t altitude{};
         mavlink_msg_altitude_decode(&message, &altitude);
         if (!std::isfinite(altitude.altitude_monotonic)) {
             return;
         }
         state_.baro_altitude_valid = true;
+        last_altitude_time_ms_ = now_ms;
         state_.baro_monotonic_m = altitude.altitude_monotonic;
         if (std::isfinite(altitude.altitude_amsl)) {
             state_.baro_amsl_m = altitude.altitude_amsl;
@@ -1102,14 +1115,15 @@ private:
         state_.estimator_pos_horiz_accuracy_m = status.pos_horiz_accuracy;
         state_.estimator_pos_vert_accuracy_m = status.pos_vert_accuracy;
         state_.estimator_status_time_ms = now_ms;
+        last_estimator_status_time_ms_ = now_ms;
     }
 
     // 振动（VIBRATION，241）：本次事故的根因之一是 Z 轴振动与削波，仅透出不告警。
     void HandleVibration(const mavlink_message_t& message, uint64_t now_ms) {
-        (void)now_ms;
         mavlink_vibration_t vibration{};
         mavlink_msg_vibration_decode(&message, &vibration);
         state_.vibration_valid = true;
+        last_vibration_time_ms_ = now_ms;
         state_.vibration_x = vibration.vibration_x;
         state_.vibration_y = vibration.vibration_y;
         state_.vibration_z = vibration.vibration_z;
@@ -1535,6 +1549,16 @@ private:
         }
         state_.rc_state_valid = IsTelemetryFresh(last_rc_time_ms_, now_ms);
         state_.rc_connected = state_.rc_state_valid && rc_link_present_;
+        // 2026-12-03 P0-4 修复：四路估计器/传感器/气压/振动遥测按 telemetry_timeout
+        // 统一刷新，防止单路流中断后 valid 永久为 true（气压冻死误触 L1、旧故障位滞留等）。
+        state_.baro_altitude_valid =
+            IsTelemetryFresh(last_altitude_time_ms_, now_ms);
+        state_.estimator_status_valid =
+            IsTelemetryFresh(last_estimator_status_time_ms_, now_ms);
+        state_.sensors_status_valid =
+            IsTelemetryFresh(last_sensors_status_time_ms_, now_ms);
+        state_.vibration_valid =
+            IsTelemetryFresh(last_vibration_time_ms_, now_ms);
     }
 
     // 断连/Stop 时统一失效全部易变遥测与 Home。
@@ -1581,6 +1605,9 @@ private:
         state_.warn_statustext_text.clear();
         state_.warn_statustext_time_ms = 0;
         state_.distance_valid = false;
+        state_.distance_time_valid = false;
+        state_.distance_time_ms = 0;
+        heartbeat_seen_ = false;
         last_statustext_log_text_.clear();
         last_statustext_log_ms_ = 0;
         statustext_suppressed_ = 0;
@@ -1611,6 +1638,10 @@ private:
         last_gps_time_ms_ = 0;
         last_battery_time_ms_ = 0;
         last_rc_time_ms_ = 0;
+        last_altitude_time_ms_ = 0;
+        last_estimator_status_time_ms_ = 0;
+        last_sensors_status_time_ms_ = 0;
+        last_vibration_time_ms_ = 0;
     }
 
     // 心跳超时：置断开、清命令与易变遥测，并发布最终快照。
@@ -1770,6 +1801,11 @@ private:
     uint64_t last_gps_time_ms_ = 0;
     uint64_t last_battery_time_ms_ = 0;
     uint64_t last_rc_time_ms_ = 0;
+    uint64_t last_altitude_time_ms_ = 0;
+    uint64_t last_estimator_status_time_ms_ = 0;
+    uint64_t last_sensors_status_time_ms_ = 0;
+    uint64_t last_vibration_time_ms_ = 0;
+    bool heartbeat_seen_ = false;
     bool rc_link_present_ = false;
     /// 解锁上升沿已置位、等待第一帧局部位置来锁定起飞基准（见 CaptureTakeoffReference）。
     bool takeoff_ref_pending_ = false;

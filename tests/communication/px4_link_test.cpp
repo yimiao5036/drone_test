@@ -610,20 +610,14 @@ TEST(Px4LinkTest, TelemetryMessagesPopulateFlightStateSnapshot) {
     EXPECT_EQ(snapshot.home_lat_1e7, home.latitude);
     EXPECT_EQ(snapshot.home_lon_1e7, home.longitude);
     EXPECT_EQ(snapshot.home_altitude_mm, home.altitude);
-    // HOME_POSITION.z：未锁起飞快照（地面待命/空中重连）时的退化高度基准
+    // HOME_POSITION.z：未观测到解锁上升沿时的退化高度基准
     EXPECT_TRUE(snapshot.home_local_z_valid);
     EXPECT_FLOAT_EQ(snapshot.home_local_z_m, home.z);
-    // 本用例已解锁（armed=true），已锁定起飞快照 local.z，优先于 HOME_POSITION.z
-    EXPECT_TRUE(snapshot.takeoff_ref_valid);
-    EXPECT_FLOAT_EQ(snapshot.takeoff_ref_local_z_m, local.z);
+    // 2026-12-03 P0-3：建链首条心跳即为 armed=true（未观测过 disarmed→armed 上升沿），
+    // 不得把未知高度锁成起飞快照，基准应退化到 HOME_POSITION.z。
+    EXPECT_FALSE(snapshot.takeoff_ref_valid);
     ASSERT_TRUE(common::RelativeAltitudeBaseZ(snapshot).has_value());
     EXPECT_DOUBLE_EQ(*common::RelativeAltitudeBaseZ(snapshot),
-                     static_cast<double>(local.z));
-    // 未锁起飞快照时应退化到 HOME_POSITION.z
-    auto without_takeoff_ref = snapshot;
-    without_takeoff_ref.takeoff_ref_valid = false;
-    ASSERT_TRUE(common::RelativeAltitudeBaseZ(without_takeoff_ref).has_value());
-    EXPECT_DOUBLE_EQ(*common::RelativeAltitudeBaseZ(without_takeoff_ref),
                      static_cast<double>(home.z));
     // EKF 投影参考锚点（GPS_GLOBAL_ORIGIN）：值与收到计数
     EXPECT_TRUE(snapshot.ned_ref_valid);
@@ -1807,6 +1801,143 @@ TEST(Px4LinkTest, GlobalPositionDoesNotOverwriteFreshLocalVelocity) {
     EXPECT_FLOAT_EQ(state.vx_mps, 4.f);
     EXPECT_FLOAT_EQ(state.vy_mps, 5.f);
     EXPECT_FLOAT_EQ(state.vz_mps, 6.f);
+    link.Stop();
+}
+
+// 回归用例（2026-12-03 P0-3）：空中建链/重连收到首条 armed=true 心跳时，不得把空中
+// 高度误锁为起飞高度/气压基准；只有观测过 disarmed → armed 上升沿且在地面时才锁定。
+TEST(Px4LinkTest, AirborneConnectDoesNotLockTakeoffRefWhileGroundArmingDoes) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 500ms;
+    config.telemetry_timeout = 500ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    // 1) 首条心跳直接 armed=true + 空中 15m（模拟空中重连/进程重启）
+    std::vector<uint8_t> airborne =
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, /*armed=*/true, 6, 0);
+    mavlink_local_position_ned_t local{};
+    local.z = -15.f;
+    AppendEncoded(encoder, &airborne,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_local_position_ned_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &local);
+                  });
+    mavlink_altitude_t alt{};
+    alt.altitude_monotonic = 315.f;
+    alt.altitude_relative = 15.f;
+    AppendEncoded(encoder, &airborne,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &alt);
+                  });
+    ASSERT_TRUE(terminal.Write(airborne));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.connected && s.local_position_valid && s.baro_altitude_valid;
+    }, 500ms));
+    EXPECT_FALSE(link.LatestState().takeoff_ref_valid)
+        << "首条心跳即为 armed 不得把空中 15m 锁为起飞基准";
+    EXPECT_FALSE(link.LatestState().baro_takeoff_ref_valid)
+        << "首条心跳即为 armed 不得把空中气压锁为起飞基准";
+
+    // 2) 落地 disarmed 后再地面解锁（false → true 上升沿）→ 应正常锁定起飞基准
+    std::vector<uint8_t> ground_disarmed =
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, /*armed=*/false, 3, 0);
+    local.z = -2.5f;
+    AppendEncoded(encoder, &ground_disarmed,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_local_position_ned_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &local);
+                  });
+    alt.altitude_monotonic = 300.f;
+    alt.altitude_relative = 0.f;
+    AppendEncoded(encoder, &ground_disarmed,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &alt);
+                  });
+    ASSERT_TRUE(terminal.Write(ground_disarmed));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return !s.armed && std::fabs(s.local_z_m - (-2.5f)) < 1e-3f;
+    }, 500ms));
+
+    const auto arm_bytes =
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, /*armed=*/true, 6, 0);
+    ASSERT_TRUE(terminal.Write(arm_bytes));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.takeoff_ref_valid && s.baro_takeoff_ref_valid;
+    }, 500ms));
+    EXPECT_FLOAT_EQ(link.LatestState().takeoff_ref_local_z_m, -2.5f);
+    EXPECT_FLOAT_EQ(link.LatestState().baro_takeoff_ref_monotonic_m, 300.f);
+    link.Stop();
+}
+
+// 回归用例（2026-12-03 P0-4）：ALTITUDE / ESTIMATOR_STATUS / SYS_STATUS / VIBRATION
+// 四路遥测在单路断流超过 telemetry_timeout 后必须失效（valid=false），不得永久滞留。
+TEST(Px4LinkTest, ExtendedTelemetryStreamsExpireOnTimeout) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 1500ms;
+    config.telemetry_timeout = 120ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    std::vector<uint8_t> init =
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, /*armed=*/false, 3, 0);
+    mavlink_altitude_t alt{};
+    alt.altitude_monotonic = 260.f;
+    AppendEncoded(encoder, &init,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &alt);
+                  });
+    mavlink_estimator_status_t est{};
+    est.flags = 1;
+    AppendEncoded(encoder, &init,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_estimator_status_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &est);
+                  });
+    mavlink_sys_status_t sys{};
+    sys.onboard_control_sensors_present = 0x3F;
+    sys.onboard_control_sensors_health = 0x3F;
+    AppendEncoded(encoder, &init,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_sys_status_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &sys);
+                  });
+    mavlink_vibration_t vib{};
+    vib.vibration_z = 2.f;
+    AppendEncoded(encoder, &init,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_vibration_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &vib);
+                  });
+    ASSERT_TRUE(terminal.Write(init));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.baro_altitude_valid && s.estimator_status_valid &&
+               s.sensors_status_valid && s.vibration_valid;
+    }, 500ms));
+
+    // 只续发心跳不续发四路遥测，超过 telemetry_timeout(120ms) 后四路 valid 必须全清。
+    for (int i = 0; i < 4; ++i) {
+        std::this_thread::sleep_for(60ms);
+        ASSERT_TRUE(terminal.Write(
+            EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    }
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return !s.baro_altitude_valid && !s.estimator_status_valid &&
+               !s.sensors_status_valid && !s.vibration_valid;
+    }, 500ms));
+    EXPECT_TRUE(link.IsConnected());
     link.Stop();
 }
 

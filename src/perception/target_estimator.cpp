@@ -717,7 +717,25 @@ struct TargetEstimator::Impl {
         }
         const uint64_t observation_time_ms =
             target.header.receive_time_ms - target.transport_age_ms;
-        // 视觉融合开启后，视觉更新会把滤波状态时刻推前；此后到达的地面站观测
+        LinearTargetMeasurement measurement;
+        if (!BuildMeasurement(target, measurement)) {
+            return;
+        }
+
+        // 先检查是否需要因目标切换或旧状态过期而重置滤波器（2026-12-03 P0-8 修复）：
+        // 若先判 observation_time_ms < state_time_ms 再 ResetFilterState()，视觉推前的
+        // 旧目标时刻会把新目标首包标为 degraded 并跳过写 state_time_ms，导致 state_time_ms
+        // 锁死在 0、后续所有包因 dt > 10s 被卡尔曼永久拒收。
+        if (filter.IsInitialized() &&
+            (target.target_id != target_id || now_ms >= valid_until_ms)) {
+            const bool id_changed = target.target_id != target_id;
+            ResetFilterState();
+            SPDLOG_INFO("目标估计器重新初始化: reason={} target_id={}",
+                        id_changed ? "target_id_changed" : "previous_state_expired",
+                        target.target_id);
+        }
+
+        // 视觉融合开启后，视觉更新会把滤波状态时刻推前；此后到达的同目标地面站观测
         //（obs=receive−transport_age）必然“早于状态”，直接拒绝会让地面站链路
         // 在有效期内饿死。降级：不回溯 Predict，在状态时刻原地 Update
         //（误差上界≈目标速度×时间差）。开关关闭时保持原有拒绝行为。
@@ -736,26 +754,13 @@ struct TargetEstimator::Impl {
             }
         }
 
-        LinearTargetMeasurement measurement;
-        if (!BuildMeasurement(target, measurement)) {
-            return;
-        }
-
-        if (filter.IsInitialized() &&
-            (target.target_id != target_id || now_ms >= valid_until_ms)) {
-            const bool id_changed = target.target_id != target_id;
-            ResetFilterState();
-            SPDLOG_INFO("目标估计器重新初始化: reason={} target_id={}",
-                        id_changed ? "target_id_changed" : "previous_state_expired",
-                        target.target_id);
-        }
-
         // 方案 A（2026-11-06）：显式速度位只喂前馈，不喂卡尔曼——滤波器只吃位置，
         // 速度由 ground_velocity_* 独立提供（见下方前馈可用性段）。
         const LinearTargetMeasurement filter_measurement =
             WithoutExplicitVelocity(measurement);
+        const bool initializing = !filter.IsInitialized();
         bool accepted = false;
-        if (!filter.IsInitialized()) {
+        if (initializing) {
             accepted = filter.Initialize(filter_measurement);
         } else {
             const double dt_seconds =
@@ -797,8 +802,8 @@ struct TargetEstimator::Impl {
         target_id = target.target_id;
         last_ground_boot_id = target.ground_station_boot_id;
         last_update_seq = target.update_seq;
-        if (!ground_out_of_order_degraded) {
-            state_time_ms = observation_time_ms;  // 降级时不回退状态时刻
+        if (initializing || !ground_out_of_order_degraded) {
+            state_time_ms = observation_time_ms;  // 首次初始化必写时刻；降级时不回退状态时刻
         }
         last_observed_ms = std::max(last_observed_ms, observation_time_ms);
         valid_until_ms = target_valid_until;

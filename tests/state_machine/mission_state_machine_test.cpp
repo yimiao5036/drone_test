@@ -9543,4 +9543,329 @@ TEST(MissionStateMachineTest, EstimatorGuard_RejectsReturnHomeCommandWhileFrozen
     machine.Stop();
 }
 
+// 回归（P0-1）：估计器保护触发或重试期间，飞手已处于人工模式（POSCTL/STABILIZED 等）
+// 时，机载不得下发 AUTO.LOITER(176) 抢回控制权。
+TEST(MissionStateMachineTest, EstimatorGuard_DoesNotSendHoldWhenPilotInManualMode) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeHoldGuardTestConfig(100ms));
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    const uint64_t t0 = TestMonotonicMs();
+    // 1) 初始在 Offboard 空中建立状态，进入 S5。
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -5.f, t0));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kGpsApproach);
+    std::this_thread::sleep_for(120ms);
+
+    // 2) 飞手已切人工 POSCTL(mode=3) 且同拍发生 z 跳变：必须锁存降级，但 0 次 176。
+    auto manual_jump = MakeEstimatorGuardFlight(-14.f, t0 + 100);
+    manual_jump.flight_mode = 3;  // POSCTL
+    manual_jump.flight_sub_mode = 0;
+    ASSERT_TRUE(PublishFlight(flight_topic, manual_jump));
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline &&
+           !machine.EstimatorDegraded()) {
+        std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded()) << "人工模式下发生跳变仍应置位降级锁存";
+
+    // 持续多个 retry 周期保持人工模式，验证全程 0 次 176。
+    for (int round = 0; round < 5; ++round) {
+        auto keep_manual = MakeEstimatorGuardFlight(-14.f, TestMonotonicMs());
+        keep_manual.flight_mode = 3;  // POSCTL
+        keep_manual.flight_sub_mode = 0;
+        ASSERT_TRUE(PublishFlight(flight_topic, keep_manual));
+        std::this_thread::sleep_for(80ms);
+    }
+    EXPECT_EQ(CountCommands(sender, 176U), 0U)
+        << "飞手已在人工模式时，估计器保护不得发送 AUTO.LOITER(176) 抢控";
+    machine.Stop();
+}
+
+// 回归（P0-5a）：即使当前处于 S2 READY，只要存在残留锁存（例如 estimator_degraded_），
+// 65020 type=2 重置命令不得早退跳过清状态，必须真正清掉残留锁存。
+TEST(MissionStateMachineTest, ResetStateCommandClearsResidualLatchInReadyState) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    common::Topic<common::MissionCommand> command_topic;
+    FakeCommandSender sender;
+    auto config = MakeHoldGuardTestConfig(150ms);
+    config.mission.reset_reboot_px4 = false;  // 验证只清状态分支也能真正清掉残留锁存
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetMissionCommandInput(command_topic);
+    machine.SetCommandSender(&sender);
+    auto ack_subscription = machine.MissionCommandAckOutput().Subscribe(8);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 先触发估计器降级锁存，再落回 S2 READY（模拟地面残留锁存）。
+    const uint64_t t0 = TestMonotonicMs();
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -5.f, t0));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kGpsApproach);
+    std::this_thread::sleep_for(120ms);
+    ASSERT_TRUE(PublishEstimatorGuardFlight(flight_topic, -14.f, t0 + 100));
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 1500ms));
+    ASSERT_TRUE(machine.EstimatorDegraded());
+
+    machine.ForceStateForTest(common::MissionState::kReady);
+    auto grounded = MakeGroundedFlight();
+    ASSERT_TRUE(PublishFlight(flight_topic, grounded));
+    std::this_thread::sleep_for(120ms);
+    ASSERT_EQ(machine.CurrentState(), common::MissionState::kReady);
+    ASSERT_TRUE(machine.EstimatorDegraded());
+
+    // 下发 65020 type=2：不得早退，必须清掉 EstimatorDegraded。
+    common::MissionCommand reset_cmd;
+    reset_cmd.protocol_version = 1;
+    reset_cmd.command_id = 505001U;
+    reset_cmd.type = common::MissionCommandType::kResetState;
+    ASSERT_GT(command_topic
+                  .Publish(std::make_shared<const common::MissionCommand>(
+                      reset_cmd))
+                  .delivered_count,
+              0U);
+
+    std::optional<common::MissionCommandAck> received_ack;
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline && !received_ack.has_value()) {
+        if (auto msg = ack_subscription.TryTake()) {
+            received_ack = **msg;
+            break;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    ASSERT_TRUE(received_ack.has_value());
+    EXPECT_EQ(received_ack->result, common::MissionCommandResult::kAccepted)
+        << "存在残留降级锁存时不得按 kCompleted 早退，必须走真实重置分支";
+    EXPECT_FALSE(machine.EstimatorDegraded())
+        << "READY 态存在残留降级锁存时，65020 type=2 必须清状态而非早退";
+    machine.Stop();
+}
+
+// 回归（P0-5b）：S4 起飞段已离地消费架次后再次接地并中止，不得静默回 S2 READY，
+// 必须封口到 S14 DISARMED，等待地面站显式 65020 重置。
+TEST(MissionStateMachineTest, TakeoffAbortAfterAirborneLandedClosesToDisarmed) {
+    AssignmentHarness harness(MakeTakeoffTestConfig(100ms, 2000ms, 2000ms,
+                                                    5000ms, /*height=*/5.0,
+                                                    /*climb=*/0.5));
+    ASSERT_TRUE(harness.Start(/*with_control=*/true,
+                              /*with_estimation=*/true));
+    ASSERT_TRUE(harness.Send(MakeAssignment(505)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kArming)
+                    .has_value());
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 1));
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/false,
+                                                 /*landed=*/true)));
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 2));
+    // 离地进入 S4（此时 consumed_airborne_mission 置 true）。
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/true,
+                                                 /*landed=*/false)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kTakeoff)
+                    .has_value());
+    std::this_thread::sleep_for(120ms);
+
+    // 在 S4 已离地后再次触地并退出 Offboard（模拟起飞未达标后触地中止）。
+    auto touched_down = MakeGroundedFlight();
+    touched_down.armed = false;
+    touched_down.landed = true;
+    touched_down.landed_state_valid = true;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, touched_down));
+
+    EXPECT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kDisarmed, 2500ms)
+                    .has_value())
+        << "S4 已离地消费架次后接地中止必须封口至 S14 DISARMED，不得回 S2 READY";
+}
+
+// 回归（P0-6）：S4 爬升高度超调（local_z_m < goal_z - handover_m）时，
+// 不得继续下发负值（向上）垂直速度前馈导致正反馈持续拉高。
+TEST(MissionStateMachineTest, TakeoffClimbOvershootDoesNotFeedUpwardVelocity) {
+    AssignmentHarness harness(MakeTakeoffTestConfig(100ms, 2000ms, 2000ms,
+                                                    5000ms, /*height=*/3.0,
+                                                    /*climb=*/0.8));
+    ASSERT_TRUE(harness.Start(/*with_control=*/true,
+                              /*with_estimation=*/true));
+    ASSERT_TRUE(harness.Send(MakeAssignment(506)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kArming)
+                    .has_value());
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 1));
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/false,
+                                                 /*landed=*/true)));
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 2));
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/true,
+                                                 /*landed=*/false)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kTakeoff)
+                    .has_value());
+
+    const float goal_z = kTakeoffOriginZ - 3.0f;
+    // 注入明显超调（比目标高出 2m：local_z_m = goal_z - 2.0）。
+    auto overshot = MakeOffboardFlight(/*armed=*/true, /*landed=*/false);
+    overshot.local_x_m = kTakeoffOriginX;
+    overshot.local_y_m = kTakeoffOriginY;
+    overshot.local_z_m = goal_z - 2.0f;
+    overshot.vz_mps = 0.0f;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, overshot));
+
+    // 清空此前意图，验证超调后的新意图不再携带向上速度前馈且目标锁定在 goal_z。
+    std::this_thread::sleep_for(120ms);
+    while (harness.intent_subscription.TryTake().has_value()) {
+    }
+    bool saw_post_overshoot_intent = false;
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto message = harness.intent_subscription.WaitTakeFor(50ms);
+        if (!message) {
+            continue;
+        }
+        const auto& intent = **message;
+        if (intent.type != common::ControlIntentType::kTakeoff) {
+            continue;
+        }
+        saw_post_overshoot_intent = true;
+        EXPECT_EQ(intent.feedforward_valid_mask & common::kVelocityValidDown, 0)
+            << "S4 超调高于目标高度时不得继续输出向上垂直速度前馈";
+        EXPECT_NEAR(intent.target_z, goal_z, 0.05f)
+            << "S4 超调后目标高度应回压到 goal_z";
+        break;
+    }
+    EXPECT_TRUE(saw_post_overshoot_intent) << "应观测到超调后的 S4 意图";
+}
+
+// 回归（P0-7）：S5/S10 空中控制任务期间飞手切出 Offboard（人工接管）时，
+// 必须立刻停发意图、撤销控制权、阻止 187 发射并转入被动 S13 观察降落。
+TEST(MissionStateMachineTest, AirborneTaskManualTakeoverStopsIntentsAndBlocksS10Fire) {
+    auto config = MakeTakeoffTestConfig(100ms, 2000ms, 2000ms, 5000ms,
+                                        /*height=*/0.5, /*climb=*/0.5);
+    config.test_hooks_enabled = true;
+    config.interception.enabled = true;
+    AssignmentHarness harness(config);
+    ASSERT_TRUE(harness.Start(/*with_control=*/true,
+                              /*with_estimation=*/true));
+    ASSERT_TRUE(harness.Send(MakeAssignment(507)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kArming)
+                    .has_value());
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 1));
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/false,
+                                                 /*landed=*/true)));
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 2));
+    auto arrived = MakeOffboardFlight(/*armed=*/true, /*landed=*/false);
+    arrived.local_z_m = kTakeoffOriginZ - 0.5f;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, arrived));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kGpsApproach, 4000ms)
+                    .has_value());
+
+    // 先确认飞手在 S5 切人工 POSCTL 时立刻让权退出到被动 S13。
+    auto manual_flight = arrived;
+    manual_flight.flight_mode = 3;  // POSCTL
+    manual_flight.flight_sub_mode = 0;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, manual_flight));
+
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kLanding, 2000ms)
+                    .has_value())
+        << "S5 空中人工接管必须立刻让权转入被动 S13 观察降落";
+
+    // 清空历史意图，确认让权后不再发布任何意图，且 control_authority=0，无 187 发射。
+    std::this_thread::sleep_for(150ms);
+    while (harness.intent_subscription.TryTake().has_value()) {
+    }
+    const auto status = WaitForStatus(
+        harness.status_subscription,
+        [](const common::MissionStatus& value) {
+            return value.state == common::MissionState::kLanding &&
+                   value.control_authority == 0U;
+        },
+        1500ms);
+    EXPECT_TRUE(status.has_value())
+        << "人工接管后 65013 必须报告 control_authority=0";
+    EXPECT_FALSE(harness.intent_subscription.WaitTakeFor(250ms).has_value())
+        << "人工接管后不得继续发布控制意图";
+    EXPECT_EQ(CountCommands(harness.sender, 187U), 0U)
+        << "人工接管后不得触发 187 发射";
+
+    // 再验证若直接处于 S10 发射执行态且仍为人工模式，同样阻止 187 发射并立即退回 S13。
+    harness.machine.ForceStateForTest(common::MissionState::kInterceptExecuting);
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, manual_flight));
+    EXPECT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kLanding, 2000ms)
+                    .has_value())
+        << "S10 处于人工模式时必须立刻退出至 S13";
+    std::this_thread::sleep_for(150ms);
+    EXPECT_EQ(CountCommands(harness.sender, 187U), 0U)
+        << "人工模式下处于 S10 不得发出 187 发射指令";
+}
+
+// 回归（P0-10）：S3 地面预热阶段触发围栏越界（无论 action 为 kReturn 还是 kHold），
+// 必须走 AbortTakeoff 在地面中止，不得转入 S12 爬升返航。
+TEST(MissionStateMachineTest, FenceViolationDuringArmingAbortsOnGroundInsteadOfReturnHome) {
+    auto config = MakeFenceTestConfig(common::FenceAction::kReturn);
+    config.takeoff.bootstrap_lead = 2000ms;
+    config.takeoff.bootstrap_timeout = 10000ms;
+    AssignmentHarness harness(config);
+    ASSERT_TRUE(harness.Start(/*with_control=*/true,
+                              /*with_estimation=*/true, MakeFenceFlight()));
+    ASSERT_TRUE(harness.fence_topic
+                    .Publish(std::make_shared<const common::FenceZone>(
+                        MakeSquareZone(10, 1, common::FenceAction::kReturn,
+                                       100.0)))
+                    .accepted);
+    ASSERT_TRUE(WaitForFenceZone(harness.machine, 10));
+
+    // 先在区域内受理 65014 进入 S3 ARMING。
+    ASSERT_TRUE(harness.Send(MakeAssignment(510)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kArming, 2000ms)
+                    .has_value());
+
+    // 在 S3 地面未离地期间把位置放到区域外：必须走 AbortTakeoff 回 S2 READY，
+    // 绝不能转入 S12 RETURN_HOME 导致在地面触发返航爬升。
+    auto ground_outside = MakeFenceFlight();
+    ground_outside.local_x_m = 500.0f;
+    ground_outside.local_y_m = 0.0f;
+    ground_outside.armed = false;
+    ground_outside.landed = true;
+    ground_outside.landed_state_valid = true;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, ground_outside));
+
+    bool saw_return_home = false;
+    bool saw_ready = false;
+    const auto deadline = std::chrono::steady_clock::now() + 2500ms;
+    while (std::chrono::steady_clock::now() < deadline && !saw_ready) {
+        auto message = harness.status_subscription.WaitTakeFor(50ms);
+        if (!message) {
+            continue;
+        }
+        if ((*message)->state == common::MissionState::kReturnHome) {
+            saw_return_home = true;
+        }
+        if ((*message)->state == common::MissionState::kReady) {
+            saw_ready = true;
+        }
+    }
+    EXPECT_FALSE(saw_return_home)
+        << "S3 地面阶段围栏越界绝不得进入 S12 RETURN_HOME";
+    EXPECT_TRUE(saw_ready)
+        << "S3 地面未解锁围栏越界应经 AbortTakeoff 安全中止回 S2 READY";
+}
+
 }  // namespace

@@ -1387,4 +1387,86 @@ TEST_F(FlightControllerBootstrapTest, DoesNotEnterWithStaleTakeoffIntent) {
     EXPECT_GT(controller_.RejectedIntentCount(), 0u);
 }
 
+// 回归（P0-11a）：位置意图携带有效速度前馈（动态前瞻点）时，位置引导限速
+// 保留硬速限 cap，不再叠加静态航点 √(2·a·d) 减速曲线拖慢引导点；同时验证
+// reason_code 变化会立即重新锚定当前实际位置。
+TEST(FlightControllerPositionGuideP0Test,
+     FeedforwardLookaheadSkipsStaticBrakingAndReasonChangeReanchors) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.coast_timeout = 1000ms;
+    config.max_accel_mps2 = 1.5;
+    config.position_guide_speed_mps = 6.0;
+    config.enable_position_velocity_feedforward = true;
+    config.max_feedforward_mps = 4.0;
+
+    common::Topic<common::ControlIntent> intents;
+    MockPx4Link px4_link;
+    px4_link.SetState(MakeOffboardSnapshot());  // local=(0,0,-5)
+
+    FlightController controller(config);
+    controller.SetInput(intents);
+    controller.SetPx4LinkSource(&px4_link);
+    auto output = controller.SetpointOutput().Subscribe(64);
+
+    uint64_t now_ms = 1000;
+    // 1) 前瞻点仅领先 0.5m，但速度前馈 3.0 m/s、相位上限 3.5 m/s：
+    //    静态 √(2*1.5*0.5)=1.225 m/s → 50ms 仅 0.061m；
+    //    跳过静态减速后按 cap=3.5 m/s 推进 → 50ms 推进 0.175m（> 0.15m）。
+    common::ControlIntent lookahead;
+    lookahead.type = common::ControlIntentType::kPositionGuide;
+    lookahead.control_source = 0;
+    lookahead.reason_code = common::kControlIntentReasonRequestControl | 7U;
+    lookahead.target_x = 0.5f;
+    lookahead.target_y = 0.0f;
+    lookahead.target_z = -5.0f;
+    lookahead.max_speed_mps = 3.5f;
+    lookahead.feedforward_vx_mps = 3.0f;
+    lookahead.feedforward_vy_mps = 0.0f;
+    lookahead.feedforward_valid_mask =
+        static_cast<uint8_t>(common::kVelocityValidNorth |
+                             common::kVelocityValidEast);
+    lookahead.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(lookahead))
+            .accepted);
+
+    controller.TestTick(now_ms);
+    auto first_msg = output.TryTake();
+    ASSERT_TRUE(first_msg.has_value());
+    const auto& first = **first_msg;
+    EXPECT_NEAR(first.x, 3.5f * 0.05f, 1e-4f)
+        << "带速度前馈的动态前瞻点应按相位上限 cap 推进，不得被静态 √(2·a·d) 减速压低";
+    // 同步验证 P0-11b：valid_for_ms 遵循 intent_timeout(300ms)，不再被 2*period(100ms) 截断。
+    EXPECT_EQ(first.header.valid_for_ms, 300U)
+        << "Setpoint 有效期应对齐 intent_timeout，避免截断 px4.setpoint_timeout_ms";
+
+    // 2) 切换 reason_code（例如 S5=7 → 目标丢失原地保持=9），飞机实际位置在 x=5.0：
+    //    必须立即重新锚定到实际位置 5.0，不得从旧引导点 0.175 缓慢爬过去。
+    now_ms += 50;
+    auto moved = MakeOffboardSnapshot();
+    moved.local_x_m = 5.0f;
+    px4_link.SetState(moved);
+
+    common::ControlIntent hold;
+    hold.type = common::ControlIntentType::kPositionGuide;
+    hold.control_source = 0;
+    hold.reason_code = common::kControlIntentReasonRequestControl | 9U;
+    hold.target_x = 5.0f;
+    hold.target_y = 0.0f;
+    hold.target_z = -5.0f;
+    hold.max_speed_mps = 3.5f;
+    hold.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(hold))
+            .accepted);
+
+    controller.TestTick(now_ms);
+    auto second_msg = output.TryTake();
+    ASSERT_TRUE(second_msg.has_value());
+    EXPECT_NEAR((*second_msg)->x, 5.0f, 1e-4f)
+        << "同控制源同类型但原因码变化时，位置引导必须重新锚定当前实际位置";
+}
+
 }  // namespace drone::control

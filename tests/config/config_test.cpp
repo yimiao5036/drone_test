@@ -1314,6 +1314,8 @@ TEST(ConfigTest, FenceSectionOverridesDefaults) {
     EXPECT_DOUBLE_EQ(config.fence.target_outside_release_m, 40.0);
     EXPECT_EQ(config.fence.target_outside_release_hold.count(), 5000);
     EXPECT_EQ(config.fence.violation_action, drone::common::FenceAction::kLand);
+    // 2026-12-03 P0-2：相对路径按可执行文件目录解析，不得拼成 config/config/zone.json。
+    EXPECT_EQ(config.fence.zone_cache_path, "/opt/drone/config/zone.json");
     std::filesystem::remove(path);
 }
 

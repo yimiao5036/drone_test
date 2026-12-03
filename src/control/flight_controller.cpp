@@ -862,45 +862,67 @@ private:
         // 仅当意图携带相位上限（max_speed_mps>0）时启用：引导点从当前实际
         // 位置按 min(相位上限, 控制器硬上限) 逐拍推进到目标，避免目标点阶跃
         // 时 PX4 用自己的 MPC_XY_VEL_MAX 冲过去（0082 实测 8 m/s）。
-        // 终端减速：接近目标时按 v=√(2·a·d) 收敛，防过冲。
+        // 终端减速：静态航点接近目标时按 v=√(2·a·d) 收敛，防过冲；
+        // 2026-12-03 P0-11：若意图携带有效速度前馈（如 S5 动态前瞻点 / S4 爬升斜坡），
+        // 上游已按速度律生成前瞻目标，仅保留硬速限 cap 防止目标跳变，不再叠加静态
+        // √(2·a·d) 减速曲线以免引导点滞后于速度前馈引发位置环与前馈对抗。
         if (std::isfinite(intent.max_speed_mps) && intent.max_speed_mps > 0.f) {
             const double cap =
                 IntentSpeedCap(intent, config_.position_guide_speed_mps);
             const double dt_s =
                 static_cast<double>(config_.period.count()) / 1000.0;
-            // 引导点初始化：首拍 / 来源类型变化 / 间隔过大（刹停后恢复）时
-            // 从 PX4 当前实际位置起步；无有效局部位置时直接从目标起步。
+            const uint32_t guide_reason = intent.reason_code & 0xFFU;
+            const bool ff_active =
+                config_.enable_position_velocity_feedforward &&
+                !fence_target_clamped;
+            const bool has_horiz_ff =
+                ff_active &&
+                ((intent.feedforward_valid_mask &
+                  (common::kVelocityValidNorth | common::kVelocityValidEast)) !=
+                 0);
+            const bool has_vert_ff =
+                ff_active &&
+                ((intent.feedforward_valid_mask & common::kVelocityValidDown) !=
+                 0);
+            // 引导点初始化：首拍 / 来源/类型/原因码变化 / 间隔过大（刹停后恢复）时
+            // 从 PX4 当前实际位置起步；无有效局部位置时直通目标并保持
+            // guide_valid_=false，待下一拍有有效位置时立即重新锚定。
             if (!guide_valid_ ||
                 intent.control_source != last_guide_source_ ||
-                intent.type != last_guide_type_ || now_ms <= last_guide_ms_ ||
+                intent.type != last_guide_type_ ||
+                guide_reason != last_guide_reason_ ||
+                now_ms <= last_guide_ms_ ||
                 now_ms - last_guide_ms_ >
                     static_cast<uint64_t>(config_.coast_timeout.count())) {
                 if (state.local_position_valid) {
                     guide_x_ = static_cast<double>(state.local_x_m);
                     guide_y_ = static_cast<double>(state.local_y_m);
                     guide_z_ = static_cast<double>(state.local_z_m);
+                    guide_valid_ = true;
                     SPDLOG_INFO(
                         "位置引导限速启动: cap={:.2f}m/s vz_cap={:.2f}m/s "
-                        "起点=({:.2f},{:.2f},{:.2f}) 目标=({:.2f},{:.2f},{:.2f})",
+                        "reason={} 起点=({:.2f},{:.2f},{:.2f}) "
+                        "目标=({:.2f},{:.2f},{:.2f})",
                         cap, std::min(cap, config_.position_guide_vz_mps),
-                        guide_x_, guide_y_, guide_z_, target_x, target_y,
-                        target_z);
+                        guide_reason, guide_x_, guide_y_, guide_z_, target_x,
+                        target_y, target_z);
                 } else {
-                    // 无局部位置（门禁未通过时不该走到这里）：直通目标，
-                    // 下一拍有位置后重新从实际位置起步。
                     guide_x_ = target_x;
                     guide_y_ = target_y;
                     guide_z_ = target_z;
+                    guide_valid_ = false;
                 }
-                guide_valid_ = true;
             }
             const double dx = target_x - guide_x_;
             const double dy = target_y - guide_y_;
             const double dz = target_z - guide_z_;
             const double horiz = std::hypot(dx, dy);
-            const double horiz_step =
-                std::min(cap, std::sqrt(2.0 * config_.max_accel_mps2 * horiz)) *
-                dt_s;
+            const double horiz_rate =
+                has_horiz_ff
+                    ? cap
+                    : std::min(cap,
+                               std::sqrt(2.0 * config_.max_accel_mps2 * horiz));
+            const double horiz_step = horiz_rate * dt_s;
             if (horiz <= horiz_step || horiz < 1e-6) {
                 guide_x_ = target_x;
                 guide_y_ = target_y;
@@ -910,11 +932,13 @@ private:
             }
             const double vz_cap =
                 std::min(cap, config_.position_guide_vz_mps);
-            const double vz_step =
-                std::min(vz_cap,
-                         std::sqrt(2.0 * config_.max_accel_mps2 *
-                                   std::fabs(dz))) *
-                dt_s;
+            const double vz_rate =
+                has_vert_ff
+                    ? vz_cap
+                    : std::min(vz_cap,
+                               std::sqrt(2.0 * config_.max_accel_mps2 *
+                                         std::fabs(dz)));
+            const double vz_step = vz_rate * dt_s;
             if (std::fabs(dz) <= vz_step) {
                 guide_z_ = target_z;
             } else {
@@ -925,6 +949,7 @@ private:
             target_z = guide_z_;
             last_guide_source_ = intent.control_source;
             last_guide_type_ = intent.type;
+            last_guide_reason_ = guide_reason;
             last_guide_ms_ = now_ms;
         } else {
             guide_valid_ = false;  // 无限速语义：位置直通（历史行为）
@@ -1031,8 +1056,12 @@ private:
     void Publish(common::Px4Setpoint setpoint, uint64_t now_ms) {
         setpoint.header.sequence = ++setpoint_sequence_;
         setpoint.header.receive_time_ms = now_ms;
-        setpoint.header.valid_for_ms =
-            static_cast<uint64_t>(config_.period.count()) * 2;
+        // 2026-12-03 P0-11：设定值有效期对齐 intent_timeout（至少 2 拍），
+        // 避免 period_ms=50 时 2*period=100ms 截断 px4.setpoint_timeout_ms(500ms)
+        // 导致轻微调度抖动即丢 Offboard 设定值。
+        setpoint.header.valid_for_ms = static_cast<uint64_t>(
+            std::max<int64_t>(config_.intent_timeout.count(),
+                              config_.period.count() * 2));
         // 坐标系契约：本控制器输出的位置/速度设定值统一为局部 NED
         // （frame_id=3，编码见 include/common/types.h）。Px4Link 的
         // IsSetpointStructurallyValid 强制核验该值——缺失会使全部设定值被
@@ -1064,6 +1093,7 @@ private:
     bool guide_valid_ = false;
     uint8_t last_guide_source_ = 0;
     common::ControlIntentType last_guide_type_ = common::ControlIntentType::kNone;
+    uint32_t last_guide_reason_ = 0;
     uint64_t last_guide_ms_ = 0;
     uint64_t setpoint_sequence_ = 0;
     bool state_machine_requested_ = false;  ///< 状态机显式请求锁存（reason_code bit31）

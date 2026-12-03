@@ -1980,11 +1980,12 @@ AppConfig LoadAppConfig(const std::string& path,
         config.stereo_rectify =
             LoadStereoRectifyMatrices(config.stereo_ranger.rectify_matrices_path);
     }
-    // 围栏区域缓存路径与 config.json 同目录解析（生产部署即 <exe>/config/）。
-    // 缓存缺失不阻塞启动：机载按 kNoZone 上报，等地面站 65018 下发落盘。
-    if (config.fence.enabled) {
+    // 围栏区域缓存路径按可执行文件目录解析（与 config.h 注释及 models/ 口径一致，
+    // 例如 "config/zone.json" → "<exe>/config/zone.json"，避免二次拼接成
+    // config/config/zone.json；绝对路径原样保留）。enabled=false 时也解析以便 65019 回读。
+    if (!config.fence.zone_cache_path.empty()) {
         config.fence.zone_cache_path =
-            ResolveAdjacentPath(ConfigDirectoryOf(path), config.fence.zone_cache_path);
+            ResolveAssetPath(config.fence.zone_cache_path, executable_directory);
     }
     // 视觉融合装配：enabled 由 runtime 开关写入；fxb_m_px 从校正矩阵拷贝
     //（深度系数单一真源，不进 JSON）；填充后复核 Validate（enabled 时要求

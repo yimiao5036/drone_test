@@ -163,5 +163,19 @@ TEST(DroneApplicationTest, EstimationInputsBoundWhenAllSourcesPresent) {
     EXPECT_FALSE(snapshot.setpoint_bound_to_px4);
 }
 
+// 回归（P0-2）：AppConfig.fence 必须透传到 MissionStateMachine，不得丢失为默认配置。
+TEST(DroneApplicationTest, FenceConfigIsPassedToStateMachine) {
+    test::LogCapture capture;
+    auto config = MakeControlAssemblyConfig(false);
+    config.fence.enabled = false;
+    config.fence.zone_cache_path = "/tmp/p0_2_custom_zone_cache.json";
+    DroneApplication application(std::move(config));
+    EXPECT_EQ(
+        capture.Count("任务状态机围栏区域输入已绑定: enabled=false "
+                      "cache=/tmp/p0_2_custom_zone_cache.json"),
+        1)
+        << "DroneApplication::BuildComponents 必须将 config_.fence 传递给状态机";
+}
+
 }  // namespace
 }  // namespace drone::application

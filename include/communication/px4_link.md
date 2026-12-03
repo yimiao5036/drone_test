@@ -540,6 +540,7 @@ false）。
 - 过期设定值停止重发；
 - 非 NED、姿态、NaN/Inf 和 yaw 选择冲突拒绝；
 - R1 专项（2026-11-25）：`AltitudeUsesMonotonicNotAmslForBaroAgl`（`altitude_amsl` 随 EKF 跳变而 `altitude_monotonic` 不动时 `BaroAboveTakeoffM()` 不跳变，且起飞后重复低空帧不覆写基准）、`WarnStatustextNotOverwrittenByInfoAndClearedOnDisconnect`（`INFO` 不覆盖 `warn_statustext_*`，断连同步清零）、`GlobalPositionDoesNotOverwriteFreshLocalVelocity`（新鲜 `LOCAL_POSITION_NED` 速度不被 `GLOBAL_POSITION_INT` 覆写）。
+- 2026-12-03 P0-3/P0-4 回归：`AirborneConnectDoesNotLockTakeoffRefWhileGroundArmingDoes`（引入 `heartbeat_seen_` 区分冷启动/重连首拍与地面真实解锁上升沿，`CaptureTakeoffReference` 拒绝在 `landed_state_valid && !landed` 时误锁空中高度为起飞基准）、`ExtendedTelemetryStreamsExpireOnTimeout`（`ALTITUDE`/`ESTIMATOR_STATUS`/`SYS_STATUS`/`VIBRATION` 超时经 `RefreshTelemetryValidity()` 自动清零有效位，断连 `InvalidateVolatileState()` 同步清理 `distance_time_valid/ms`）。
 
 运行：
 
