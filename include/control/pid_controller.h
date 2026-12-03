@@ -25,7 +25,11 @@ struct PidParams {
     double kd = 0.0;  // 微分增益
     double integral_limit = 0.0;        // 积分项限幅（<=0 表示不限幅）
     double derivative_filter_coef = 0.0;  // 微分一阶低通系数 ∈ [0,1)：越大滤波越强
-    double output_limit = 0.0;          // 输出限幅（<=0 表示不限幅）
+    double output_limit = 0.0;          // 对称输出限幅（<=0 表示不限幅）
+    // 可选非对称输出限幅（2026-12-03 P1-07）：min_output_limit < max_output_limit 时
+    // 优先于对称 output_limit 生效，使 anti-windup 在非对称接近/后退限幅下精确触发。
+    double min_output_limit = 0.0;
+    double max_output_limit = 0.0;
 };
 
 /// 位置式 PID 控制器

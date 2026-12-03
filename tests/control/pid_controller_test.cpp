@@ -120,4 +120,27 @@ TEST(PidControllerTest, ResetClearsEverything) {
     EXPECT_DOUBLE_EQ(pid.Update(3.0, 1.0), 3.0 + 3.0);  // kp·e + ki·∫e
 }
 
+// 回归（P1-07）：非对称输出限幅（如后退 -1.0 / 前进 +3.0）下，
+// 负向输出在 -1.0 即触发 anti-windup 冻结积分，不得卷绕到 -3.0。
+TEST(PidControllerTest, AsymmetricLimitsTriggerAntiWindupAtNegativeBound) {
+    PidParams p;
+    p.kp = 0.5;
+    p.ki = 1.0;
+    p.kd = 0.0;
+    p.integral_limit = 10.0;
+    p.output_limit = 3.0;
+    p.min_output_limit = -1.0;
+    p.max_output_limit = 3.0;
+    PidController pid(p);
+
+    // 连续 20 拍大负误差：输出钳在 -1.0，积分应在首拍触达 -1.0 后立即冻结。
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_DOUBLE_EQ(pid.Update(-5.0, 0.1), -1.0);
+    }
+    // 误差翻正 (+2.0)：kp*2 = +1.0，若积分未卷绕（保持 0），首拍输出立即可正；
+    // 若旧实现对负向按 -3.0 判饱和，积分已卷绕到 -2.5+，首拍输出仍为负。
+    EXPECT_GT(pid.Update(2.0, 0.1), 0.5)
+        << "非对称限幅下负向饱和点(-1.0)应立即冻结积分，误差翻正后立即恢复正向响应";
+}
+
 }  // namespace

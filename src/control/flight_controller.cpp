@@ -741,12 +741,27 @@ private:
         setpoint.x = static_cast<float>(vx_slew_.Limit(vx, dt_s));
         setpoint.y = static_cast<float>(vy_slew_.Limit(vy, dt_s));
         setpoint.z = static_cast<float>(vz_slew_.Limit(vz, dt_s));
-        // 航向通道透传（互斥约束沿用 Px4Link 现有校验：use_yaw 与
-        // use_yaw_rate 不得同时为 true，违例由 Px4Link 拒发）。
-        setpoint.use_yaw = intent.yaw_deg != 0.f;
+        // 航向通道透传（2026-12-03 P1-12：显式裁决 yaw 与 yaw_rate 互斥，
+        // 避免两者同时为 true 被 Px4Link::IsSetpointStructurallyValid 整帧拒发）。
+        setpoint.use_yaw = intent.yaw_valid || intent.yaw_deg != 0.f;
         setpoint.yaw_deg = intent.yaw_deg;
         setpoint.use_yaw_rate = intent.yaw_rate_dps != 0.f;
         setpoint.yaw_rate_dps = intent.yaw_rate_dps;
+        if (setpoint.use_yaw && setpoint.use_yaw_rate) {
+            if (intent.yaw_valid) {
+                setpoint.use_yaw_rate = false;
+                setpoint.yaw_rate_dps = 0.f;
+            } else {
+                setpoint.use_yaw = false;
+                setpoint.yaw_deg = 0.f;
+            }
+            const uint64_t count = ++clamped_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN(
+                    "飞行控制器速度意图航向通道冲突（yaw 与 yaw_rate 同置），已按优先级裁决 累计={}",
+                    count);
+            }
+        }
         setpoint.valid = true;
         last_source_ = intent.control_source;
         last_type_ = intent.type;
@@ -826,12 +841,18 @@ private:
         // 钳到上限后设定值落到地面以下，表现为“起飞爬升超时→AUTO.LAND”。
         // 只有多边形自带高度带上限时才钳制：圆形围栏已随 2026-10-29 裁决删除，
         // 高度保护统一由地面站区域高度带承担（无区域/无上限则不额外钳制）。
-        if (zone_active && zone.alt_max_m > 0.0) {
+        if (zone_active && (zone.alt_max_m > 0.0 ||
+                            (zone.altitude_reference == 0U &&
+                             zone.alt_min_m > 0.0))) {
             double base_z = 0.0;
             bool altitude_known = true;
             if (zone.altitude_reference == 0U) {
+                // 2026-12-03 P1-12：AMSL 基准无 ned_ref_valid 时不再退化为 base_z=0，
+                // 避免把海拔高度带误当相对地面高度导致严重误钳制。
                 if (state.ned_ref_valid) {
                     base_z = static_cast<double>(state.ned_ref_alt_mm) * 1e-3;
+                } else {
+                    altitude_known = false;
                 }
             } else if (const auto takeoff_base = common::RelativeAltitudeBaseZ(state);
                        takeoff_base.has_value() && state.local_position_valid) {
@@ -841,7 +862,7 @@ private:
             }
             if (altitude_known) {
                 const double altitude_m = base_z - target_z;
-                if (altitude_m > zone.alt_max_m) {
+                if (zone.alt_max_m > 0.0 && altitude_m > zone.alt_max_m) {
                     target_z = base_z - zone.alt_max_m;
                     // 高度同样属于围栏：垂直前馈也要清空，避免"钳在高度带内、
                     // 前馈继续往上顶"的同类对抗。
@@ -854,6 +875,20 @@ private:
                             "基准={} 本拍速度前馈已清零 累计={}",
                             altitude_m, zone.alt_max_m,
                             zone.altitude_reference == 0U ? "AMSL" : "起飞点", count);
+                    }
+                } else if (zone.altitude_reference == 0U &&
+                           zone.alt_min_m > 0.0 &&
+                           altitude_m < zone.alt_min_m) {
+                    // 2026-12-03 P1-12：AMSL 高度带下限钳制（相对起飞点仍不钳下限以保障起降）。
+                    target_z = base_z - zone.alt_min_m;
+                    fence_target_clamped = true;
+                    ++clamped_count_;
+                    const uint64_t count = ++fence_clamped_count_;
+                    if (ShouldLogThrottled(count)) {
+                        SPDLOG_WARN(
+                            "飞行控制器围栏高度下限钳制: h={:.2f} < 区域下限={:.2f} "
+                            "基准=AMSL 本拍速度前馈已清零 累计={}",
+                            altitude_m, zone.alt_min_m, count);
                     }
                 }
             }
@@ -929,6 +964,18 @@ private:
             } else {
                 guide_x_ += dx / horiz * horiz_step;
                 guide_y_ += dy / horiz * horiz_step;
+            }
+            // 2026-12-03 P1-12：凹多边形内两点连线可能穿出围栏，推进引导点后再次钳回界内。
+            if (zone_active) {
+                const common::Vec2Ned clamped_guide = fence::ClampIntoPolygon(
+                    zone.vertices, common::Vec2Ned{guide_x_, guide_y_},
+                    config_.fence_margin_m);
+                if (std::hypot(clamped_guide.north_m - guide_x_,
+                               clamped_guide.east_m - guide_y_) > 1e-6) {
+                    guide_x_ = clamped_guide.north_m;
+                    guide_y_ = clamped_guide.east_m;
+                    fence_target_clamped = true;
+                }
             }
             const double vz_cap =
                 std::min(cap, config_.position_guide_vz_mps);
@@ -1014,19 +1061,21 @@ private:
                         horizontal, config_.max_feedforward_mps, count);
                 }
             }
+            // 2026-12-03 P1-12：垂直前馈上限取 min(max_feedforward_mps, position_guide_vz_mps)，
+            // 避免生产高水平前馈上限（10 m/s）放任垂直前馈超速爬升/急降。
+            const double max_ff_vz = std::min(config_.max_feedforward_mps,
+                                              config_.position_guide_vz_mps);
             const double ff_vz_before_clamp = static_cast<double>(ff_vz);
             if ((ff_mask & common::kVelocityValidDown) != 0 &&
-                std::fabs(ff_vz_before_clamp) >
-                    config_.max_feedforward_mps + kClampEps) {
+                std::fabs(ff_vz_before_clamp) > max_ff_vz + kClampEps) {
                 ff_vz = ff_vz_before_clamp > 0.0
-                            ? static_cast<float>(config_.max_feedforward_mps)
-                            : static_cast<float>(-config_.max_feedforward_mps);
+                            ? static_cast<float>(max_ff_vz)
+                            : static_cast<float>(-max_ff_vz);
                 const uint64_t count = ++clamped_count_;
                 if (ShouldLogThrottled(count)) {
                     SPDLOG_WARN(
                         "飞行控制器前馈垂直分量钳制: |vz|={:.2f} > max={:.2f} 累计={}",
-                        std::fabs(ff_vz_before_clamp),
-                        config_.max_feedforward_mps, count);
+                        std::fabs(ff_vz_before_clamp), max_ff_vz, count);
                 }
             }
         }
@@ -1039,13 +1088,29 @@ private:
         setpoint.feedforward_vy_mps = ff_vy;
         setpoint.feedforward_vz_mps = ff_vz;
         setpoint.feedforward_valid_mask = ff_mask;
-        // 航向通道透传（互斥约束同速度式，沿用 Px4Link 现有校验）。
+        // 航向通道透传（2026-12-03 P1-12：显式裁决 yaw 与 yaw_rate 互斥，
+        // 避免两者同置导致 Px4Link 整帧拒发设定值）。
         // 2026-10-29：显式 yaw_valid 优先（可表达正北 0°），兼容历史
         // "yaw_deg != 0 即指定航向"的约定（视觉/S6 冻结等旧路径仍按旧值填）。
         setpoint.use_yaw = intent.yaw_valid || intent.yaw_deg != 0.f;
         setpoint.yaw_deg = intent.yaw_deg;
         setpoint.use_yaw_rate = intent.yaw_rate_dps != 0.f;
         setpoint.yaw_rate_dps = intent.yaw_rate_dps;
+        if (setpoint.use_yaw && setpoint.use_yaw_rate) {
+            if (intent.yaw_valid) {
+                setpoint.use_yaw_rate = false;
+                setpoint.yaw_rate_dps = 0.f;
+            } else {
+                setpoint.use_yaw = false;
+                setpoint.yaw_deg = 0.f;
+            }
+            const uint64_t count = ++clamped_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN(
+                    "飞行控制器位置意图航向通道冲突（yaw 与 yaw_rate 同置），已按优先级裁决 累计={}",
+                    count);
+            }
+        }
         setpoint.valid = true;
         last_source_ = intent.control_source;
         last_type_ = intent.type;

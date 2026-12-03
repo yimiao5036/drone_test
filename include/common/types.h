@@ -326,6 +326,8 @@ struct FlightStateSnapshot {
     // 全部是新增字段，不改变既有语义，现有消费方（围栏/健康/地面站）无需改动。
     bool local_position_time_valid = false;  ///< LOCAL_POSITION_NED 已有到达时间
     uint64_t local_position_time_ms = 0;     ///< 最近一帧 LOCAL_POSITION_NED 单调时钟
+    bool attitude_time_valid = false;        ///< ATTITUDE 已有到达时间（2026-12-03 P1-03）
+    uint64_t attitude_time_ms = 0;           ///< 最近一帧 ATTITUDE 单调时钟
     bool estimator_status_valid = false;     ///< ESTIMATOR_STATUS(230) 已收到
     uint16_t estimator_flags = 0;            ///< ESTIMATOR_STATUS.flags，退化位见 MAV_ESTIMATOR_STATUS_FLAGS
     float estimator_vel_ratio = 0.f;         ///< 归一化新息检验比：>1 表示该路不可信

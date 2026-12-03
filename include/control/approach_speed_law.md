@@ -140,3 +140,16 @@ ctest --test-dir build -R 'ApproachSpeedLaw|SpeedLaw' --output-on-failure
   `vertical_accel_cap_mps2` 是主要旋钮；水平律修改不应影响垂直。
 - 修改本模块时同步：`docs/接近段速度律-数学分析-2026-11-09.md` §6、
   `docs/追踪算法-接近段速度律实现说明-2026-11-11.md`、`include/config/配置管理.md`。
+
+## 2026-12-03 P1-06 修复（内部状态泄漏与制动符号）
+
+- `penetrated_` 在距离退回 `standoff_m + 1 m` 之外后解除。原实现只置位不清零，
+  单次瞬态穿透会**永久**放开 slew 提能到 9.8 m/s²。
+- `best_distance_m_` 在目标远去 >5 m 时重定为当前距离并刷新
+  `last_progress_ms_`。原实现只减不增，换目标/目标逃脱后「停滞」判据永久失效。
+- `target_need_hold_` 改为带平滑衰减（`kTargetNeedDecayMps2PerS = 0.5`），
+  不再被单次瞬态永久锁死峰値。
+- `GuardedBrakingSpeed` 的距离参数由 `distance + standoff_m - 0.5` 修正为
+  `max(0, distance - standoff_m)`。原式把可用制动距离反向放大约 `2·standoff_m`
+  （4 m 间距下多算 7.7 m），近距时虚放接近速度。
+- 回归用例：`ApproachSpeedLawTest.GuardedBrakingUsesDistanceMinusStandoffAndPenetrationClears`。

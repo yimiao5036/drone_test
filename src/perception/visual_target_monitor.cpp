@@ -170,6 +170,12 @@ struct VisualTargetMonitor::Impl {
             return;
         }
         state = next;
+        // 2026-12-03 P1-01：掉出锁定或退回搜索时清空平滑器状态，
+        // 防止下次捕获新目标首帧混入旧目标像素坐标残影。
+        if (next == common::VisualTargetState::kLost ||
+            next == common::VisualTargetState::kSearching) {
+            smoothing_initialized = false;
+        }
         state_log_pending = true;
         ++state_transition_count;
     }
@@ -227,9 +233,13 @@ struct VisualTargetMonitor::Impl {
         const uint64_t now_ms = SteadyNowMs();
         ++observation_count;
         last_observation_ms = now_ms;
-        frame_sequence = observation.frame_sequence;
         frame_width = observation.frame_width;
         frame_height = observation.frame_height;
+        // 2026-12-03 P1-01：仅在真实检出帧推进 frame_sequence，
+        // 防止 LOCKED 漏检宽限期内空帧递增 frame_sequence 导致下游虚增锁定帧数。
+        if (observation.detected) {
+            frame_sequence = observation.frame_sequence;
+        }
 
         // 多候选只作诊断：当前按单目标约定已在上游取置信度最高者。
         if (observation.candidate_count > 1) {
@@ -309,11 +319,19 @@ struct VisualTargetMonitor::Impl {
         }
     }
 
-    common::VisualTargetStatus BuildStatus(uint64_t now_ms) const {
+    common::VisualTargetStatus BuildStatus(uint64_t /*now_ms*/) const {
         common::VisualTargetStatus status;
         status.header.sequence = status_sequence + 1;
-        status.header.source_time_ms = now_ms;
-        status.header.receive_time_ms = now_ms;
+        // 2026-12-03 P1-01：不用定时发布时刻 now_ms 伪造新鲜度，否则会架空下游
+        // visual_stale_ms=200ms 判据：
+        // - LOCKED 态填最近一次真实检出时刻 last_seen_ms（防漏检宽限期冻结坐标假新鲜）；
+        // - 其他态填最近一次观测到达时刻 last_observation_ms（断流时停止推进）。
+        const uint64_t freshness_ms =
+            (state == common::VisualTargetState::kLocked && last_seen_ms > 0)
+                ? last_seen_ms
+                : last_observation_ms;
+        status.header.source_time_ms = freshness_ms;
+        status.header.receive_time_ms = freshness_ms;
         status.header.source_id = 0;
         status.header.health = 1;
         status.header.frame_id = 0;  // 像素坐标，不属于WGS84/NED等空间坐标系

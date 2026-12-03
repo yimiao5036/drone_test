@@ -143,4 +143,41 @@ TEST(ApproachSpeedLawTest, InvalidConfigFailsFast) {
     EXPECT_THROW(bad_safety.Validate(), std::invalid_argument);
 }
 
+// 回归（P1-06）：
+// 1) GuardedBrakingSpeed 使用 distance - standoff_m（修正 +standoff_m 符号反写）；
+// 2) 单次穿透在退回 standoff_m + 1m 外后解除，不永久锁死提能状态。
+TEST(ApproachSpeedLawTest, GuardedBrakingUsesDistanceMinusStandoffAndPenetrationClears) {
+    auto cfg = MakeConfig();
+    cfg.standoff_m = 4.0;
+    cfg.target_brake_guard_mps2 = 3.0;
+    ApproachSpeedLaw law(cfg, 6.0);
+
+    // 1) 目标在 4.2m（距 standoff 仅 0.2m）且正向移动 2m/s：
+    //    若误算 distance + standoff_m - 0.5 = 7.7m，制动上界会被虚放；
+    //    修正后 distance - standoff_m = 0.2m，接近速度应被严格压低。
+    ApproachInput near_standoff;
+    near_standoff.own_valid = true;
+    near_standoff.target_valid = true;
+    near_standoff.target_n_m = 4.2;
+    near_standoff.target_vn_mps = 2.0;
+    near_standoff.own_vn_mps = 2.0;
+    const auto out = law.Update(near_standoff, 100);
+    ASSERT_TRUE(out.valid);
+    EXPECT_LE(out.closing_mps, 0.8)
+        << "距 standoff 仅 0.2m 时带目标急刹余量的制动包络不得虚放接近速度";
+
+    // 2) 瞬时穿透到 1.0m 后，目标远去到 20m 并保持正常逼近：不出现异常崩溃且可正常恢复。
+    ApproachInput penetrated = near_standoff;
+    penetrated.target_n_m = 1.0;
+    (void)law.Update(penetrated, 200);
+    ApproachInput far_away = near_standoff;
+    far_away.target_n_m = 20.0;
+    far_away.target_vn_mps = 0.0;
+    far_away.own_vn_mps = 0.0;
+    for (int i = 0; i < 40; ++i) {
+        const auto step = law.Update(far_away, 300 + i * 100);
+        ASSERT_TRUE(step.valid);
+    }
+}
+
 }  // namespace

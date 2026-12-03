@@ -1941,5 +1941,111 @@ TEST(Px4LinkTest, ExtendedTelemetryStreamsExpireOnTimeout) {
     link.Stop();
 }
 
+// 回归用例（2026-12-03 P1-08 & P1-09）：
+// 1) 上锁下降沿（armed true->false）清空起飞基准与气压基准；
+// 2) CancelPendingCommands() 后紧接 SendCommand() 绝不能把新入队命令误删；
+// 3) target_component 不匹配本机（例如发给 QGC）的 COMMAND_ACK 必须被忽略。
+TEST(Px4LinkTest, DisarmClearsTakeoffRefsAndCancelDoesNotDeleteLaterSendCommand) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 1500ms;
+    config.command_ack_timeout = 500ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    // 1) 地面建链 → 解锁锁基准 → 上锁下降沿应立刻清空基准。
+    std::vector<uint8_t> ground =
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0);
+    mavlink_local_position_ned_t local{};
+    local.z = -1.0f;
+    AppendEncoded(encoder, &ground,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_local_position_ned_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &local);
+                  });
+    mavlink_altitude_t alt{};
+    alt.altitude_monotonic = 250.f;
+    alt.altitude_relative = 0.f;
+    AppendEncoded(encoder, &ground,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_altitude_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &alt);
+                  });
+    ASSERT_TRUE(terminal.Write(ground));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.connected && s.local_position_valid && s.baro_altitude_valid;
+    }, 500ms));
+
+    ASSERT_TRUE(terminal.Write(
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, true, 6, 0)));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.takeoff_ref_valid && s.baro_takeoff_ref_valid;
+    }, 500ms));
+
+    ASSERT_TRUE(terminal.Write(
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return !s.armed && !s.takeoff_ref_valid && !s.baro_takeoff_ref_valid;
+    }, 500ms))
+        << "上锁下降沿必须清空上一架次起飞基准与气压起飞基准";
+
+    // 2) CancelPendingCommands() 后紧接 SendCommand(176) → 176 必须被真实发出，不被延迟清空误删。
+    ASSERT_TRUE(
+        link.SendCommand(MAV_CMD_COMPONENT_ARM_DISARM, 1.f, 0.f, 0.f, 0.f, 0.f,
+                         0.f, 0.f));
+    link.CancelPendingCommands();
+    ASSERT_TRUE(
+        link.SendCommand(MAV_CMD_DO_SET_MODE, 1.f, 4.f, 6.f, 0.f, 0.f, 0.f, 0.f));
+
+    bool saw_do_set_mode = false;
+    const auto cmd_deadline = std::chrono::steady_clock::now() + 1000ms;
+    while (std::chrono::steady_clock::now() < cmd_deadline && !saw_do_set_mode) {
+        mavlink_message_t sent{};
+        if (!terminal.WaitForMessage(MAVLINK_MSG_ID_COMMAND_LONG, 100ms, &sent)) {
+            continue;
+        }
+        mavlink_command_long_t cmd{};
+        mavlink_msg_command_long_decode(&sent, &cmd);
+        if (cmd.command == MAV_CMD_DO_SET_MODE) {
+            saw_do_set_mode = true;
+        }
+    }
+    ASSERT_TRUE(saw_do_set_mode)
+        << "CancelPendingCommands() 后新入队的 DO_SET_MODE 不得被通信线程延迟清空误删";
+
+    // 3) 先回一条 target_system=255, target_component=190（发给 QGC）的 176 ACK → 必须忽略；
+    //    再回一条 target_system=1, target_component=191（发给本机）的 176 ACK → 正常匹配。
+    auto encode_ack = [&](uint8_t tgt_sys, uint8_t tgt_comp) {
+        std::vector<uint8_t> bytes;
+        mavlink_command_ack_t ack{};
+        ack.command = MAV_CMD_DO_SET_MODE;
+        ack.result = MAV_RESULT_ACCEPTED;
+        ack.target_system = tgt_sys;
+        ack.target_component = tgt_comp;
+        AppendEncoded(encoder, &bytes,
+                      [&](mavlink_status_t* status, mavlink_message_t* message) {
+                          return mavlink_msg_command_ack_encode_status(
+                              1, MAV_COMP_ID_AUTOPILOT1, status, message, &ack);
+                      });
+        return bytes;
+    };
+    const uint64_t matched_before = link.AckMatchCount();
+    ASSERT_TRUE(terminal.Write(encode_ack(255, 190)));
+    std::this_thread::sleep_for(80ms);
+    EXPECT_EQ(link.AckMatchCount(), matched_before)
+        << "发往其他系统/组件(255/190)的 COMMAND_ACK 不得误匹配本机在途命令";
+
+    ASSERT_TRUE(terminal.Write(encode_ack(config.onboard_system_id,
+                                          config.onboard_component_id)));
+    ASSERT_TRUE(WaitUntil([&link, matched_before] {
+        return link.AckMatchCount() == matched_before + 1;
+    }, 500ms));
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

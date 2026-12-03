@@ -1,4 +1,4 @@
-﻿# 视觉跟踪控制律（tracking_control_law + visual_tracking_shadow）
+# 视觉跟踪控制律（tracking_control_law + visual_tracking_shadow）
 
 > 对应实现：`include/control/`、`src/control/`（tracking_config / tracking_types /
 > line_of_sight / pid_controller / rate_limiter / staleness_checker /
@@ -159,4 +159,21 @@ python3 tools/tune_report.py /tmp/tune.csv    # 期望"全部指标达标"
    微分支路（kd=0.1 + 低通 0.2）配合 slew 2m/s² 提供阻尼。
 4. **遗留**：`d_exp_m` 已于 2026-11-11 由 10m 调整为 6.0m，并于 2026-11-30 调整为 4.0m
    （与 S9 射程窗口 2~8m 对齐）；PID 增益基于 10m 闭环特性整定，需按 4m 复跑本整定场景复核零过冲。
+
+## 2026-12-03 P1-07 修复（降级恢复猛冲 / 无距离闪烁 / 非对称抗饱和）
+
+- **降级即复位**：`FinishAndLog` 在模式切到 `kDegradedHold` 时调用
+  `ResetInternalControllers()`（PID 全清 + 航向/垂直/前向速率限幅器全清）。
+  原实现只在「判丢刹车」入口复位，姿态/视觉超龄降级恢复后会用降级前的
+  积分与限幅器状态**猛冲**。
+- **无距离闪烁清微分**：距离通道不可用分支由 `distance_pid_.ResetIntegral()`
+  改为 `distance_pid_.Reset()`（连微分历史一起清）。原实现保留
+  `prev_error_`，闪烁恢复瞬间 `(e − e_prev)/dt` 产生 D 项尖峰。
+- **非对称 anti-windup**：`PidParams` 新增 `min_output_limit` / `max_output_limit`；
+  `BuildDistancePidParams` 按 `retreat_velocity_limit_mps` 与
+  `approach_velocity_limit_mps` 分别设定。原实现把对称限幅取两者较大值
+  （前 3 / 后 1 m/s 时取 3），后退段在 `[-3,-1]` 区间**不触发** anti-windup，
+  积分持续卷绕。
+- 回归用例：`StaleDegradationResetsPidAndLimiters`、
+  `PidControllerTest.AsymmetricLimitsTriggerAntiWindupAtNegativeBound`。
 

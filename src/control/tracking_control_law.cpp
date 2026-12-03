@@ -55,7 +55,8 @@ const char* ModeName(ControlMode mode) {
     return "未知";
 }
 
-/// 由距离配置构造 PID 参数（§6.2）；输出限幅取接近/后退限幅的较大者
+/// 由距离配置构造 PID 参数（§6.2）；2026-12-03 P1-07 写入非对称限幅，
+/// 使后退段（-retreat_velocity_limit_mps）与接近段独立触发 anti-windup。
 PidParams BuildDistancePidParams(const TrackingConfig& cfg) {
     PidParams p;
     p.kp = cfg.distance.kp;
@@ -65,6 +66,8 @@ PidParams BuildDistancePidParams(const TrackingConfig& cfg) {
     p.derivative_filter_coef = cfg.distance.derivative_filter_coef;
     p.output_limit = std::max(cfg.distance.approach_velocity_limit_mps,
                               cfg.distance.retreat_velocity_limit_mps);
+    p.min_output_limit = -cfg.distance.retreat_velocity_limit_mps;
+    p.max_output_limit = cfg.distance.approach_velocity_limit_mps;
     return p;
 }
 
@@ -96,9 +99,22 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     ControlOutput out;
     out.mode = ControlMode::kVelocityHeading;  // 正常路径默认模式，分支可覆盖
 
+    auto ResetInternalControllers = [&]() {
+        distance_pid_.Reset();
+        yaw_deg_limiter_.Reset();
+        yaw_rate_limiter_.Reset();
+        vx_limiter_.Reset();
+        vz_limiter_.Reset();
+    };
+
     // 状态切换日志辅助：仅模式变化时打印（刹车进出、降级切换等）
     auto FinishAndLog = [&](const char* reason) {
         if (out.mode != last_mode_) {
+            // 2026-12-03 P1-07：进入降级保持时同步复位 PID 与速率限幅器，
+            // 防止姿态/视觉恢复瞬间沿用旧积分/旧限幅状态猛冲。
+            if (out.mode == ControlMode::kDegradedHold) {
+                ResetInternalControllers();
+            }
             spdlog::info("[ControlLaw] 状态切换: {} -> {} ({})",
                          ModeName(last_mode_), ModeName(out.mode), reason);
             last_mode_ = out.mode;
@@ -128,11 +144,7 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         no_distance_active_ = false;  // 刹车期间不计 kExit 无距离时长
         if (last_mode_ != ControlMode::kBrakeHover) {
             // 进入刹车：清积分与限幅器历史，恢复跟踪后指令从零渐变（S6 首条限幅）
-            distance_pid_.Reset();
-            yaw_deg_limiter_.Reset();
-            yaw_rate_limiter_.Reset();
-            vx_limiter_.Reset();
-            vz_limiter_.Reset();
+            ResetInternalControllers();
         }
         out.mode = ControlMode::kBrakeHover;  // 速度分量保持默认全零
         out.valid = true;
@@ -200,8 +212,9 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         out.vx_mps = Clamp(slewed, -cfg_.distance.retreat_velocity_limit_mps,
                            cfg_.distance.approach_velocity_limit_mps);
     } else {
-        // 无可用目标距离：清积分防饱和，按配置降级动作（§6.3）
-        distance_pid_.ResetIntegral();
+        // 无可用目标距离：2026-12-03 P1-07 清空 PID 完整状态（含微分历史），
+        // 避免无距离闪烁恢复瞬间用旧误差差分产生 D 项尖峰。
+        distance_pid_.Reset();
         switch (cfg_.distance.no_distance_action) {
             case NoDistanceAction::kHold:
                 // 保持：前向指令清零（安全占位语义；接入主工程后可改为保持当前速度）

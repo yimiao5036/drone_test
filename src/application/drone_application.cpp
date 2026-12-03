@@ -725,10 +725,23 @@ void DroneApplication::Stop() {
     }
 
     SPDLOG_INFO("主程序开始停止");
-    // 注意：PX4 链路是飞行快照与电池等遥测的生产者，必须在状态机/控制器
-    // （消费者）之后停止。若先停 PX4，状态机在停机窗口内会看到遥测陈旧，
-    // 触发“飞行中电池中止”并打 RETURN_HOME/LANDING 告警（2026-11-02 P1：
-    // 0082 实机 Ctrl+C 时复现，reason=16）。这里先停止视频等其余生产者。
+    // 2026-12-03 P1-11：先停所有控制/决策消费者（飞行控制器、任务状态机、直控发射、
+    // 视觉跟踪影子），再停视频/双目/视觉/健康生产者，最后停地面站与 PX4 遥测生产者：
+    // 1) 杜绝空中停机窗口内视频/视觉/健康先断引发状态机误判视觉断流刹车；
+    // 2) 仍严格保证 PX4 链路最后停止，停机窗口内不会产生遥测陈旧误触发（2026-11-02 P1）。
+    if (flight_controller_ != nullptr) {
+        flight_controller_->Stop();
+    }
+    if (mission_state_machine_ != nullptr) {
+        mission_state_machine_->Stop();
+    }
+    if (gcs_net_fire_ != nullptr) {
+        gcs_net_fire_->Stop();
+    }
+    if (visual_tracking_shadow_ != nullptr) {
+        visual_tracking_shadow_->Stop();
+    }
+
     if (camera_ != nullptr) {
         camera_->Stop();
         decoder_->Stop();
@@ -750,29 +763,13 @@ void DroneApplication::Stop() {
         visual_monitor_->Stop();
     }
 
-    // 视觉跟踪影子在视觉状态源停止后停止。
-    if (visual_tracking_shadow_ != nullptr) {
-        visual_tracking_shadow_->Stop();
-    }
-
     StopHealthReporter();
     if (health_manager_ != nullptr) {
         health_manager_->Stop();
     }
 
-    // 健康生产者停止后再停止其消费者；状态机意图的消费者（飞行控制器）先停。
-    if (flight_controller_ != nullptr) {
-        flight_controller_->Stop();
-    }
-    if (mission_state_machine_ != nullptr) {
-        mission_state_machine_->Stop();
-    }
     if (target_estimator_ != nullptr) {
         target_estimator_->Stop();
-    }
-    // 直控发射服务是地面站指令的消费者、回执的生产者，先于地面站链路停止。
-    if (gcs_net_fire_ != nullptr) {
-        gcs_net_fire_->Stop();
     }
     if (ground_station_link_ != nullptr) {
         ground_station_link_->Stop();

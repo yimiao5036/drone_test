@@ -1266,5 +1266,70 @@ TEST(TargetEstimatorVelocityValidityTest, TargetResetClearsVelocityValidity) {
     EXPECT_EQ(state.velocity_valid_mask, 0U);
 }
 
+// 回归（P1-03）：
+// 1) 即使 10Hz 快照 header.receive_time_ms 新鲜，只要 attitude_time_ms 超过
+//    flight_state_max_age_ms，视觉融合必须拒绝（防止僵死姿态反投影）；
+// 2) 视觉观测落后于最新快照时，应按 obs_time_ms 从历史快照插值对齐位姿。
+TEST(TargetEstimatorFusionTest,
+     VisualFusionRejectsStaleAttitudeTimestampAndAlignsPoseToObservationTime) {
+    auto cfg = MakeFusionConfig();
+    cfg.visual.flight_state_max_age_ms = std::chrono::milliseconds(150);
+    FusionFixture f(cfg);
+    ASSERT_TRUE(f.estimator.Start());
+    f.InitByGroundTarget();
+
+    // 1) 快照接收时间新鲜，但 attitude_time_ms 滞后 400ms → 必须拒绝。
+    const uint64_t now = NowMs();
+    auto stale_att = MakeFlightFull();
+    stale_att.header.receive_time_ms = now;
+    stale_att.attitude_time_valid = true;
+    stale_att.attitude_time_ms = now - 400;
+    stale_att.local_position_time_valid = true;
+    stale_att.local_position_time_ms = now;
+    ASSERT_TRUE(f.flight
+                    .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                        stale_att))
+                    .accepted);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    f.PublishVisual(MakeVisual(1, 5.0F, 0.0F, 0.0F, now));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(f.estimator.VisualUpdateCount(), 0U)
+        << "底层 ATTITUDE 时间戳超龄时不得以 10Hz 快照发布时间放行视觉融合";
+
+    // 2) 推入 t0(x=0) 与 t1=t0+100(x=10) 两帧健康快照，再发 obs_time=t0+50、z=5m：
+    //    对齐后自机 x≈5.0 → 目标北向应靠近 10.0m（若用最新帧 x=10 则会被拉到 15m）。
+    const uint64_t t1 = NowMs();
+    const uint64_t t0 = t1 - 100;
+    auto snap0 = MakeFlightFull();
+    snap0.local_x_m = 0.0F;
+    snap0.header.receive_time_ms = t0;
+    snap0.attitude_time_valid = true;
+    snap0.attitude_time_ms = t0;
+    snap0.local_position_time_valid = true;
+    snap0.local_position_time_ms = t0;
+    auto snap1 = MakeFlightFull();
+    snap1.local_x_m = 10.0F;
+    snap1.header.receive_time_ms = t1;
+    snap1.attitude_time_valid = true;
+    snap1.attitude_time_ms = t1;
+    snap1.local_position_time_valid = true;
+    snap1.local_position_time_ms = t1;
+    ASSERT_TRUE(
+        f.flight
+            .Publish(std::make_shared<const common::FlightStateSnapshot>(snap0))
+            .accepted);
+    ASSERT_TRUE(
+        f.flight
+            .Publish(std::make_shared<const common::FlightStateSnapshot>(snap1))
+            .accepted);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // 地面站初始在原点(0,0)，视觉 obs_time=t0+50（落在两帧正中），z=5m → 对齐观测北向=10m。
+    f.PublishVisual(MakeVisual(2, 5.0F, 0.0F, 0.0F, t0 + 50));
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+    EXPECT_NEAR(f.estimator.LastVisualInnovationM(), 10.0, 0.8)
+        << "视觉观测应按 obs_time_ms 插值对齐到 x≈5m（观测北向≈10m），而非最新帧 x=10m（15m）";
+    f.estimator.Stop();
+}
+
 }  // namespace
 }  // namespace drone::perception

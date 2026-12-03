@@ -102,10 +102,12 @@ struct CommandAckStatus {          // common/types.h
   `do_set_actuator_*` 在 `HandleCommandAck` / `CheckCommandTimeout` 的同一把锁内维护，
   只统计 `MAV_CMD_DO_SET_ACTUATOR(187)`：捕网复位等待跨越 S12~S14，期间
   AUTO.LAND(176)/DISARM(400) 的 ACK 不得覆盖 187 的终态；全局 `last_*` 仍用于通用诊断。
-- `CancelPendingCommands()` 只置原子取消标志，由链路通信线程在下一次循环自己执行
-  `ClearCommands()`（线程安全，不跨线程修改在途命令）。语义边界：**已写入串口的命令
-  无法撤回**；排队命令与未超时的在途命令最迟在下一次读超时后失效，因此取消在
-  ≤ 一次读超时内生效，返回后不再发送旧命令。
+- `CancelPendingCommands()` 在 `command_mutex_` 内**立即**清空关键队列与遥测队列，
+  并把 `cancel_before_sequence_` 置为当前 `next_command_sequence_`；通信线程随后只撤掉
+  序号 < 该水印的在途命令（**2026-12-03 P1-09 修复**）。原实现只置原子标志、由通信线程
+  延迟执行 `ClearCommands()`，与紧接着的 `SendCommand()` 存在竞态——会**误删取消后新入队
+  的命令**。语义边界：**已写入串口的命令无法撤回**；排队命令与未超时的在途命令最迟在
+  下一次读超时后失效。
 - `IPx4Link::LatestState()` 返回最近一次发布快照的拷贝，供 FlightController 控制权
   门禁做只读判断——门禁不订阅 `kFlightState` Topic，避免控制环路经 Topic 回环。
   未发布过快照时返回默认值（`connected=false`）。线程安全（互斥锁保护一次结构拷贝），
@@ -356,9 +358,11 @@ PX4 内部用它把局部坐标换算回经纬高。因此上文"帧 id=3 本地
 - `MAV_RESULT_IN_PROGRESS` 保持在途并刷新超时时间；
 - 超过 `command_ack_timeout` 增加 `AckTimeoutCount()`，更新 `AckStatus()`
   （`timeout_count`/`last_timeout_command`），丢弃该在途命令并继续队列；
-- `CancelPendingCommands()` 由状态机线程调用时只置原子标志，通信线程在检查 ACK 超时后、
-  发送下一条命令前清空排队与在途命令——保证本轮不会再发出旧命令；已写入串口的
-  命令无法撤回（≤ 一次读超时内生效）；
+- `CancelPendingCommands()` 由状态机线程调用时在 `command_mutex_` 内**同步**清空两队列并记录
+  序号水印 `cancel_before_sequence_`；通信线程只撤「序号 < 水印」的在途命令，
+  **不会误删取消返回后新入队的命令**（2026-12-03 P1-09）。已写入串口的命令无法撤回；
+- `HandleCommandAck()` 过滤 `target_system`/`target_component` 明确指向他机（如 QGC）
+  的 `COMMAND_ACK`（为 0 时按广播兼容放行），避免他机 ACK 误匹配本机在途命令（2026-12-03 P1-09）；
 - 队列满、未运行或未连接时拒绝外部命令；
 - 心跳断开和 Stop 清空排队/在途命令，禁止重连后恢复旧命令。
 
@@ -541,6 +545,7 @@ false）。
 - 非 NED、姿态、NaN/Inf 和 yaw 选择冲突拒绝；
 - R1 专项（2026-11-25）：`AltitudeUsesMonotonicNotAmslForBaroAgl`（`altitude_amsl` 随 EKF 跳变而 `altitude_monotonic` 不动时 `BaroAboveTakeoffM()` 不跳变，且起飞后重复低空帧不覆写基准）、`WarnStatustextNotOverwrittenByInfoAndClearedOnDisconnect`（`INFO` 不覆盖 `warn_statustext_*`，断连同步清零）、`GlobalPositionDoesNotOverwriteFreshLocalVelocity`（新鲜 `LOCAL_POSITION_NED` 速度不被 `GLOBAL_POSITION_INT` 覆写）。
 - 2026-12-03 P0-3/P0-4 回归：`AirborneConnectDoesNotLockTakeoffRefWhileGroundArmingDoes`（引入 `heartbeat_seen_` 区分冷启动/重连首拍与地面真实解锁上升沿，`CaptureTakeoffReference` 拒绝在 `landed_state_valid && !landed` 时误锁空中高度为起飞基准）、`ExtendedTelemetryStreamsExpireOnTimeout`（`ALTITUDE`/`ESTIMATOR_STATUS`/`SYS_STATUS`/`VIBRATION` 超时经 `RefreshTelemetryValidity()` 自动清零有效位，断连 `InvalidateVolatileState()` 同步清理 `distance_time_valid/ms`）。
+- 2026-12-03 P1-08/P1-09 回归：`DisarmClearsTakeoffRefsAndCancelDoesNotDeleteLaterSendCommand`——① `armed true→false` 下降沿清 `takeoff_ref_valid`/`baro_takeoff_ref_valid` 与两个 pending 标志（连续架次不再继承上一架次基准）；② `CancelPendingCommands()` 后紧接入队的 `DO_SET_MODE` 必须真实上线（序号水印只撤更早的在途命令）；③ 发往 `255/190`（QGC）的 `COMMAND_ACK` 不计入 `AckMatchCount()`，只有发往本机 `1/191` 的才匹配。
 
 运行：
 

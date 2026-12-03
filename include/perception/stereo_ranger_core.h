@@ -84,6 +84,8 @@ struct StereoRangerConfig {
     double near_pct = 90.0;    ///< 近端簇分位（%）
     double near_tol_px = 3.0;  ///< 近端簇容差（px）
     double smooth_alpha = 0.4; ///< EMA 系数 [0,1]；0=关闭
+    int ema_max_age_ms = 2000; ///< EMA 格点过期时长（ms，0=不按时间过期；2026-12-03 P1-02）
+    int ema_max_frame_gap = 60; ///< EMA 格点最大跨帧间隔（0=不按帧距过期；2026-12-03 P1-02）
 
     // ---- 诊断（开发阶段默认开，便于记录阶段耗时；生产置 false，同视频链约定）----
     bool collect_detailed_latency = true;   ///< 阶段耗时细分（remap/census/提点/匹配/聚合）

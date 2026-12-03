@@ -2468,6 +2468,11 @@ private:
                         TimeSyncStateName(previous_state),
                         TimeSyncStateName(time_sync_state_),
                         config_.time_sync_max_offset_jump.count());
+            // 2026-12-03 P1-10：已被拒收的突变样本不得再塞回空窗口，
+            // 否则单包不对称抖动后紧随的正常样本会被该脏样本拉大 jitter、拖慢重同步。
+            last_time_sync_sample_ns_ = sample.receive_time_ns;
+            PublishTimeSyncStatus(sample.receive_time_ns);
+            return;
         }
 
         time_sync_samples_.push_back(sample);

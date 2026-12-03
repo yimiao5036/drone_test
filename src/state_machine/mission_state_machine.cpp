@@ -789,6 +789,7 @@ public:
         arrival_stable_since_ms_ = 0;
         landing_command_sent_ = false;
         landing_command_ms_ = 0;
+        landing_ack_baseline_matched_ = 0;
         landing_takeover_ = false;
         landing_command_unavailable_logged_ = false;
         landing_command_fail_count_ = 0;
@@ -805,6 +806,7 @@ public:
         estimator_mode_attempts_ = 0;
         estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
         estimator_mode_ms_ = 0;
+        estimator_mode_ack_baseline_matched_ = 0;
         estimator_mode_unavailable_logged_ = false;
         estimator_degraded_since_ms_ = 0;
         estimator_freeze_diag_ms_ = 0;
@@ -1525,7 +1527,9 @@ private:
         }
         if (estimator_mode_attempts_ > 0) {
             const common::CommandAckStatus ack = command_sender_->AckStatus();
-            if (ack.last_command == kMavCmdDoSetMode &&
+            // 2026-12-03 P1-09：同时核对 matched_count > baseline，避免同毫秒或旧模式 176 ACK 跨模式错配。
+            if (ack.matched_count > estimator_mode_ack_baseline_matched_ &&
+                ack.last_command == kMavCmdDoSetMode &&
                 ack.last_time_ms >= estimator_mode_ms_ &&
                 ack.last_result == kMavResultAccepted) {
                 estimator_mode_confirmed_ = true;
@@ -1544,6 +1548,8 @@ private:
         }
         ++estimator_mode_attempts_;
         estimator_mode_ms_ = now_ms;
+        estimator_mode_ack_baseline_matched_ =
+            command_sender_->AckStatus().matched_count;
         const bool queued = command_sender_->SendCommand(
             kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled, kPx4MainModeAuto,
             kPx4SubModeAutoLoiter, 0.f, 0.f, 0.f, 0.f);
@@ -5877,14 +5883,24 @@ private:
         return perception::GeodeticToLocalNed(anchor, home);
     }
 
-    /// 发布返航位置意图（低位原因码 8；不带目标速度前馈）。
+    /// 发布返航位置意图（低位原因码 8）。
     /// heading_valid 时附带航向（S12 机头朝飞行方向，2026-10-29）。
     /// S12 返航位置意图（2026-11-03）：`max_speed_mps` 交给控制器位置引导限速，
     /// 爬升段传 `climb_rate_mps`、水平段传本拍速度剖面输出；悬停收口传 0（不推进）。
+    ///
+    /// **2026-12-03 P1-05①**：水平返航段同时下发沿指 Home 方向的水平速度前馈
+    /// （`ff_vn/ff_ve`）。背景：`return_home` 的速度剖面输出 `accel_plan_mps2`
+    /// 单步斜坡，但控制器位置引导限速还会叠加 `√(2·a·d)` 静态减速曲线并让
+    /// 引导点逐拍追赶——两层斜坡串联把有效加速度压掉近一个数量级（实飞
+    /// `0012` 5 s 才爬到 0.88 m/s）。带速度前馈后控制器走 P0-11 分支（保留硬
+    /// 速限、跳过静态减速曲线），剖面斜坡成为唯一加速度来源。爬升段与
+    /// 悬停收口仍不带前馈（垂直通道不需要，收口要停）。
     void PublishReturnHomeIntent(float x, float y, float z, uint64_t now_ms,
                                  bool heading_valid = false,
                                  float heading_deg = 0.f,
-                                 float max_speed_mps = 0.f) {
+                                 float max_speed_mps = 0.f,
+                                 float ff_vn_mps = 0.f,
+                                 float ff_ve_mps = 0.f) {
         PositionIntentTarget target;
         target.x = x;
         target.y = y;
@@ -5893,6 +5909,12 @@ private:
         target.yaw_valid = heading_valid;
         target.yaw_deg = heading_deg;
         target.max_speed_mps = max_speed_mps;
+        if (ff_vn_mps != 0.f || ff_ve_mps != 0.f) {
+            target.feedforward_vx_mps = ff_vn_mps;
+            target.feedforward_vy_mps = ff_ve_mps;
+            target.feedforward_valid_mask = static_cast<uint8_t>(
+                common::kVelocityValidNorth | common::kVelocityValidEast);
+        }
         PublishPositionIntent(target, now_ms, kReasonReturnHome);
     }
 
@@ -6137,29 +6159,46 @@ private:
         // 水平目标=当前位置不推进）；水平段走速度剖面——起步加速、超速减速、
         // 末端制动包络与低速档，全部由 return_speed_law 纯函数给出。
         float return_speed_mps = static_cast<float>(return_home_.climb_rate_mps);
+        // 指向 Home 的水平单位向量与剩余距离（水平返航段用于速度前馈）。
+        double home_dir_n = 0.0;
+        double home_dir_e = 0.0;
         if (!return_climb_phase_) {
-            const double remaining_m = std::hypot(
-                static_cast<double>(home_xy->north_m) -
-                    static_cast<double>(flight.local_x_m),
-                static_cast<double>(home_xy->east_m) -
-                    static_cast<double>(flight.local_y_m));
-            // 逐轴有限性降级：坏轴按 0 处理。若直接 hypot 出 NaN，剖面会被
-            // 当成"实测 0"从静止重新加速（std::max(0, NaN) 取 0），与实况背离。
-            const double ground_speed_mps =
-                std::hypot(std::isfinite(flight.vx_mps)
-                               ? static_cast<double>(flight.vx_mps)
-                               : 0.0,
-                           std::isfinite(flight.vy_mps)
-                               ? static_cast<double>(flight.vy_mps)
-                               : 0.0);
+            const double dx_home = static_cast<double>(home_xy->north_m) -
+                                   static_cast<double>(flight.local_x_m);
+            const double dy_home = static_cast<double>(home_xy->east_m) -
+                                   static_cast<double>(flight.local_y_m);
+            const double remaining_m = std::hypot(dx_home, dy_home);
+            if (remaining_m > 1e-3) {
+                home_dir_n = dx_home / remaining_m;
+                home_dir_e = dy_home / remaining_m;
+            }
+            // 2026-12-03 P1-05：向速度剖面传入沿指向 Home 方向的有符号投影速率
+            // （背离 Home 时按 0 计），避免高速背离 Home 转返航时把背离速率当成返航初速。
+            const double vx = std::isfinite(flight.vx_mps)
+                                  ? static_cast<double>(flight.vx_mps)
+                                  : 0.0;
+            const double vy = std::isfinite(flight.vy_mps)
+                                  ? static_cast<double>(flight.vy_mps)
+                                  : 0.0;
+            const double closing_speed_mps =
+                remaining_m > 1e-3
+                    ? std::max(0.0, (vx * dx_home + vy * dy_home) / remaining_m)
+                    : 0.0;
             return_speed_mps = UpdateReturnSpeed(
                 static_cast<float>(remaining_m),
-                static_cast<float>(ground_speed_mps), now_ms);
+                static_cast<float>(closing_speed_mps), now_ms);
         }
+        // P1-05①：水平返航段把剖面速率作为沿指 Home 方向的速度前馈下发；
+        // 爬升段/无方向时保持 0（不带前馈）。
+        const float ff_vn_mps =
+            static_cast<float>(return_speed_mps * home_dir_n);
+        const float ff_ve_mps =
+            static_cast<float>(return_speed_mps * home_dir_e);
         PublishReturnHomeIntent(static_cast<float>(target_x),
                                 static_cast<float>(target_y),
                                 static_cast<float>(target_z), now_ms,
-                                heading_valid, heading_deg, return_speed_mps);
+                                heading_valid, heading_deg, return_speed_mps,
+                                ff_vn_mps, ff_ve_mps);
 
         if (return_climb_phase_) {
             return;
@@ -6460,11 +6499,18 @@ private:
             return;
         }
         // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；推进速度按高度分档。
+        // 2026-12-03 P1-04：当高度源非纯 EKF（如测距雷达/真气压 AGL）时，
+        // 以实测 AGL 与目标 AGL 的差值换算至 PX4 local_z 坐标系，
+        // 避免地形起伏或高度基准偏置导致“空中干悬 120s”或“Offboard 压地”。
         const bool low_zone = geo->relative_alt_m <= landing_.descend_slow_zone_m;
         const double speed_limit = low_zone ? landing_.descend_slow_speed_mps
                                             : landing_.descend_speed_mps;
-        PublishLandingIntent(*geo, geo->base_z - landing_.descend_target_ag_m,
-                             speed_limit, now_ms);
+        const double descent_target_z =
+            (geo->height_source == common::HeightSource::kEkf)
+                ? (geo->base_z - landing_.descend_target_ag_m)
+                : (static_cast<double>(flight.local_z_m) +
+                   (geo->relative_alt_m - landing_.descend_target_ag_m));
+        PublishLandingIntent(*geo, descent_target_z, speed_limit, now_ms);
         landing_intent_unusable_streak_ = 0;
 
         // 6) 交段判据：高度到点 + 垂速收敛 + 水平误差达标，连续保持才交段。
@@ -6583,6 +6629,8 @@ private:
         if (!landing_handover_confirmed_ &&
             now_ms - landing_command_ms_ >=
                 static_cast<uint64_t>(return_home_.command_retry.count())) {
+            landing_ack_baseline_matched_ =
+                command_sender_->AckStatus().matched_count;
             const bool queued = command_sender_->SendCommand(
                 kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled, kPx4MainModeAuto,
                 kPx4SubModeAutoLand, 0.f, 0.f, 0.f, 0.f);
@@ -6600,11 +6648,11 @@ private:
             }
         }
         // 确认判据：模式观察（上面）或 ACK result=0。ACK 必须来自本段发出的
-        // 那次 DO_SET_MODE（时间戳不早于最近一次入队），避免用上一轮落地的旧
-        // ACK 误判"已接管"。
+        // 那次 DO_SET_MODE（matched_count 与时间戳均严格推进），避免用上一轮旧 ACK 错配。
         if (!landing_handover_confirmed_) {
             const common::CommandAckStatus ack = command_sender_->AckStatus();
-            if (ack.last_command == kMavCmdDoSetMode &&
+            if (ack.matched_count > landing_ack_baseline_matched_ &&
+                ack.last_command == kMavCmdDoSetMode &&
                 ack.last_time_ms >= landing_command_ms_) {
                 if (ack.last_result == 0) {
                     landing_handover_confirmed_ = true;
@@ -6754,6 +6802,7 @@ private:
             } else if (next_state == common::MissionState::kLanding) {
                 landing_command_sent_ = false;
                 landing_command_ms_ = 0;
+                landing_ack_baseline_matched_ = 0;
                 landing_takeover_ = return_px4_takeover_;
                 landing_command_unavailable_logged_ = false;
                 landing_command_fail_count_ = 0;
@@ -7183,6 +7232,7 @@ private:
     uint64_t estimator_mode_attempts_ = 0;
     uint64_t estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
     uint64_t estimator_mode_ms_ = 0;
+    uint64_t estimator_mode_ack_baseline_matched_ = 0;
     /// "命令接口未注入，不处置"告警只打一次（只读运行会每拍命中判据）。
     bool estimator_mode_unavailable_logged_ = false;
     /// 冻结存活摘要节流（10s 一条）。
@@ -7322,6 +7372,7 @@ private:
     uint64_t arrival_stable_since_ms_ = 0;  ///< 到达判据连续成立起点
     bool landing_command_sent_ = false;     ///< AUTO.LAND 曾成功入队
     uint64_t landing_command_ms_ = 0;       ///< 最近一次 AUTO.LAND 入队尝试时刻
+    uint64_t landing_ack_baseline_matched_ = 0;  ///< 本次 AUTO.LAND 入队前 ACK 计数基线
     bool landing_takeover_ = false;         ///< S13 由 PX4 接管（不再发 AUTO.LAND）
     bool landing_command_unavailable_logged_ = false;  ///< 命令接口未注入只报一次
     uint64_t landing_command_fail_count_ = 0;          ///< AUTO.LAND 入队失败计数

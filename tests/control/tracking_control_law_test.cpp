@@ -440,4 +440,36 @@ TEST(TrackingControlLawTest, ResetRestoresSlewFromZero) {
     EXPECT_NEAR(out.vx_mps, 0.1, 1e-9);
 }
 
+// 回归（P1-07）：进入超龄降级（kDegradedHold）必须同步复位 PID 与速率限幅器，
+// 恢复瞬间速度必须从 0 平滑爬坡，不得继承降级前的 3.0 m/s 历史输出猛冲。
+TEST(TrackingControlLawTest, StaleDegradationResetsPidAndLimiters) {
+    auto cfg = MakeConfig();
+    cfg.accel_limit.ax_mps2 = 2.0;
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.target_distance_m = 30.0;
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
+    for (std::int64_t t = 1000; t < 3000; t += 50) {
+        snap.track_time_ms = t;
+        snap.distance_time_ms = t;
+        snap.attitude_time_ms = t;
+        law.Update(snap, t);
+    }
+    // 姿态超龄进入 kDegradedHold。
+    snap.attitude_present = false;
+    const auto degraded = law.Update(snap, 3050);
+    ASSERT_EQ(degraded.mode, ControlMode::kDegradedHold);
+
+    // 姿态恢复后首拍：vx_limiter_ 已被复位，输出应从 0 起步（2.0 * 0.05 = 0.1）。
+    snap.attitude_present = true;
+    snap.attitude_time_ms = 3100;
+    snap.track_time_ms = 3100;
+    snap.distance_time_ms = 3100;
+    const auto resumed = law.Update(snap, 3100);
+    ASSERT_EQ(resumed.mode, ControlMode::kVelocityHeading);
+    EXPECT_NEAR(resumed.vx_mps, 0.1, 1e-9)
+        << "超龄降级恢复后首拍速度必须从 0 重新爬坡，不得沿用降级前限幅器残值";
+}
+
 }  // namespace

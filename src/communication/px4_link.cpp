@@ -296,10 +296,16 @@ public:
         return ack_status_;
     }
 
-    // 取消排队与在途命令：只置原子标志，由通信线程在下一轮循环执行 ClearCommands()，
-    // 避免跨线程直接修改通信线程独占的 in_flight_command_。
+    // 取消排队与在途命令（2026-12-03 P1-09）：
+    // 立即在 command_mutex_ 内清空所有已排队命令，并记录序号水印 cancel_before_sequence_；
+    // 通信线程仅清理 sequence < cancel_before_sequence_ 的在途命令，绝不会误删
+    // CancelPendingCommands() 返回后新入队的命令。
     void CancelPendingCommands() {
-        cancel_pending_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        command_queue_.clear();
+        telemetry_command_queue_.clear();
+        cancel_before_sequence_ =
+            next_command_sequence_.load(std::memory_order_relaxed);
     }
 
     uint64_t ErrorCount() const {
@@ -365,6 +371,7 @@ private:
         std::lock_guard<std::mutex> lock(command_mutex_);
         command_queue_.clear();
         telemetry_command_queue_.clear();
+        cancel_before_sequence_ = 0;
         in_flight_command_.reset();
         // 重试状态一并复位：否则重连后仍会继承上一次链路的退避与失败计数。
         command_send_attempts_ = 0;
@@ -523,10 +530,15 @@ private:
             CheckHeartbeatTimeout(now_ms); // 心跳超时断连
             SendParameterRequestsIfDue(now_ms);  // 重试未读到的电池参数
             CheckCommandTimeout(now_ms);   // 在途命令 ACK 超时
-            // 外部取消请求（状态机线程置标志）：在本线程清空排队与在途命令，
-            // 保证发送前生效，旧命令不会在本轮被发出。
-            if (cancel_pending_.exchange(false, std::memory_order_acq_rel)) {
-                ClearCommands();
+            // 外部取消请求（2026-12-03 P1-09）：仅撤掉水印之前的在途命令，
+            // 绝不影响 CancelPendingCommands() 之后新入队的命令。
+            {
+                std::lock_guard<std::mutex> lock(command_mutex_);
+                if (in_flight_command_ &&
+                    in_flight_command_->request.sequence <
+                        cancel_before_sequence_) {
+                    in_flight_command_.reset();
+                }
             }
             SendNextCommand(now_ms);       // 发送下一条排队命令
             // 遥测请求写失败被丢弃后低频重排（不影响关键命令队列与退避）。
@@ -883,6 +895,13 @@ private:
             state_.baro_takeoff_ref_valid = false;
             baro_ref_pending_ = true;
             CaptureTakeoffReference();
+        } else if (!state_.armed && was_armed) {
+            // 2026-12-03 P1-08：连续架次上锁下降沿清空上一架次起飞基准与补抓挂起标志，
+            // 避免地面待机或下一架次解锁前继续沿用上一架次基准。
+            state_.takeoff_ref_valid = false;
+            state_.baro_takeoff_ref_valid = false;
+            takeoff_ref_pending_ = false;
+            baro_ref_pending_ = false;
         }
         state_.base_mode = heartbeat.base_mode;
         state_.custom_mode = heartbeat.custom_mode;
@@ -1009,6 +1028,8 @@ private:
         state_.pitch_rad = attitude.pitch;
         state_.yaw_rad = attitude.yaw;
         state_.attitude_valid = true;
+        state_.attitude_time_valid = true;
+        state_.attitude_time_ms = now_ms;
         last_attitude_time_ms_ = now_ms;
     }
 
@@ -1085,17 +1106,20 @@ private:
         state_.baro_relative_m = altitude.altitude_relative;
         // bottom_clearance 由 EKF 的地形估计给出：装雷达后才可靠，负值表示无测量。
         state_.baro_bottom_clearance_m = altitude.bottom_clearance;
-        // 补抓气压起飞基准：只在解锁后、且 PX4 报的相对高度仍在 5m 以内时进行。
-        // 上限 5m 是硬约束——空中补抓会把"当时高度"当成 0，让气压 AGL 与 EKF
-        // 永远一致，等于悄悄关掉这条交叉校验。
-        if (baro_ref_pending_ && std::isfinite(altitude.altitude_relative) &&
-            std::fabs(altitude.altitude_relative) <= 5.f) {
-            state_.baro_takeoff_ref_monotonic_m = altitude.altitude_monotonic;
-            state_.baro_takeoff_ref_valid = true;
-            baro_ref_pending_ = false;
-            SPDLOG_INFO("起飞气压基准已补抓: monotonic={:.2f}m relative={:.2f}m",
-                        static_cast<double>(state_.baro_takeoff_ref_monotonic_m),
-                        static_cast<double>(altitude.altitude_relative));
+        // 补抓气压起飞基准（2026-12-03 P1-08）：要求仍处于 armed 且未明确离地，
+        // 同时 PX4 相对高度在 5m 以内；若已明确离地则放弃挂起，绝不在空中补抓。
+        if (baro_ref_pending_) {
+            if (!state_.armed || (state_.landed_state_valid && !state_.landed)) {
+                baro_ref_pending_ = false;
+            } else if (std::isfinite(altitude.altitude_relative) &&
+                       std::fabs(altitude.altitude_relative) <= 5.f) {
+                state_.baro_takeoff_ref_monotonic_m = altitude.altitude_monotonic;
+                state_.baro_takeoff_ref_valid = true;
+                baro_ref_pending_ = false;
+                SPDLOG_INFO("起飞气压基准已补抓: monotonic={:.2f}m relative={:.2f}m",
+                            static_cast<double>(state_.baro_takeoff_ref_monotonic_m),
+                            static_cast<double>(altitude.altitude_relative));
+            }
         }
     }
 
@@ -1308,6 +1332,14 @@ private:
     void HandleCommandAck(const mavlink_message_t& message, uint64_t now_ms) {
         mavlink_command_ack_t ack{};
         mavlink_msg_command_ack_decode(&message, &ack);
+        // 2026-12-03 P1-09：过滤明确发往其他系统/组件（如 QGC）的 COMMAND_ACK，
+        // target_system/component 为 0（广播/未填）时按兼容口径放行。
+        if ((ack.target_system != 0 &&
+             ack.target_system != config_.onboard_system_id) ||
+            (ack.target_component != 0 &&
+             ack.target_component != config_.onboard_component_id)) {
+            return;
+        }
         state_.last_ack_command = ack.command;
         state_.last_ack_result = ack.result;
         state_.last_ack_time_ms = now_ms;
@@ -1591,6 +1623,8 @@ private:
         // 注意 baro_* 与最后值保留只为排查，valid=false 时上层不得使用。
         state_.local_position_time_valid = false;
         state_.local_position_time_ms = 0;
+        state_.attitude_time_valid = false;
+        state_.attitude_time_ms = 0;
         state_.estimator_status_valid = false;
         state_.sensors_status_valid = false;
         state_.baro_altitude_valid = false;
@@ -1848,7 +1882,7 @@ private:
     std::atomic<uint64_t> next_command_sequence_{1};
     mutable std::mutex ack_status_mutex_;
     common::CommandAckStatus ack_status_;
-    std::atomic<bool> cancel_pending_{false};
+    uint64_t cancel_before_sequence_ = 0;  ///< P1-09：command_mutex_ 保护的取消序号水印
     std::optional<CachedSetpoint> cached_setpoint_;
 
     std::atomic<uint64_t> setpoint_send_count_{0};

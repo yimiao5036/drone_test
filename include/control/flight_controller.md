@@ -1,4 +1,4 @@
-﻿# flight_controller —— 飞行控制器（IFlightController / FlightController / FlightControllerStub）
+# flight_controller —— 飞行控制器（IFlightController / FlightController / FlightControllerStub）
 
 ## 功能边界
 
@@ -541,3 +541,10 @@ ctest --test-dir build -R FlightController --output-on-failure
   - `PublishPosition` 在位置意图携带有效速度前馈（`enable_position_velocity_feedforward && !fence_target_clamped` 且对应轴前馈位有效，如 S5 动态前瞻点 / S4 爬升斜坡）时，仍保留相位硬速限 `cap` 防止目标跳变，但跳过静态航点减速曲线 `√(2·a·d)`，避免引导点滞后于速度前馈引发位置环与速度前馈对抗；
   - 引导状态追踪低 8 位原因码（`reason_code & 0xFFU`），同源同型切换子阶段（如 S5 追击 `7` → 原地保持 `9` / 返航 `8` / S13a 下降 `12`）时立即以当前实际局部位置重新锚定；无有效局部位置时保持 `guide_valid_=false`；
   - `Publish()` 输出 `Px4Setpoint.header.valid_for_ms = max(config_.intent_timeout, config_.period * 2)`，避免 `period_ms=50` 下 `100 ms` 截断 `px4.setpoint_timeout_ms`（回归用例 `FeedforwardLookaheadSkipsStaticBrakingAndReasonChangeReanchors`）。
+- **围栏/前馈/航向通道收口（2026-12-03 P1-12）**：
+  - **高度带下限**：`zone.alt_min_m > 0` 时补下限钳制，但**仅对 `altitude_reference=0`（AMSL）生效**；相对起飞点（`altitude_reference=1`）不钳下限，避免把起降段目标顶到地面以上。
+  - **AMSL 无锚点不再退化**：`altitude_reference=0` 且 `ned_ref_valid=false` 时置 `altitude_known=false`，跳过高度钳制。原实现退化为 `base_z=0`，会把海拔高度带（如 100~150 m AMSL）误当相对地面高度，产生严重误钳制。
+  - **垂直前馈上限**：由误用的 `max_feedforward_mps`（生产 10 m/s）改为 `min(max_feedforward_mps, position_guide_vz_mps)`，垂直前馈不再被放大到水平量级。
+  - **凹多边形切角**：位置引导点推进后再做一次 `ClampIntoPolygon()`，两点连线穿出凹多边形时不会越界（同时置 `fence_target_clamped` 清前馈）。
+  - **航向通道互斥裁决**：速度式与位置式两处 `Publish*` 在 `use_yaw && use_yaw_rate` 同置时显式裁决（`yaw_valid` 优先保 `yaw`，否则保 `yaw_rate`）并计入 `ClampedCount()`。原实现直接透传，`Px4Link::IsSetpointStructurallyValid` 会**整帧拒发**，表现为控制停发。
+  - 回归用例：`FlightControllerP1Test.EnforcesVerticalFeedforwardCapAmslMinAndYawMutex`（含 AMSL 下限钳制、无锚点不钳制、垂直前馈 6→1.5 m/s、yaw/yaw_rate 裁决四条断言）。

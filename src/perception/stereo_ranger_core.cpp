@@ -651,8 +651,13 @@ struct StereoRangerCore::Impl {
     std::vector<float> map_aux_x;
     std::vector<float> map_aux_y;
 
-    // EMA 状态（键：类别 + 原始框 40px 粗格）
-    std::unordered_map<std::uint64_t, double> ema;
+    // EMA 状态（键：类别 + 原始框 40px 粗格；带时间戳与帧号用于过期清理，2026-12-03 P1-02）
+    struct EmaEntry {
+        double value = 0.0;
+        std::chrono::steady_clock::time_point updated_at{};
+        std::uint64_t frame_index = 0;
+    };
+    std::unordered_map<std::uint64_t, EmaEntry> ema;
 
     // 测试注入关键点（校正图坐标；非空时跳过 Shi-Tomasi）
     std::vector<std::pair<float, float>> keypoints_override;
@@ -1507,9 +1512,24 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const double iqr = PercentileSorted(cluster, 75.0) -
                            PercentileSorted(cluster, 25.0);
 
-        // EMA（键：类别 + 原始框中心 cx/cy 的 40px 粗格，抗 YOLO 框尺寸抖动）
+        // EMA（键：类别 + 原始框中心 cx/cy 的 40px 粗格，抗 YOLO 框尺寸抖动；
+        // 2026-12-03 P1-02：按时长/帧距过期清理，防跨架次或旧目标残影污染新目标）
         double z = z_raw;
         if (cfg.smooth_alpha > 0.0) {
+            const auto is_ema_expired = [&](const Impl::EmaEntry& entry) {
+                if (cfg.ema_max_age_ms > 0 &&
+                    (t_total0 - entry.updated_at) >
+                        std::chrono::milliseconds(cfg.ema_max_age_ms)) {
+                    return true;
+                }
+                if (cfg.ema_max_frame_gap > 0 &&
+                    impl_->processed_frames > entry.frame_index &&
+                    (impl_->processed_frames - entry.frame_index) >
+                        static_cast<std::uint64_t>(cfg.ema_max_frame_gap)) {
+                    return true;
+                }
+                return false;
+            };
             const double raw_cx = static_cast<double>(boxes[bi].bbox_x) +
                                   0.5 * static_cast<double>(boxes[bi].bbox_w);
             const double raw_cy = static_cast<double>(boxes[bi].bbox_y) +
@@ -1521,11 +1541,24 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                 (static_cast<std::uint64_t>(gx & 0xFFFFF) << 20) ^
                 static_cast<std::uint64_t>(gy & 0xFFFFF);
             auto it = impl_->ema.find(key);
-            if (it == impl_->ema.end()) {
-                impl_->ema.emplace(key, z_raw);
+            if (it == impl_->ema.end() || is_ema_expired(it->second)) {
+                impl_->ema[key] =
+                    Impl::EmaEntry{z_raw, t_total0, impl_->processed_frames};
             } else {
-                z = cfg.smooth_alpha * z_raw + (1.0 - cfg.smooth_alpha) * it->second;
-                it->second = z;
+                z = cfg.smooth_alpha * z_raw +
+                    (1.0 - cfg.smooth_alpha) * it->second.value;
+                it->second =
+                    Impl::EmaEntry{z, t_total0, impl_->processed_frames};
+            }
+            if (impl_->ema.size() > 64 || (impl_->processed_frames % 30U) == 0U) {
+                for (auto clean_it = impl_->ema.begin();
+                     clean_it != impl_->ema.end();) {
+                    if (is_ema_expired(clean_it->second)) {
+                        clean_it = impl_->ema.erase(clean_it);
+                    } else {
+                        ++clean_it;
+                    }
+                }
             }
         }
         const double scale = z_raw > 0.0 ? z / z_raw : 1.0;

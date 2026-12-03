@@ -241,3 +241,18 @@ ctest --test-dir build --output-on-failure
 - 65014 已解析但不产生65015：先看日志`任务分配地址不匹配`（核对帧头与payload offset 50/51）和`任务分配帧长不足`（必须是短帧60字节）。地址匹配后无65015属于状态机未投递`MissionAssignmentAck`，不是链路丢弃。
 - 65013 地面站仍按v1解析时，检查offset 0 是否为2；旧解析器读到版本2应只读取offset 0~39。
 - 增加任务/健康自定义消息时同步更新dialect、Vue3解析器、测试和本文档。
+
+## 2026-12-03 P1-10：TIMESYNC 偏移突变不再污染样本窗口
+
+`ProcessTimeSyncSample()` 在 `SYNCHRONIZED` 状态下检测到
+`|offset − 估计值| > time_sync_max_offset_jump` 时：清空窗口 → 置 `DEGRADED` →
+**被拒收的突变样本不再 push 回空窗口** → 直接 `PublishTimeSyncStatus()` 返回。
+
+原实现在清窗后仍把这条脏样本写入窗口，导致：
+① 紧随其后的正常样本与该脏样本一起参与中位数，`jitter` 被拉大，
+`RecomputeTimeSyncEstimate()` 迟迟无法回到 `SYNCHRONIZED`；
+② 单包不对称电台抖动即可让 65010 目标连续 **1.5~3 s** 被判 `TIME_SYNC_UNAVAILABLE` 拒收。
+
+修复后连续 `time_sync_minimum_samples` 个正常样本即可立即重同步。
+回归用例：`GroundStationLinkTest.OffsetJumpImmediatelyDegradesTimeSync`（断言
+`valid_sample_count == 0`，且随后 3 个正常样本恢复 `SYNCHRONIZED`）。

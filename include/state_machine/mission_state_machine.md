@@ -1970,3 +1970,26 @@ ctest --test-dir build --output-on-failure
   - **S4 爬升超调单向判据（P0-6）**：`climbing` 判据为单向 `local_z_m > goal_z + handover_m`，超调高于目标高度后立即撤掉向上垂直速度前馈；
   - **空中任务态人工接管即时让权与禁射（P0-7）**：`EvaluateAirborneTakeoverGuard()` 在控制运行且处于 `S5/S6/S7/S9/S10` 期间一旦飞控离开 Offboard 或上锁，立即停发意图、撤销控制权（`control_authority=0`）、阻止 `187` 发射并转入被动 `S13 LANDING` 观察收口；
   - **S3/S4 围栏越界地面安全中止（P0-10）**：接受 `65014` 时清零 `fence_violation_since_ms_`，且 `S3/S4` 期间无论围栏动作为何（含 `kHold`/`kReturn`）均统一路由至 `AbortTakeoff` 在地面中止，不切 `S12 RETURN_HOME`。
+- **2026-12-03 P1 四/五项修复（S13a 高度对齐、S12 速度剖面、176 ACK 基线）**：
+  - **S13a 下降目标按实测高度源换算（P1-04）**：`EvaluateLandingDescent()` 下发位置目标时，
+    高度源为纯 EKF（`HeightSource::kEkf`）才用 `base_z − descend_target_ag_m`；
+    否则（**测距雷达 AGL / 真气压 AGL**）改用
+    `local_z_m + (relative_alt_m − descend_target_ag_m)`——即以「实测 AGL 与目标 AGL
+    之差」换算到 PX4 local_z 坐标系。原实现在装雷达后仍发纯 EKF 目标：地形低于起飞点
+    时实际 AGL 永远高于 1.2 m，交段判据不满足 → **空中干悬 120 s 直到下降超时**；
+    地形高于起飞点时反之 → 位置环在 0.3 m/s 慢降档**压地**。回归用例
+    `Landing_S13aAlignsTargetZToRadarAglOverSlopedTerrain`（EKF=1.2 m / 雷达=2.2 m → 目标 z=−0.2 m）。
+  - **S12 水平返航带水平速度前馈（P1-05①）**：`PublishReturnHomeIntent()` 新增
+    `ff_vn_mps`/`ff_ve_mps`，水平段按 `return_speed_law` 本拍速率 × 指向 Home 的单位向量
+    下发（`kVelocityValidNorth|East`），爬升段与悬停收口仍不带前馈、垂直通道恒不带。
+    背景：剖面 `accel_plan_mps2` 单步斜坡会与控制器位置引导的 `√(2·a·d)` 静态减速曲线
+    串联，把有效加速度压掉近一个数量级（`0012` 实飞 5 s 才爬到 0.88 m/s）。带前馈后
+    控制器走 P0-11 分支（保硬速限、跳静态减速），剖面斜坡成为唯一加速度来源。
+  - **S12 靠近速率取有符号投影（P1-05②）**：速度剖面输入由无符号
+    `hypot(vx, vy)` 改为沿指 Home 方向的有符号投影 `max(0, v⃗·d̂)`。原实现把
+    「正高速背离 Home」当成返航初速，转返航瞬间指令反向猛冲。回归用例
+    `ReturnHome_AwayFromHomeVelocityDoesNotBootstrapReturnSpeed`。
+  - **176 ACK 增加 `matched_count` 基线校验（P1-09）**：估计器保护切 `AUTO.LOITER(4/3)`
+    与 S13b 切 `AUTO.LAND(4/6)` 两处 `AckStatus()` 判据，除 `last_command`/`last_time_ms`
+    外新增 `matched_count > *_ack_baseline_matched_`（每次入队前取基线），杜绝同毫秒或
+    跨模式旧 176 ACK 被误判为「本次重试已生效」。

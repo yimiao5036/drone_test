@@ -328,16 +328,25 @@ ApproachOutput ApproachSpeedLaw::Update(const ApproachInput& input,
     const double vd_along = input.own_vn_mps * ux + input.own_ve_mps * uy;
     const double closing = vd_along - vt_along;
 
-    // ---- 目标机动需求与峰值保持 ----
+    // ---- 目标机动需求与峰值保持（2026-12-03 P1-06：带平滑衰减，避免单次瞬跳永久锁死高值） ----
+    constexpr double kTargetNeedDecayMps2PerS = 0.5;
     const double need_now = std::hypot(target_acc_n_mps2_, target_acc_e_mps2_);
     if (cfg_.target_need_hold) {
-        target_need_hold_ = std::max(target_need_hold_, need_now);
+        target_need_hold_ = std::max(
+            need_now,
+            std::max(0.0, target_need_hold_ - kTargetNeedDecayMps2PerS * dt));
     } else {
         target_need_hold_ = need_now;
     }
     const double need_peak = std::max(need_now, target_need_hold_);
 
     // ---- 停滞自动提能力（用上一拍的能力受限/穿透状态计时） ----
+    // 2026-12-03 P1-06：目标远去或切目标导致距离明显回升时重置 best_distance_m_，
+    // 穿透标志在退回安全距外后解除，不再因单次瞬态永久锁死高 slew 提能。
+    if (distance > best_distance_m_ + 5.0) {
+        best_distance_m_ = distance;
+        last_progress_ms_ = now_ms;
+    }
     const bool stalled =
         now_ms - last_progress_ms_ >= 4000 && distance > cfg_.standoff_m + 1.0;
     if (distance < best_distance_m_ - 1.0) {
@@ -346,6 +355,8 @@ ApproachOutput ApproachSpeedLaw::Update(const ApproachInput& input,
     }
     if (distance < kPenetrationM) {
         penetrated_ = true;
+    } else if (distance > cfg_.standoff_m + 1.0) {
+        penetrated_ = false;
     }
     if (cfg_.auto_boost) {
         if (stalled || capability_limited_ || penetrated_) {
@@ -429,11 +440,14 @@ ApproachOutput ApproachSpeedLaw::Update(const ApproachInput& input,
     if (reserve > 0.0 && vt_abs > 0.05) {
         const double reaction_t = dt + age + kTargetBrakeReactionS;
         const double worst_target_brake = std::max(reserve, -target_along);
-        const double reaction_accel = std::max(0.0, 0.0) + worst_target_brake;
+        const double reaction_accel = worst_target_brake;
+        // 2026-12-03 P1-06：修正符号错误（旧实现写为 distance + standoff_m - 0.5，
+        // 反向放大了可用制动距离）；有效制动余量应为 max(0, distance - standoff_m)。
         brake_bound = std::min(
             brake_bound,
-            GuardedBrakingSpeed(distance + cfg_.standoff_m - 0.5, decel_eff,
-                                cap_env, reaction_t, reaction_accel));
+            GuardedBrakingSpeed(std::max(0.0, distance - cfg_.standoff_m),
+                                decel_eff, cap_env, reaction_t,
+                                reaction_accel));
     }
     const double u_env =
         std::min(brake_bound, cfg_.terminal_gain *

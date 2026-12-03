@@ -702,5 +702,40 @@ TEST(StereoRangerCoreTest, SmallBoxAdaptsCornerDensityAndMinPoints) {
     EXPECT_EQ(tiny_res[0].reject_reason, StereoRejectReason::kBoxTooSmall);
 }
 
+// 回归（P1-02）：EMA 粗格字典必须按跨帧/时长过期清理，
+// 防止旧目标（近距 2m）在几秒后新目标（远距 5m）落回同一 40px 粗格时拉偏距离。
+TEST(StereoRangerCoreTest, EmaExpiresAfterConfiguredFrameGapAndDoesNotPolluteNewTarget) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.smooth_alpha = 0.2;
+    cfg.ema_max_frame_gap = 2;
+    cfg.ema_max_age_ms = 0;  // 仅用帧距确定性验证，无需 sleep
+    const auto ref = MakeRefImage();
+    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 30));  // z = fxb / 30 = 2.0m
+    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 12));   // z = fxb / 12 = 5.0m
+    StereoRangerCore core(cfg, IdentityMatrices());
+    const auto box = MakeBox(460, 100, 540, 160);
+
+    // 1. 首帧在近距（d=30 → z≈2m）写入 EMA 粗格。
+    const auto first = core.Process(ViewSynth(ref), ViewSynth(aux_near), {box});
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_TRUE(first[0].available);
+    const double z_near = first[0].z_m;
+
+    // 2. 经过 3 帧空检测（超过 ema_max_frame_gap=2），旧粗格必须过期。
+    for (int i = 0; i < 3; ++i) {
+        (void)core.Process(ViewSynth(ref), ViewSynth(aux_far), {});
+    }
+
+    // 3. 新目标落回同一粗格（d=12）：应直接取新距离 fxb/12，而非 0.2*(fxb/12) + 0.8*(fxb/30)。
+    const auto fresh = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
+    ASSERT_EQ(fresh.size(), 1u);
+    ASSERT_TRUE(fresh[0].available);
+    const double expected_far = IdentityMatrices().fxb_m_px / 12.0;
+    const double blended_if_not_expired = 0.2 * expected_far + 0.8 * z_near;
+    EXPECT_GT(fresh[0].z_m, blended_if_not_expired + 0.2)
+        << "过期 EMA 格点不得污染新目标测距结果";
+    EXPECT_NEAR(fresh[0].z_m, expected_far, 0.05);
+}
+
 }  // namespace
 }  // namespace drone::perception

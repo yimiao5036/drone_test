@@ -1,4 +1,4 @@
-﻿# stereo_ranger 实现文档（v2：稀疏 Census 路线）
+# stereo_ranger 实现文档（v2：稀疏 Census 路线）
 
 > 对应实现：`include/perception/stereo_ranger_core.h`、`src/perception/stereo_ranger_core.cpp`、
 > `include/perception/stereo_ranger.h`、`src/perception/stereo_ranger.cpp`
@@ -150,6 +150,12 @@ Topic 一览：
 - **帧间平滑**：按 `(class_id, cx//40, cy//40)` 原始框中心分桶 EMA（`smooth_alpha=0.4`，
   2026-11-30 由左上角改为框中心以抗 YOLO 框尺寸抖动）；
   X/Y/欧氏距离按平滑后 Z 重算（`scale = Z_f/Z_raw`），保证自洽。
+  **2026-12-03 P1-02**：分桶字典改为 `EmaEntry{value, updated_at, frame_index}`，
+  由新增配置键 `ema_max_age_ms`（默认 2000）与 `ema_max_frame_gap`（默认 60 帧）
+  判定过期——超期桶既不参与平滑也会被周期清理（`ema.size() > 64` 或每 30 帧）。
+  原实现字典只增不减，跨架次或目标偏离 >40 px 再回来时，几分钟前的旧距离
+  （如 2 m）会与新目标（7.5 m）混算，直接拉偏 >3 m。
+  回归用例：`EmaExpiresAfterConfiguredFrameGapAndDoesNotPolluteNewTarget`。
 - **截断告警**：`d_med ≥ disp_max − 2` 置截断标志（摘要计数 + 节流 WARN），
   提示距离可能更近（量程近端 0.4m 顶格）。
 - **组件帧/批次**：帧缓冲持有 Topic 消息指针（占用拆分器内存池槽位，深度 4，
@@ -196,7 +202,7 @@ Topic 一览：
                                     # 右帧缺失降级、Stop 幂等与重启、
                                     # 预热按真实相机帧计数（不耗检测批次）、
                                     # 摘要静默抑制（静默不打印/活动恢复打印）
-  ctest --test-dir build --output-on-failure     # 基线 870/870
+  ctest --test-dir build --output-on-failure     # 基线 880/880
   ./build/stereo_ranger_bench 30    # 性能基准（开发机；输出各阶段 avg/p95，内部自动开诊断）
   ./build/stereo_ranger_bench 30 --no-stats   # 同上但关诊断（=生产默认），用于 A/B 诊断开销
   ```

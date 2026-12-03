@@ -1183,8 +1183,26 @@ TEST(GroundStationLinkTest, OffsetJumpImmediatelyDegradesTimeSync) {
                    GroundStationTimeSyncState::kDegraded;
         }, 200ms));
     const auto degraded = link.GetTimeSyncStatus();
-    EXPECT_EQ(degraded.valid_sample_count, 1u);
+    // 2026-12-03 P1-10：被拒收的突变样本不得再塞回窗口，否则会污染随后正常样本导致重同步变慢。
+    EXPECT_EQ(degraded.valid_sample_count, 0u);
     EXPECT_GT(degraded.rejected_sample_count, 0u);
+
+    // 验证紧随的 3 个正常样本即可立刻恢复 SYNCHRONIZED（不被已拒脏样本拖慢）。
+    for (int index = 0; index < 3; ++index) {
+        mavlink_message_t recover_req{};
+        ASSERT_TRUE(terminal.WaitFor(
+            [](const mavlink_message_t& message) {
+                return message.msgid == MAVLINK_MSG_ID_TIMESYNC;
+            }, 300ms, &recover_req));
+        ASSERT_TRUE(terminal.Write(
+            EncodeTimeSyncResponse(recover_req, kInitialOffsetNs)));
+    }
+    ASSERT_TRUE(WaitUntil(
+        [&] {
+            return link.GetTimeSyncStatus().state ==
+                   GroundStationTimeSyncState::kSynchronized;
+        }, 300ms))
+        << "单包偏移突变拒收后，连续 minimum_samples 个正常样本应立即恢复同步";
     link.Stop();
 }
 

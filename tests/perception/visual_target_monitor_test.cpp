@@ -352,5 +352,71 @@ TEST(VisualTargetMonitorSummaryTest, SuppressedDuringSilenceResumesWhenLocked) {
     monitor.Stop();
 }
 
+// 回归（P1-01）：
+// 1) LOCKED 漏检宽限期内空帧不得推进 frame_sequence，且定时发布不得用 now_ms 伪造新鲜度；
+// 2) 进入 LOST 后必须清空平滑器，新目标捕获首帧直接取新坐标，不残留旧目标坐标。
+TEST(VisualTargetMonitorTest_P1,
+     SmoothingResetsAfterLostAndMissedFrameDoesNotAdvanceSequenceOrFreshness) {
+    VisualTargetMonitorConfig config = MakeConfig();
+    config.acquire_lock_frames = 2;
+    config.lost_frames = 3;
+    config.smoothing_alpha = 0.2;
+    config.publish_interval = std::chrono::milliseconds(15);
+
+    common::Topic<common::VisualTargetObservation> topic;
+    VisualTargetMonitor monitor(config);
+    monitor.SetInput(topic);
+    ASSERT_TRUE(monitor.Start());
+
+    auto send = [&](const common::VisualTargetObservation& obs) {
+        ASSERT_TRUE(
+            topic.Publish(
+                     std::make_shared<const common::VisualTargetObservation>(obs))
+                .accepted);
+    };
+
+    // 1) 在 (100, 100) 连续 2 帧检出 → LOCKED，记录 frame_sequence=2 与 last_seen_ms。
+    send(MakeObservation(1, true, 100.f, 100.f, 0.9f));
+    send(MakeObservation(2, true, 100.f, 100.f, 0.9f));
+    ASSERT_TRUE(WaitFor([&monitor] {
+        return monitor.LastStatus().state == common::VisualTargetState::kLocked &&
+               monitor.LastStatus().frame_sequence == 2u;
+    }));
+    const uint64_t seen_ms_at_lock = monitor.LastStatus().last_seen_ms;
+    ASSERT_GT(seen_ms_at_lock, 0u);
+    EXPECT_EQ(monitor.LastStatus().header.receive_time_ms, seen_ms_at_lock);
+
+    // 2) 漏检 1 帧（宽限期内仍保持 LOCKED）并等待多个定时发布周期：
+    //    frame_sequence 不得推进到 3，header.receive_time_ms 不得随定时器推进。
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    send(MakeObservation(3, false));
+    ASSERT_TRUE(WaitFor([&monitor] {
+        return monitor.LastStatus().consecutive_missed_frames == 1;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto grace_status = monitor.LastStatus();
+    EXPECT_EQ(grace_status.state, common::VisualTargetState::kLocked);
+    EXPECT_EQ(grace_status.frame_sequence, 2u)
+        << "漏检宽限期内空帧不得推进 frame_sequence";
+    EXPECT_EQ(grace_status.header.receive_time_ms, seen_ms_at_lock)
+        << "定时重发不得用 now_ms 伪造 LOCKED 新鲜度";
+
+    // 3) 再漏检 2 帧进入 LOST，随后在 (1000, 600) 捕获新目标：
+    //    首帧不得混入旧目标 100（若未复位会变成 100*0.8 + 1000*0.2 = 280）。
+    send(MakeObservation(4, false));
+    send(MakeObservation(5, false));
+    ASSERT_TRUE(WaitFor([&monitor] {
+        return monitor.LastStatus().state == common::VisualTargetState::kLost;
+    }));
+    send(MakeObservation(6, true, 1000.f, 600.f, 0.95f));
+    ASSERT_TRUE(WaitFor([&monitor] {
+        return monitor.LastStatus().frame_sequence == 6u;
+    }));
+    EXPECT_NEAR(monitor.LastStatus().center_pixel_x, 1000.f, 1e-2f)
+        << "LOST 后重新捕获新目标首帧必须重置平滑器，不得混入旧目标坐标";
+    EXPECT_NEAR(monitor.LastStatus().center_pixel_y, 600.f, 1e-2f);
+    monitor.Stop();
+}
+
 }  // namespace
 }  // namespace drone::perception

@@ -1921,7 +1921,19 @@ TEST(MissionStateMachineTest, InterceptionFiresThenReturnsHomeAndLands) {
         << "返航速率不得超过巡航顶速";
     EXPECT_LT(return_intent->max_speed_mps, 1.0f)
         << "静止起步首拍必须走加速斜坡（不得直接给巡航顶速）";
-    EXPECT_EQ(return_intent->feedforward_valid_mask, 0U);
+    // 2026-12-03 P1-05①：水平返航段改为下发沿指 Home 方向的速度前馈
+    // （消除“剖面斜坡 × 控制器静态减速曲线”两层串联把有效加速度压掉一个数量级），
+    // 垂直通道仍不带前馈（P1-05 前的“不带前馈”只覆盖整条返航链，现按轴区分）。
+    EXPECT_EQ(return_intent->feedforward_valid_mask,
+              static_cast<uint8_t>(common::kVelocityValidNorth |
+                                   common::kVelocityValidEast))
+        << "水平返航段应携带水平速度前馈";
+    EXPECT_NEAR(std::hypot(static_cast<double>(return_intent->feedforward_vx_mps),
+                           static_cast<double>(return_intent->feedforward_vy_mps)),
+                static_cast<double>(return_intent->max_speed_mps), 0.05)
+        << "前馈幅值应等于本拍剖面速率（指向 Home）";
+    EXPECT_FLOAT_EQ(return_intent->feedforward_vz_mps, 0.0f)
+        << "返航不得叠加垂直速度前馈";
 
     // 到达 Home 附近并稳定 300ms → S13。2026-11-17 起 S13 是两段（P2）：
     // 先进 S13a 机载下降（reason 12），到 1.2m 交段判据保持 500ms 后才发
@@ -9866,6 +9878,114 @@ TEST(MissionStateMachineTest, FenceViolationDuringArmingAbortsOnGroundInsteadOfR
         << "S3 地面阶段围栏越界绝不得进入 S12 RETURN_HOME";
     EXPECT_TRUE(saw_ready)
         << "S3 地面未解锁围栏越界应经 AbortTakeoff 安全中止回 S2 READY";
+}
+
+// 回归（P1-04）：启用测距雷达且地形低于起飞点（EKF=1.2m 但雷达 AGL=2.2m）时，
+// S13a 下发的目标 local_z 必须按雷达 AGL 差值下推（local_z + (2.2 - 1.2) = -0.2m），
+// 避免在 2.2m AGL 空中干悬 120s 无法达到 1.2m 交段高度。
+TEST(MissionStateMachineTest, Landing_S13aAlignsTargetZToRadarAglOverSlopedTerrain) {
+    auto config = MakeLandingDescentTestConfig();
+    config.radar.enabled = true;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(32);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // local_z=-1.2m（EKF 相对起飞点 1.2m），但雷达实测 AGL=2.2m（下方地形低 1.0m）。
+    auto flight = MakeRadarLandingFlight(/*local_z=*/-1.2f, /*radar_m=*/2.2f,
+                                         /*mode=*/6, /*sub_mode=*/0,
+                                         /*landed=*/false, /*armed=*/true);
+    ASSERT_TRUE(PublishFlight(flight_topic, flight));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    bool saw_aligned_descent = false;
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        // 雷达时效门限仅 200ms：每轮必须重发新鲜快照，否则退化为 EKF 高度源。
+        ASSERT_TRUE(PublishFlight(
+            flight_topic,
+            MakeRadarLandingFlight(/*local_z=*/-1.2f, /*radar_m=*/2.2f, 6, 0,
+                                   /*landed=*/false, /*armed=*/true)));
+        auto msg = intent_sub.WaitTakeFor(50ms);
+        if (!msg) {
+            continue;
+        }
+        const auto& intent = **msg;
+        if ((intent.reason_code & 0xFFU) == 12U) {  // kReasonLandingDescent
+            // local_z(-1.2) + (2.2 - 1.2) = -0.2m，不再死锁在 base_z - 1.2 = -1.2m。
+            EXPECT_NEAR(intent.target_z, -0.2f, 0.1f)
+                << "雷达 AGL=2.2m 时 S13a 目标 z 应按实测 AGL 下推至 -0.2m";
+            saw_aligned_descent = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_aligned_descent) << "应观测到 S13a 对齐雷达 AGL 的下降意图";
+    machine.Stop();
+}
+
+// 回归（P1-05）：S12 水平返航时若飞机正高速背离 Home（vx=+8m/s 而 Home 在南向），
+// 速度剖面必须按有符号靠近速率 0 起步加速，不得把 8m/s 背离速度误当返航初速。
+TEST(MissionStateMachineTest, ReturnHome_AwayFromHomeVelocityDoesNotBootstrapReturnSpeed) {
+    auto config = MakeReturnHomeTestConfig();
+    config.return_home.cruise_speed_mps = 4.0;
+    config.return_home.accel_plan_mps2 = 1.5;
+    config.return_home.decel_plan_mps2 = 2.0;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(32);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 飞机在 Home 北侧 50m、高 6m（已高于返航高度 5m），正以 vx=+8m/s 继续向北背离 Home。
+    auto away = MakeOffboardFlight(/*armed=*/true, /*landed=*/false);
+    away.home_valid = true;
+    away.home_local_z_valid = true;
+    away.home_local_z_m = 0.0f;
+    away.takeoff_ref_valid = true;
+    away.takeoff_ref_local_z_m = 0.0f;
+    away.ned_ref_valid = true;
+    away.ned_ref_lat_1e7 = away.home_lat_1e7;
+    away.ned_ref_lon_1e7 = away.home_lon_1e7;
+    away.ned_ref_alt_mm = away.home_altitude_mm;
+    away.local_x_m = 50.0f;
+    away.local_y_m = 0.0f;
+    away.local_z_m = -6.0f;
+    away.vx_mps = 8.0f;  // 背离 Home（Home 在 x=0）
+    away.vy_mps = 0.0f;
+    away.vz_mps = 0.0f;
+    ASSERT_TRUE(PublishFlight(flight_topic, away));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kReturnHome);
+
+    bool saw_return_intent = false;
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto msg = intent_sub.WaitTakeFor(50ms);
+        if (!msg) {
+            continue;
+        }
+        const auto& intent = **msg;
+        if ((intent.reason_code & 0xFFU) == 8U) {  // kReasonReturnHome
+            EXPECT_LT(intent.max_speed_mps, 1.0f)
+                << "高速背离 Home 时靠近投影速率为 0，首拍返航限速必须从低速斜坡起步而非 7.8m/s";
+            saw_return_intent = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_return_intent) << "应观测到 S12 水平返航意图";
+    machine.Stop();
 }
 
 }  // namespace

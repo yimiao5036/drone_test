@@ -135,13 +135,13 @@ common::FlightStateSnapshot MakeLandedSnapshot() {
 class StubFenceSource final : public common::IFencePolygonSource {
 public:
     void SetSquare(double half_side_m, double alt_max_m,
-                   uint8_t altitude_reference = 0U) {
+                   uint8_t altitude_reference = 0U, double alt_min_m = 0.0) {
         zone_ = common::FencePolygonNed{};
         zone_.zone_id = 1;
         zone_.version = 1;
         zone_.action = common::FenceAction::kReturn;
         zone_.altitude_reference = altitude_reference;
-        zone_.alt_min_m = 0.0;
+        zone_.alt_min_m = alt_min_m;
         zone_.alt_max_m = alt_max_m;
         zone_.vertices = {{-half_side_m, -half_side_m},
                           {half_side_m, -half_side_m},
@@ -794,9 +794,14 @@ TEST_F(FlightControllerAuthorityTest, FenceClampsPositionIntent) {
     // 位置意图超出地面站多边形区域 → 钳制到边界（内缩 fence_margin_m）+ 高度按
     // 区域高度带上限钳制 + 节流 WARN（ClampedCount 计数）。圆形兜底围栏已于
     // 2026-10-29 删除，钳制只来自多边形。
-    fence_source_.SetSquare(100.0, 30.0);
+    // P1-12：AMSL 基准(altitude_reference=0)在无 ned_ref_valid 时不再退化为 base_z=0，
+    // 故高度带钳制用例改用生产默认的“相对起飞点”基准（takeoff_ref_local_z_m=0）。
+    fence_source_.SetSquare(100.0, 30.0, /*altitude_reference=*/1U);
     controller_.SetFencePolygonSource(&fence_source_);
-    px4_link_.SetState(MakeOffboardSnapshot());
+    auto flight = MakeOffboardSnapshot();
+    flight.takeoff_ref_valid = true;
+    flight.takeoff_ref_local_z_m = 0.f;
+    px4_link_.SetState(flight);
     common::ControlIntent intent;
     intent.type = common::ControlIntentType::kPositionGuide;
     intent.control_source = 0;
@@ -1467,6 +1472,95 @@ TEST(FlightControllerPositionGuideP0Test,
     ASSERT_TRUE(second_msg.has_value());
     EXPECT_NEAR((*second_msg)->x, 5.0f, 1e-4f)
         << "同控制源同类型但原因码变化时，位置引导必须重新锚定当前实际位置";
+}
+
+// 回归（P1-12）：
+// 1) 垂直前馈受 min(max_feedforward_mps, position_guide_vz_mps) 约束（不误用 10m/s 水平上限）；
+// 2) yaw 与 yaw_rate 同置时显式裁决互斥，不导致 Px4Link 整帧拒发；
+// 3) AMSL 围栏无 ned_ref_valid 时不退化为 base_z=0，有锚点时生效 alt_min_m 下限钳制。
+TEST(FlightControllerP1Test, EnforcesVerticalFeedforwardCapAmslMinAndYawMutex) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.enable_position_velocity_feedforward = true;
+    config.max_feedforward_mps = 10.0;
+    config.position_guide_vz_mps = 1.5;
+
+    common::Topic<common::ControlIntent> intents;
+    MockPx4Link px4_link;
+    auto snap = MakeOffboardSnapshot();
+    snap.ned_ref_valid = true;
+    snap.ned_ref_alt_mm = 90000;  // 90m AMSL
+    px4_link.SetState(snap);
+
+    StubFenceSource fence_source;
+    // AMSL 高度带 [100, 150]，用于验证 alt_min_m 下限钳制。
+    fence_source.SetSquare(100.0, /*alt_max_m=*/150.0, /*altitude_reference=*/0U,
+                           /*alt_min_m=*/100.0);
+
+    FlightController controller(config);
+    controller.SetInput(intents);
+    controller.SetPx4LinkSource(&px4_link);
+    controller.SetFencePolygonSource(&fence_source);
+    auto output = controller.SetpointOutput().Subscribe(64);
+
+    // 1) 安全高度内验证垂直前馈限幅（-6.0 → -1.5）与 yaw/yaw_rate 互斥裁决。
+    uint64_t now_ms = 2000;
+    common::ControlIntent intent;
+    intent.type = common::ControlIntentType::kPositionGuide;
+    intent.control_source = 0;
+    intent.reason_code = common::kControlIntentReasonRequestControl | 7U;
+    intent.target_x = 0.f;
+    intent.target_y = 0.f;
+    intent.target_z = -20.f;  // 90 - (-20) = 110m AMSL（在 [100,150] 内）
+    intent.feedforward_vz_mps = -6.0f;
+    intent.feedforward_valid_mask = common::kVelocityValidDown;
+    intent.yaw_valid = true;
+    intent.yaw_deg = 45.f;
+    intent.yaw_rate_dps = 20.f;  // 与 yaw_valid 冲突
+    intent.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(intent))
+            .accepted);
+
+    controller.TestTick(now_ms);
+    auto msg1 = output.TryTake();
+    ASSERT_TRUE(msg1.has_value());
+    EXPECT_NEAR((*msg1)->feedforward_vz_mps, -1.5f, 1e-4f)
+        << "垂直前馈必须受 position_guide_vz_mps(1.5m/s) 钳制，不得放大到水平上限 10m/s";
+    EXPECT_TRUE((*msg1)->use_yaw);
+    EXPECT_FALSE((*msg1)->use_yaw_rate)
+        << "yaw 与 yaw_rate 同置时必须裁决互斥，避免 Px4Link 整帧拒发";
+
+    // 2) AMSL 下限钳制：target_z=0 → 90m AMSL < alt_min_m(100m) → 钳到 target_z=-10m。
+    now_ms += 50;
+    intent.target_z = 0.f;
+    intent.feedforward_valid_mask = 0U;
+    intent.yaw_rate_dps = 0.f;
+    intent.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(intent))
+            .accepted);
+    controller.TestTick(now_ms);
+    auto msg2 = output.TryTake();
+    ASSERT_TRUE(msg2.has_value());
+    EXPECT_NEAR((*msg2)->z, -10.f, 1e-4f)
+        << "AMSL 高度低于 alt_min_m 时必须钳制到高度带下限";
+
+    // 3) AMSL 无锚点（ned_ref_valid=false）时不误退化为 base_z=0 钳制。
+    now_ms += 50;
+    snap.ned_ref_valid = false;
+    px4_link.SetState(snap);
+    intent.target_z = -5.f;
+    intent.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(intent))
+            .accepted);
+    controller.TestTick(now_ms);
+    auto msg3 = output.TryTake();
+    ASSERT_TRUE(msg3.has_value());
+    EXPECT_NEAR((*msg3)->z, -5.f, 1e-4f)
+        << "AMSL 围栏在 ned_ref_valid=false 时不得以 base_z=0 错误钳制高度";
 }
 
 }  // namespace drone::control

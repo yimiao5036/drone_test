@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -185,6 +186,9 @@ struct TargetEstimator::Impl {
     common::FlightStateSnapshot latest_flight;
     bool has_flight_snapshot = false;
     uint64_t latest_flight_receive_ms = 0;
+    // 2026-12-03 P1-03：保留近期 PX4 飞行快照历史，用于按视觉观测时间戳做位姿对齐/插值。
+    static constexpr std::size_t kFlightHistoryCapacity = 32;
+    std::deque<common::FlightStateSnapshot> flight_history;
     // 多框歧义防线（同一左目帧只接受第一条有效观测）
     uint64_t visual_last_frame_sequence = 0; ///< 最近接受的左目帧序号
     bool visual_frame_seen = false;
@@ -243,6 +247,10 @@ struct TargetEstimator::Impl {
         latest_flight = state;
         has_flight_snapshot = true;
         latest_flight_receive_ms = state.header.receive_time_ms;
+        if (flight_history.size() >= kFlightHistoryCapacity) {
+            flight_history.pop_front();
+        }
+        flight_history.push_back(state);
 
         // ---- 转换基准：EKF 投影参考锚点（方案 C，2026-10-16）----
         // 锚点 = PX4 LOCAL_NED 原点（#49 ref_*），与设定值执行帧同源：目标经纬度
@@ -519,10 +527,21 @@ struct TargetEstimator::Impl {
             VisualReject(visual_reject_out_of_order, "视觉观测早于滤波状态");
             return;
         }
-        if (!has_flight_snapshot ||
-            now_ms - latest_flight_receive_ms >
-                static_cast<uint64_t>(
-                    config.visual.flight_state_max_age_ms.count())) {
+        const uint64_t max_flight_age_ms = static_cast<uint64_t>(
+            config.visual.flight_state_max_age_ms.count());
+        // 2026-12-03 P1-03：同时核验快照接收时间与底层 ATTITUDE / LOCAL_POSITION_NED
+        // 真实到达时间，防止 10 Hz 快照重发掩盖姿态/局部位置断流僵死。
+        const bool snapshot_stale =
+            !has_flight_snapshot ||
+            (now_ms > latest_flight_receive_ms &&
+             now_ms - latest_flight_receive_ms > max_flight_age_ms) ||
+            (latest_flight.attitude_time_valid &&
+             now_ms > latest_flight.attitude_time_ms &&
+             now_ms - latest_flight.attitude_time_ms > max_flight_age_ms) ||
+            (latest_flight.local_position_time_valid &&
+             now_ms > latest_flight.local_position_time_ms &&
+             now_ms - latest_flight.local_position_time_ms > max_flight_age_ms);
+        if (snapshot_stale) {
             VisualReject(visual_reject_flight_stale, "PX4快照缺失或超龄");
             return;
         }
@@ -535,16 +554,98 @@ struct TargetEstimator::Impl {
             return;
         }
 
+        // 按视觉帧采集时刻 obs_time_ms 从近期历史中做位姿时间对齐（括号内线性/最短弧插值），
+        // 补偿 80~180ms 视觉处理链路延迟，降低高速/转向反投影误差。
+        auto pose_time_of = [](const common::FlightStateSnapshot& s) -> uint64_t {
+            if (s.attitude_time_valid && s.local_position_time_valid) {
+                return std::min(s.attitude_time_ms, s.local_position_time_ms);
+            }
+            if (s.attitude_time_valid) {
+                return s.attitude_time_ms;
+            }
+            if (s.local_position_time_valid) {
+                return s.local_position_time_ms;
+            }
+            return s.header.receive_time_ms;
+        };
+        auto interp_angle = [](double a, double b, double alpha) -> double {
+            double diff = b - a;
+            while (diff > kPi) {
+                diff -= 2.0 * kPi;
+            }
+            while (diff < -kPi) {
+                diff += 2.0 * kPi;
+            }
+            return a + diff * alpha;
+        };
+
+        common::FlightStateSnapshot aligned = latest_flight;
+        if (!flight_history.empty()) {
+            const common::FlightStateSnapshot* before = nullptr;
+            const common::FlightStateSnapshot* after = nullptr;
+            uint64_t before_t = 0;
+            uint64_t after_t = 0;
+            const common::FlightStateSnapshot* nearest = nullptr;
+            uint64_t nearest_diff = std::numeric_limits<uint64_t>::max();
+            for (const auto& sample : flight_history) {
+                if (!sample.attitude_valid || !sample.local_position_valid) {
+                    continue;
+                }
+                const uint64_t t = pose_time_of(sample);
+                if (t == 0) {
+                    continue;
+                }
+                const uint64_t diff =
+                    obs_time_ms >= t ? (obs_time_ms - t) : (t - obs_time_ms);
+                if (diff < nearest_diff) {
+                    nearest_diff = diff;
+                    nearest = &sample;
+                }
+                if (t <= obs_time_ms && (before == nullptr || t >= before_t)) {
+                    before = &sample;
+                    before_t = t;
+                }
+                if (t >= obs_time_ms && (after == nullptr || t <= after_t)) {
+                    after = &sample;
+                    after_t = t;
+                }
+            }
+            if (before != nullptr && after != nullptr && after_t > before_t &&
+                (after_t - before_t) <= max_flight_age_ms * 2) {
+                const double alpha =
+                    static_cast<double>(obs_time_ms - before_t) /
+                    static_cast<double>(after_t - before_t);
+                aligned = *after;
+                aligned.local_x_m = static_cast<float>(
+                    before->local_x_m +
+                    (after->local_x_m - before->local_x_m) * alpha);
+                aligned.local_y_m = static_cast<float>(
+                    before->local_y_m +
+                    (after->local_y_m - before->local_y_m) * alpha);
+                aligned.local_z_m = static_cast<float>(
+                    before->local_z_m +
+                    (after->local_z_m - before->local_z_m) * alpha);
+                aligned.roll_rad = static_cast<float>(
+                    interp_angle(before->roll_rad, after->roll_rad, alpha));
+                aligned.pitch_rad = static_cast<float>(
+                    interp_angle(before->pitch_rad, after->pitch_rad, alpha));
+                aligned.yaw_rad = static_cast<float>(
+                    interp_angle(before->yaw_rad, after->yaw_rad, alpha));
+            } else if (nearest != nullptr && nearest_diff <= max_flight_age_ms) {
+                aligned = *nearest;
+            }
+        }
+
         const LocalNedCoordinate self_position{
-            static_cast<double>(latest_flight.local_x_m),
-            static_cast<double>(latest_flight.local_y_m),
-            static_cast<double>(latest_flight.local_z_m)};
+            static_cast<double>(aligned.local_x_m),
+            static_cast<double>(aligned.local_y_m),
+            static_cast<double>(aligned.local_z_m)};
         const auto ned = VisualCameraToLocalNed(
             msg.camera_x_m, msg.camera_y_m,
             static_cast<double>(msg.forward_distance_m), config.visual.mount,
-            static_cast<double>(latest_flight.roll_rad),
-            static_cast<double>(latest_flight.pitch_rad),
-            static_cast<double>(latest_flight.yaw_rad), self_position);
+            static_cast<double>(aligned.roll_rad),
+            static_cast<double>(aligned.pitch_rad),
+            static_cast<double>(aligned.yaw_rad), self_position);
         if (!ned.has_value()) {
             VisualReject(visual_reject_nan, "视觉观测NED转换结果非有限");
             return;
@@ -1009,6 +1110,7 @@ bool TargetEstimator::Start() {
     impl_->home_change_logged = false;
     impl_->has_flight_snapshot = false;
     impl_->latest_flight_receive_ms = 0;
+    impl_->flight_history.clear();
     {
         std::lock_guard<std::mutex> lock(impl_->last_state_mutex);
         impl_->last_state = common::TargetState{};

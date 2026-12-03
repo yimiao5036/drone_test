@@ -47,19 +47,27 @@ double PidController::Update(double error, double dt_s) {
     const double integral_term = params_.ki * integral_candidate;
     const double raw = params_.kp * error + integral_term + params_.kd * derivative;
 
-    // ---- anti-windup（条件积分，C1 修复） ----
-    // 冻结判据基于"本拍积分增量方向"（error·dt）：输出饱和且本拍增量仍
-    // 在推深饱和时才冻结。不采用旧实现"积分项与输出同向"判据（误差反号
-    // 后无法回卷），也不用 raw·error（大 kp 项会掩盖饱和方向、拖延回卷）。
-    const bool saturated = params_.output_limit > 0.0 && std::fabs(raw) > params_.output_limit;
-    const bool increment_pushes_deeper = (error * dt_s) * raw > 0.0;
-    if (!(saturated && increment_pushes_deeper)) {
+    // ---- anti-windup（条件积分，C1 + 2026-12-03 P1-07 非对称限幅支持） ----
+    // 冻结判据基于"本拍积分增量方向"（error·dt）：输出达到对应方向饱和限幅
+    // 且本拍增量仍在推深该方向饱和时冻结积分；误差反号后允许立即回卷。
+    const bool has_asymmetric = params_.min_output_limit < params_.max_output_limit;
+    const bool has_limit = has_asymmetric || params_.output_limit > 0.0;
+    const double min_out =
+        has_asymmetric ? params_.min_output_limit : -params_.output_limit;
+    const double max_out =
+        has_asymmetric ? params_.max_output_limit : params_.output_limit;
+    const bool saturated_high = has_limit && raw > max_out;
+    const bool saturated_low = has_limit && raw < min_out;
+    const bool increment_pushes_deeper =
+        (saturated_high && error * dt_s > 0.0) ||
+        (saturated_low && error * dt_s < 0.0);
+    if (!increment_pushes_deeper) {
         integral_ = integral_candidate;
     }
 
     // ---- 输出限幅 ----
-    if (params_.output_limit > 0.0) {
-        last_output_ = Clamp(raw, -params_.output_limit, params_.output_limit);
+    if (has_limit) {
+        last_output_ = Clamp(raw, min_out, max_out);
     } else {
         last_output_ = raw;
     }
