@@ -237,8 +237,17 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // 不依赖 D 项"刹车"（实测 D 只有 −0.2 m/s，作用有限）。
         // 注意：只有当 |Δd| > 2·ax 时包络才真正低于 P 项（即 >6 m），
         // 所以在生产误差域（|Δd| ≤ 3.95 m）内它不改变既有行为。
+        // 含执行机构滞后的制动包络（2026-12-04 数据驱动）：
+        // 要求 v²/(2·ax) + v·t_lag ≤ |Δd|，解出允许速度
+        //   v ≤ −ax·t_lag + √((ax·t_lag)² + 2·ax·|Δd|)
+        // t_lag=0 时退化为纯运动学 √(2·ax·|Δd|)。SITL 实测终段"指令已到 0、
+        // 飞机仍前冲 0.45 m"，滞后约 0.5 s，故生产/SITL 取 velocity_lag_s=0.5。
+        const double lag_term = cfg_.accel_limit.ax_mps2 *
+                                std::max(0.0, cfg_.distance.velocity_lag_s);
         const double envelope_mps =
-            std::sqrt(2.0 * cfg_.accel_limit.ax_mps2 * std::fabs(delta_d));
+            -lag_term + std::sqrt(lag_term * lag_term +
+                                  2.0 * cfg_.accel_limit.ax_mps2 *
+                                      std::fabs(delta_d));
         const double forward_cap =
             std::min(cfg_.distance.approach_velocity_limit_mps, envelope_mps);
         const double retreat_cap =

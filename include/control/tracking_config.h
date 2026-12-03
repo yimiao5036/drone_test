@@ -92,6 +92,11 @@ struct TrackingDistanceGroupConfig {
     /// 2026-12-04 SITL 实测：远距大误差下条件积分不触发（输出未饱和），
     /// 积分一路打满后在过冲段残留 +0.7~0.8 m/s 反向拖慢恢复，过冲 1.59 m。
     double integral_separation_m = 0.0;
+    /// 执行机构速度跟踪滞后（秒，0=不计）：制动包络要把这段"指令已降到 0、
+    /// 飞机还在往前冲"的滞后一起算进去，否则终段必然过冲。
+    /// 2026-12-04 SITL 实测：e→0 时指令已降到 +0.04 m/s，飞机仍以约 0.75 m/s
+    /// 惯性前冲 0.45 m 才被反向拉回。
+    double velocity_lag_s = 0.0;
     double approach_velocity_limit_mps = 3.0;  // 接近速度限幅（米/秒，§8）
     double retreat_velocity_limit_mps = 1.0;   // 后退速度限幅（米/秒，§8）
     // 默认定速接近（D4 远场策略）：双目有效域外无距离是常态，退出仅留给

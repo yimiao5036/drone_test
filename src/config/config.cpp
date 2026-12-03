@@ -1962,6 +1962,9 @@ AppConfig LoadAppConfig(const std::string& path,
                 config.visual_tracking.distance.approach_velocity_limit_mps);
         // 2026-12-04：积分分离门限（米，0=关闭）。远距大误差时冻结积分累积，
         // 治条件积分在"输出未饱和"时完全不生效导致的积分风饱和。
+        config.visual_tracking.distance.velocity_lag_s =
+            ReadOptionalNonNegativeDouble(distance, "velocity_lag_s",
+                                          config.visual_tracking.distance.velocity_lag_s);
         config.visual_tracking.distance.integral_separation_m =
             ReadOptionalNonNegativeDouble(
                 distance, "integral_separation_m",
