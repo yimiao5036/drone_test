@@ -390,7 +390,7 @@
     },
     "yolo": {
         "model_path": "models/yolo_v6_rk3588_2026_11_18.rknn",
-        "conf_threshold": 0.3,
+        "conf_threshold": 0.35,
         "nms_threshold": 0.45,
         "input_queue_capacity": 1,
         "npu_core_mode": "all",
