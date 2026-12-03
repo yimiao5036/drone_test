@@ -202,7 +202,7 @@ Topic 一览：
                                     # 右帧缺失降级、Stop 幂等与重启、
                                     # 预热按真实相机帧计数（不耗检测批次）、
                                     # 摘要静默抑制（静默不打印/活动恢复打印）
-  ctest --test-dir build --output-on-failure     # 基线 880/880
+  ctest --test-dir build --output-on-failure     # 基线 887/887
   ./build/stereo_ranger_bench 30    # 性能基准（开发机；输出各阶段 avg/p95，内部自动开诊断）
   ./build/stereo_ranger_bench 30 --no-stats   # 同上但关诊断（=生产默认），用于 A/B 诊断开销
   ```
@@ -255,3 +255,42 @@ Topic 一览：
   `include/common/types.h` 注释并重跑三件套测试；标定更新后必须重跑
   `tools/camera_calibration/export_rectify.py` 并同步 `config.json` 的 `stereo_ranger` 段；
   控制律侧距离语义见 `include/control/tracking_control_law.md`。
+
+## 2026-12-03 修正：左右帧按共享 `pipeline_ingress_time_ms` 精确配对（P2-3⑥）
+
+`FrameEntry` 新增 `ingress_ms`（取自 `VideoFrameInfo::pipeline_ingress_time_ms`），配对顺序改为：
+
+1. 左帧有 `ingress_ms > 0` 时，按**相同的 `ingress_ms`** 精确匹配右帧——左右目由同一个源
+   SBS 帧拆出，共享该值，它是「同一源帧」的稳定身份；
+2. 右缓冲里**没有任何** ingress 元数据（旧链路/两侧都是 0）时，退回原
+   `|Δt| ≤ pair_window_ms` 的最近帧匹配，保持向后兼容。
+
+右缓冲里已有 ingress 元数据但没有同源帧时返回 `end()`，由调用方用 `RightFrameWillNeverCome()`
+判「不会再来」（右缓冲已出现更晚源帧即放弃，交给 `kBatchGiveUpMs` 兜底）。
+
+背景：原先只用 `timestamp_ms` 做时间邻接配对。丢帧或乱序时会把左目与**另一源帧**的右目配上
+——Census 匹配照样能出数，但深度是错的，而且没有任何告警（`pair_window_ms=20` 在 30 fps 下
+足够把相邻两帧都算进窗口）。
+
+## 2026-12-03 修正：检测队列独立容量 `detection_queue_capacity=16`（P2-3⑥）
+
+新增配置键 `stereo_ranger.detection_queue_capacity`（默认 16，必须 ≥1），
+**只用于 `kDetection` 订阅**；`input_queue_capacity`（默认 2）继续用于左右目帧订阅。
+
+背景：`kDetection` 是**每目标一条**消息，一帧 N 个目标就有 N 条同批到达。沿用
+`input_queue_capacity=2` 会让同帧只活下最后 2 个框，其余目标在该帧静默失测（下游按框数发布，
+节拍直接缺档）。
+
+## 2026-12-03 复核：左边缘关键点 LR 回搜读「脏 Census 列」——确认不是缺陷
+
+审计提出的「左边缘关键点 LR 回搜可能读到未计算的 Census 列」经复核不成立，机制如下：
+
+- `get_ref_census(ly, lx)` 走 `census_ref_stamp` 的**代际戳**惰性计算：戳不等于当前
+  `census_ref_epoch` 就现场算并盖戳。`census_ref_epoch` 每次 `Process()` 调用自增，
+  跨帧/跨批次不存在「上次留下的旧值」。
+- 索引一律 `ly * ref_w + lx`，`lx` 由调用方 `ClampInt(..., ref_x0, ref_x1 - 1)` 夹在
+  本批次 ref 列区间内，不会越界读到旧行宽下的错位数据。
+- 左边缘（`ref_box_x0 < max_shift`）已有专门防御：把 `ref_x1` 补到
+  `max_shift + ref_margin`，保证 LR 回推列 `xr + d` 始终落在已计算的区间内。
+- Census 邻域按**裁剪带**边界复制延拓，仅在裁剪窗口贴到图像真实边界时才与全幅语义不同；
+  关键点距 `ref_x0` 至少 `ref_margin(≥8) > census 半径(≤3)`，二者不会互相影响。

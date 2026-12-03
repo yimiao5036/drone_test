@@ -580,3 +580,32 @@ PX4 1.17.0 SITL 第 3A~3D 已完成：Offboard 前置流、ARM/DISARM、零速�
 `COM_OBL_RC_ACT=0`先请求 Position，无人工控制信号时经模式可运行性回退到 RTL。下一阶段为
 真实 Pixhawk 拆桨台架，仍从只读、disarmed setpoint、disarmed Offboard、拆桨 ARM/主动
 DISARM逐级执行。姿态/机体系/全局设定值需要独立接口评审后才能扩展。
+
+## 2026-12-03 修正（P2-3①②）：遥测请求队列独立容量 + 浮点遥测有限性校验
+
+### 1. 遥测请求队列独立容量 `kTelemetryQueueCapacity = 64`
+
+`EnqueueCommand()` 的容量判据改为：`internal=true`（`REQUEST_MESSAGE`/`SET_MESSAGE_INTERVAL`）
+用 `kTelemetryQueueCapacity=64`，关键命令继续用 `px4.command_queue_capacity`。
+
+背景：生产配置是 **3 条 one_shot（148/242/49）+ 13 条 interval = 16 条**，而
+`command_queue_capacity=16`——**余量为 0**。某条遥测请求写失败时会置
+`telemetry_requests_queued_=false`，由 `WorkerLoop` 在 `kTelemetryRequestRetryMs` 后**整批重排**；
+此时队列里剩下的请求会先把容量占满，尾部 141/230/241/132 等关键遥测请求被 `EnqueueCommand`
+静默丢弃（返回值被 `(void)` 忽略、不计错误），对应遥测流从此再也开不起来。
+
+### 2. `std::isfinite` 校验：非法浮点帧按「未收到」处理
+
+`HandleLocalPosition()`（x/y/z/vx/vy/vz）、`HandleAttitude()`（roll/pitch/yaw）、
+`HandleHomePosition()`（`home.z`）新增 `AllFinite()` 前置校验。不通过时：不写字段、不置有效位、
+不推进时间戳、计入 `non_finite_frame_count_` 与 `error_count_`，并按
+`ShouldLogThrottled` 打 WARN（首次 + 每满 100 次）：
+`PX4 遥测帧含 NaN/Inf，已按未收到处理: message=...`。
+
+背景：MAVLink 的 float 字段可能是 NaN/Inf（EKF 发散、结构体未填充、链路位错）。原实现直接写入
+快照并置 `local_position_valid=true`，NaN 会一路传染——控制器把它做成设定值 → PX4 整帧拒收 →
+停发；估计器的差分跳变判据也会被 NaN 短路。`HandleHomePosition` 的 `home.z` 同时是
+`common::RelativeAltitudeBaseZ()` 的退化基准，NaN 会让整套相对高度计算失效。
+
+注意：`HandleGlobalPosition`/`HandleHomePosition` 的经纬度与高度是 `int32_t`（不可能非有限），
+只有 float 字段需要校验。

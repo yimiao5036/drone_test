@@ -383,6 +383,9 @@ void HealthManager::PublishSnapshot(std::uint64_t now_ms) {
         // 若继续使用函数入口的旧now_ms，会同周期误判全源超时并立即恢复。
         const uint64_t evaluation_now_ms = SteadyNowMs();
         bool all_sources_healthy = !sources_.empty();
+        // 2026-12-03 P2-3：`header.health` 的判定需要这两个旁证（见赋值处说明）。
+        bool any_error_active = false;
+        bool any_waiting_first_data = false;
 
         for (auto& [name, source] : sources_) {
             const bool fresh = source.has_data &&
@@ -424,12 +427,27 @@ void HealthManager::PublishSnapshot(std::uint64_t now_ms) {
             }
             if (source.error_active) {
                 snapshot.error_bits |= source.error_bit;
+                any_error_active = true;
+            }
+            if (waiting_first_data) {
+                any_waiting_first_data = true;
             }
         }
 
         snapshot.header.sequence = ++output_sequence_;
         snapshot.header.receive_time_ms = evaluation_now_ms;
-        snapshot.header.health = sources_.empty() ? 0 : (all_sources_healthy ? 1 : 2);
+        // 2026-12-03 P2-3：`header.health` 要与下面的位图口径一致。此前只看
+        // "有没有源超时"：
+        //   ① 某源已置 `error_bits`（驱动异常/解析失败）却仍报 1（健康）；
+        //   ② 首包宽限期内**一个字节都没收到**也报 1。
+        // 现在：0=没有注册任何数据源，1=全部源新鲜且无错误，2=超时/错误/仍在等首包。
+        snapshot.header.health =
+            sources_.empty()
+                ? 0
+                : ((all_sources_healthy && !any_error_active &&
+                    !any_waiting_first_data)
+                       ? 1
+                       : 2);
         snapshot.cpu_load_pct = cpu_load_valid_
                                     ? cpu_load_pct_
                                     : std::numeric_limits<float>::quiet_NaN();

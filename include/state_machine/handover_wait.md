@@ -132,3 +132,17 @@ class HandoverWaitTracker {
 - 改动 `HandoverWaitParams` 语义时必须同步：`include/config/config.h` 的
   `HandoverConfig`、`src/config/config.cpp` 的解析与 `Validate()`、
   `include/config/配置管理.md` 配置表、`docs/数据接口文档.md` 的 bit6 说明。
+
+## 2026-12-03 修正：未到点不得启动「到点后未识别」计时（P2-2⑥）
+
+`Emit()` 开头新增 `if (!arrived_) return MakeStatus(kSettling, 0, params);`。
+
+背景：`Update()` 里 `inside==true` 的主路径只在保持时长满、置 `arrived_=true` 之后才走
+`Emit()`，但**漂进迟滞带**的分支（`!inside && InsideExitBoundary()`）也会直接调 `Emit()`。
+此时 `arrived_` 仍是 false，`Emit()` 却会把 `waiting_since_ms_` 置为当前拍，从
+`settling_` 阶段就开始累计「到点后视觉未锁定」时长。后果：`visual_warn`（生产 20000 ms）
+可能在实际判定到点之前就已满足，把「S5 正在收敛」误报成「到点后视觉一直没锁定」，
+bit6（`kWarningHandoverNoVisual`）误抬；若 `visual_warn` 配小还会误触发中止。
+
+修改后迟滞带内的行为是：未到点一律返回 `kSettling` 且 `waited_ms=0`，已到点才继续按
+视觉锁定状态发 `kArrived`/`kNoVisual`。

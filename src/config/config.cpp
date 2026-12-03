@@ -438,11 +438,13 @@ communication::GroundStationLinkConfig ParseGroundStationConfig(
         ReadPositiveMilliseconds(rates, "system_status");
     config.battery_send_interval = ReadPositiveMilliseconds(rates, "battery");
     config.home_send_interval = ReadPositiveMilliseconds(rates, "home");
-    const json status_rates = ground.value("status_send_interval_ms", json::object());
+    // 2026-12-03 P2-1：健康/任务状态周期此前读的是 `ground_station.status_send_interval_ms`，
+    // 而生产配置把这两项和其它遥测周期一起写在 `send_interval_ms` 里——现场改配置
+    // 不会生效，一直吃代码默认值（1000ms/500ms）。改为直接复用它。
     config.health_status_send_interval = ReadOptionalPositiveMilliseconds(
-        status_rates, "health", config.health_status_send_interval);
+        rates, "health", config.health_status_send_interval);
     config.mission_status_send_interval = ReadOptionalPositiveMilliseconds(
-        status_rates, "mission", config.mission_status_send_interval);
+        rates, "mission", config.mission_status_send_interval);
 
     // 地面站订阅 PX4 FlightStateSnapshot 的队列容量。
     const int64_t queue_capacity =
@@ -1187,6 +1189,12 @@ AppConfig LoadAppConfig(const std::string& path,
     config.target_estimator.initial_velocity_std_mps =
         ReadOptionalPositiveDouble(target_estimator, "initial_velocity_std_mps",
                                    config.target_estimator.initial_velocity_std_mps);
+    // 2026-12-03 P2-1 核实：本键**仍然被消费**（透传给 LinearTargetKalmanConfig）,
+    // 不是死键；但因为 `TargetEstimator` 在交给滤波器前统一走
+    // `WithoutExplicitVelocity()` 剥掉速度位（速度前馈另走地面站/雷达显式速度，
+    // 见 include/perception/linear_target_kalman_filter.h 顶部说明），速度量测
+    // 分支当前永不执行，所以**改它对估计结果没有可观测影响**，只影响接口完整性。
+    // 保留解析以免删掉后旧配置被当成"未知键"误判；调参请改 initial_velocity_std_mps。
     config.target_estimator.velocity_measurement_std_mps =
         ReadOptionalPositiveDouble(target_estimator,
                                    "velocity_measurement_std_mps",
@@ -1374,8 +1382,18 @@ AppConfig LoadAppConfig(const std::string& path,
         return_home, "command_retry_ms", config.return_home.command_retry);
     // 返航机头朝飞行方向（2026-10-29）：模式 0=保持 1=朝速度方向，
     // 并限制机头转速/角加速度（与视觉跟踪同量级，避免突转）。
-    config.return_home.heading_mode = static_cast<uint8_t>(
-        return_home.value("heading_mode", static_cast<int>(config.return_home.heading_mode)));
+    // 2026-12-03 P2-1：先按 int 取再校验宽度，避免 static_cast<uint8_t> 把
+    // 257 静默截断成 1——正好落进合法区间，配置写错也不会被发现。
+    {
+        const int return_heading_mode = return_home.value(
+            "heading_mode", static_cast<int>(config.return_home.heading_mode));
+        if (return_heading_mode < 0 || return_heading_mode > 255) {
+            throw std::invalid_argument(
+                "return_home.heading_mode 必须在 [0, 255]");
+        }
+        config.return_home.heading_mode =
+            static_cast<uint8_t>(return_heading_mode);
+    }
     config.return_home.heading_rate_limit_dps = ReadOptionalPositiveDouble(
         return_home, "heading_rate_limit_dps",
         config.return_home.heading_rate_limit_dps);
@@ -1596,10 +1614,13 @@ AppConfig LoadAppConfig(const std::string& path,
         fence, "default_alt_min_m", config.fence.default_alt_min_m);
     config.fence.default_alt_max_m = ReadOptionalNonNegativeDouble(
         fence, "default_alt_max_m", config.fence.default_alt_max_m);
-    config.fence.default_zone_id = static_cast<uint16_t>(
-        fence.value("default_zone_id", static_cast<int>(config.fence.default_zone_id)));
-    config.fence.default_version = static_cast<uint16_t>(
-        fence.value("default_version", static_cast<int>(config.fence.default_version)));
+    // 2026-12-03 P2-1：zone_id / version 是 MAVLink 65018/65022 的 u16 字段，
+    // 此前直接 static_cast<uint16_t>；越界值（如 65537）会被静默截断成 1，
+    // 与地面站缓存的区域版本号撞车。改走带范围校验的读取。
+    config.fence.default_zone_id = ReadOptionalUint16(
+        fence, "default_zone_id", config.fence.default_zone_id);
+    config.fence.default_version = ReadOptionalUint16(
+        fence, "default_version", config.fence.default_version);
     config.fence.default_action = static_cast<common::FenceAction>(
         fence.value("default_action", static_cast<int>(config.fence.default_action)));
     NormalizeFenceDefaults(config.fence);
@@ -1612,9 +1633,12 @@ AppConfig LoadAppConfig(const std::string& path,
     // 全部可选，缺席回退默认值；由 DroneApplication 注入状态机。
     const json approach = root.value("approach", json::object());
     const json speed_law = approach.value("speed_law", json::object());
+    // 2026-12-03 P2-1：`approach.speed_law.standoff_m` **不再从 JSON 读取**。
+    // 唯一来源是装配期由 `handover.arrival_radius_m − 0.1` 推导（见
+    // `DroneApplication::BuildComponents`）。此前两条路径同时存在：配置解析先把
+    // JSON 值写进结构体，装配期又无条件覆盖——现场改了 standoff_m 一点效果都没有，
+    // 属于典型"假配置键"。这里显式删除解析，保留头文件默认值仅作未注入时的兜底。
     auto& law = config.approach.speed_law;
-    law.standoff_m = ReadOptionalPositiveDouble(speed_law, "standoff_m",
-                                                law.standoff_m);
     law.accel_plan_mps2 = ReadOptionalPositiveDouble(
         speed_law, "accel_plan_mps2", law.accel_plan_mps2);
     law.decel_plan_mps2 = ReadOptionalPositiveDouble(
@@ -1885,6 +1909,14 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalNonNegativeDouble(
                 distance, "no_distance_approach_limit_mps",
                 config.visual_tracking.distance.no_distance_approach_limit_mps);
+        // 2026-12-03 P2-1：`no_distance_exit_grace_ms` 此前在 JSON 与控制律中都有，
+        // 唯独 config.cpp 漏解析——生产把它调大也不生效，kExit 仍按默认 3000ms 退出。
+        config.visual_tracking.distance.no_distance_exit_grace_ms =
+            static_cast<std::int64_t>(ReadOptionalNonNegativeMilliseconds(
+                distance, "no_distance_exit_grace_ms",
+                std::chrono::milliseconds(
+                    config.visual_tracking.distance.no_distance_exit_grace_ms))
+                .count());
         const json accel_limit = visual_tracking.value("accel_limit", json::object());
         config.visual_tracking.accel_limit.ax_mps2 = ReadOptionalPositiveDouble(
             accel_limit, "ax_mps2", config.visual_tracking.accel_limit.ax_mps2);
@@ -2008,6 +2040,13 @@ AppConfig LoadAppConfig(const std::string& path,
         video.value("decoder_pool_capacity", 16));
     config.decoder.stride_alignment = static_cast<uint32_t>(
         video.value("stride_alignment", 64));
+    // 2026-12-03 P2-1：`video.stride_alignment` / `video.reconnect_delay_ms` 是
+    // 视频链路唯二的水平 stride 与重连间隔来源，此前只写进了 RTSP 侧
+    // （decoder/compositor/camera），UVC 采集（`uvc_camera`）与双目拆分
+    // （`stereo_splitter`）仍吃各自的头文件默认值——现场改这两项对 UVC
+    // 生产链路完全不生效。统一按单源同步，避免两套 stride 造成下游读脏列。
+    config.stereo_splitter.stride_alignment = config.decoder.stride_alignment;
+    config.uvc_camera.reconnect_delay = config.camera.reconnect_delay;
     config.decoder.prefer_hardware = video.value("prefer_hardware_decode", true);
     config.decoder.prefer_rga_dma_transfer =
         video.value("prefer_rga_dma_transfer", false);
@@ -2073,7 +2112,45 @@ AppConfig LoadAppConfig(const std::string& path,
     config.video_sender.input_queue = static_cast<std::size_t>(
         video.value("sender_input_queue", 2));
 
-    config.px4 = ParsePx4Config(root);
+    // 2026-12-03 P2-1：`px4` 节此前无条件解析（`root.at("px4")`），即使
+    // `runtime.enable_px4=false`（只跑视频/视觉/图传）也强制整节存在且自洽，
+    // 纯视觉配置无法裁剪。现在只在启用 PX4 时才要求该节；禁用且未提供时
+    // 保留 `Px4LinkConfig` 头文件默认值（该链路根本不会被装配）。
+    if (config.runtime.enable_px4) {
+        if (!root.contains("px4")) {
+            throw std::invalid_argument(
+                "runtime.enable_px4=true 时必须提供 px4 配置节");
+        }
+        config.px4 = ParsePx4Config(root);
+    } else if (root.contains("px4")) {
+        // 保留旧行为：禁用链路但配置节存在时仍解析，便于回读/文档一致。
+        config.px4 = ParsePx4Config(root);
+    }
+
+    // 2026-12-03 P2-3：健康阈值与链路自身超时的层级关系显式告警。
+    // `health.*_max_age_ms` 是**端到端**门限（从最后一条真实数据算起），与链路自己的
+    // 超时是两层独立判据：
+    //   - 健康阈值配得比链路超时还小 → 链路每次短暂抖动都会先被健康监控判成
+    //     "数据源超时"，65012 新鲜度位反复置/清（现场表现为"健康位乱跳"）；
+    //   - 健康阈值远大于链路超时 → 链路已经断了很久，健康面板还要再等几秒才变色
+    //     （现场表现为"信息滞后"，容易误判成程序卡住）。
+    // 两者都不致命，属于配置取舍，因此只 WARN 不拒绝加载（维护者裁决：不阻断起飞）。
+    if (config.runtime.enable_px4 &&
+        config.health.px4_max_age < config.px4.telemetry_timeout) {
+        SPDLOG_WARN("配置提示: health.px4_max_age_ms={} 小于 px4.telemetry_timeout_ms={}，"
+                    "链路抖动会先触发健康超时位（建议 health 侧留 ≥2 倍余量）",
+                    config.health.px4_max_age.count(),
+                    config.px4.telemetry_timeout.count());
+    }
+    if (config.runtime.enable_ground_station &&
+        config.health.ground_station_max_age <
+            config.ground_station.heartbeat_timeout) {
+        SPDLOG_WARN("配置提示: health.ground_station_max_age_ms={} 小于 "
+                    "ground_station.heartbeat_timeout_ms={}，心跳抖动会先触发健康"
+                    "超时位（建议 health 侧留 ≥2 倍余量）",
+                    config.health.ground_station_max_age.count(),
+                    config.ground_station.heartbeat_timeout.count());
+    }
     return config;
 }
 

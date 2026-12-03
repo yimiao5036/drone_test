@@ -256,3 +256,35 @@ ctest --test-dir build --output-on-failure
 修复后连续 `time_sync_minimum_samples` 个正常样本即可立即重同步。
 回归用例：`GroundStationLinkTest.OffsetJumpImmediatelyDegradesTimeSync`（断言
 `valid_sample_count == 0`，且随后 3 个正常样本恢复 `SYNCHRONIZED`）。
+
+## 2026-12-03 修正（P2-3③④）：离线清对端身份/围栏拼装态、截断帧先校验地址
+
+### 1. 心跳超时与串口重连补清「对端身份 + 围栏多帧拼装态」
+
+`CheckHeartbeatTimeout()` 在原有「置 offline + `ResetTimeSync(false)`」之外，新增：
+
+```cpp
+last_ground_station_boot_id_ = 0;
+last_target_update_seq_ = 0;
+ResetFenceAssembly();
+```
+
+`EnterSerialReconnect()` 与 `Start()` 的复位路径同样补上 `ResetFenceAssembly()`。
+
+背景：原先这两处只清 boot_id/序号（重连路径）或什么都不清（心跳超时路径），围栏多帧拼装态
+一直在。地面站重启后：① 序号从 1 重新开始，新链路上第一条 65010 会被当成「序号回退」的重复帧
+丢弃；② 重启前收到的半套顶点会和重启后的顶点拼进**同一个区域快照**——半新半旧的多边形，
+越界判定完全错位。
+
+心跳超时日志同时补上说明：
+`地面站心跳超时: timeout_ms=...（已清对端 boot_id/序号与围栏拼装态）`。
+
+### 2. 65010 截断帧改为**先校验帧头地址再回 ACK**
+
+`HandleTrackTargetUpdate()` 的判定顺序调整为：帧头地址 `target_system/target_component` →
+payload 长度 → payload 内地址 → 协议版本 → 其余字段。
+
+原先「payload 短于 54 字节」的分支在地址校验**之前**就回 65011
+（`kRejectedInvalidField` / `kInternalError`），即「对一条根本不是发给本机的帧也应答」。
+多机同频段时非目标机的 ACK 会混进地面站匹配窗口，广播帧/串扰帧也能借此确认本机存在。
+帧头地址属于 `V2_EXTENSION` 固定头，截断帧同样可得，因此可以安全前置。

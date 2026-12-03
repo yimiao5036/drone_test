@@ -206,6 +206,9 @@ struct TargetEstimator::Impl {
     uint64_t visual_reject_flight_stale = 0;
     uint64_t visual_skipped_uninitialized = 0;
     uint64_t visual_skipped_ground_expired = 0;
+    /// 双目 distance.valid=false 的跳过计数（2026-12-03 P2-3）。这是**正常**结果
+    /// （远距/关键点不足/质量不够），不是估计器错误，因此单独计数且不进 error_count。
+    uint64_t visual_skipped_invalid = 0;
     uint64_t ground_degraded_out_of_order = 0;  ///< 视觉推前状态后地面站原地降级更新
     // ---- 速度前馈可用性（P3，2026-10-19）----
     // 地面站显式速度位优先；否则 KF 自算速度需累计足够位置更新才可信。
@@ -276,6 +279,8 @@ struct TargetEstimator::Impl {
                 anchor = anchor_candidate;
                 if (anchor_changed) {
                     ResetFilterState();
+                    // P2-3：立即发失效状态，别让消费侧拿旧原点的坐标继续引导。
+                    PublishInvalidState("EKF 锚点变化");
                     SPDLOG_WARN(
                         "EKF 锚点变化，目标估计器已重置局部NED滤波状态: "
                         "旧=({:.7f},{:.7f},{:.3f}m) 新=({:.7f},{:.7f},{:.3f}m) {}",
@@ -487,9 +492,19 @@ struct TargetEstimator::Impl {
     //   - 视觉高频，早于滤波状态的观测直接丢弃（不走地面站的降级路径）。
     void HandleVisualDistance(const common::StereoTargetDistance& msg,
                               uint64_t now_ms) {
-        if (!msg.valid || !std::isfinite(msg.forward_distance_m) ||
+        // 2026-12-03 P2-3：`valid=false` 与"字段非有限"必须分开。
+        // `StereoRanger` 对每一帧都如实发布 `valid`：目标超出测距范围、关键点
+        // 不足、质量不够时都是 `valid=false`，这在 30Hz 下是常态。此前和 NaN 归成
+        // 一类走 `VisualReject()`，于是 `error_count` 被持续拉高、诊断上看像是
+        // "视觉一直在报错"（还会节流刷 WARN），掩盖真正的野值/时钟错乱告警。
+        // 归一为"跳过"类：只计数，不计错误、不告警。
+        if (!msg.valid) {
+            ++visual_skipped_invalid;
+            return;
+        }
+        if (!std::isfinite(msg.forward_distance_m) ||
             !std::isfinite(msg.camera_x_m) || !std::isfinite(msg.camera_y_m)) {
-            VisualReject(visual_reject_nan, "视觉距离不可用或字段非有限");
+            VisualReject(visual_reject_nan, "视觉距离字段非有限");
             return;
         }
         if (msg.header.source_time_ms == 0) {
@@ -806,6 +821,30 @@ struct TargetEstimator::Impl {
             }
             return;
         }
+        // 2026-12-03 P2-3：**先判目标切换/旧状态过期，再做序号去重**。
+        // 反过来的顺序有两个死锁式后果：
+        //   ① 旧状态过期后地面站重新从 1 开始发（或重发同一 seq），去重按
+        //      `seq <= last_update_seq` 直接拒收——而唯一会清 `last_update_seq` 的
+        //      重置块排在它后面，永远执行不到，估计器就此彻底饿死；
+        //   ② 换 target_id 时若新目标的 seq 小于旧目标，同样被"重复"拒收，
+        //      新目标永远接管不了。
+        // 重置会清 `last_ground_boot_id/last_update_seq`，所以提前是无副作用的。
+        // 先检查是否需要因目标切换或旧状态过期而重置滤波器（2026-12-03 P0-8 修复）：
+        // 若先判 observation_time_ms < state_time_ms 再 ResetFilterState()，视觉推前的
+        // 旧目标时刻会把新目标首包标为 degraded 并跳过写 state_time_ms，导致 state_time_ms
+        // 锁死在 0、后续所有包因 dt > 10s 被卡尔曼永久拒收。
+        if (filter.IsInitialized() &&
+            (target.target_id != target_id || now_ms >= valid_until_ms)) {
+            const bool id_changed = target.target_id != target_id;
+            ResetFilterState();
+            // 目标被换掉/旧目标失效：已发布的旧坐标不再代表当前跟踪对象，
+            // 立即发失效状态，避免状态机继续按旧目标坐标引导。
+            PublishInvalidState(id_changed ? "目标ID切换" : "旧目标状态过期");
+            SPDLOG_INFO("目标估计器重新初始化: reason={} target_id={}",
+                        id_changed ? "target_id_changed" : "previous_state_expired",
+                        target.target_id);
+        }
+
         if (target.ground_station_boot_id == last_ground_boot_id &&
             target.update_seq <= last_update_seq) {
             Reject("目标更新重复或倒序");
@@ -821,19 +860,6 @@ struct TargetEstimator::Impl {
         LinearTargetMeasurement measurement;
         if (!BuildMeasurement(target, measurement)) {
             return;
-        }
-
-        // 先检查是否需要因目标切换或旧状态过期而重置滤波器（2026-12-03 P0-8 修复）：
-        // 若先判 observation_time_ms < state_time_ms 再 ResetFilterState()，视觉推前的
-        // 旧目标时刻会把新目标首包标为 degraded 并跳过写 state_time_ms，导致 state_time_ms
-        // 锁死在 0、后续所有包因 dt > 10s 被卡尔曼永久拒收。
-        if (filter.IsInitialized() &&
-            (target.target_id != target_id || now_ms >= valid_until_ms)) {
-            const bool id_changed = target.target_id != target_id;
-            ResetFilterState();
-            SPDLOG_INFO("目标估计器重新初始化: reason={} target_id={}",
-                        id_changed ? "target_id_changed" : "previous_state_expired",
-                        target.target_id);
         }
 
         // 视觉融合开启后，视觉更新会把滤波状态时刻推前；此后到达的同目标地面站观测
@@ -1024,6 +1050,35 @@ struct TargetEstimator::Impl {
         }
         (void)output.Publish(
             std::make_shared<const common::TargetState>(std::move(state)));
+    }
+
+    /// 立即广播一条 valid=false 的状态（2026-12-03 P2-3）。
+    ///
+    /// 背景：`ResetFilterState()` 只清内部滤波状态，**不清消费侧已经拿到的目标**。
+    /// EKF 锚点（LOCAL_NED 原点）变化时，此前发布的目标坐标是在**旧原点**下算出来
+    /// 的；在下一个发布周期（`publish_interval`，默认 100ms）之前，状态机 S5/S7
+    /// 仍会拿这些旧坐标做位置引导——原点跳变几米，飞机就追偏几米。因此重置后
+    /// 立刻补发一帧失效状态，把消费侧的 `HasFreshEstimate()` 打断。
+    void PublishInvalidState(const char* reason) {
+        const uint64_t now_ms = SteadyNowMs();
+        common::TargetState state;
+        state.header.sequence = ++output_sequence;
+        state.header.source_time_ms = now_ms;
+        state.header.receive_time_ms = now_ms;
+        state.header.valid_for_ms = 0;
+        state.header.source_id = 0;
+        state.header.health = 2;
+        state.header.frame_id = kFrameLocalNed;
+        state.target_id = 0;
+        state.valid = false;
+        {
+            std::lock_guard<std::mutex> lock(last_state_mutex);
+            last_state = state;
+        }
+        expired_state_published = true;  // 周期发布不再重复告警
+        (void)output.Publish(
+            std::make_shared<const common::TargetState>(std::move(state)));
+        SPDLOG_INFO("目标估计状态已置为失效: reason={}", reason);
     }
 
     void Run() {

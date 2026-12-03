@@ -121,3 +121,16 @@ GcsNetFire ──kNetFireAck──▶ GroundStationLink ──65017──▶ 地
   执行器停在 Hold/ResetQueued，超时会进终态故障（ERROR 日志带原因）。
 - 修改 65016/65017 布局时必须同步：`include/common/types.h`、`GroundStationLink`
   编解码、`tools/net_fire_tester.py`、`docs/数据接口文档.md`、本文件。
+
+## 2026-12-03 修正：逐条指令独立采样时钟（P2-2⑧）
+
+`Loop()` 里排空指令队列时改为 `HandleCommand(**command, MonotonicMs())`，即**每条指令各自
+取时钟**，不再共用循环开头那一次 `now_ms` 采样。
+
+背景：`HandleCommand()` 用传入的 `now_ms` 判 `kCommandStale`
+（`now_ms - received_ms > valid_for_ms`，缺省兜底 2000 ms），并写 `last_fire_ms_` 作为冷却
+基准。突发积压时后几条指令实际早已过期，却仍按更早的时刻参与判定（判据被削弱成「只要入队
+时没超时就算有效」），`last_fire_ms_`/冷却也记成过去的时刻。发射是人工低频操作，逐条取
+时钟的开销可忽略。
+
+`UpdateActuator(now_ms)` 仍沿用循环级采样（同拍一致，且只用于推进执行器时序）。

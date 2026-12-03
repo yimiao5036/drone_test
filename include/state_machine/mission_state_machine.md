@@ -1993,3 +1993,38 @@ ctest --test-dir build --output-on-failure
     与 S13b 切 `AUTO.LAND(4/6)` 两处 `AckStatus()` 判据，除 `last_command`/`last_time_ms`
     外新增 `matched_count > *_ack_baseline_matched_`（每次入队前取基线），杜绝同毫秒或
     跨模式旧 176 ACK 被误判为「本次重试已生效」。
+  - **目标出区保持同时冻结交接/拦截判定（P2-2①）**：`target_outside_hold` 处于激活且
+    当前状态属 S5/S6/S7 时，本拍**不再调用** `EvaluateHandover()`/`EvaluateInterceptSequence()`，
+    只发布出区保持意图。此前只门控了位置/伺服意图发布，交接判定仍按原条件推进：目标在
+    区外、飞机贴边悬停 → S7 退出判据（测距超龄/视觉丢失/伺服未启动）一满足就退回 S5，
+    S5 又因「估计目标仍存在」重新走 `S5→S6→S7`，形成约 3 s 一次的振荡，65013 状态与
+    返航段被反复打断。`MaybeExecuteInterception()` 不受该门控影响（只作用于 S9/S10，
+    与出区保持的状态集合不相交）。
+  - **S5 意图记忆带新鲜度窗口（P2-2②）**：新增 `last_s5_position_target_ms_` 与
+    `kS5IntentMemoValidMs=500`，`FreezeHandoverTarget(now_ms)` 超过窗口即丢弃记忆并退回
+    估计点兜底；`ResetHandoverHysteresis()` 同时清空该记忆。背景：判据先于意图发布，
+    跨架次/中止后重进 S5 的首拍可能在 `EvaluatePositionIntent()` 之前就满足交接条件，
+    原实现会冻结上一次任务的坐标把飞机拉回去。
+  - **`InterceptEntrySatisfied` 复用最近有效测距（P2-2③）**：改判
+    `LastValidDistanceFresh(now_ms)` 并用 `last_valid_distance_->forward_distance_m` 取射程，
+    双目 30 Hz 偶发一帧 `valid=false` 不再让 S9 当拍退出回 S7（原 `S7→S9→S7` 振荡会让
+    拦截授权计时被反复清零）。`DistanceLost()` **保持**「看最新一帧」口径：它的下游是
+    `handover.distance_lost_ms`（生产 3000 ms）计时器，本身已抗单帧闪断，再叠加最近有效窗口
+    会把退出门限放宽到 3.5 s 以上，S7 该退不退反而拖长带病追击。
+  - **S12 水平巡航锁定目标高度（P2-2④）**：新增 `std::optional<double> return_cruise_z_`，
+    首次转入水平巡航时把当时的目标高度锁住，整段按它修正；高度掉回 `return_altitude_m`
+    门限下时作废重锁，S12 入口（`TransitionTo(kReturnHome)` 与架次复位）均清空。原实现
+    每拍把 `target_z` 取成当前 `local_z_m`，垂直误差恒为 0、垂直通道没有参考，风扰抬高
+    一点就再也不被拉回（高度棘轮上漂），且永远不触发爬升分支。
+  - **围栏 `kHold` 拆出独立意图来源（P2-2⑤）**：新增
+    `PositionIntentSource::kFenceHold`，`PublishFenceHoldIntent()` 不再复用 `kHold`。原实现
+    让围栏保持被当成 S5 目标失效保持：误置告警位 bit5、把围栏保持时长累加进
+    `target_hold_accumulated_ms_`、退出时还打一条「S5 原地保持结束」。同时把它
+    `SPDLOG_WARN` 由每拍改为**进入/解除各一次**（`fence_hold_logged_` 锁存），越界持续
+    一分钟不再刷 600 行 WARN。
+  - **`ComputeAvailabilityLocked` 与分配预检同口径（P2-2⑦）**：新增三条 unavailable 判据
+    ——仍在 S1（`kSelfCheck`，导航前置条件未满足）、估计器保护冻结
+    （`EstimatorFreezeActive()`）、起飞前门禁已锁存关键传感器持续掉线
+    （`preflight_gate_.require_sensor_health && preflight_sensor_blocked_`）。此前只查连接/电池，
+    于是上述三种状态下 65013/65015 仍报 `ready`，地面站据此反复重试必然被拒的 65014。
+    注意本函数已持 `state_mutex_`，实现里只能读 `state_`，不能再调 `CurrentState()`（会自锁）。

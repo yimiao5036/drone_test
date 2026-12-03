@@ -85,6 +85,11 @@ struct StereoRanger::Impl {
         FrameMessage message;
         std::uint64_t sequence = 0;
         std::int64_t timestamp_ms = 0;
+        /// 源 SBS 帧进入机载进程的时刻（2026-12-03 P2-3）。左右目由**同一个源帧**
+        /// 拆出来，共享该值，因此它是"同一源帧"的稳定身份。只用 `timestamp_ms`
+        /// 做时间邻接配对时，丢帧或乱序会把左目与**另一源帧**的右目配上——Census
+        /// 匹配照样能出数，但深度是错的，而且没有任何告警。
+        std::int64_t ingress_ms = 0;
     };
     /// 检测批次：同一 frame_sequence 的全部左目检测。
     struct Batch {
@@ -139,6 +144,7 @@ struct StereoRanger::Impl {
         FrameEntry entry;
         entry.sequence = info.sequence;
         entry.timestamp_ms = info.timestamp_ms;
+        entry.ingress_ms = info.pipeline_ingress_time_ms;
         entry.message = std::move(message);
         buffer.push_back(std::move(entry));
         while (buffer.size() > config.frame_buffer_depth) {
@@ -167,8 +173,33 @@ struct StereoRanger::Impl {
         return left_frames.end();
     }
 
-    /// 右帧中找 |Δt|≤pair_window 的最近帧。
-    FrameIt FindRightFrame(std::int64_t left_timestamp_ms) {
+    /// 给左帧找配对右帧（2026-12-03 P2-3）。
+    /// 顺序：① 共享 `pipeline_ingress_time_ms` 精确匹配（同一源 SBS 帧）；
+    ///       ② 右缓冲里没有任何 ingress 元数据（旧链路/两侧都是 0）时退回
+    ///          |Δt|≤pair_window 的时间邻接，保持向后兼容。
+    /// 右缓冲里已有 ingress 元数据但没有同源帧时返回 end()，交给调用方判"不会再来"，
+    /// 宁可报一帧无效也不拿错源帧去算深度。
+    FrameIt FindRightFrame(const FrameEntry& left) {
+        if (left.ingress_ms > 0) {
+            for (auto it = right_frames.begin(); it != right_frames.end(); ++it) {
+                if (it->ingress_ms == left.ingress_ms) {
+                    return it;
+                }
+            }
+            const bool any_ingress_known =
+                std::any_of(right_frames.begin(), right_frames.end(),
+                            [](const FrameEntry& entry) {
+                                return entry.ingress_ms > 0;
+                            });
+            if (any_ingress_known) {
+                return right_frames.end();
+            }
+        }
+        return FindRightFrameByTimestamp(left.timestamp_ms);
+    }
+
+    /// 时间邻接配对（兼容路径）：右帧中找 |Δt|≤pair_window 的最近帧。
+    FrameIt FindRightFrameByTimestamp(std::int64_t left_timestamp_ms) {
         const std::int64_t window = config.pair_window.count();
         auto best = right_frames.end();
         std::int64_t best_dt = window + 1;
@@ -181,6 +212,21 @@ struct StereoRanger::Impl {
             }
         }
         return best;
+    }
+
+    /// 右帧"不会再来"判定：精确匹配时只要右缓冲里已有**更晚**的同源帧，就说明
+    /// 该源帧的右目已经错过；兼容路径仍按配对窗判断。
+    bool RightFrameWillNeverCome(const FrameEntry& left) {
+        if (left.ingress_ms > 0) {
+            for (const auto& entry : right_frames) {
+                if (entry.ingress_ms > left.ingress_ms) {
+                    return true;
+                }
+            }
+        }
+        return !right_frames.empty() &&
+               right_frames.back().timestamp_ms >
+                   left.timestamp_ms + config.pair_window.count();
     }
 
     // ---- 检测批次 -----------------------------------------------------------
@@ -350,13 +396,10 @@ struct StereoRanger::Impl {
                 }
                 break;  // 等左帧
             }
-            const FrameIt right = FindRightFrame(left->timestamp_ms);
+            const FrameIt right = FindRightFrame(*left);
             if (right == right_frames.end()) {
-                // 右帧不会再来：右缓冲最新帧已超过左帧时间 + 配对窗
-                const bool missing =
-                    !right_frames.empty() &&
-                    right_frames.back().timestamp_ms >
-                        left->timestamp_ms + config.pair_window.count();
+                // 右帧不会再来：右缓冲最新帧已超过左帧（同源帧/时间窗两者任一）
+                const bool missing = RightFrameWillNeverCome(*left);
                 if (missing || now - batch.deadline_ms > kBatchGiveUpMs) {
                     PublishUnavailable(batch, "右帧缺失/被挤出");
                     left_frames.erase(left);
@@ -516,7 +559,7 @@ bool StereoRanger::Start() {
         return false;
     }
     impl_->detection_sub = impl_->detection_topic->Subscribe(
-        impl_->config.input_queue_capacity,
+        impl_->config.detection_queue_capacity,
         common::Topic<common::DetectionResult>::OverflowPolicy::kDropOldest);
     impl_->left_sub = impl_->left_topic->Subscribe(
         impl_->config.input_queue_capacity,

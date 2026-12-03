@@ -231,3 +231,32 @@ ctest --test-dir build --output-on-failure
 - 修改位定义时必须同步更新 `include/common/types.h`、`docs/数据接口文档.md`、本实现文档、状态机规则和地面站协议；
 - 修改 `DroneApplication` 健康接线时，必须先完成 Topic 绑定，再启动状态机、地面站消费者和 HealthManager；
 - 在只读运行（`enable_control=false`）阶段，健康状态只能用于观察与观测决策，不能触发任何 PX4 控制命令。
+
+## 2026-12-03 修正：`header.health` 与位图口径对齐（P2-3⑦）
+
+`header.health` 的判定由「只看有没有源超时」改为三者合取：
+
+| 值 | 语义 |
+|---|---|
+| `0` | 没有注册任何数据源（`sources_.empty()`） |
+| `1` | 全部源新鲜、无 `error_bits`、且无源仍在首包宽限期 |
+| `2` | 有源超时 / 有源置了 `error_bits`（驱动异常、解析失败） / 仍有源在等首包 |
+
+原实现只看 `all_sources_healthy`，于是两种情况下会误报健康：
+① 某源已置 `error_bits`，`health` 仍为 1；
+② 首包宽限期内一个字节都没收到，`health` 也为 1。
+
+注意：65012 报文**不编码** `header.health`（见 `GroundStationLink::SendHealthStatus`），
+该字段目前只供进程内诊断与结构体自洽，改它不影响地面站显示。
+
+## 2026-12-03 补充：健康阈值与链路超时的层级告警（P2-3⑦）
+
+`config.cpp` 加载期新增两条 WARN（不拒绝加载，属配置取舍）：
+
+- `health.px4_max_age_ms < px4.telemetry_timeout_ms`
+- `health.ground_station_max_age_ms < ground_station.heartbeat_timeout_ms`
+
+两层判据方向不同：健康阈值配得比链路自身超时还小 → 链路每次短暂抖动都会先被健康监控判成
+「数据源超时」，65012 新鲜度位反复置/清；配得过大 → 链路已断很久、健康面板还要再等几秒才
+变色。生产当前 `px4_max_age_ms=3000` / `ground_station_max_age_ms=3000`，与
+`ground_station.heartbeat_timeout_ms=3000` 相等，不会告警。

@@ -135,6 +135,14 @@ private:
 
     HandoverWaitStatus Emit(uint64_t now_ms, bool visual_locked,
                             const HandoverWaitParams& params) {
+        // 2026-12-03 P2-2：未真正判到点（`arrival_hold` 还没满）时绝不启动
+        // "到点后未识别"计时。此前只有 `inside==true` 的路径会走到这里，但
+        // 漂进迟滞带的路径也会调用 Emit，于是 `waiting_since_ms_` 从 settling
+        // 阶段就开始累计：visual_warn（默认 20s）可能在实际到点前就触发，
+        // 把"S5 正在收敛"误报成"到点后视觉一直没锁定"（bit6 误抬）。
+        if (!arrived_) {
+            return MakeStatus(HandoverWaitPhase::kSettling, 0, params);
+        }
         if (visual_locked) {
             // 视觉已锁定：等待计时清零，交回交接链路继续推进（S5→S6）。
             waiting_since_ms_ = 0;

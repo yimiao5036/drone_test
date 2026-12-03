@@ -115,7 +115,12 @@ void GcsNetFire::Loop() {
         const uint64_t now_ms = MonotonicMs();
         if (command_subscription_.IsOpen()) {
             while (auto command = command_subscription_.TryTake()) {
-                HandleCommand(**command, now_ms);
+                // 2026-12-03 P2-2：每条指令各自取时钟。此前整批共用循环开头那一次
+                // `now_ms` 采样：突发积压时后几条实际已过期，却仍按更早的时刻做
+                // `kCommandStale` 判定（判据被削弱成"只要入队时没超时就算有效"），
+                // `last_fire_ms_`/冷却也记成过去的时刻。指令是人工低频操作，逐条取
+                // 时钟的开销可忽略。
+                HandleCommand(**command, MonotonicMs());
             }
         }
 

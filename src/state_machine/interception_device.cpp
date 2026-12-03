@@ -37,6 +37,12 @@ constexpr uint16_t kMavCmdDoSetActuator = 187;
 constexpr uint8_t kMavResultAccepted = 0;    // MAV_RESULT_ACCEPTED
 constexpr uint8_t kMavResultInProgress = 5;  // MAV_RESULT_IN_PROGRESS
 
+/// 本地 ACK 看门狗（2026-12-03 P2-2）：在"命令已入队、等 187 ACK"的等待态
+/// 超过该时长仍未收到任何 187 ACK/超时，就由执行器自己判故障，不再无限等待。
+/// 生产 `px4.command_ack_timeout_ms=1000`（Px4Link 自己的判据），这里取 3 倍，
+/// 保证正常情况下永远是 Px4Link 先报超时，本地看门狗只兜"计数根本没上报"。
+constexpr uint64_t kAckWatchdogMs = 3000;
+
 /// 说明书要求发射后保持 1~2s 再复位（2026-10-23 维护者确认：舵机式机构，
 /// PWM 驱动，保持 1.5s 即生产冻结值）；超出范围只告警，不阻止启动。
 void WarnIfResetDelayOutsideManualRange(const config::ActuatorConfig& config) {
@@ -110,6 +116,23 @@ public:
         }
         if (ProcessAck(feedback)) {
             return;
+        }
+        // 2026-12-03 P2-2：本地 ACK 看门狗（兜底 Px4Link 的 187 超时计数）。
+        // 此前设备完全依赖 `ack.do_set_actuator_timeout_count` 变化来进入故障；
+        // 一旦这个计数没有被写进快照（命令实际没发出去、Px4Link 半死、计数被
+        // 别的路径重置），设备会**永久**停在等待态：`Ready()` 恒 false，
+        // 65016 只会一直回 busy，GcsNetFire 的 `pending_completion_` 也永不结案。
+        // 生产 `px4.command_ack_timeout_ms=1000`，取 3 倍作为本地兜底。
+        if (state_ == State::kFireQueued || state_ == State::kResetQueued) {
+            if (queued_at_ms_ == 0) {
+                queued_at_ms_ = feedback.now_ms;
+            } else if (feedback.now_ms > queued_at_ms_ &&
+                       feedback.now_ms - queued_at_ms_ >= kAckWatchdogMs) {
+                EnterFault("本地等待 187 ACK 超时（Px4Link 未上报超时）");
+                return;
+            }
+        } else {
+            queued_at_ms_ = 0;
         }
         if (!feedback.px4_connected &&
             (state_ == State::kFireQueued || state_ == State::kHolding ||
@@ -260,6 +283,8 @@ private:
     uint64_t timeout_baseline_ = 0;
     uint64_t hold_deadline_ms_ = 0;
     uint64_t settle_deadline_ms_ = 0;
+    /// 进入"等 187 ACK"等待态的时刻（0=不在等待态），本地看门狗用。
+    uint64_t queued_at_ms_ = 0;
     uint64_t failure_count_ = 0;
     const char* fault_reason_ = "";
 };

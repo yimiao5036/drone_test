@@ -559,7 +559,7 @@ TEST(ConfigTest, RejectsUnexpectedGroundStationSourceIdentity) {
 
 TEST(ConfigTest, RejectsNonPositiveStatusSendInterval) {
     json value = ReadSourceConfig();
-    value["ground_station"]["status_send_interval_ms"]["health"] = 0;
+    value["ground_station"]["send_interval_ms"]["health"] = 0;
     const auto path = WriteTemporaryConfig(value, "drone_config_status_interval_invalid.json");
 
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
@@ -1758,6 +1758,107 @@ TEST(ZoneStoreTest, SaveThenLoadRoundTrips) {
     ASSERT_EQ(loaded->vertices.size(), 4U);
     EXPECT_NEAR(loaded->vertices[0].latitude_deg, 28.8605, 1e-9);
     EXPECT_NEAR(loaded->vertices[2].longitude_deg, 105.4962, 1e-9);
+    std::filesystem::remove(path);
+}
+
+// 2026-12-03 P2-1：配置层四类修正的回归用例（键位错配 / 假配置键 / 未透传 /
+// 截断绕过校验）。
+TEST(ConfigTest, StatusSendIntervalReadsFromSendIntervalMs) {
+    // health/mission 周期与其它遥测周期同处 ground_station.send_interval_ms；
+    // 旧实现读 ground_station.status_send_interval_ms，生产改配置一直不生效。
+    json value = ReadSourceConfig();
+    value["ground_station"]["send_interval_ms"]["health"] = 700;
+    value["ground_station"]["send_interval_ms"]["mission"] = 300;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_status_interval_from_rates.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_EQ(config.ground_station.health_status_send_interval.count(), 700);
+    EXPECT_EQ(config.ground_station.mission_status_send_interval.count(), 300);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, ApproachStandoffIsNotReadFromJson) {
+    // standoff 唯一来源是 handover.arrival_radius_m - 0.1（装配期注入）；
+    // JSON 里的 approach.speed_law.standoff_m 必须被忽略，否则就是假配置键。
+    json value = ReadSourceConfig();
+    value["approach"]["speed_law"]["standoff_m"] = 9.9;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_standoff_ignored.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_DOUBLE_EQ(config.approach.speed_law.standoff_m, 2.9);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, VideoStrideAndReconnectForwardedToUvcAndSplitter) {
+    json value = ReadSourceConfig();
+    value["video"]["stride_alignment"] = 128;
+    value["video"]["reconnect_delay_ms"] = 1500;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_video_stride_shared.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_EQ(config.decoder.stride_alignment, 128U);
+    // UVC 采集与双目拆分同用一份 stride，避免下游按不同 stride 读脏列。
+    EXPECT_EQ(config.stereo_splitter.stride_alignment, 128U);
+    EXPECT_EQ(config.compositor.stride_alignment, 128U);
+    // UVC 断流重连间隔与 RTSP 同源。
+    EXPECT_EQ(config.uvc_camera.reconnect_delay.count(), 1500);
+    EXPECT_EQ(config.camera.reconnect_delay.count(), 1500);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, Px4SectionOptionalWhenPx4Disabled) {
+    // enable_px4=false（只跑视频/视觉）不再强制 px4 整节存在。
+    json value = ReadSourceConfig();
+    value.erase("px4");
+    value["runtime"]["enable_px4"] = false;
+    value["runtime"]["enable_control"] = false;
+    value["runtime"]["enable_ground_station"] = false;
+    value["runtime"]["enable_target_estimator"] = false;
+    value["runtime"]["enable_visual_position_fusion"] = false;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_px4_section_optional.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_FALSE(config.runtime.enable_px4);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsMissingPx4SectionWhenPx4Enabled) {
+    // 反向保证：启用 PX4 时缺该节仍是硬错误。
+    json value = ReadSourceConfig();
+    value.erase("px4");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_px4_section_required.json");
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsOutOfRangeReturnHeadingMode) {
+    // 257 曾被 static_cast<uint8_t> 截断成 1（合法值），配置写错无法发现。
+    json value = ReadSourceConfig();
+    value["return_home"]["heading_mode"] = 257;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_heading_mode_invalid.json");
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsOutOfRangeFenceDefaultZoneId) {
+    // 65537 曾被 static_cast<uint16_t> 截断成 1，与地面站缓存的区域版本号撞车。
+    json value = ReadSourceConfig();
+    value["fence"]["default_zone_id"] = 65537;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_fence_zone_id_invalid.json");
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
     std::filesystem::remove(path);
 }
 

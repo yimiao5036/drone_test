@@ -396,6 +396,7 @@ public:
             last_ground_station_boot_id_ = 0;
             last_target_update_seq_ = 0;
             last_gcs_heartbeat_ms_ = 0;
+            ResetFenceAssembly();  // P2-3：启动即清半包拼装态
             // 串口重连状态必须随启动复位，否则上一次 Stop 时的待重连标志会
             // 让新线程一进来就跳过读循环。
             serial_reconnect_pending_ = false;
@@ -621,6 +622,9 @@ private:
         last_ground_station_boot_id_ = 0;
         last_target_update_seq_ = 0;
         last_gcs_heartbeat_ms_ = 0;
+        // 2026-12-03 P2-3：围栏多帧拼装态同样必须清——否则重连后残余帧会把
+        // 新旧顶点拼进同一个区域快照（上面的注释只提到 boot_id/序号/半包）。
+        ResetFenceAssembly();
         ResetTimeSync(false);
         const uint64_t count = ++serial_reconnect_count_;
         if (ShouldLogThrottled(count)) {
@@ -1757,6 +1761,22 @@ private:
                         extension.target_system, extension.target_component,
                         payload_length, receive_count);
         }
+        // 2026-12-03 P2-3：**先校验帧头地址，再判帧长**。此前截断帧（payload 短于
+        // 54 字节）不走地址校验就直接回 65011，即"对一条根本不是发给本机的帧也
+        // 应答"——多机同频段时会让非目标机的 ACK 混进地面站匹配窗口，也让
+        // 广播帧/串扰帧得以确认本机存在。帧头地址 (target_system/component)
+        // 属于 V2_EXTENSION 固定头，截断帧同样可得，因此可以前置。
+        if (extension.target_system != config_.aircraft_system_id ||
+            extension.target_component != config_.aircraft_component_id) {
+            const uint64_t mismatch_count = ++target_update_address_mismatch_count_;
+            if (ShouldLogThrottled(mismatch_count)) {
+                SPDLOG_WARN("目标UPDATE地址不匹配: target={}/{} local={}/{} count={}",
+                            extension.target_system, extension.target_component,
+                            config_.aircraft_system_id, config_.aircraft_component_id,
+                            mismatch_count);
+            }
+            return;
+        }
         // 帧长不足时字段可能已被 MAVLink2 截尾成 0，直接按非法字段拒收；
         // 此时连 boot_id/seq 都不可信，ACK 用零值告知地面站帧被截断。
         if (payload_length < kTrackTargetUpdateMinimumPayloadLength) {
@@ -1768,17 +1788,6 @@ private:
             }
             SendTrackTargetAck(0, 0, 0, 0, TrackTargetAckResult::kRejectedInvalidField,
                                TrackTargetAckReason::kInternalError);
-            return;
-        }
-        if (extension.target_system != config_.aircraft_system_id ||
-            extension.target_component != config_.aircraft_component_id) {
-            const uint64_t mismatch_count = ++target_update_address_mismatch_count_;
-            if (ShouldLogThrottled(mismatch_count)) {
-                SPDLOG_WARN("目标UPDATE地址不匹配: target={}/{} local={}/{} count={}",
-                            extension.target_system, extension.target_component,
-                            config_.aircraft_system_id, config_.aircraft_component_id,
-                            mismatch_count);
-            }
             return;
         }
 
@@ -2329,6 +2338,11 @@ private:
     }
 
     // 地面站心跳超时：超过配置时长则置离线并清空时间同步（同步依赖在线心跳）。
+    // 2026-12-03 P2-3：同时清掉对端身份相关状态。此前只置 offline + 清时间同步，
+    // `last_ground_station_boot_id_`/`last_target_update_seq_` 与围栏半包拼装态
+    // 都保留着——地面站重启（boot_id 变、序号从头开始）后，重连上的第一条 65010
+    // 会被当成"序号回退"的重复帧丢弃，围栏多帧拼装也可能把重启前后的顶点拼到
+    // 同一个区域里（半新半旧的多边形，越界判定完全错位）。
     void CheckHeartbeatTimeout(uint64_t now_ms) {
         if (!connected_.load(std::memory_order_acquire) || last_gcs_heartbeat_ms_ == 0 ||
             now_ms < last_gcs_heartbeat_ms_) {
@@ -2338,7 +2352,10 @@ private:
             static_cast<uint64_t>(config_.heartbeat_timeout.count())) {
             connected_.store(false, std::memory_order_release);
             ResetTimeSync(false);
-            SPDLOG_WARN("地面站心跳超时: timeout_ms={}",
+            last_ground_station_boot_id_ = 0;
+            last_target_update_seq_ = 0;
+            ResetFenceAssembly();
+            SPDLOG_WARN("地面站心跳超时: timeout_ms={}（已清对端 boot_id/序号与围栏拼装态）",
                         config_.heartbeat_timeout.count());
         }
     }

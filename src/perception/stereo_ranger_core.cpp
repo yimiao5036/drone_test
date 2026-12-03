@@ -631,6 +631,7 @@ void StereoRangerConfig::Validate() const {
     require(smooth_alpha >= 0.0 && smooth_alpha <= 1.0, "smooth_alpha",
             "取值 [0,1]");
     require(input_queue_capacity >= 1, "input_queue_capacity", "必须 ≥1");
+    require(detection_queue_capacity >= 1, "detection_queue_capacity", "必须 ≥1");
     require(frame_buffer_depth >= 2, "frame_buffer_depth", "必须 ≥2");
     require(pair_window.count() > 0, "pair_window_ms", "必须为正");
     require(settle.count() > 0, "settle_ms", "必须为正");

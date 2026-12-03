@@ -264,6 +264,13 @@ constexpr double kClimbHandoverMeters = 0.20;
 /// MAV_CMD_DO_SET_ACTUATOR（MAVLink common.xml #187，Task 10 捕网触发）。
 /// 弧度 → 度换算（视线角与视场半角比较统一用度，与配置项单位一致）。
 constexpr double kRadToDeg = 57.29577951308232;
+/// S5 位置意图记忆的有效窗口（2026-12-03 P2-2）。
+/// `last_s5_position_target_` 只在 S5 每拍刷新；若任务中止后重进 S5，交接判据
+/// 有可能在首拍、即 `EvaluatePositionIntent` 之前就满足（判据先于意图发布），
+/// 那时记忆里还是上一次任务的位置。超过该窗口按"无记忆"处理，回退到估计点
+/// 兜底，避免交接瞬间把飞机拉回旧坐标。控制周期 50ms，取 10 拍余量。
+constexpr uint64_t kS5IntentMemoValidMs = 500;
+
 /// 交接状态迁移原因（状态转移日志用，中文可读）。
 constexpr const char* kReasonEnterHandover =
     "交接进入判据满足（连续锁定/测距有效/视场余量/创新门限）";
@@ -780,6 +787,7 @@ public:
         interception_fired_ = false;
         airborne_offboard_observed_ = false;
         return_climb_phase_ = true;
+        return_cruise_z_.reset();  // P2-2：巡航高度锁随架次复位
         return_px4_takeover_ = false;
         return_home_wait_logged_ = false;
         return_best_distance_m_ = std::numeric_limits<double>::max();
@@ -1264,14 +1272,29 @@ private:
             warnings |= kWarningGuideOutsideFence;
         }
 
-        // 交接评估先于意图发布：S5→S6→S7 迁移当拍即改变位置/视觉意图分支
-        // （S5 位置引导 → S6 冻结续发 → S7 视觉伺服，见各函数的当拍收口）。
-        EvaluateHandover(now_ms);
-        // S9/S10 入口（2026-10-19）：S7 条件满足→S9；自动授权→S10。
-        // 放在位置/伺服意图之前，迁移当拍即可按新状态发布（S9/S10 继续伺服）。
-        EvaluateInterceptSequence(now_ms);
+        // 目标出区保持（2026-11-13）：保持期间**不再发**接近/冻结/视觉伺服
+        // 意图，只发保持意图——否则会"先发全速引导、再发保持"，既依赖控制器
+        // 消费顺序，也会让 PublishIntent 的首次日志每拍刷屏。
+        //
+        // 2026-12-03 P2-2：门控范围同时扩到**交接/拦截判定**。此前只有意图发布
+        // 被门控，`EvaluateHandover`/`EvaluateInterceptSequence` 仍按原条件推进：
+        // 目标在区外、飞机贴边悬停，S7 的退出判据（测距失效/视觉丢失）一满足就
+        // 退回 S5，S5 又因"估计目标存在"重新走 S5→S6→S7，形成约 3s 一次的
+        // `S5→S6→S7→S5` 状态振荡，65013 状态报文随之抖动、返航段被反复打断。
+        // 出区保持的语义是"冻结追击、不推进任务"，交接/拦截判定必须一起冻结。
+        const bool target_outside_hold =
+            target_outside_hold_active_ && TargetOutsideHoldStateActive();
+        if (!target_outside_hold) {
+            // 交接评估先于意图发布：S5→S6→S7 迁移当拍即改变位置/视觉意图分支
+            // （S5 位置引导 → S6 冻结续发 → S7 视觉伺服，见各函数的当拍收口）。
+            EvaluateHandover(now_ms);
+            // S9/S10 入口（2026-10-19）：S7 条件满足→S9；自动授权→S10。
+            // 放在位置/伺服意图之前，迁移当拍即可按新状态发布（S9/S10 继续伺服）。
+            EvaluateInterceptSequence(now_ms);
+        }
         // S9→S10 迁移当拍触发捕网（有连接证据才触发；入队失败下拍重试，
-        // 超过 fire_timeout 判故障）。
+        // 超过 fire_timeout 判故障）。本判定只作用于 S9/S10，出区保持只在
+        // S5/S6/S7 生效，两者状态不相交，故不受上面的门控影响。
         MaybeExecuteInterception(now_ms);
         if (mission_faulted_) {
             // 同上：故障态保留 65020 处理入口（重置/返航都回 kRejected/kMissionFault）。
@@ -1283,11 +1306,6 @@ private:
             return;
         }
 
-        // 目标出区保持（2026-11-13）：保持期间**不再发**接近/冻结/视觉伺服
-        // 意图，只发保持意图——否则会"先发全速引导、再发保持"，既依赖控制器
-        // 消费顺序，也会让 PublishIntent 的首次日志每拍刷屏。
-        const bool target_outside_hold =
-            target_outside_hold_active_ && TargetOutsideHoldStateActive();
         if (!target_outside_hold) {
             EvaluatePositionIntent(now_ms);
             // 告警位：S5 目标失效原地保持中（地面站可显示“悬停等待目标”）；
@@ -3486,6 +3504,16 @@ private:
         fence_distance_m_ = distance_m;
         fence_violation_ms_ = violation_ms;
         fence_hold_active_ = false;
+        // 2026-12-03 P2-2：「围栏保持」日志只在进入/解除两拍打。此前 kHold 分支
+        // 每拍无条件 SPDLOG_WARN，越界持续一分钟就刷 600 行 WARN（10Hz），
+        // 真正的状态变化被淹没。这里在"越界消失/围栏关闭/离开可动作状态"时
+        // 统一解除锁存并补一条解除日志。
+        if (fence_hold_logged_ &&
+            (!violated || !fence_.enabled ||
+             !FenceActionActiveState(CurrentState()) || fence_abort_latched_)) {
+            fence_hold_logged_ = false;
+            SPDLOG_INFO("围栏越界保持解除: 距边界={:.2f}m", distance_m);
+        }
 
         // 目标出区保持 supervisor（2026-11-13）：每拍更新；下面的动作块据此
         // 决定是否抑制 return/land（判定与 65019 上报不变）。
@@ -3527,9 +3555,14 @@ private:
             case common::FenceAction::kHold:
                 // 原地保持：不中止任务，位置意图改由本拍末尾的保持意图接管。
                 fence_hold_active_ = true;
-                SPDLOG_WARN("围栏越界保持: zone={}/{} 距边界={:.2f}m 持续={}ms",
-                            polygon.zone_id, polygon.version, distance_m,
-                            violation_ms);
+                if (!fence_hold_logged_) {
+                    fence_hold_logged_ = true;
+                    SPDLOG_WARN(
+                        "围栏越界保持: zone={}/{} 距边界={:.2f}m 持续={}ms"
+                        "（开始原地保持，不做 return/land）",
+                        polygon.zone_id, polygon.version, distance_m,
+                        violation_ms);
+                }
                 return;
             case common::FenceAction::kLand:
                 // 降落与返航同一中止入口（2026-10-30 审查修复）：停发位置
@@ -3717,7 +3750,8 @@ private:
         target.z = flight.local_z_m;
         target.frame_id = kFrameLocalNed;
         PublishPositionIntent(target, now_ms, kReasonFenceViolation);
-        position_intent_source_ = PositionIntentSource::kHold;
+        // 2026-12-03 P2-2：独立的来源标记，不污染 S5 目标失效保持的簿记与告警位。
+        position_intent_source_ = PositionIntentSource::kFenceHold;
     }
 
     /// 区域→NED 多边形重建（锚点取 EKF 参考点，与 HomeLocalNed 同源）。
@@ -4291,6 +4325,23 @@ private:
         if (!latest_flight_.has_value() || !latest_flight_->connected) {
             return common::MissionAvailability::kUnavailable;
         }
+        // 2026-12-03 P2-2：可用状态必须与 `ValidateAssignment`（65014 预检）同口径。
+        // 此前这里只看连接/电池，于是：
+        //   ① 还停在 S1（导航前置条件未满足）也报 ready —— 地面站按 ready 反复
+        //      重试 65014，每次都被 kAlreadyAssigned/其它理由拒绝；
+        //   ② 估计器保护冻结（L1/L2 命中）期间任务已经冻结，仍报 ready；
+        //   ③ 起飞前门禁已判定关键传感器持续掉线（锁存），仍报 ready。
+        // 三者都会让地面站误判"本机空闲可以派单"。
+        // 注意：本函数已持有 state_mutex_，只能用 `state_`，不能再调 CurrentState()（会自锁）。
+        if (state_ == common::MissionState::kSelfCheck) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        if (EstimatorFreezeActive()) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        if (preflight_gate_.require_sensor_health && preflight_sensor_blocked_) {
+            return common::MissionAvailability::kUnavailable;
+        }
         // 电池门禁（Task 8）：地面参数缺失/遥测失效/不高于 BAT_LOW_THR 时
         // 不可调度。未执行空中任务，电量恢复且参数有效后自然回到 ready
         // （不锁存为 terminal）。
@@ -4366,12 +4417,16 @@ private:
         if (consecutive_lock_frames_ < interception_.enter_s9_lock_frames) {
             return false;
         }
-        if (!latest_distance_ || !latest_distance_->valid ||
-            !DistanceFresh(now_ms)) {
+        // 2026-12-03 P2-2：测距判据与交接路径（`HandoverEntrySatisfied`）统一口径，
+        // 复用最近一次**有效**测距（`last_valid_distance_` + `distance_stale` 窗口）。
+        // 此前这里直接看 `latest_distance_->valid`：双目 30Hz 偶发一帧 valid=false
+        // 就会让 S9 当拍退出回 S7，下一拍锁定帧重新凑够又回 S9，形成
+        // `S7→S9→S7` 振荡（65013 状态抖动、拦截授权计时被反复清零）。
+        if (!LastValidDistanceFresh(now_ms)) {
             return false;
         }
         const double range_m =
-            static_cast<double>(latest_distance_->forward_distance_m);
+            static_cast<double>(last_valid_distance_->forward_distance_m);
         return std::isfinite(range_m) && range_m >= interception_.min_range_m &&
                range_m <= interception_.max_range_m;
     }
@@ -4575,7 +4630,20 @@ private:
     /// 冻结最后位置目标（S5→S6 进入时调用，设计 §2.1）：取进入时刻最后一条
     /// S5 位置意图（速度律的 p_ref 锚点），而不是目标估计点——目标点会把
     /// 位置环拉向目标本身，交接瞬间产生数米级跳变。
-    void FreezeHandoverTarget() {
+    void FreezeHandoverTarget(uint64_t now_ms) {
+        // 2026-12-03 P2-2：记忆必须新鲜（见 kS5IntentMemoValidMs 说明）。过期即
+        // 丢弃，走下面的估计点兜底——宁可保守起跳，也不能拉回上一次任务的坐标。
+        if (last_s5_position_target_.has_value() &&
+            (last_s5_position_target_ms_ == 0 ||
+             now_ms < last_s5_position_target_ms_ ||
+             now_ms - last_s5_position_target_ms_ > kS5IntentMemoValidMs)) {
+            SPDLOG_WARN("S5 位置意图记忆过期（{}ms），交接冻结改用估计点兜底",
+                        now_ms >= last_s5_position_target_ms_
+                            ? now_ms - last_s5_position_target_ms_
+                            : last_s5_position_target_ms_ - now_ms);
+            last_s5_position_target_.reset();
+            last_s5_position_target_ms_ = 0;
+        }
         if (last_s5_position_target_.has_value()) {
             frozen_position_target_ = *last_s5_position_target_;
             // P3 决策保持：S6 只冻结位置/航向，不带 S5 速度前馈，避免固定
@@ -4694,6 +4762,11 @@ private:
             SPDLOG_INFO("交接段收口: 停止冻结位置续发/视觉伺服意图");
         }
         frozen_position_target_.reset();
+        // 2026-12-03 P2-2：交接段收口同时清掉 S5 意图记忆。此前只清冻结目标，
+        // `last_s5_position_target_` 会一直留着上一次交接段的坐标，跨架次/中止后
+        // 重进 S5 再交接时可能冻结到旧位置（另由新鲜度窗口兜底）。
+        last_s5_position_target_.reset();
+        last_s5_position_target_ms_ = 0;
         s7_servo_started_ = false;
         servo_intent_active_ = false;  // 交接段收口：背离告警位随段结束清空
         hot_backup_check_ms_ = 0;
@@ -4851,7 +4924,7 @@ private:
         s6_lock_baseline_ = consecutive_lock_frames_;
         s6_entered_ms_ = now_ms;
         consecutive_lost_frames_ = 0;
-        FreezeHandoverTarget();
+        FreezeHandoverTarget(now_ms);
         TransitionTo(common::MissionState::kVisualHandover, kReasonEnterHandover);
     }
 
@@ -4942,6 +5015,12 @@ private:
     }
 
     /// 测距是否失效：无测距快照、valid=false 或接收超龄（阈值与进入判据同源）。
+    /// 2026-12-03 P2-2 复核：这里**保持"看最新一帧"的口径**，不改成
+    /// `LastValidDistanceFresh`。原因：本判据不是当拍生效的边界条件，而是
+    /// `distance_lost_ms` 计时器的输入（生产 3000ms，双目 30Hz → 约 90 帧），
+    /// 单帧 valid=false 下一帧即清零，本身就抗闪断；若再叠加 `distance_stale`
+    /// （500ms）的最近有效窗口，等于把退出门限放宽到 3.5s 以上，S7 该退不退、
+    /// 反而拖长带病追击。进入判据/拦截判据属当拍边界，才需要最近有效值。
     bool DistanceLost(uint64_t now_ms) const {
         if (!latest_distance_) {
             return true;
@@ -5279,6 +5358,7 @@ private:
             position_intent_source_ = PositionIntentSource::kEstimate;
         }
         last_s5_position_target_ = position_target;
+        last_s5_position_target_ms_ = now_ms;
         PublishPositionIntent(position_target, now_ms);
         last_intent_target_ = target;
     }
@@ -6121,11 +6201,26 @@ private:
         }
         const double relative_alt_m =
             base_z - static_cast<double>(flight.local_z_m);
+        // 2026-12-03 P2-2：巡航高度**锁定**。
+        // 旧实现每拍把 `target_z` 取成当前 `local_z_m`（"已够高就保持当前高度"），
+        // 于是水平巡航段垂直误差恒为 0，垂直通道完全没有参考——风扰/前馈把高度
+        // 抬高一点就再也不会被拉回，高度单调上漂（棘轮），且永远不触发爬升分支。
+        // 现在：爬升段目标仍是 `base_z - return_altitude_m`；一旦到达并转入水平
+        // 巡航，就把当时的目标高度锁进 `return_cruise_z_`，整段水平返航按它修正。
         double target_z = static_cast<double>(flight.local_z_m);
         if (relative_alt_m < return_altitude_m) {
             target_z = base_z - return_altitude_m;
+            // 重新进入爬升（高度掉回门限下）：作废锁定，爬完再定。
+            return_cruise_z_.reset();
         } else {
             return_climb_phase_ = false;
+            if (!return_cruise_z_.has_value()) {
+                return_cruise_z_ = target_z;
+                SPDLOG_INFO("返航巡航高度锁定: local_z={:.2f}m（相对起飞点 "
+                            "{:.1f}m），水平段按该高度保持",
+                            target_z, relative_alt_m);
+            }
+            target_z = *return_cruise_z_;
         }
         if (return_climb_phase_) {
             const bool climbed =
@@ -6781,6 +6876,7 @@ private:
             // 拦截后返航/降落段入口状态初始化（S11~S14，2026-10-19）。
             if (next_state == common::MissionState::kReturnHome) {
                 return_climb_phase_ = true;
+                return_cruise_z_.reset();  // P2-2：每轮返航重新锁巡航高度
                 return_px4_takeover_ = false;
                 return_home_wait_logged_ = false;
                 return_best_distance_m_ = std::numeric_limits<double>::max();
@@ -7076,6 +7172,9 @@ private:
     std::optional<uint64_t> fence_violation_since_ms_;  ///< 越界持续起点
     bool fence_abort_latched_ = false;     ///< 越界中止已执行（一次任务一次）
     bool fence_hold_active_ = false;       ///< 本拍按"保持"动作接管位置意图
+    /// 围栏保持日志锁存（2026-12-03 P2-2）：进入保持打一次 WARN、解除打一次
+    /// INFO，避免 10Hz 每拍刷屏。
+    bool fence_hold_logged_ = false;
     /// 围栏高度带迟滞（米）：进入越界按带边界判定，已越界后要回到带内该距离
     /// 才算恢复，避免高度贴边抖动导致越界/恢复反复切换。
     static constexpr double kFenceAltitudeHysteresisM = 1.5;
@@ -7179,6 +7278,11 @@ private:
         kFrozen,
         kHold,
         kTargetOutsideHold,  ///< 目标出区保持（bit5 不置位，与目标失效保持区分）
+        /// 围栏越界"原地保持"（2026-12-03 P2-2 拆出）。此前复用了 `kHold`，
+        /// 于是围栏保持会被当成 S5 目标失效保持：告警位 bit5 误置、
+        /// `target_hold_accumulated_ms_` 把围栏保持时长算进 S5 目标保持统计、
+        /// 退出时还会打一条"S5 原地保持结束"的日志，排查时完全对不上。
+        kFenceHold,
     };
     PositionIntentSource position_intent_source_ = PositionIntentSource::kNone;
     /// S5 接近速度律启动日志一次性标记（每进程只打一次，避免热路径刷屏）。
@@ -7190,6 +7294,9 @@ private:
     /// S5→S6 冻结的最后位置目标（进入时刻的估计快照；交接段结束清空）。
     std::optional<PositionIntentTarget> frozen_position_target_;  ///< S6/S7 冻结的 p_ref/航向
     std::optional<PositionIntentTarget> last_s5_position_target_;  ///< 最后一条 S5 位置意图（交接冻结用）
+    /// 上述记忆的采样时刻（控制拍时间轴，ms）。用于新鲜度校验：过期即丢弃，
+    /// 防止跨架次/中止后交接冻结到旧坐标（2026-12-03 P2-2）。
+    uint64_t last_s5_position_target_ms_ = 0;
     /// S7 段内是否已发出首条视觉意图（冻结续发的收口条件）。
     bool s7_servo_started_ = false;
     /// S7 本拍是否实际发出视觉伺服意图（背离告警位 kWarningServoSuspended
@@ -7352,6 +7459,10 @@ private:
     /// 空中控制任务曾观测到 armed + Offboard（用于区分实飞与纯测试钩子，2026-12-03 P0-7）。
     bool airborne_offboard_observed_ = false;
     bool return_climb_phase_ = true;        ///< S12：先爬升到 5m（若不足）
+    /// S12 水平巡航段锁定的目标高度（局部 NED，m）。首次转入水平巡航时定住，
+    /// 整段按它修正，避免"目标=当前高度"造成的高度棘轮漂移（2026-12-03 P2-2）。
+    /// 掉回爬升门限下时作废重锁。
+    std::optional<double> return_cruise_z_;
     bool return_px4_takeover_ = false;      ///< S12 中 PX4 离开 Offboard（停止争控）
     bool return_home_wait_logged_ = false;  ///< Home/锚点无效告警已打印
     /// 返航停滞诊断（2026-11-04）：只告警不中止。

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -49,6 +50,14 @@ constexpr uint64_t kCommandSendRetryBackoffMs = 50;
 // 内部遥测请求写失败被丢弃后的重新排队周期：低频重排，既不堵关键命令，又保证
 // 首次建链时 SET_MESSAGE_INTERVAL 偶发丢失后能自愈（否则遥测流永不开启）。
 constexpr uint64_t kTelemetryRequestRetryMs = 1000;
+// 内部遥测请求队列容量（2026-12-03 P2-3）：**不能**复用
+// `px4.command_queue_capacity`。生产配置是 3 条 one_shot + 13 条 interval 请求
+// = 16 条，正好等于 command_queue_capacity=16，余量为 0；一旦某条写失败触发
+// "整批重排"（telemetry_requests_queued_=false → QueueTelemetryRequests），
+// 队列里剩下的请求会先把容量占满，尾部 141/230/241/132 等关键遥测请求被
+// EnqueueCommand 静默丢弃（返回值被 (void) 忽略、不计错误），对应的遥测流就
+// 再也开不起来。这里给遥测队列独立容量并留足余量。
+constexpr std::size_t kTelemetryQueueCapacity = 64;
 // 设定值下发速率统计周期（2026-11-02）：0082 实飞 ULG 里 PX4 记录到的位置设定值
 // 间隔中位数 0.21s（≈5Hz），与配置的 50ms 不符；需要机载侧自行计数对齐，判断是
 // “真的只发了 5Hz”还是“记录抽稀”。
@@ -312,6 +321,29 @@ public:
         return error_count_.load(std::memory_order_relaxed);
     }
 
+    /// 浮点遥测有限性校验（2026-12-03 P2-3）。见 HandleLocalPosition 的说明。
+    static bool AllFinite(std::initializer_list<float> values) {
+        for (float value : values) {
+            if (!std::isfinite(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// 非法浮点帧诊断：计入错误数并按"第 1 次 + 每满 100 次"节流告警。
+    void LogNonFiniteFrame(const char* message_name) {
+        const uint64_t count =
+            ++non_finite_frame_count_;
+        const uint64_t errors =
+            error_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_WARN("PX4 遥测帧含 NaN/Inf，已按未收到处理: message={} "
+                        "累计非法帧 {} 累计错误 {}",
+                        message_name, count, errors);
+        }
+    }
+
     uint64_t MessageReceiveCount(uint32_t message_id) const {
         if (message_id >= message_receive_counts_.size()) {
             return 0;
@@ -353,11 +385,16 @@ private:
     bool EnqueueCommand(CommandRequest request) {
         std::lock_guard<std::mutex> lock(command_mutex_);
         auto& queue = request.internal ? telemetry_command_queue_ : command_queue_;
-        if (queue.size() >= config_.command_queue_capacity) {
+        // 关键命令用配置容量（与地面站一致）；内部遥测请求用独立容量，避免
+        // "整批重排"把尾部请求挤掉（见 kTelemetryQueueCapacity 说明）。
+        const std::size_t capacity =
+            request.internal ? kTelemetryQueueCapacity
+                             : config_.command_queue_capacity;
+        if (queue.size() >= capacity) {
             const uint64_t count = error_count_.fetch_add(1, std::memory_order_relaxed) + 1;
             if (ShouldLogThrottled(count)) {
                 SPDLOG_WARN("PX4 命令队列已满: capacity={} command={} internal={}，累计错误 {}",
-                            config_.command_queue_capacity, request.command,
+                            capacity, request.command,
                             request.internal, count);
             }
             return false;
@@ -959,6 +996,16 @@ private:
     void HandleLocalPosition(const mavlink_message_t& message, uint64_t now_ms) {
         mavlink_local_position_ned_t position{};
         mavlink_msg_local_position_ned_decode(&message, &position);
+        // 2026-12-03 P2-3：MAVLink 的 float 字段可能是 NaN/Inf（EKF 发散、结构体
+        // 未填充、链路位错）。此前无校验直接写入快照并置 local_position_valid=true，
+        // NaN 会一路传染——控制器把它做成设定值 → PX4 整帧拒收 → 停发；估计器
+        // 差分跳变判据也会被 NaN 短路。非法帧按"未收到"处理：不写字段、不置有效位、
+        // 不推进时间戳，让既有的超龄判据自然接管。
+        if (!AllFinite({position.x, position.y, position.z, position.vx,
+                        position.vy, position.vz})) {
+            LogNonFiniteFrame("LOCAL_POSITION_NED");
+            return;
+        }
         state_.local_x_m = position.x;
         state_.local_y_m = position.y;
         state_.local_z_m = position.z;
@@ -1024,6 +1071,12 @@ private:
     void HandleAttitude(const mavlink_message_t& message, uint64_t now_ms) {
         mavlink_attitude_t attitude{};
         mavlink_msg_attitude_decode(&message, &attitude);
+        // 2026-12-03 P2-3：同 HandleLocalPosition，非法姿态帧按"未收到"处理，
+        // 否则 NaN 会被当成有效姿态驱动视觉伺服的机体系旋转与视场判定。
+        if (!AllFinite({attitude.roll, attitude.pitch, attitude.yaw})) {
+            LogNonFiniteFrame("ATTITUDE");
+            return;
+        }
         state_.roll_rad = attitude.roll;
         state_.pitch_rad = attitude.pitch;
         state_.yaw_rad = attitude.yaw;
@@ -1277,6 +1330,12 @@ private:
     void HandleHomePosition(const mavlink_message_t& message) {
         mavlink_home_position_t home{};
         mavlink_msg_home_position_decode(&message, &home);
+        // 2026-12-03 P2-3：`home.z` 是 float（其余为整型不可能非法）。它同时是
+        // `RelativeAltitudeBaseZ` 的退化基准，NaN 会让整套相对高度计算失效。
+        if (!AllFinite({home.z})) {
+            LogNonFiniteFrame("HOME_POSITION");
+            return;
+        }
         state_.home_lat_1e7 = home.latitude;
         state_.home_lon_1e7 = home.longitude;
         state_.home_altitude_mm = home.altitude;
@@ -1896,6 +1955,7 @@ private:
     std::atomic<uint64_t> ack_match_count_{0};
     std::atomic<uint64_t> ack_timeout_count_{0};
     std::atomic<uint64_t> error_count_{0};
+    uint64_t non_finite_frame_count_ = 0;  ///< 含 NaN/Inf 的浮点遥测帧计数（诊断）
     std::atomic<uint64_t> setpoint_reject_count_{0};
     std::array<std::atomic<uint64_t>, 256> message_receive_counts_{};
 };

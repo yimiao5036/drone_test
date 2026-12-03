@@ -92,7 +92,13 @@ struct StereoRangerConfig {
                                             ///< 与逐关键点调试快照；生产调优定型后置 false
 
     // ---- 组件壳（配对/缓冲/日志）----
-    std::size_t input_queue_capacity = 2;    ///< 每路订阅队列容量（丢最旧）
+    std::size_t input_queue_capacity = 2;    ///< 每路**帧**订阅队列容量（丢最旧）
+    /// 检测订阅队列容量（2026-12-03 P2-3，丢最旧）。
+    /// 必须与帧队列分开：`kDetection` 是**每目标一条**，一帧里有 N 个目标就有 N 条
+    /// 消息同批到达；沿用 `input_queue_capacity=2` 会让同帧只活下最后 2 个框，
+    /// 其余目标在该帧静默失测（下游按框数发布，节拍直接缺档）。4×4=16 覆盖
+    /// 单帧最多 4 个目标的常见场景并留余量。
+    std::size_t detection_queue_capacity = 16;
     std::size_t frame_buffer_depth = 4;      ///< 帧环形缓冲深度（受拆分器池容量约束，≥2）
     std::chrono::milliseconds pair_window{20};           ///< 左右帧配对时间窗
     std::chrono::milliseconds settle{50};                ///< 检测批次闭合超时

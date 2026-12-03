@@ -119,3 +119,17 @@ Faulted：终态，Update/Execute/Stop 均不再产生命令
   离开零命令、ACK 超时/断连/入队超时 → S16 + bit4 + 取消一次、未注入命令接口
   零调用。
 - 命令参数断言：`net_channel=1` 时 p1=`-0.7`（触发）/`0.0`（复位），其余 NaN，p7=0。
+
+## 2026-12-03 修正：本地 ACK 看门狗（P2-2⑨）
+
+`SinglePwmInterceptionDevice` 新增 `kAckWatchdogMs = 3000` 与成员 `queued_at_ms_`：处于
+「命令已入队、等 187 ACK」的等待态（`kFireQueued`/`kResetQueued`）超过该时长仍未见任何
+187 ACK 或 187 超时，直接 `EnterFault("本地等待 187 ACK 超时（Px4Link 未上报超时）")`。
+
+背景：本类此前**完全依赖** `CommandAckStatus::do_set_actuator_timeout_count` 变化来判超时。
+一旦该计数没有被写进快照（命令实际没发出去、`Px4Link` 半死、计数被其它路径重置），设备会
+永久停在等待态：`Ready()` 恒 false → 65016 只会一直回 `kActuatorBusy`，
+`GcsNetFire::pending_completion_` 也永不结案（地面站永远收不到 `kCompleted`/`kRejected`）。
+
+取值依据：生产 `px4.command_ack_timeout_ms=1000` 是 `Px4Link` 自己的判据，本地看门狗取 3 倍，
+保证正常情况下永远是 `Px4Link` 先报超时，本地只兜「计数根本没上报」这一种失效。

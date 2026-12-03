@@ -695,7 +695,9 @@ TEST(TargetEstimatorFusionTest, RejectsInvalidOrUntimelyVisualMessages) {
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     f.estimator.Stop();
     EXPECT_EQ(f.estimator.VisualUpdateCount(), 0U);
-    EXPECT_EQ(f.estimator.ErrorCount(), 5U);
+    // 2026-12-03 P2-3：`valid=false` 属正常结果（远距/关键点不足），归"跳过"，
+    // 不计入 error_count；因此这里只有后四条（NaN/零时刻/未来/超龄）算错误。
+    EXPECT_EQ(f.estimator.ErrorCount(), 4U);
 }
 
 TEST(TargetEstimatorFusionTest, RejectsSecondBoxOfSameFrame) {
