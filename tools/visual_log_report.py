@@ -47,6 +47,7 @@ def analyze(csv_path: Path, window_s: float) -> int:
 
     monitor_rows: list[dict[str, str]] = []
     shadow_rows: list[dict[str, str]] = []
+    s7_rows: list[dict[str, str]] = []
     all_t: list[int] = []
 
     with csv_path.open("r", encoding="utf-8", newline="") as fp:
@@ -60,6 +61,8 @@ def analyze(csv_path: Path, window_s: float) -> int:
                 monitor_rows.append(row)
             elif src == "shadow":
                 shadow_rows.append(row)
+            elif src == "s7":
+                s7_rows.append(row)
 
     if not all_t:
         print(f"CSV 无有效数据行: {csv_path}")
@@ -70,7 +73,7 @@ def analyze(csv_path: Path, window_s: float) -> int:
     print(f"文件: {csv_path}")
     print(
         f"总时长: {duration_s:.1f}s | monitor={len(monitor_rows)} 行 | "
-        f"shadow={len(shadow_rows)} 行"
+        f"shadow={len(shadow_rows)} 行 | s7={len(s7_rows)} 行"
     )
 
     # ---- 1. 视觉检测与追踪统计 ----
@@ -128,6 +131,23 @@ def analyze(csv_path: Path, window_s: float) -> int:
                 f"均值={sum(coast_runs) / len(coast_runs):.1f} 帧 | "
                 f"最长={max(coast_runs)} 帧"
             )
+        lumas = [to_float(r.get("luma_mean", "")) for r in monitor_rows if r.get("luma_mean", "") != ""]
+        overs = [to_float(r.get("overexposed_pct", "")) for r in monitor_rows if r.get("overexposed_pct", "") != ""]
+        lats = [to_float(r.get("e2e_latency_ms", "")) for r in monitor_rows if to_float(r.get("e2e_latency_ms", "")) > 0]
+        cands = [to_int(r.get("candidate_count", "")) for r in monitor_rows if r.get("candidate_count", "") != ""]
+        if lumas:
+            print(
+                f"画面亮度 P50/P90: {percentile(lumas, 0.5):.1f}/{percentile(lumas, 0.9):.1f} | "
+                f"过曝(Y>245) P50/Max: {percentile(overs, 0.5):.1f}%/{max(overs):.1f}%"
+            )
+        if lats:
+            print(
+                f"视觉端到端延迟 P50/P95/Max: {percentile(lats, 0.5):.1f} / "
+                f"{percentile(lats, 0.95):.1f} / {max(lats):.1f} ms"
+            )
+        if cands:
+            multi = sum(1 for c in cands if c > 1)
+            print(f"多目标帧(candidates>1): {multi}/{len(cands)} ({100.0 * multi / len(cands):.1f}%)")
 
     # ---- 2. 控制律影子与双目测距统计 ----
     if shadow_rows:
@@ -184,6 +204,28 @@ def analyze(csv_path: Path, window_s: float) -> int:
                 start_s = bucket * window_s
                 end_s = start_s + window_s
                 print(f"  t=[{start_s:5.1f}s, {end_s:5.1f}s): 模式切换 {cnt} 次")
+
+    # ---- 3. 正式 S7 实飞控制链统计 ----
+    if s7_rows:
+        s7_modes = Counter(r["ctrl_mode"] for r in s7_rows)
+        betas = [abs(to_float(r.get("beta_rel_deg", ""))) for r in s7_rows if r.get("beta_rel_deg", "") != ""]
+        alphas = [abs(to_float(r.get("alpha_deg", ""))) for r in s7_rows if r.get("alpha_deg", "") != ""]
+        rolls = [abs(to_float(r.get("roll_deg", ""))) for r in s7_rows if r.get("roll_deg", "") != ""]
+        pitches = [abs(to_float(r.get("pitch_deg", ""))) for r in s7_rows if r.get("pitch_deg", "") != ""]
+        print("\n===== 4. 正式 S7 实飞控制链（s7）=====")
+        print(
+            "模式分布: "
+            + " ".join(f"{k}={v}" for k, v in s7_modes.most_common())
+        )
+        if betas and alphas:
+            print(
+                f"|β_rel| P50/P90/Max: {percentile(betas, 0.5):.2f}°/{percentile(betas, 0.9):.2f}°/{max(betas):.2f}° | "
+                f"|α| P50/P90/Max: {percentile(alphas, 0.5):.2f}°/{percentile(alphas, 0.9):.2f}°/{max(alphas):.2f}°"
+            )
+        if rolls and pitches:
+            print(
+                f"机体姿态峰值: |roll|_max={max(rolls):.1f}° |pitch|_max={max(pitches):.1f}°"
+            )
 
     return 0
 

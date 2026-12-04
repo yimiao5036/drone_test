@@ -39,7 +39,9 @@ std::string g_current_run_stem;
 constexpr char kVisualCsvHeader[] =
     "t_ms,source,frame_seq,state,track_id,is_predicted,conf,cx,cy,vx_px,vy_px,"
     "bbox_w,bbox_h,consec_det,consec_miss,age_ms,dist_valid,dist_m,ctrl_mode,"
-    "degraded_reason,vx_mps,vz_mps,yaw_rate_dps";
+    "degraded_reason,vx_mps,vz_mps,yaw_rate_dps,candidate_count,luma_mean,"
+    "overexposed_pct,e2e_latency_ms,beta_rel_deg,alpha_deg,roll_deg,pitch_deg,"
+    "yaw_deg,self_vx,self_vy,self_vz";
 
 // 系统时间早于 2020-01-01 UTC 视为不可信（RTC 未初始化或时间明显错误），
 // 此时日志文件名不写时间，改用随机字符

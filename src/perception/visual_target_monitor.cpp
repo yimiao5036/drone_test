@@ -127,18 +127,22 @@ struct VisualTargetMonitor::Impl {
     uint64_t status_sequence = 0;
     std::shared_ptr<spdlog::logger> csv_logger;
 
-    void WriteCsvRow(uint64_t now_ms, uint64_t obs_frame_seq) const {
+    void WriteCsvRow(uint64_t now_ms,
+                     const common::VisualTargetObservation& obs) const {
         if (!csv_logger) {
             return;
         }
         const uint64_t age_ms =
             (last_seen_ms > 0 && now_ms >= last_seen_ms) ? (now_ms - last_seen_ms) : 0;
         csv_logger->info(
-            "{},monitor,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},{:.1f},{},{},{},,,,,,,,",
-            now_ms, obs_frame_seq, StateName(state), track_id,
+            "{},monitor,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},{:.1f},"
+            "{},{},{},,,,,,,,{},{:.1f},{:.1f},{:.1f},,,,,,,,",
+            now_ms, obs.frame_sequence, StateName(state), track_id,
             is_predicted ? 1 : 0, smoothed_confidence, smoothed_cx, smoothed_cy,
             velocity_x, velocity_y, last_bbox_w, last_bbox_h,
-            consecutive_detected, consecutive_missed, age_ms);
+            consecutive_detected, consecutive_missed, age_ms,
+            obs.candidate_count, obs.luma_mean, obs.overexposed_pct,
+            obs.e2e_latency_ms);
     }
 
     // 以下状态为消费线程独占，无需加锁。
@@ -368,13 +372,13 @@ struct VisualTargetMonitor::Impl {
             // consecutive_detected 清零后重新计门限，否则“锁定”会在偶发漏检时频繁抖动。
             // 掉出锁定只能靠连续丢失达到 lost_frames。
             if (state == common::VisualTargetState::kLocked) {
-                WriteCsvRow(now_ms, observation.frame_sequence);
+                WriteCsvRow(now_ms, observation);
                 return;
             }
             SetState(consecutive_detected >= config.acquire_lock_frames
                          ? common::VisualTargetState::kLocked
                          : common::VisualTargetState::kAcquiring);
-            WriteCsvRow(now_ms, observation.frame_sequence);
+            WriteCsvRow(now_ms, observation);
             return;
         }
 
@@ -399,7 +403,7 @@ struct VisualTargetMonitor::Impl {
             // 未锁定时的漏检直接退回搜索；已锁定则容忍到丢失门限。
             SetState(common::VisualTargetState::kSearching);
         }
-        WriteCsvRow(now_ms, observation.frame_sequence);
+        WriteCsvRow(now_ms, observation);
     }
 
     /// 观测超时检查：YOLO线程停止或卡死时，本消息流会整体中断。

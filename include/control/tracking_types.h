@@ -104,6 +104,8 @@ struct ControlOutput {
     // ---- 状态标注 ----
     DegradedReason degraded_reason = DegradedReason::kNone;  // 降级原因
     bool coast_active = false;  // 本周期处于 Coast（is_predicted==true，§6.4）
+    double beta_rel_deg = 0.0;  // 本周期去横滚耦合后的 NED 相对方位角（度，诊断/遥测用）
+    double alpha_deg = 0.0;     // 本周期去姿态耦合后的真实俯仰角（度，诊断/遥测用）
 
     // ---- 距离通道 PID 分解（2026-12-04，整定/排查用） ----
     /// 只有本拍距离可用且真正进了 PID 才 valid=true；无距离/降级/刹车路径下

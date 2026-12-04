@@ -37,6 +37,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "common/logger.h"
+
 #include "communication/ground_station_link.h"
 #include "communication/px4_link.h"
 #include "config/zone_store.h"
@@ -5724,6 +5726,9 @@ private:
             snapshot.roll_rad = static_cast<double>(latest_flight_->roll_rad);
             snapshot.pitch_rad = static_cast<double>(latest_flight_->pitch_rad);
             snapshot.yaw_rad = static_cast<double>(latest_flight_->yaw_rad);
+            snapshot.velocity_x_mps = static_cast<double>(latest_flight_->vx_mps);
+            snapshot.velocity_y_mps = static_cast<double>(latest_flight_->vy_mps);
+            snapshot.velocity_z_mps = static_cast<double>(latest_flight_->vz_mps);
         }
 
         const auto output =
@@ -5731,6 +5736,61 @@ private:
         // 2026-12-04：缓存本拍距离通道 PID 分解，供外部整定装置读取（不参与决策）。
         last_visual_distance_terms_ = output.distance_pid_terms;
         last_degraded_reason_ = output.degraded_reason;
+        // 2026-12-04：若启用了视觉遥测异步 CSV，记录正式 S7 姿态/速度/视线角/控制输出拍
+        if (auto csv = spdlog::get(common::kVisualTelemetryCsvLoggerName)) {
+            constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+            const char* mode_code =
+                output.mode == control::ControlMode::kVelocityHeading
+                    ? "velocity_heading"
+                    : (output.mode == control::ControlMode::kBrakeHover
+                           ? "brake_hover"
+                           : "degraded_hold");
+            const char* deg_code = "none";
+            switch (output.degraded_reason) {
+                case control::DegradedReason::kAttitudeStale:
+                    deg_code = "attitude_stale";
+                    break;
+                case control::DegradedReason::kVisionStale:
+                    deg_code = "vision_stale";
+                    break;
+                case control::DegradedReason::kNoDistanceExit:
+                    deg_code = "no_distance_exit";
+                    break;
+                case control::DegradedReason::kNone:
+                    break;
+            }
+            const auto& vs = latest_visual_status_.has_value()
+                                 ? *latest_visual_status_
+                                 : common::VisualTargetStatus{};
+            const int64_t age_ms =
+                (snapshot.track_time_ms > 0 &&
+                 static_cast<int64_t>(now_ms) >= snapshot.track_time_ms)
+                    ? (static_cast<int64_t>(now_ms) - snapshot.track_time_ms)
+                    : 0;
+            csv->info(
+                "{},s7,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},"
+                "{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f},,,,,"
+                "{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
+                now_ms, vs.frame_sequence,
+                vs.state == common::VisualTargetState::kLocked
+                    ? "LOCKED"
+                    : (vs.state == common::VisualTargetState::kAcquiring
+                           ? "ACQUIRING"
+                           : (vs.state == common::VisualTargetState::kLost
+                                  ? "LOST"
+                                  : "SEARCHING")),
+                vs.track_id, output.coast_active ? 1 : 0, vs.confidence,
+                vs.center_pixel_x, vs.center_pixel_y, vs.velocity_pixel_x,
+                vs.velocity_pixel_y, vs.bbox_w, vs.bbox_h,
+                vs.consecutive_detected_frames, vs.consecutive_missed_frames,
+                age_ms, snapshot.distance_valid ? 1 : 0,
+                snapshot.distance_valid ? snapshot.target_distance_m : 0.0,
+                mode_code, deg_code, output.vx_mps, output.vz_mps,
+                output.yaw_rate_dps, output.beta_rel_deg, output.alpha_deg,
+                snapshot.roll_rad * kRadToDeg, snapshot.pitch_rad * kRadToDeg,
+                snapshot.yaw_rad * kRadToDeg, snapshot.velocity_x_mps,
+                snapshot.velocity_y_mps, snapshot.velocity_z_mps);
+        }
         if (!output.valid) {
             return std::nullopt;
         }

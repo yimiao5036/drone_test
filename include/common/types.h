@@ -111,6 +111,9 @@ struct VisualTargetObservation {
     uint32_t frame_width = 0;     ///< 图像有效宽，供归一化和后续标定使用
     uint32_t frame_height = 0;    ///< 图像有效高
     float inference_time_ms = 0.f;///< 本帧推理耗时
+    float luma_mean = 0.f;        ///< 画面 Y 通道采样均值 [0,255]（诊断曝光）
+    float overexposed_pct = 0.f;  ///< 高亮饱和像素占比（Y>245，[0,100]%）
+    float e2e_latency_ms = 0.f;   ///< 视觉端到端延迟（ingress→推理完成，ms）
     std::vector<VisualDetectionBox> detections;  ///< 本帧全部检测框（空帧为空，供 TargetTracker 关联）
 };
 

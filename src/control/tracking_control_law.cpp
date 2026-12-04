@@ -256,6 +256,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // 水平姿态下本式与 β_cam 恒等（回归安全）；俯仰对 β 的残余耦合也一并消除。
     const double beta_rel_deg = WrapDeg180(std::atan2(ned_e, ned_n) * kRadToDeg -
                                            snapshot.yaw_rad * kRadToDeg);
+    out.beta_rel_deg = beta_rel_deg;
+    out.alpha_deg = alpha_deg;
 
     // 视觉目标像素速度前馈（2026-12-04）：将追踪器卡尔曼估计的像素速度
     // (px/frame) 经标称帧率与焦距换算为表观角速率（度/秒），再经横滚解耦。

@@ -340,9 +340,11 @@ struct VisualTrackingShadow::Impl {
                         ? (now_ms - static_cast<std::int64_t>(
                                         last_status.header.receive_time_ms))
                         : 0;
+                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
                 csv_logger->info(
                     "{},shadow,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},"
-                    "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f}",
+                    "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f},"
+                    ",,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
                     now_ms, last_status.frame_sequence,
                     VisualStateCode(last_status.state), last_status.track_id,
                     last_out.coast_active ? 1 : 0, last_status.confidence,
@@ -357,7 +359,14 @@ struct VisualTrackingShadow::Impl {
                         : 0.0,
                     ModeCode(last_out.mode),
                     DegradedCode(last_out.degraded_reason), last_out.vx_mps,
-                    last_out.vz_mps, last_out.yaw_rate_dps);
+                    last_out.vz_mps, last_out.yaw_rate_dps,
+                    last_out.beta_rel_deg, last_out.alpha_deg,
+                    snapshot.roll_rad * kRadToDeg,
+                    snapshot.pitch_rad * kRadToDeg,
+                    snapshot.yaw_rad * kRadToDeg,
+                    has_flight ? static_cast<double>(last_flight.vx_mps) : 0.0,
+                    has_flight ? static_cast<double>(last_flight.vy_mps) : 0.0,
+                    has_flight ? static_cast<double>(last_flight.vz_mps) : 0.0);
             }
             SummaryFingerprint summary_now;
             summary_now.mode = last_out.mode;

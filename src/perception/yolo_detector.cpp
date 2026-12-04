@@ -189,13 +189,49 @@ struct YoloDetector::Impl {
             if (config.collect_detailed_latency) {
                 inference_latency.Add(elapsed_ms);
             }
+            float e2e_ms = elapsed_ms;
             if (frame.Info().pipeline_ingress_time_ms > 0) {
                 const auto end_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     end.time_since_epoch()).count();
-                ingress_to_inference_latency.Add(static_cast<double>(
-                    end_ms - frame.Info().pipeline_ingress_time_ms));
+                const double diff = static_cast<double>(
+                    end_ms - frame.Info().pipeline_ingress_time_ms);
+                ingress_to_inference_latency.Add(diff);
+                if (diff > 0.0) {
+                    e2e_ms = static_cast<float>(diff);
+                }
             }
             ++processed_count;
+
+            // 采样统计 NV12 亮度均值与过曝像素占比（步长 16，1280x720 仅读 ~3600 字节，
+            // 耗时 <0.02 ms），用于离线 CSV 关联定位摄像头过曝导致的置信度骤降。
+            float luma_mean = 0.f;
+            float overexposed_pct = 0.f;
+            if (frame.Data() != nullptr && frame.Info().width > 0 &&
+                frame.Info().height > 0 && frame.Info().hor_stride >= frame.Info().width) {
+                const auto* y_plane = reinterpret_cast<const std::uint8_t*>(frame.Data());
+                const std::uint32_t w = frame.Info().width;
+                const std::uint32_t h = frame.Info().height;
+                const std::uint32_t stride = frame.Info().hor_stride;
+                std::uint64_t sum = 0;
+                std::uint64_t over = 0;
+                std::uint64_t samples = 0;
+                for (std::uint32_t y = 0; y < h; y += 16) {
+                    const std::uint8_t* row = y_plane + static_cast<std::size_t>(y) * stride;
+                    for (std::uint32_t x = 0; x < w; x += 16) {
+                        const std::uint8_t v = row[x];
+                        sum += v;
+                        if (v > 245) {
+                            ++over;
+                        }
+                        ++samples;
+                    }
+                }
+                if (samples > 0) {
+                    luma_mean = static_cast<float>(sum) / static_cast<float>(samples);
+                    overexposed_pct = 100.f * static_cast<float>(over) /
+                                      static_cast<float>(samples);
+                }
+            }
 
             // 发布检测结果：每个目标一条消息，共享帧序号与推理耗时。
             // 一帧无目标时不发布消息，由叠加器/融合模块按帧序号处理“无检测”。
@@ -244,6 +280,9 @@ struct YoloDetector::Impl {
             observation.frame_width = frame.Info().width;
             observation.frame_height = frame.Info().height;
             observation.inference_time_ms = elapsed_ms;
+            observation.luma_mean = luma_mean;
+            observation.overexposed_pct = overexposed_pct;
+            observation.e2e_latency_ms = e2e_ms;
             observation.detections.reserve(detections.size());
             for (const auto& d : detections) {
                 common::VisualDetectionBox box;
