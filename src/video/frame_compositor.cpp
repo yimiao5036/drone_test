@@ -33,9 +33,17 @@ namespace drone::video {
 
 namespace {
 
+// 叠加数据流：解码 NV12 帧 + 异步 DetectionResult → 独立输出池副本 → 标注帧 Topic。
+// 输出不修改共享输入帧，避免 YOLO/RGA 与绘制线程并发访问同一缓冲。
+
 /// 异常日志节流：第 1 次与每满 100 次才打印。
 bool ShouldLogThrottled(std::uint64_t count) {
     return count == 1 || count % 100 == 0;
+}
+
+std::int64_t MonotonicUs() {
+    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 /// 像素对齐（向上取整）。
@@ -70,16 +78,41 @@ struct Nv12Surface {
     }
 };
 
-/// 绘制一个像素（含色）：Y 亮度 + 对应采样 U/V 置为红色。
-/// NV12 红色近似值采用 Y=82、U=90、V=240，框和文字统一为红色。
-inline void PlotPixel(Nv12Surface& s, uint32_t x, uint32_t y) {
+struct Nv12Color {
+    std::uint8_t y;
+    std::uint8_t u;
+    std::uint8_t v;
+};
+
+/// 高饱和红色（limited-range YUV 近似值）：用于检测框与标签实心底栏。
+constexpr Nv12Color kBoxRed{82, 90, 240};
+/// 高亮纯白（纯亮度、中性色度）：画在红色底栏上，避免 NV12 4:2:0 色度模糊。
+constexpr Nv12Color kTextWhite{235, 128, 128};
+
+/// 绘制一个指定颜色像素：写 Y 亮度与对应采样 U/V。
+inline void PlotPixel(Nv12Surface& s, uint32_t x, uint32_t y,
+                      Nv12Color color = kBoxRed) {
     if (x >= s.hor_stride || y >= s.height) {
         return;
     }
-    // 高饱和红色（limited-range YUV 近似值）。
-    *s.Y(x, y) = static_cast<std::byte>(82);
-    *s.U(x, y) = static_cast<std::byte>(90);
-    *s.V(x, y) = static_cast<std::byte>(240);
+    *s.Y(x, y) = static_cast<std::byte>(color.y);
+    *s.U(x, y) = static_cast<std::byte>(color.u);
+    *s.V(x, y) = static_cast<std::byte>(color.v);
+}
+
+/// 填充实心矩形区域（用于标签底栏，提高文字在复杂背景与压缩流下的可读性）。
+void FillRect(Nv12Surface& s, int x0, int y0, int rect_w, int rect_h,
+              Nv12Color color) {
+    const int cx0 = std::max(0, x0);
+    const int cy0 = std::max(0, y0);
+    const int cx1 = std::min(static_cast<int>(s.hor_stride), x0 + rect_w);
+    const int cy1 = std::min(static_cast<int>(s.height), y0 + rect_h);
+    for (int y = cy0; y < cy1; ++y) {
+        for (int x = cx0; x < cx1; ++x) {
+            PlotPixel(s, static_cast<std::uint32_t>(x),
+                      static_cast<std::uint32_t>(y), color);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -141,7 +174,8 @@ std::uint8_t GlyphByte(char ch, int row) {
 /// @param y0 起点像素 y（文字顶行）
 /// @param text UTF-8 文本（此处仅用 ASCII）
 /// @param scale 放大倍数（每字符占 5*scale 宽 × 7*scale 高）
-void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text, int scale) {
+void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text,
+              int scale, Nv12Color color = kTextWhite) {
     if (scale <= 0) {
         scale = 1;
     }
@@ -155,12 +189,14 @@ void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text, int scale
                 if (bits & (0x10u >> col)) {
                     for (int dy = 0; dy < scale; ++dy) {
                         for (int dx = 0; dx < scale; ++dx) {
-                            const std::uint32_t px = static_cast<std::uint32_t>(
-                                cursor + col * scale + dx);
-                            const std::uint32_t py = static_cast<std::uint32_t>(
-                                y0 + row * scale + dy);
-                            if (px < w && py < h) {
-                                PlotPixel(s, px, py);
+                            const int px_i = cursor + col * scale + dx;
+                            const int py_i = y0 + row * scale + dy;
+                            if (px_i >= 0 && py_i >= 0 &&
+                                static_cast<std::uint32_t>(px_i) < w &&
+                                static_cast<std::uint32_t>(py_i) < h) {
+                                PlotPixel(s, static_cast<std::uint32_t>(px_i),
+                                          static_cast<std::uint32_t>(py_i),
+                                          color);
                             }
                         }
                     }
@@ -169,6 +205,39 @@ void DrawText(Nv12Surface& s, int x0, int y0, const std::string& text, int scale
         }
         cursor += 6 * scale;  // 字符间距 1 列
     }
+}
+
+/// 绘制带实心红底的白字标签：优先紧贴框顶边外侧，顶边空间不足时自动贴到框内左上角，
+/// 并做画面左右/上下钳制，确保大框与贴边目标的标签始终清晰可见。
+void DrawLabelBadge(Nv12Surface& s, std::uint32_t frame_w, float bx, float by,
+                    int box_thick, const std::string& text, int scale) {
+    if (text.empty()) {
+        return;
+    }
+    if (scale <= 0) {
+        scale = 1;
+    }
+    if (box_thick <= 0) {
+        box_thick = 1;
+    }
+    const int text_w = static_cast<int>(text.size()) * 6 * scale - scale;
+    const int text_h = 7 * scale;
+    const int pad_x = 3 * scale;
+    const int pad_y = 2 * scale;
+    const int pill_w = text_w + 2 * pad_x;
+    const int pill_h = text_h + 2 * pad_y;
+    const int max_x = std::max(0, static_cast<int>(frame_w) - pill_w);
+    const int max_y = std::max(0, static_cast<int>(s.height) - pill_h);
+    const int x0 = std::max(0, static_cast<int>(bx));
+    const int y0 = std::max(0, static_cast<int>(by));
+    const int pill_x = std::clamp(x0, 0, max_x);
+    int pill_y = y0 - pill_h;
+    if (pill_y < 0) {
+        // 顶边空间不足（大框或贴顶目标）→ 贴到框内左上角，不掉出底边
+        pill_y = std::clamp(y0 + box_thick, 0, max_y);
+    }
+    FillRect(s, pill_x, pill_y, pill_w, pill_h, kBoxRed);
+    DrawText(s, pill_x + pad_x, pill_y + pad_y, text, scale, kTextWhite);
 }
 
 /// 绘制 NV12 矩形框。
@@ -251,11 +320,13 @@ struct FrameCompositor::Impl {
 
     common::Topic<FrameHandle>::Subscription decoded_sub;
     common::Topic<common::DetectionResult>::Subscription detection_sub;
+    common::Topic<common::VisualTargetStatus>::Subscription visual_status_sub;
     common::Topic<FrameHandle> annotated_output;
 
     // 主题指针：Stop 会 Reset 订阅，重启时据此重新订阅（幂等）
     common::Topic<FrameHandle>* decoded_topic = nullptr;
     common::Topic<common::DetectionResult>* detection_topic = nullptr;
+    common::Topic<common::VisualTargetStatus>* visual_status_topic = nullptr;
 
     // 检测结果跨线程暂存：检测订阅在消费线程读取，无需锁（单独线程）。
     // 但 SetDetectionInput 与等待循环同线程，这里存放"取帧时尚未处理的最新结果"。
@@ -263,11 +334,17 @@ struct FrameCompositor::Impl {
     std::vector<common::DetectionResult> pending_detections;
     std::uint64_t latest_detection_frame_sequence = 0;
     bool has_detection_frame_sequence = false;
+    // 追踪器平滑状态缓存（可选）：存在且主目标活跃时优先绘制平滑/外推框。
+    common::VisualTargetStatus latest_visual_status;
+    bool has_visual_status = false;
 
     std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（懒建）
     std::atomic<uint64_t> annotated_count{0};
     std::atomic<uint64_t> dropped_count{0};
     std::atomic<uint64_t> error_count{0};
+    common::LatencyStatistics input_queue_latency;
+    common::LatencyStatistics compose_latency;
+    common::LatencyStatistics ingress_to_annotated_latency;
 
     void CreatePool(std::uint32_t width, std::uint32_t height) {
         VideoFrameInfo tmpl;
@@ -284,6 +361,7 @@ struct FrameCompositor::Impl {
 
     /// 拉取检测结果，只保留最新 frame_sequence 的整组目标。
     /// 旧实现持续 push_back 且从不清空，导致历史位置的框被每帧重复绘制。
+    // 同一 frame_sequence 的多目标保留，较旧序号的迟到结果直接忽略。
     void DrainDetections() {
         for (;;) {
             auto msg = detection_sub.TryTake();
@@ -305,6 +383,7 @@ struct FrameCompositor::Impl {
     }
 
     /// 连续无检测时按帧序号清除旧框，避免目标消失后最后一个框永久停留。
+    // 该清理依赖解码帧序号而非墙上时钟，能适应输入帧率变化。
     void ExpireStaleDetections(std::uint64_t current_frame_sequence) {
         if (pending_detections.empty() || !has_detection_frame_sequence ||
             current_frame_sequence <= latest_detection_frame_sequence) {
@@ -318,10 +397,69 @@ struct FrameCompositor::Impl {
         }
     }
 
+    void DrainVisualStatus() {
+        while (auto msg = visual_status_sub.TryTake()) {
+            latest_visual_status = **msg;
+            has_visual_status = true;
+        }
+    }
+
+    /// 若追踪器平滑状态有效且未超帧滞后，合成一条平滑/轻度外推后的主目标框用于绘制；
+    /// 否则返回 false 回退原始检测框。
+    bool TryBuildTrackedOverlay(std::uint64_t current_frame_sequence,
+                                common::DetectionResult& out_det) const {
+        if (!has_visual_status) {
+            return false;
+        }
+        const bool active =
+            latest_visual_status.state == common::VisualTargetState::kLocked ||
+            latest_visual_status.state == common::VisualTargetState::kAcquiring;
+        if (!active || !(latest_visual_status.bbox_w > 0.f) ||
+            !(latest_visual_status.bbox_h > 0.f)) {
+            return false;
+        }
+        if (current_frame_sequence > latest_visual_status.frame_sequence &&
+            current_frame_sequence - latest_visual_status.frame_sequence >
+                config.max_detection_frame_lag) {
+            return false;
+        }
+        double lead_frames = 0.0;
+        if (current_frame_sequence > latest_visual_status.frame_sequence) {
+            // 按帧序差轻度外推（上限 3 帧），消除解码帧率与推理帧率异步导致的跳步抖动
+            lead_frames = std::min<double>(
+                static_cast<double>(current_frame_sequence -
+                                    latest_visual_status.frame_sequence),
+                3.0);
+        }
+        const float cx = latest_visual_status.center_pixel_x +
+                         static_cast<float>(latest_visual_status.velocity_pixel_x *
+                                            lead_frames);
+        const float cy = latest_visual_status.center_pixel_y +
+                         static_cast<float>(latest_visual_status.velocity_pixel_y *
+                                            lead_frames);
+        out_det = common::DetectionResult{};
+        out_det.frame_sequence = current_frame_sequence;
+        out_det.class_id = 0;
+        out_det.confidence = latest_visual_status.confidence;
+        out_det.bbox_w = latest_visual_status.bbox_w;
+        out_det.bbox_h = latest_visual_status.bbox_h;
+        out_det.bbox_x = cx - latest_visual_status.bbox_w * 0.5f;
+        out_det.bbox_y = cy - latest_visual_status.bbox_h * 0.5f;
+        out_det.center_pixel_x = cx;
+        out_det.center_pixel_y = cy;
+        out_det.track_id = latest_visual_status.track_id >= 0
+                               ? static_cast<std::uint32_t>(
+                                     latest_visual_status.track_id)
+                               : 0u;
+        return true;
+    }
+
     /// 消费线程主循环。
+    // 取帧前后各拉取一次检测，尽量让等待期间到达的检测应用到当前帧。
     void Run() {
         while (!stop_requested.load()) {
             DrainDetections();
+            DrainVisualStatus();
             auto message = decoded_sub.WaitTakeFor(std::chrono::milliseconds(100));
             if (!message) {
                 continue;  // 超时或主题关闭；循环顶检查停止标志
@@ -339,14 +477,27 @@ struct FrameCompositor::Impl {
             // 检测 Topic 不会唤醒 decoded_sub 的等待；取到帧后再拉一次，确保等待
             // 期间到达的新检测在本帧立即生效，而不是延迟到下一帧。
             DrainDetections();
+            DrainVisualStatus();
             ExpireStaleDetections(in_handle.Info().sequence);
-            Compose(in_handle, pending_detections);
+            if (config.collect_detailed_latency && in_handle.Info().timestamp_ms > 0) {
+                input_queue_latency.Add(static_cast<double>(
+                    MonotonicUs() / 1000 - in_handle.Info().timestamp_ms));
+            }
+            common::DetectionResult tracked_det;
+            if (TryBuildTrackedOverlay(in_handle.Info().sequence, tracked_det)) {
+                std::vector<common::DetectionResult> overlay{tracked_det};
+                Compose(in_handle, overlay);
+            } else {
+                Compose(in_handle, pending_detections);
+            }
         }
     }
 
     /// 拷贝输入帧 → 新池帧 → 叠加 → 发布。
+    // 先复制 Y/UV 两个平面，再在副本上绘制框和文字，确保输出帧可独立归还。
     void Compose(const FrameHandle& in,
                  const std::vector<common::DetectionResult>& dets) {
+        const std::int64_t compose_start_us = MonotonicUs();
         const VideoFrameInfo& src = in.Info();
         const std::uint32_t w = src.width;
         const std::uint32_t h = src.height;
@@ -363,7 +514,7 @@ struct FrameCompositor::Impl {
             }
         }
 
-        auto out = pool->Acquire();
+        auto out = pool->Acquire(src.pipeline_ingress_time_ms);
         if (!out.Valid()) {
             ++dropped_count;
             if (ShouldLogThrottled(dropped_count)) {
@@ -392,7 +543,7 @@ struct FrameCompositor::Impl {
             }
         }
 
-        // 叠加检测框 + 文字
+        // 叠加检测框 + 文字；每个检测结果独立绘制，同帧多目标不会互相覆盖状态。
         Nv12Surface surface{out.Data(), out_stride, h};
         for (const auto& d : dets) {
             DrawBox(surface, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
@@ -401,20 +552,28 @@ struct FrameCompositor::Impl {
                 const int conf_pct = static_cast<int>(d.confidence * 100 + 0.5f);
                 std::string text = ClassToken(config.class_names, d.class_id) + " " +
                                    std::to_string(conf_pct) + "%";
-                // 文字画在框左上角外侧（避免遮目标本身）
-                int ty = static_cast<int>(d.bbox_y) - 7 * config.text_scale;
-                if (ty < 0) {
-                    ty = static_cast<int>(d.bbox_y) + static_cast<int>(d.bbox_h) + 2;
-                }
-                DrawText(surface, static_cast<int>(d.bbox_x), ty, text,
-                         config.text_scale);
+                DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
+                               config.box_line_thickness, text,
+                               config.text_scale);
             }
         }
 
+        const std::int64_t completed_us = MonotonicUs();
+        const std::int64_t completed_ms = completed_us / 1000;
+        out.SetTiming(completed_ms, src.pipeline_ingress_time_ms);
+        if (config.collect_detailed_latency) {
+            compose_latency.Add(
+                static_cast<double>(completed_us - compose_start_us) / 1000.0);
+        }
+        if (src.pipeline_ingress_time_ms > 0) {
+            ingress_to_annotated_latency.Add(static_cast<double>(
+                completed_ms - src.pipeline_ingress_time_ms));
+        }
         (void)annotated_output.Emplace(std::move(out));
         ++annotated_count;
     }
 
+    // 停止通过 Reset 订阅唤醒 WaitTakeFor，再等待唯一消费线程退出。
     void Stop() {
         if (!thread.joinable()) {
             return;
@@ -451,6 +610,10 @@ bool FrameCompositor::Start() {
     if (!impl_->detection_sub.IsOpen() && impl_->detection_topic != nullptr) {
         impl_->detection_sub = impl_->detection_topic->Subscribe(32);
     }
+    if (!impl_->visual_status_sub.IsOpen() &&
+        impl_->visual_status_topic != nullptr) {
+        impl_->visual_status_sub = impl_->visual_status_topic->Subscribe(4);
+    }
     impl_->thread = std::thread(&Impl::Run, impl_.get());
     SPDLOG_INFO("叠加器启动");
     return true;
@@ -476,6 +639,12 @@ void FrameCompositor::SetDetectionInput(
     impl_->detection_sub = detection.Subscribe(32);  // 缓存检测结果供对齐
 }
 
+void FrameCompositor::SetVisualStatusInput(
+    common::Topic<common::VisualTargetStatus>& status) {
+    impl_->visual_status_topic = &status;
+    impl_->visual_status_sub = status.Subscribe(4);  // 丢最旧，仅需最新平滑状态
+}
+
 common::Topic<FrameHandle>& FrameCompositor::AnnotatedOutput() {
     return impl_->annotated_output;
 }
@@ -490,6 +659,18 @@ std::uint64_t FrameCompositor::DroppedFrameCount() const {
 
 std::uint64_t FrameCompositor::ErrorCount() const {
     return impl_->error_count.load();
+}
+
+common::LatencySummary FrameCompositor::InputQueueLatency() const {
+    return impl_->input_queue_latency.Snapshot();
+}
+
+common::LatencySummary FrameCompositor::ComposeLatency() const {
+    return impl_->compose_latency.Snapshot();
+}
+
+common::LatencySummary FrameCompositor::IngressToAnnotatedLatency() const {
+    return impl_->ingress_to_annotated_latency.Snapshot();
 }
 
 }  // namespace drone::video

@@ -29,7 +29,7 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
 
 ## 3. 关键实现点
 
-- **异步线程池**：队列 8192 条、1 个工作线程、每 3 秒冲刷磁盘（`src/common/logger.cpp` 常量）。
+- **异步线程池与冲刷**：队列 8192 条、1 个工作线程；`WARN` 及以上立即冲刷（`flush_on(warn)`，2026-12-03 补齐），`INFO` 每 3 秒定期冲刷（`src/common/logger.cpp` 常量）；`main.cpp` 在收到 `SIGINT`/`SIGTERM`/`SIGHUP` 或退出/异常路径调用 `spdlog::shutdown()` 确保尾段日志落盘。
 - **文件命名规则**：`编号_日期时间.log`（如 `0009_20260812_155342.log`），编号自动递增；
   系统时间不可信（早于 2020-01-01）时时间部分改用 12 位随机 hex，避免文件名冲突。
 - **等级参数**：由 main 从 JSON 配置读取传入，`spdlog::level::from_str` 解析。

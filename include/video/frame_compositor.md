@@ -25,7 +25,8 @@ kDetection(DetectionResult) ──────┘
 
 - `CompositorConfig`：`pool_capacity`（输出池容量）、`stride_alignment`、`box_line_thickness`、
   `draw_text`（是否画类型+置信度）、`text_scale`、`class_names`（数组下标即 `class_id`）、
-  `max_detection_frame_lag`（无新检测时旧框最多沿用的解码帧数，默认 10）。
+  `max_detection_frame_lag`（无新检测时旧框最多沿用的解码帧数，默认 10）、
+  `collect_detailed_latency`（中间阶段延迟统计开关，默认 true，见"延迟统计"节）。
   根 `main.cpp` 从 `yolo.class_names` 与 `yolo.max_detection_frame_lag` 读取后注入；
   配置缺失时类别默认 `UAV/OBS`、旧框最多沿用 10 帧。
 - `SetDecodedInput(Topic<FrameHandle>&)`：绑定解码帧（队列容量 4，丢最旧）。
@@ -52,10 +53,13 @@ kDetection(DetectionResult) ──────┘
 从机制上杜绝竞态。代价是按帧一次 `memcpy`（3MB@1080p），相对编码耗时可忽略。
 
 ### NV12 叠加（零外部依赖，不引 OpenCV/FreeType）
-- **检测框与文字颜色**：`DrawBox`/`DrawText` 统一调用 `PlotPixel` 绘制红色像素，
-  NV12 近似值为 Y=82、U=90、V=240。
+- **检测框与标签样式（2026-11-27 清晰度优化）**：默认框线宽 `box_line_thickness=3`、
+  字号 `text_scale=2`（每字符 10×14 px）。检测框与标签底栏使用高饱和红色
+  （Y=82、U=90、V=240），标签文字使用高亮纯白（Y=235、U=128、V=128）画在实心红底上，
+  解决 NV12 4:2:0 色度抽样与 H.264/Web 缩放压缩下细红字看不清的问题。标签优先贴在
+  框顶边外侧，顶边空间不足（如近距大框贴顶）时自动贴到框内左上角并做画面边界钳制。
 - **文字**：内置 5×7 点阵 ASCII 字模（A-Z、数字 0-9、空格、`. - %`），
-  `DrawText` 按 scale 放大逐点画；标签格式 `配置名称 置信度%`（如 `BALLOON 85%`）。
+  `DrawText` 按 scale 放大逐点画；标签格式 `配置名称 置信度%`（如 `DRONE 85%`）。
   `ClassToken` 按 `class_id` 查询 `CompositorConfig::class_names`，越界或名称为空回退 `OBJ`；
   小写自动转大写，不支持字符替换为空格，名称最多显示 16 个字符。
   中文需要大字体集，当前未内置；实机如需中文可扩展字模或接入 FreeType。
@@ -67,6 +71,15 @@ kDetection(DetectionResult) ──────┘
 ### 生命周期与重启
 像 `YoloDetector`：`Stop` `Reset` 订阅唤醒线程；`Start` 通过保存的 `decoded_topic_`/
 `detection_topic_` 在 `IsOpen()==false` 时重新订阅，支持停机后再启动。
+
+### 延迟统计
+
+`InputQueueLatency()`统计解码帧到叠加线程的排队时间；`ComposeLatency()`统计NV12全帧复制和框/文字绘制；`IngressToAnnotatedLatency()`统计机载码流入口到标注帧发布。输出帧继承`pipeline_ingress_time_ms`并在发布前刷新阶段时间。
+
+`CompositorConfig::collect_detailed_latency`（默认 true）为中间阶段统计开关：置 false 时
+`input_queue_latency`/`compose_latency` 不再 Add（`InputQueueLatency()/ComposeLatency()` 恒为空），
+只保留 `IngressToAnnotatedLatency()` 首尾链，供视频延迟探针首尾统计模式使用；该开关不影响
+叠加与发布逻辑。
 
 ## 日志行为
 

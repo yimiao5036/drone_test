@@ -34,6 +34,18 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
     const std::string& log_dir = "logs/",
     spdlog::level::level_enum level = spdlog::level::debug);
 
+/// 视觉遥测异步 CSV logger 名称（由 InitializeVisualTelemetryCsv 注册；
+/// 业务模块可直接通过 spdlog::get(kVisualTelemetryCsvLoggerName) 按需写入，未初始化时返回空）。
+inline constexpr char kVisualTelemetryCsvLoggerName[] = "drone_visual_csv";
+
+/// 初始化与主日志同编号/同前缀的视觉遥测异步 CSV 文件（<编号>_<时间>_visual.csv）。
+/// 复用 spdlog 全局异步线程池，仅写入纯 CSV 行（无时间/级别前缀），热路径零阻塞。
+/// @param log_dir 日志输出目录（与 InitializeAsyncLogger 一致）
+/// @param enabled false 时不创建文件并返回 nullptr
+std::shared_ptr<spdlog::logger> InitializeVisualTelemetryCsv(
+    const std::string& log_dir = "logs/",
+    bool enabled = true);
+
 }  // namespace drone::common
 
 #endif  // DRONE_COMMON_LOGGER_H_

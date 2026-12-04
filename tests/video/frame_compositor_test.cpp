@@ -124,6 +124,7 @@ TEST_F(FrameCompositorTest, PublishAnnotatedFrame) {
     PublishDecodedFrame();
 
     EXPECT_TRUE(WaitFor([this] { return compositor_->AnnotatedCount() == 1; }));
+    EXPECT_EQ(compositor_->ComposeLatency().total_count, 1u);
 
     auto message = annotated_sub_.WaitTakeFor(std::chrono::milliseconds(1000));
     ASSERT_TRUE(message.has_value());
@@ -155,8 +156,18 @@ TEST_F(FrameCompositorTest, DetectionAppliedAndIdempotentPublish) {
 }
 
 TEST_F(FrameCompositorTest, UsesConfiguredClassNameAndNormalizesLowercase) {
+    // 宽度 160 以完整容纳 "BALLOON 90%" 标签底栏（scale=1 时宽 71px）
+    video::VideoFrameInfo wide_tmpl;
+    wide_tmpl.width = 160;
+    wide_tmpl.height = 64;
+    wide_tmpl.hor_stride = 192;
+    wide_tmpl.ver_stride = 64;
+    wide_tmpl.format = video::PixelFormat::kYuv420SpNv12;
+    auto wide_pool = std::make_shared<video::VideoFramePool>(2, wide_tmpl);
+
     CompositorConfig config;
     config.pool_capacity = 2;
+    config.text_scale = 1;
     config.class_names = {"balloon"};
     FrameCompositor configured_compositor(config);
     common::Topic<video::FrameHandle> decoded;
@@ -176,9 +187,9 @@ TEST_F(FrameCompositorTest, UsesConfiguredClassNameAndNormalizesLowercase) {
     (void)detections.Emplace(detection);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-    auto frame = source_pool_->Acquire();
+    auto frame = wide_pool->Acquire();
     ASSERT_TRUE(frame.Valid());
-    std::memset(frame.Data(), 128, source_pool_->SlotSize());
+    std::memset(frame.Data(), 128, wide_pool->SlotSize());
     (void)decoded.Emplace(std::move(frame));
 
     ASSERT_TRUE(WaitFor([&configured_compositor] {
@@ -187,11 +198,14 @@ TEST_F(FrameCompositorTest, UsesConfiguredClassNameAndNormalizesLowercase) {
     auto message = output.WaitTakeFor(std::chrono::milliseconds(1000));
     ASSERT_TRUE(message.has_value());
 
-    // "BALLOON" 第三个字符 L 从 x=16 开始，文字顶行为 y=23；该像素不在检测框上。
-    // 若 JSON 配置名未生效、未转大写或 L 字模缺失，此处仍会保持输入亮度 128。
+    // scale=1 时标签底栏高 11px（7+2*2），位于 y=[19,30)、x=[4,75)；
+    // 底栏左上内边距像素 (4,19) 为红底 Y=82；
+    // "BALLOON 90%" 第三个字符 L 从 x=4+3+2*6=19、y=19+2=21 开始，字形笔画为高亮白字 Y=235。
     const auto& annotated = **message;
-    const std::size_t l_top_left = 23u * annotated.Info().hor_stride + 16u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[l_top_left]), 82u);
+    const std::size_t pill_top_left = 19u * annotated.Info().hor_stride + 4u;
+    const std::size_t l_top_left = 21u * annotated.Info().hor_stride + 19u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[pill_top_left]), 82u);
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[l_top_left]), 235u);
     configured_compositor.Stop();
 }
 
@@ -327,6 +341,105 @@ TEST_F(FrameCompositorTest, RestartAfterStop) {
     PublishDecodedFrame();
     EXPECT_TRUE(WaitFor([this] { return compositor_->AnnotatedCount() == 1; }));
     compositor_->Stop();
+}
+
+TEST_F(FrameCompositorTest, DetailedLatencyDisabledCollectsOnlyIngress) {
+    // 夹具 compositor_ 用默认配置；本用例自建 detail=false 实例
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::DetectionResult> detections;
+
+    video::CompositorConfig config;
+    config.collect_detailed_latency = false;
+    video::FrameCompositor compositor(config);
+    compositor.SetDecodedInput(decoded);
+    compositor.SetDetectionInput(detections);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+
+    video::VideoFrameInfo tmpl;
+    tmpl.width = 64;
+    tmpl.height = 64;
+    tmpl.hor_stride = 64;
+    tmpl.ver_stride = 64;
+    tmpl.format = video::PixelFormat::kYuv420SpNv12;
+    auto pool = std::make_shared<video::VideoFramePool>(4, tmpl);
+
+    ASSERT_TRUE(compositor.Start());
+    auto handle = pool->Acquire();
+    ASSERT_TRUE(handle.Valid());
+    std::memset(handle.Data(), 0, pool->SlotSize());
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    handle.SetTiming(now_ms, now_ms);
+    (void)decoded.Emplace(std::move(handle));
+
+    ASSERT_TRUE(out_sub.WaitTakeFor(std::chrono::milliseconds(3000)) != nullptr);
+    compositor.Stop();
+
+    EXPECT_EQ(compositor.InputQueueLatency().total_count, 0u);
+    EXPECT_EQ(compositor.ComposeLatency().total_count, 0u);
+    EXPECT_EQ(compositor.IngressToAnnotatedLatency().total_count, 1u);
+}
+
+TEST_F(FrameCompositorTest,
+       PrefersSmoothedVisualStatusOverRawDetectionsAndExtrapolates) {
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::DetectionResult> detections;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetDetectionInput(detections);
+    compositor.SetVisualStatusInput(visual_status);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    // 原始 YOLO 框放在左上 (4,4) 10x10；平滑主目标框在 (30,30) 10x10，
+    // 速度 vx=+4 px/frame，帧序号=1。当前解码帧序号=3（领先 2 帧）→
+    // 外推中心应移至 (38,30)，框左上角在 (33,25)，原始 (4,4) 处不被绘制。
+    auto frame1 = source_pool_->Acquire();  // sequence=1
+    auto frame2 = source_pool_->Acquire();  // sequence=2
+    auto frame3 = source_pool_->Acquire();  // sequence=3
+    ASSERT_TRUE(frame3.Valid());
+    std::memset(frame3.Data(), 128, source_pool_->SlotSize());
+
+    common::DetectionResult raw;
+    raw.frame_sequence = frame3.Info().sequence;
+    raw.confidence = 0.9f;
+    raw.bbox_x = 4.f;
+    raw.bbox_y = 4.f;
+    raw.bbox_w = 10.f;
+    raw.bbox_h = 10.f;
+    (void)detections.Emplace(raw);
+
+    common::VisualTargetStatus st;
+    st.state = common::VisualTargetState::kLocked;
+    st.valid = true;
+    st.frame_sequence = frame1.Info().sequence;
+    st.center_pixel_x = 30.f;
+    st.center_pixel_y = 30.f;
+    st.velocity_pixel_x = 4.f;
+    st.velocity_pixel_y = 0.f;
+    st.bbox_w = 10.f;
+    st.bbox_h = 10.f;
+    st.confidence = 0.92f;
+    (void)visual_status.Emplace(st);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame3));
+    auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg.has_value());
+    const auto& annotated = **msg;
+    const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
+    const std::size_t smooth_px = 25u * annotated.Info().hor_stride + 33u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+        << "锁定平滑框有效时不应再画抖动的原始裸框";
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[smooth_px]), 82u)
+        << "应绘制经卡尔曼平滑并按帧序差外推后的主目标框";
+    compositor.Stop();
 }
 
 }  // namespace
