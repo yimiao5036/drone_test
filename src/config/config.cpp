@@ -1904,6 +1904,17 @@ AppConfig LoadAppConfig(const std::string& path,
         config.visual_tracking.control.attitude_stale_ms = ReadOptionalPositiveInt(
             control, "attitude_stale_ms",
             static_cast<int>(config.visual_tracking.control.attitude_stale_ms));
+        config.visual_tracking.control.prediction_lead_frames =
+            ReadOptionalNonNegativeDouble(
+                control, "prediction_lead_frames",
+                config.visual_tracking.control.prediction_lead_frames);
+        config.visual_tracking.control.velocity_feedforward_gain =
+            ReadOptionalNonNegativeDouble(
+                control, "velocity_feedforward_gain",
+                config.visual_tracking.control.velocity_feedforward_gain);
+        config.visual_tracking.control.visual_fps_hz = ReadOptionalPositiveDouble(
+            control, "visual_fps_hz",
+            config.visual_tracking.control.visual_fps_hz);
         const json camera = visual_tracking.value("camera", json::object());
         config.visual_tracking.camera.image_width = ReadOptionalPositiveInt(
             camera, "image_width", config.visual_tracking.camera.image_width);

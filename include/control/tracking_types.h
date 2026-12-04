@@ -25,9 +25,11 @@ namespace drone::control {
 /// 视觉追踪样本：主工程视觉链路（VisualTargetStatus）到控制律的适配类型。
 struct VisualTrackSample {
     bool tracked = false;        ///< 当前帧是否有稳定跟踪目标（kLocked）
-    bool is_predicted = false;   ///< 是否为预测（Coast）结果；主链路无预测，恒 false
+    bool is_predicted = false;   ///< 是否为预测（Coast）结果
     double center_x = 0.0;       ///< 目标中心像素 x（tracked=true 时有效）
     double center_y = 0.0;       ///< 目标中心像素 y
+    double velocity_x_px_per_frame = 0.0;  ///< 卡尔曼估计的像素速度 vx（像素/帧）
+    double velocity_y_px_per_frame = 0.0;  ///< 卡尔曼估计的像素速度 vy（像素/帧）
 };
 
 /// 控制输出模式（对应物理追踪思路 §2.2 的控制意图语义）

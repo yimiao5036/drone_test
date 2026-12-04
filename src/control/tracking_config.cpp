@@ -19,6 +19,20 @@ void TrackingConfig::Validate() const {
         control.attitude_stale_ms <= 0) {
         throw std::invalid_argument("visual_tracking.control.*_stale_ms 必须为正");
     }
+    if (control.prediction_lead_frames < 0.0 ||
+        control.prediction_lead_frames > 5.0) {
+        throw std::invalid_argument(
+            "visual_tracking.control.prediction_lead_frames 必须在 [0, 5] 内");
+    }
+    if (control.velocity_feedforward_gain < 0.0 ||
+        control.velocity_feedforward_gain > 2.0) {
+        throw std::invalid_argument(
+            "visual_tracking.control.velocity_feedforward_gain 必须在 [0, 2] 内");
+    }
+    if (!(control.visual_fps_hz > 0.0)) {
+        throw std::invalid_argument(
+            "visual_tracking.control.visual_fps_hz 必须为正");
+    }
     if (camera.image_width <= 0 || camera.image_height <= 0) {
         throw std::invalid_argument("visual_tracking.camera.image_width/height 必须为正");
     }

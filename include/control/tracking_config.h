@@ -47,6 +47,15 @@ struct TrackingControlGroupConfig {
     std::int64_t visual_stale_ms = 200;     // 视觉追踪结果超龄阈值（毫秒）
     std::int64_t distance_stale_ms = 500;   // 目标距离超龄阈值（毫秒）
     std::int64_t attitude_stale_ms = 300;   // 自机姿态超龄阈值（毫秒）
+    /// 视觉链路延迟预测外推步长（帧，0=关闭，上限 5.0 帧）：
+    /// 用追踪器卡尔曼像素速度将目标中心前推若干帧再换算视线角，补偿推理+传输滞后。
+    double prediction_lead_frames = 0.0;
+    /// 视觉目标像素速度前馈增益（0=关闭，上限 2.0）：
+    /// 将卡尔曼像素速度经内参折算为目标表观角速率（度/秒）前馈到航向（速率式）与
+    /// 垂直通道（距离可用时折算为 m/s），降低匀速运动目标的动态滞后。
+    double velocity_feedforward_gain = 0.0;
+    /// 像素速度换算到每秒的标称视觉帧率（Hz，>0）；仅 velocity_feedforward_gain > 0 时使用。
+    double visual_fps_hz = 30.0;
 };
 
 /// camera 组：标定内参（2026-09-23 左目实测 @1280×720，单目链路使用左目；

@@ -320,11 +320,13 @@ struct FrameCompositor::Impl {
 
     common::Topic<FrameHandle>::Subscription decoded_sub;
     common::Topic<common::DetectionResult>::Subscription detection_sub;
+    common::Topic<common::VisualTargetStatus>::Subscription visual_status_sub;
     common::Topic<FrameHandle> annotated_output;
 
     // 主题指针：Stop 会 Reset 订阅，重启时据此重新订阅（幂等）
     common::Topic<FrameHandle>* decoded_topic = nullptr;
     common::Topic<common::DetectionResult>* detection_topic = nullptr;
+    common::Topic<common::VisualTargetStatus>* visual_status_topic = nullptr;
 
     // 检测结果跨线程暂存：检测订阅在消费线程读取，无需锁（单独线程）。
     // 但 SetDetectionInput 与等待循环同线程，这里存放"取帧时尚未处理的最新结果"。
@@ -332,6 +334,9 @@ struct FrameCompositor::Impl {
     std::vector<common::DetectionResult> pending_detections;
     std::uint64_t latest_detection_frame_sequence = 0;
     bool has_detection_frame_sequence = false;
+    // 追踪器平滑状态缓存（可选）：存在且主目标活跃时优先绘制平滑/外推框。
+    common::VisualTargetStatus latest_visual_status;
+    bool has_visual_status = false;
 
     std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（懒建）
     std::atomic<uint64_t> annotated_count{0};
@@ -392,11 +397,69 @@ struct FrameCompositor::Impl {
         }
     }
 
+    void DrainVisualStatus() {
+        while (auto msg = visual_status_sub.TryTake()) {
+            latest_visual_status = **msg;
+            has_visual_status = true;
+        }
+    }
+
+    /// 若追踪器平滑状态有效且未超帧滞后，合成一条平滑/轻度外推后的主目标框用于绘制；
+    /// 否则返回 false 回退原始检测框。
+    bool TryBuildTrackedOverlay(std::uint64_t current_frame_sequence,
+                                common::DetectionResult& out_det) const {
+        if (!has_visual_status) {
+            return false;
+        }
+        const bool active =
+            latest_visual_status.state == common::VisualTargetState::kLocked ||
+            latest_visual_status.state == common::VisualTargetState::kAcquiring;
+        if (!active || !(latest_visual_status.bbox_w > 0.f) ||
+            !(latest_visual_status.bbox_h > 0.f)) {
+            return false;
+        }
+        if (current_frame_sequence > latest_visual_status.frame_sequence &&
+            current_frame_sequence - latest_visual_status.frame_sequence >
+                config.max_detection_frame_lag) {
+            return false;
+        }
+        double lead_frames = 0.0;
+        if (current_frame_sequence > latest_visual_status.frame_sequence) {
+            // 按帧序差轻度外推（上限 3 帧），消除解码帧率与推理帧率异步导致的跳步抖动
+            lead_frames = std::min<double>(
+                static_cast<double>(current_frame_sequence -
+                                    latest_visual_status.frame_sequence),
+                3.0);
+        }
+        const float cx = latest_visual_status.center_pixel_x +
+                         static_cast<float>(latest_visual_status.velocity_pixel_x *
+                                            lead_frames);
+        const float cy = latest_visual_status.center_pixel_y +
+                         static_cast<float>(latest_visual_status.velocity_pixel_y *
+                                            lead_frames);
+        out_det = common::DetectionResult{};
+        out_det.frame_sequence = current_frame_sequence;
+        out_det.class_id = 0;
+        out_det.confidence = latest_visual_status.confidence;
+        out_det.bbox_w = latest_visual_status.bbox_w;
+        out_det.bbox_h = latest_visual_status.bbox_h;
+        out_det.bbox_x = cx - latest_visual_status.bbox_w * 0.5f;
+        out_det.bbox_y = cy - latest_visual_status.bbox_h * 0.5f;
+        out_det.center_pixel_x = cx;
+        out_det.center_pixel_y = cy;
+        out_det.track_id = latest_visual_status.track_id >= 0
+                               ? static_cast<std::uint32_t>(
+                                     latest_visual_status.track_id)
+                               : 0u;
+        return true;
+    }
+
     /// 消费线程主循环。
     // 取帧前后各拉取一次检测，尽量让等待期间到达的检测应用到当前帧。
     void Run() {
         while (!stop_requested.load()) {
             DrainDetections();
+            DrainVisualStatus();
             auto message = decoded_sub.WaitTakeFor(std::chrono::milliseconds(100));
             if (!message) {
                 continue;  // 超时或主题关闭；循环顶检查停止标志
@@ -414,12 +477,19 @@ struct FrameCompositor::Impl {
             // 检测 Topic 不会唤醒 decoded_sub 的等待；取到帧后再拉一次，确保等待
             // 期间到达的新检测在本帧立即生效，而不是延迟到下一帧。
             DrainDetections();
+            DrainVisualStatus();
             ExpireStaleDetections(in_handle.Info().sequence);
             if (config.collect_detailed_latency && in_handle.Info().timestamp_ms > 0) {
                 input_queue_latency.Add(static_cast<double>(
                     MonotonicUs() / 1000 - in_handle.Info().timestamp_ms));
             }
-            Compose(in_handle, pending_detections);
+            common::DetectionResult tracked_det;
+            if (TryBuildTrackedOverlay(in_handle.Info().sequence, tracked_det)) {
+                std::vector<common::DetectionResult> overlay{tracked_det};
+                Compose(in_handle, overlay);
+            } else {
+                Compose(in_handle, pending_detections);
+            }
         }
     }
 
@@ -540,6 +610,10 @@ bool FrameCompositor::Start() {
     if (!impl_->detection_sub.IsOpen() && impl_->detection_topic != nullptr) {
         impl_->detection_sub = impl_->detection_topic->Subscribe(32);
     }
+    if (!impl_->visual_status_sub.IsOpen() &&
+        impl_->visual_status_topic != nullptr) {
+        impl_->visual_status_sub = impl_->visual_status_topic->Subscribe(4);
+    }
     impl_->thread = std::thread(&Impl::Run, impl_.get());
     SPDLOG_INFO("叠加器启动");
     return true;
@@ -563,6 +637,12 @@ void FrameCompositor::SetDetectionInput(
     common::Topic<common::DetectionResult>& detection) {
     impl_->detection_topic = &detection;
     impl_->detection_sub = detection.Subscribe(32);  // 缓存检测结果供对齐
+}
+
+void FrameCompositor::SetVisualStatusInput(
+    common::Topic<common::VisualTargetStatus>& status) {
+    impl_->visual_status_topic = &status;
+    impl_->visual_status_sub = status.Subscribe(4);  // 丢最旧，仅需最新平滑状态
 }
 
 common::Topic<FrameHandle>& FrameCompositor::AnnotatedOutput() {

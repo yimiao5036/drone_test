@@ -5698,6 +5698,10 @@ private:
                 static_cast<double>(latest_visual_status_->center_pixel_x);
             snapshot.track.center_y =
                 static_cast<double>(latest_visual_status_->center_pixel_y);
+            snapshot.track.velocity_x_px_per_frame =
+                static_cast<double>(latest_visual_status_->velocity_pixel_x);
+            snapshot.track.velocity_y_px_per_frame =
+                static_cast<double>(latest_visual_status_->velocity_pixel_y);
             snapshot.track_time_ms = static_cast<int64_t>(
                 latest_visual_status_->header.receive_time_ms);
         }

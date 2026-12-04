@@ -74,6 +74,10 @@ public:
     void SetDecodedInput(common::Topic<FrameHandle>& decoded);
     /// 绑定检测结果输入主题（IYoloDetector::DetectionOutput()）。
     void SetDetectionInput(common::Topic<common::DetectionResult>& detection);
+    /// 绑定追踪器平滑状态输入主题（VisualTargetMonitor::StatusOutput()，可选）。
+    /// 绑定且主目标处于 ACQUIRING/LOCKED（含 Coast 预测）时，优先绘制卡尔曼平滑框
+    /// 并按帧序差做轻度线性外推以消除图传异步跳步抖动；未锁定/未绑定时回退原始检测框。
+    void SetVisualStatusInput(common::Topic<common::VisualTargetStatus>& status);
 
     // ---- 输出 ----
     /// 标注帧输出主题：video::FrameHandle（NV12，叠加检测框/文字后）。

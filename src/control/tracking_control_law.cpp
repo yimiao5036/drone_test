@@ -203,11 +203,28 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     }
 
     // ---- ④ 像素坐标 → 视线角（§4.1 水平 / §5.1 垂直） ----
+    // 视觉链路延迟预测外推（2026-12-04）：用追踪器卡尔曼速度将像素中心前推
+    // prediction_lead_frames 帧补偿推理+传输滞后；钳位到画面内防异常速度飞出视野。
+    double track_cx = snapshot.track.center_x;
+    double track_cy = snapshot.track.center_y;
+    const bool vel_finite =
+        std::isfinite(snapshot.track.velocity_x_px_per_frame) &&
+        std::isfinite(snapshot.track.velocity_y_px_per_frame);
+    if (cfg_.control.prediction_lead_frames > 0.0 && vel_finite) {
+        track_cx = Clamp(
+            track_cx + snapshot.track.velocity_x_px_per_frame *
+                           cfg_.control.prediction_lead_frames,
+            0.0, static_cast<double>(cfg_.camera.image_width));
+        track_cy = Clamp(
+            track_cy + snapshot.track.velocity_y_px_per_frame *
+                           cfg_.control.prediction_lead_frames,
+            0.0, static_cast<double>(cfg_.camera.image_height));
+    }
     // 内参式：偏移自主点（标定 cx/cy）量起，右正/下正；PixelToAngle 内部
     // 完成 (pixel − c)/f + atan。这里得到的是**相机系**角度 β_cam/α_cam，
     // 仅用于构造视线方向；两个通道的误差角一律取旋到 NED 之后的角度。
-    const double beta_rad = pixel_to_beta_.Convert(snapshot.track.center_x);
-    const double alpha_cam_rad = pixel_to_alpha_.Convert(snapshot.track.center_y);
+    const double beta_rad = pixel_to_beta_.Convert(track_cx);
+    const double alpha_cam_rad = pixel_to_alpha_.Convert(track_cy);
     // 视线方向**去姿态耦合**（2026-12-04 数据驱动修复，详见 §7.2）：
     // 相机固连机体，像素角里混入了机体姿态。把视线按 (右/下/前) → 机体 FRD
     // → 局部 NED 旋转后取真实角度。
@@ -240,13 +257,41 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     const double beta_rel_deg = WrapDeg180(std::atan2(ned_e, ned_n) * kRadToDeg -
                                            snapshot.yaw_rad * kRadToDeg);
 
-    // ---- ⑤ 水平航向通道（§4.2：PI → slew → 角速度限幅） ----
+    // 视觉目标像素速度前馈（2026-12-04）：将追踪器卡尔曼估计的像素速度
+    // (px/frame) 经标称帧率与焦距换算为表观角速率（度/秒），再经横滚解耦。
+    double heading_ff_dps = 0.0;
+    double alpha_rate_ff_radps = 0.0;
+    if (cfg_.control.velocity_feedforward_gain > 0.0 && vel_finite) {
+        const double vx_pxps =
+            snapshot.track.velocity_x_px_per_frame * cfg_.control.visual_fps_hz;
+        const double vy_pxps =
+            snapshot.track.velocity_y_px_per_frame * cfg_.control.visual_fps_hz;
+        const double beta_cam_rate_radps =
+            (vx_pxps / cfg_.camera.fx_px) / (1.0 + tan_beta * tan_beta);
+        const double alpha_cam_rate_radps =
+            (vy_pxps / cfg_.camera.fy_px) / (1.0 + tan_alpha * tan_alpha);
+        const double beta_rate_radps =
+            cr * beta_cam_rate_radps - sr * alpha_cam_rate_radps;
+        alpha_rate_ff_radps =
+            sr * beta_cam_rate_radps + cr * alpha_cam_rate_radps;
+        heading_ff_dps =
+            cfg_.control.velocity_feedforward_gain * beta_rate_radps * kRadToDeg;
+    }
+
+    // 目标距离可用性（提前判定，供垂直前馈与距离通道共用）
+    const bool distance_available =
+        snapshot.distance_valid && snapshot.target_distance_m > 0.0 &&
+        !StalenessChecker::IsStale(snapshot.distance_time_ms, now_ms,
+                                   cfg_.control.distance_stale_ms);
+
+    // ---- ⑤ 水平航向通道（§4.2：PI + 速度前馈 → slew → 角速度限幅） ----
     if (cfg_.heading.mode == HeadingMode::kRate) {
         // 速率式：NED 相对方位角 → 偏航角速度指令，先变化率限幅再角速度限幅
         // （FR-033）。integral_gain=0 时退化为纯 P（gain×β_rel）。
         // 积分项在匀速横移下累积到 ω 所需的角速率，使 β_rel 归零；否则纯 P
         // 稳态偏差 β_ss = ω/gain（10 dps → 11.1°，4 m 处瞄准偏 0.78 m）。
-        const double target_rate = yaw_pid_.Update(beta_rel_deg, dt_s);
+        const double target_rate =
+            yaw_pid_.Update(beta_rel_deg, dt_s) + heading_ff_dps;
         const double slewed = yaw_rate_limiter_.Limit(target_rate, dt_s);
         out.yaw_rate_dps = Clamp(slewed, -cfg_.heading.yaw_rate_limit_dps,
                                  cfg_.heading.yaw_rate_limit_dps);
@@ -269,7 +314,14 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // integral_gain=0 时退化为纯 P（vz_gain×α）。纯 P 跟匀速升降目标有
         // 稳态偏差 α_ss = v_down/gain（下降 1 m/s 需 +10°，而画面下缘只到
         // +10.56°）；积分的贡献等效于持续的 vz 偏置，把 α 拉回 0。
-        const double vz_target = vz_pid_.Update(alpha_deg, dt_s);
+        double vz_ff_mps = 0.0;
+        if (cfg_.control.velocity_feedforward_gain > 0.0 && distance_available) {
+            vz_ff_mps = Clamp(cfg_.control.velocity_feedforward_gain *
+                                  snapshot.target_distance_m * alpha_rate_ff_radps,
+                              -cfg_.vertical.vz_limit_mps,
+                              cfg_.vertical.vz_limit_mps);
+        }
+        const double vz_target = vz_pid_.Update(alpha_deg, dt_s) + vz_ff_mps;
         const double slewed = vz_limiter_.Limit(vz_target, dt_s);  // 加速度限幅（§8）
         out.vz_mps = Clamp(slewed, -cfg_.vertical.vz_limit_mps,
                            cfg_.vertical.vz_limit_mps);
@@ -278,10 +330,6 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // ---- ⑦ 距离通道（§6.2 / §6.3） ----
     // 目标距离来自检测框自身的双目测距：仅 distance_valid 且未超龄才可用
     // （§6.3、FR-041）
-    const bool distance_available =
-        snapshot.distance_valid && snapshot.target_distance_m > 0.0 &&
-        !StalenessChecker::IsStale(snapshot.distance_time_ms, now_ms,
-                                   cfg_.control.distance_stale_ms);
     if (distance_available) {
         no_distance_active_ = false;  // 任一有效距离帧重置 kExit 计时
         // Δd = d − d_exp：d > d_exp 前向接近，d < d_exp 减速/后退（§6.2）

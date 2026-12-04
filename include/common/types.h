@@ -140,6 +140,8 @@ struct VisualTargetStatus {
     int32_t track_id = -1;              ///< 主目标追踪轨道 ID；未跟踪时为 -1
     float velocity_pixel_x = 0.f;       ///< 卡尔曼估计的目标中心像素速度 vx（像素/帧）
     float velocity_pixel_y = 0.f;       ///< 卡尔曼估计的目标中心像素速度 vy（像素/帧）
+    float bbox_w = 0.f;                 ///< 平滑后目标框宽（像素，供图传稳框叠加）
+    float bbox_h = 0.f;                 ///< 平滑后目标框高（像素，供图传稳框叠加）
 };
 
 /// 双目测距目标距离（StereoRanger → 视觉跟踪影子距离通道）。

@@ -434,6 +434,8 @@ struct VisualTargetMonitor::Impl {
         status.track_id = track_id;
         status.velocity_pixel_x = static_cast<float>(velocity_x);
         status.velocity_pixel_y = static_cast<float>(velocity_y);
+        status.bbox_w = static_cast<float>(last_bbox_w);
+        status.bbox_h = static_cast<float>(last_bbox_h);
         return status;
     }
 

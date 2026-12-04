@@ -304,6 +304,9 @@ void DroneApplication::BindTopics() {
     if (visual_monitor_ != nullptr && detector_ != nullptr) {
         visual_monitor_->SetInput(detector_->ObservationOutput());
     }
+    if (visual_monitor_ != nullptr && compositor_ != nullptr) {
+        compositor_->SetVisualStatusInput(visual_monitor_->StatusOutput());
+    }
 
     if (visual_tracking_shadow_ != nullptr && visual_monitor_ != nullptr) {
         visual_tracking_shadow_->SetVisualInput(visual_monitor_->StatusOutput());

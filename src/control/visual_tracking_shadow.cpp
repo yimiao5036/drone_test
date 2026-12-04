@@ -119,6 +119,8 @@ struct VisualTrackingShadow::Impl {
             snapshot.track.is_predicted = last_status.is_predicted;
             snapshot.track.center_x = last_status.center_pixel_x;
             snapshot.track.center_y = last_status.center_pixel_y;
+            snapshot.track.velocity_x_px_per_frame = last_status.velocity_pixel_x;
+            snapshot.track.velocity_y_px_per_frame = last_status.velocity_pixel_y;
             snapshot.track_time_ms =
                 static_cast<std::int64_t>(last_status.header.receive_time_ms);
         }

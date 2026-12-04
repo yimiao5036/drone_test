@@ -689,4 +689,54 @@ TEST(TrackingControlLawTest, DistanceEnvelopeDoesNotBypassSlewNearZero) {
         << "近零点制动包络不得在 vx_limiter_ 之后二次钳位绕过加速度限幅";
 }
 
+TEST(TrackingControlLawTest, PredictionLeadExtrapolatesPixelCenter) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.heading.gain = 1.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.heading.yaw_slew_limit_dps2 = 1e6;
+    cfg.control.prediction_lead_frames = 2.0;
+    TrackingControlLaw law(cfg);
+
+    // 目标当前正好在画面中心 (500, 500)，但正以 +50 px/frame 向右运动：
+    // 前推 2 帧 → 预测中心 x = 600，偏离主点 +100 px (fx=500 → atan(0.2) ≈ 11.31°)。
+    auto snap = MakeSnapshot(1000);
+    snap.track.center_x = 500.0;
+    snap.track.center_y = 500.0;
+    snap.track.velocity_x_px_per_frame = 50.0;
+    snap.track.velocity_y_px_per_frame = 0.0;
+    const auto out = law.Update(snap, 1000);
+    const double expected_deg = std::atan(100.0 / 500.0) * kRadToDeg;
+    EXPECT_NEAR(out.yaw_rate_dps, expected_deg, 1e-4)
+        << "启用延迟外推后应按前推 2 帧的预测像素中心生成超前转向指令";
+}
+
+TEST(TrackingControlLawTest, VelocityFeedforwardAddsAngularRateAndVerticalSpeed) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.heading.gain = 1.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.heading.yaw_slew_limit_dps2 = 1e6;
+    cfg.vertical.vz_gain_mps_per_deg = 0.1;
+    cfg.vertical.vz_limit_mps = 10.0;
+    cfg.accel_limit.az_mps2 = 1e6;
+    cfg.control.velocity_feedforward_gain = 1.0;
+    cfg.control.visual_fps_hz = 20.0;
+    TrackingControlLaw law(cfg);
+
+    // 目标在主点中心 (500, 500)（角度误差 = 0），向右 5 px/frame、向下 2.5 px/frame，
+    // 距离 4 m：
+    //   vx_pxps = 100 px/s，fx = 500 → beta_rate = 0.2 rad/s ≈ 11.459 dps
+    //   vy_pxps = 50 px/s， fy = 500 → alpha_rate = 0.1 rad/s → vz_ff = 4 * 0.1 = 0.4 m/s
+    auto snap = MakeSnapshot(1000);
+    snap.track.center_x = 500.0;
+    snap.track.center_y = 500.0;
+    snap.track.velocity_x_px_per_frame = 5.0;
+    snap.track.velocity_y_px_per_frame = 2.5;
+    snap.distance_valid = true;
+    snap.target_distance_m = 4.0;
+    snap.distance_time_ms = 1000;
+    const auto out = law.Update(snap, 1000);
+    EXPECT_NEAR(out.yaw_rate_dps, 0.2 * kRadToDeg, 1e-4);
+    EXPECT_NEAR(out.vz_mps, 0.4, 1e-4);
+}
+
 }  // namespace
