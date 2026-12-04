@@ -344,7 +344,7 @@ struct VisualTrackingShadow::Impl {
                 csv_logger->info(
                     "{},shadow,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},"
                     "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f},"
-                    ",,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
+                    ",,,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
                     now_ms, last_status.frame_sequence,
                     VisualStateCode(last_status.state), last_status.track_id,
                     last_out.coast_active ? 1 : 0, last_status.confidence,

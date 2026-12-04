@@ -26,17 +26,21 @@ def percentile(values: list[float], p: float) -> float:
     return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
-def to_float(text: str, default: float = 0.0) -> float:
+def to_float(text: str | None, default: float = 0.0) -> float:
+    if not text:
+        return default
     try:
-        return float(text) if text != "" else default
-    except ValueError:
+        return float(text)
+    except (TypeError, ValueError):
         return default
 
 
-def to_int(text: str, default: int = 0) -> int:
+def to_int(text: str | None, default: int = 0) -> int:
+    if not text:
+        return default
     try:
-        return int(text) if text != "" else default
-    except ValueError:
+        return int(text)
+    except (TypeError, ValueError):
         return default
 
 
@@ -81,19 +85,19 @@ def analyze(csv_path: Path, window_s: float) -> int:
         state_counts = Counter(r["state"] for r in monitor_rows)
         measured_rows = [
             r for r in monitor_rows
-            if to_int(r["consec_det"]) > 0 and to_int(r["is_predicted"]) == 0
+            if to_int(r.get("consec_det")) > 0 and to_int(r.get("is_predicted")) == 0
         ]
-        coast_rows = [r for r in monitor_rows if to_int(r["is_predicted"]) == 1]
-        confs = [to_float(r["conf"]) for r in measured_rows if to_float(r["conf"]) > 0]
-        box_ws = [to_float(r["bbox_w"]) for r in measured_rows if to_float(r["bbox_w"]) > 0]
-        box_hs = [to_float(r["bbox_h"]) for r in measured_rows if to_float(r["bbox_h"]) > 0]
+        coast_rows = [r for r in monitor_rows if to_int(r.get("is_predicted")) == 1]
+        confs = [to_float(r.get("conf")) for r in measured_rows if to_float(r.get("conf")) > 0]
+        box_ws = [to_float(r.get("bbox_w")) for r in measured_rows if to_float(r.get("bbox_w")) > 0]
+        box_hs = [to_float(r.get("bbox_h")) for r in measured_rows if to_float(r.get("bbox_h")) > 0]
         low_conf = sum(1 for c in confs if c < 0.42)
 
         # 统计连续 Coast 段长度
         coast_runs: list[int] = []
         cur_run = 0
         for r in monitor_rows:
-            if to_int(r["is_predicted"]) == 1:
+            if to_int(r.get("is_predicted")) == 1:
                 cur_run += 1
             elif cur_run > 0:
                 coast_runs.append(cur_run)
@@ -131,10 +135,10 @@ def analyze(csv_path: Path, window_s: float) -> int:
                 f"均值={sum(coast_runs) / len(coast_runs):.1f} 帧 | "
                 f"最长={max(coast_runs)} 帧"
             )
-        lumas = [to_float(r.get("luma_mean", "")) for r in monitor_rows if r.get("luma_mean", "") != ""]
-        overs = [to_float(r.get("overexposed_pct", "")) for r in monitor_rows if r.get("overexposed_pct", "") != ""]
-        lats = [to_float(r.get("e2e_latency_ms", "")) for r in monitor_rows if to_float(r.get("e2e_latency_ms", "")) > 0]
-        cands = [to_int(r.get("candidate_count", "")) for r in monitor_rows if r.get("candidate_count", "") != ""]
+        lumas = [to_float(r.get("luma_mean")) for r in monitor_rows if r.get("luma_mean")]
+        overs = [to_float(r.get("overexposed_pct")) for r in monitor_rows if r.get("overexposed_pct")]
+        lats = [to_float(r.get("e2e_latency_ms")) for r in monitor_rows if to_float(r.get("e2e_latency_ms")) > 0]
+        cands = [to_int(r.get("candidate_count")) for r in monitor_rows if r.get("candidate_count")]
         if lumas:
             print(
                 f"画面亮度 P50/P90: {percentile(lumas, 0.5):.1f}/{percentile(lumas, 0.9):.1f} | "
@@ -151,16 +155,16 @@ def analyze(csv_path: Path, window_s: float) -> int:
 
     # ---- 2. 控制律影子与双目测距统计 ----
     if shadow_rows:
-        mode_counts = Counter(r["ctrl_mode"] for r in shadow_rows)
+        mode_counts = Counter(r.get("ctrl_mode") or "unknown" for r in shadow_rows)
         degraded_counts = Counter(
-            r["degraded_reason"]
+            r.get("degraded_reason") or "unknown"
             for r in shadow_rows
-            if r["ctrl_mode"] == "degraded_hold"
+            if r.get("ctrl_mode") == "degraded_hold"
         )
         dists = [
-            to_float(r["dist_m"])
+            to_float(r.get("dist_m"))
             for r in shadow_rows
-            if to_int(r["dist_valid"]) == 1 and to_float(r["dist_m"]) > 0
+            if to_int(r.get("dist_valid")) == 1 and to_float(r.get("dist_m")) > 0
         ]
         # 统计模式切换与超龄降级进入次数
         mode_switches = 0
@@ -168,12 +172,14 @@ def analyze(csv_path: Path, window_s: float) -> int:
         win_switches: dict[int, int] = defaultdict(int)
         prev_mode = ""
         for r in shadow_rows:
-            m = r["ctrl_mode"]
+            m = r.get("ctrl_mode") or ""
+            if not m:
+                continue
             if prev_mode and m != prev_mode:
                 mode_switches += 1
-                if m == "degraded_hold" and r["degraded_reason"] == "vision_stale":
+                if m == "degraded_hold" and r.get("degraded_reason") == "vision_stale":
                     stale_entries += 1
-                bucket = int(((to_int(r["t_ms"]) - t0) / 1000.0) // window_s)
+                bucket = int(((to_int(r.get("t_ms")) - t0) / 1000.0) // window_s)
                 win_switches[bucket] += 1
             prev_mode = m
 
@@ -207,11 +213,11 @@ def analyze(csv_path: Path, window_s: float) -> int:
 
     # ---- 3. 正式 S7 实飞控制链统计 ----
     if s7_rows:
-        s7_modes = Counter(r["ctrl_mode"] for r in s7_rows)
-        betas = [abs(to_float(r.get("beta_rel_deg", ""))) for r in s7_rows if r.get("beta_rel_deg", "") != ""]
-        alphas = [abs(to_float(r.get("alpha_deg", ""))) for r in s7_rows if r.get("alpha_deg", "") != ""]
-        rolls = [abs(to_float(r.get("roll_deg", ""))) for r in s7_rows if r.get("roll_deg", "") != ""]
-        pitches = [abs(to_float(r.get("pitch_deg", ""))) for r in s7_rows if r.get("pitch_deg", "") != ""]
+        s7_modes = Counter(r.get("ctrl_mode") or "unknown" for r in s7_rows)
+        betas = [abs(to_float(r.get("beta_rel_deg"))) for r in s7_rows if r.get("beta_rel_deg")]
+        alphas = [abs(to_float(r.get("alpha_deg"))) for r in s7_rows if r.get("alpha_deg")]
+        rolls = [abs(to_float(r.get("roll_deg"))) for r in s7_rows if r.get("roll_deg")]
+        pitches = [abs(to_float(r.get("pitch_deg"))) for r in s7_rows if r.get("pitch_deg")]
         print("\n===== 4. 正式 S7 实飞控制链（s7）=====")
         print(
             "模式分布: "
