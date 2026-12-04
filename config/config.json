@@ -1,7 +1,8 @@
 {
     "log": {
         "dir": "logs/",
-        "level": "info"
+        "level": "info",
+        "visual_csv_enabled": true
     },
     "runtime": {
         "enable_video": true,

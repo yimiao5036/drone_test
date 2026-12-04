@@ -28,6 +28,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "common/logger.h"
+
 namespace drone::control {
 namespace {
 
@@ -53,6 +55,35 @@ const char* ModeName(ControlMode mode) {
         case ControlMode::kDegradedHold:    return "降级保持";
     }
     return "未知";
+}
+
+const char* ModeCode(ControlMode mode) {
+    switch (mode) {
+        case ControlMode::kVelocityHeading: return "velocity_heading";
+        case ControlMode::kBrakeHover:      return "brake_hover";
+        case ControlMode::kDegradedHold:    return "degraded_hold";
+    }
+    return "unknown";
+}
+
+const char* DegradedCode(DegradedReason reason) {
+    switch (reason) {
+        case DegradedReason::kNone:           return "none";
+        case DegradedReason::kAttitudeStale:  return "attitude_stale";
+        case DegradedReason::kVisionStale:    return "vision_stale";
+        case DegradedReason::kNoDistanceExit: return "no_distance_exit";
+    }
+    return "unknown";
+}
+
+const char* VisualStateCode(common::VisualTargetState s) {
+    switch (s) {
+        case common::VisualTargetState::kSearching: return "SEARCHING";
+        case common::VisualTargetState::kAcquiring: return "ACQUIRING";
+        case common::VisualTargetState::kLocked:    return "LOCKED";
+        case common::VisualTargetState::kLost:      return "LOST";
+    }
+    return "UNKNOWN";
 }
 
 }  // namespace
@@ -99,6 +130,7 @@ struct VisualTrackingShadow::Impl {
     common::StereoTargetDistance last_distance;
     bool has_distance = false;
     bool virtual_attitude_logged = false;  // 虚拟姿态启用只提示一次
+    std::shared_ptr<spdlog::logger> csv_logger;
 
     /// 排空订阅队列取最新消息（容量 1 + 丢最旧，语义上只需最新）。
     template <typename T>
@@ -246,9 +278,10 @@ struct VisualTrackingShadow::Impl {
         }
 
         /// 离散状态子集（连续量不参与）：变化立即触发打印。
+        /// 2026-12-04：coast 高频闪烁（false↔true）改由异步 CSV 逐拍记录，不再
+        /// 触发主日志即时打印，避免间歇漏检期每秒刷屏十余行。
         bool DiscreteChangedFrom(const SummaryFingerprint& last) const {
             return mode != last.mode || valid != last.valid ||
-                   coast != last.coast ||
                    virtual_attitude != last.virtual_attitude ||
                    distance_valid != last.distance_valid;
         }
@@ -297,6 +330,35 @@ struct VisualTrackingShadow::Impl {
                  static_cast<std::int64_t>(
                      last_distance.header.receive_time_ms)) <=
                     tracking_config.control.distance_stale_ms;
+            if (csv_logger && has_status &&
+                (last_status.state == common::VisualTargetState::kLocked ||
+                 last_out.mode != ControlMode::kBrakeHover || distance_present)) {
+                const std::int64_t age_ms =
+                    (last_status.header.receive_time_ms > 0 &&
+                     now_ms >= static_cast<std::int64_t>(
+                                   last_status.header.receive_time_ms))
+                        ? (now_ms - static_cast<std::int64_t>(
+                                        last_status.header.receive_time_ms))
+                        : 0;
+                csv_logger->info(
+                    "{},shadow,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},"
+                    "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f}",
+                    now_ms, last_status.frame_sequence,
+                    VisualStateCode(last_status.state), last_status.track_id,
+                    last_out.coast_active ? 1 : 0, last_status.confidence,
+                    last_status.center_pixel_x, last_status.center_pixel_y,
+                    last_status.velocity_pixel_x, last_status.velocity_pixel_y,
+                    last_status.bbox_w, last_status.bbox_h,
+                    last_status.consecutive_detected_frames,
+                    last_status.consecutive_missed_frames, age_ms,
+                    distance_present ? 1 : 0,
+                    distance_present
+                        ? static_cast<double>(last_distance.forward_distance_m)
+                        : 0.0,
+                    ModeCode(last_out.mode),
+                    DegradedCode(last_out.degraded_reason), last_out.vx_mps,
+                    last_out.vz_mps, last_out.yaw_rate_dps);
+            }
             SummaryFingerprint summary_now;
             summary_now.mode = last_out.mode;
             summary_now.valid = last_out.valid;
@@ -386,6 +448,7 @@ bool VisualTrackingShadow::Start() {
             8, common::Topic<common::StereoTargetDistance>::OverflowPolicy::kDropOldest);
     }
     impl_->running.store(true);
+    impl_->csv_logger = spdlog::get(common::kVisualTelemetryCsvLoggerName);
     impl_->thread = std::thread([this] { impl_->Run(); });
     SPDLOG_INFO("视觉跟踪影子启动: 频率={}Hz 虚拟姿态={} 姿态输入={} 距离输入={}",
                 impl_->shadow_config.frequency_hz,

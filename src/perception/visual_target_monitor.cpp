@@ -33,6 +33,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "common/logger.h"
+
 namespace drone::perception {
 namespace {
 
@@ -123,6 +125,21 @@ struct VisualTargetMonitor::Impl {
     std::atomic<uint64_t> error_count{0};
     std::atomic<uint64_t> state_transition_count{0};
     uint64_t status_sequence = 0;
+    std::shared_ptr<spdlog::logger> csv_logger;
+
+    void WriteCsvRow(uint64_t now_ms, uint64_t obs_frame_seq) const {
+        if (!csv_logger) {
+            return;
+        }
+        const uint64_t age_ms =
+            (last_seen_ms > 0 && now_ms >= last_seen_ms) ? (now_ms - last_seen_ms) : 0;
+        csv_logger->info(
+            "{},monitor,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},{:.1f},{},{},{},,,,,,,,",
+            now_ms, obs_frame_seq, StateName(state), track_id,
+            is_predicted ? 1 : 0, smoothed_confidence, smoothed_cx, smoothed_cy,
+            velocity_x, velocity_y, last_bbox_w, last_bbox_h,
+            consecutive_detected, consecutive_missed, age_ms);
+    }
 
     // 以下状态为消费线程独占，无需加锁。
     common::VisualTargetState state = common::VisualTargetState::kSearching;
@@ -351,11 +368,13 @@ struct VisualTargetMonitor::Impl {
             // consecutive_detected 清零后重新计门限，否则“锁定”会在偶发漏检时频繁抖动。
             // 掉出锁定只能靠连续丢失达到 lost_frames。
             if (state == common::VisualTargetState::kLocked) {
+                WriteCsvRow(now_ms, observation.frame_sequence);
                 return;
             }
             SetState(consecutive_detected >= config.acquire_lock_frames
                          ? common::VisualTargetState::kLocked
                          : common::VisualTargetState::kAcquiring);
+            WriteCsvRow(now_ms, observation.frame_sequence);
             return;
         }
 
@@ -380,6 +399,7 @@ struct VisualTargetMonitor::Impl {
             // 未锁定时的漏检直接退回搜索；已锁定则容忍到丢失门限。
             SetState(common::VisualTargetState::kSearching);
         }
+        WriteCsvRow(now_ms, observation.frame_sequence);
     }
 
     /// 观测超时检查：YOLO线程停止或卡死时，本消息流会整体中断。
@@ -445,14 +465,21 @@ struct VisualTargetMonitor::Impl {
             now_ms - last_transition_log_ms >=
                 static_cast<uint64_t>(config.transition_log_interval.count())) {
             const uint64_t transitions = state_transition_count.load();
-            // 新增转换揭示节流窗口内被压制的翻转次数：同名转移（如 LOCKED -> LOCKED）
-            // 说明状态在窗口内反复跳动后又回到同名状态，不能误读为“没变化”。
-            SPDLOG_INFO(
-                "视觉稳定性状态变化: {} -> {} 连续检测={} 连续丢失={} 置信度={:.2f} 新增转换={} 累计转换={} 累计观测={}",
-                StateName(last_logged_state), StateName(state),
-                consecutive_detected, consecutive_missed, smoothed_confidence,
-                transitions - transitions_at_last_log, transitions,
-                observation_count.load());
+            // 2026-12-04 日志降噪：目标置信度贴近阈值边缘时，未锁定态会在 1 秒内反复
+            // ACQUIRING↔SEARCHING/LOST 后回到同一非锁定态（SEARCHING->SEARCHING /
+            // LOST->LOST），高频细节已落入视觉遥测 CSV，主日志跳过同名非锁定抖动。
+            const bool redundant_unlocked_chatter =
+                (last_logged_state == state) &&
+                (state == common::VisualTargetState::kSearching ||
+                 state == common::VisualTargetState::kLost);
+            if (!redundant_unlocked_chatter) {
+                SPDLOG_INFO(
+                    "视觉稳定性状态变化: {} -> {} 连续检测={} 连续丢失={} 置信度={:.2f} 新增转换={} 累计转换={} 累计观测={}",
+                    StateName(last_logged_state), StateName(state),
+                    consecutive_detected, consecutive_missed, smoothed_confidence,
+                    transitions - transitions_at_last_log, transitions,
+                    observation_count.load());
+            }
             last_logged_state = state;
             state_log_pending = false;
             last_transition_log_ms = now_ms;
@@ -594,6 +621,7 @@ bool VisualTargetMonitor::Start() {
             impl_->config.input_queue_capacity);
     }
     impl_->ResetState();
+    impl_->csv_logger = spdlog::get(common::kVisualTelemetryCsvLoggerName);
     {
         std::lock_guard<std::mutex> lock(impl_->last_status_mutex);
         impl_->last_status = common::VisualTargetStatus{};

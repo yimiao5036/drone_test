@@ -71,8 +71,11 @@ int main(int argc, char** argv) {
             drone::config::LoadAppConfig(config_path, executable_directory);
 
         const auto log_level = spdlog::level::from_str(config.log.level);
-        drone::common::InitializeAsyncLogger(
-            ResolveLogDirectory(config.log.directory, executable_directory), log_level);
+        const std::string resolved_log_dir =
+            ResolveLogDirectory(config.log.directory, executable_directory);
+        drone::common::InitializeAsyncLogger(resolved_log_dir, log_level);
+        drone::common::InitializeVisualTelemetryCsv(
+            resolved_log_dir, config.log.visual_csv_enabled);
         SPDLOG_INFO("正式主程序加载配置: path={} log_level={}", config_path,
                     spdlog::level::to_string_view(log_level));
 

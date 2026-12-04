@@ -1165,6 +1165,7 @@ AppConfig LoadAppConfig(const std::string& path,
     const json log = root.value("log", json::object());
     config.log.directory = log.value("dir", std::string("logs/"));
     config.log.level = log.value("level", std::string("info"));
+    config.log.visual_csv_enabled = log.value("visual_csv_enabled", true);
 
     // runtime 开关与一致性校验：控制依赖 PX4 与地面站（状态机意图/目标来源）、
     // 地面站依赖 PX4。`enable_control` 是**运行模式开关**（控制运行 / 只读运行），

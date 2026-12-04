@@ -33,6 +33,14 @@ constexpr std::size_t kFlushIntervalSeconds = 3;
 
 constexpr char kLoggerName[] = "drone_async_logger";
 
+// 记录本次主日志的文件名前缀（如 "0013_20261204_114248"），供同名配对 CSV 使用
+std::string g_current_run_stem;
+
+constexpr char kVisualCsvHeader[] =
+    "t_ms,source,frame_seq,state,track_id,is_predicted,conf,cx,cy,vx_px,vy_px,"
+    "bbox_w,bbox_h,consec_det,consec_miss,age_ms,dist_valid,dist_m,ctrl_mode,"
+    "degraded_reason,vx_mps,vz_mps,yaw_rate_dps";
+
 // 系统时间早于 2020-01-01 UTC 视为不可信（RTC 未初始化或时间明显错误），
 // 此时日志文件名不写时间，改用随机字符
 constexpr std::time_t kTrustedTimeEpoch = 1577836800;
@@ -133,6 +141,7 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
     }
 
     const auto file_path = BuildLogFilePath(log_dir);
+    g_current_run_stem = file_path.stem().string();
 
     // 初始化全局异步线程池（有界队列 + 独立工作线程）
     spdlog::init_thread_pool(kAsyncQueueSize, kAsyncThreadCount);
@@ -154,6 +163,44 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
     SPDLOG_INFO("异步文件日志已初始化: {} (等级={})", file_path.string(),
                 spdlog::level::to_string_view(level));
     return logger;
+}
+
+std::shared_ptr<spdlog::logger> InitializeVisualTelemetryCsv(
+    const std::string& log_dir, bool enabled) {
+    if (!enabled) {
+        return nullptr;
+    }
+    if (const auto existing = spdlog::get(kVisualTelemetryCsvLoggerName)) {
+        return existing;
+    }
+
+    const std::filesystem::path dir(log_dir);
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        SPDLOG_WARN("创建视觉遥测 CSV 目录失败: {} ({})", log_dir,
+                    error.message());
+        return nullptr;
+    }
+
+    std::string stem = g_current_run_stem;
+    if (stem.empty()) {
+        stem = BuildLogFilePath(log_dir).stem().string();
+    }
+    const auto csv_path = dir / (stem + "_visual.csv");
+
+    if (!spdlog::thread_pool()) {
+        spdlog::init_thread_pool(kAsyncQueueSize, kAsyncThreadCount);
+    }
+
+    auto csv_logger = spdlog::create_async<spdlog::sinks::basic_file_sink_mt>(
+        kVisualTelemetryCsvLoggerName, csv_path.string(), false);
+    csv_logger->set_pattern("%v");
+    csv_logger->set_level(spdlog::level::info);
+    csv_logger->info(kVisualCsvHeader);
+
+    SPDLOG_INFO("视觉遥测异步 CSV 已初始化: {}", csv_path.string());
+    return csv_logger;
 }
 
 }  // namespace drone::common

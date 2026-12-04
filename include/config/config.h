@@ -28,6 +28,7 @@ namespace drone::config {
 struct LogConfig {
     std::string directory = "logs/";
     std::string level = "info";
+    bool visual_csv_enabled = true;  ///< 是否落盘同名配对的视觉/控制律遥测 CSV
 };
 
 struct RuntimeConfig {
