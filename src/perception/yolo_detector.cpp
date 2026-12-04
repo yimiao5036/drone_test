@@ -244,6 +244,17 @@ struct YoloDetector::Impl {
             observation.frame_width = frame.Info().width;
             observation.frame_height = frame.Info().height;
             observation.inference_time_ms = elapsed_ms;
+            observation.detections.reserve(detections.size());
+            for (const auto& d : detections) {
+                common::VisualDetectionBox box;
+                box.class_id = static_cast<std::uint32_t>(d.class_id);
+                box.confidence = d.confidence;
+                box.x1 = d.x1;
+                box.y1 = d.y1;
+                box.x2 = d.x2;
+                box.y2 = d.y2;
+                observation.detections.push_back(box);
+            }
             if (primary != nullptr) {
                 observation.detected = true;
                 observation.class_id = static_cast<std::uint32_t>(primary->class_id);

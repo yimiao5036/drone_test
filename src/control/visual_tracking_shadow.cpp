@@ -116,7 +116,7 @@ struct VisualTrackingShadow::Impl {
         if (has_status) {
             snapshot.track.tracked =
                 last_status.state == common::VisualTargetState::kLocked;
-            snapshot.track.is_predicted = false;  // 主链路无预测
+            snapshot.track.is_predicted = last_status.is_predicted;
             snapshot.track.center_x = last_status.center_pixel_x;
             snapshot.track.center_y = last_status.center_pixel_y;
             snapshot.track_time_ms =

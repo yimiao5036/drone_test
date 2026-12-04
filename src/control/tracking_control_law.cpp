@@ -2,19 +2,31 @@
 // tracking_control_law.cpp —— 视觉跟踪主控律实现
 //
 // 对应规格：docs/物理追踪思路.md
-//   §4.1/§4.2 水平航向控制：像素偏移 → β → 增益 → slew → 角速度限幅，
-//             位置式输出 yaw_deg / 速率式输出 yaw_rate_dps（按配置）
-//   §5.1/§5.2 垂直控制：统一速度支路 α → 垂直速度设定值（原"小误差姿态
-//             微调/大误差垂直速度"双支路已合并：姿态微调会把输出切成姿态
-//             消息，丢弃同周期距离通道前向速度导致逼近停滞，详见
+//   §4.1/§4.2 水平航向控制：像素偏移 → 视线方向 → **NED 相对方位角** →
+//             PI → slew → 角速度限幅，位置式输出 yaw_deg / 速率式输出
+//             yaw_rate_dps（按配置）
+//   §5.1/§5.2 垂直控制：像素 → 视线方向 → 真实俯仰角 α → PI → 垂直速度
+//             （原"小误差姿态微调/大误差垂直速度"双支路已合并：姿态微调会把
+//             输出切成姿态消息，丢弃同周期距离通道前向速度导致逼近停滞，详见
 //             tracking_types.h ControlMode 注释）
 //   §6.2/§6.3 距离通道：Δd = d − d_exp → PID → 前向速度（限幅）；
 //             无效/超龄 → 按配置降级动作（hold / slow_approach / exit，
 //             exit 需持续无距离达 no_distance_exit_grace_ms 门限）
-//   §6.4      Coast（is_predicted）清航向/距离积分；判丢（!tracked）零速刹车
+//   §6.4      Coast（is_predicted）清距离积分；判丢（!tracked）零速刹车
 //   §7.1      超龄数据只触发降级：姿态过期 → 禁止控制；视觉过期 → 降级保持
 //   §8        所有输出统一限幅；首条指令经变化率限幅（S6）
 //   §2.3      输出端随机体航向把机体系速度旋转为局部 NED
+//
+// 2026-12-04 两个角度通道的修正（数据/几何驱动的评审结论）：
+//   ① 航向通道的误差角从"相机系像素角 β_cam"改为"NED 相对方位角"：相机固连
+//      机体，横滚会把高度方向偏差混进图像横向偏移（目标真方位 0、仰角 10°、
+//      横滚 20° 时 β_cam≈−3.45°，纯 P 会给出 −3.1 dps 的错误偏航，闭环停在
+//      真方位 +3.67°、4 m 处 0.26 m）。与 2026-12-04 早先的 α 去俯仰耦合
+//      是同一套旋转、同理的两半。
+//   ② 两个通道由纯 P 改为 P+I（PidController）：速率型输出要求"非零角速率
+//      ⇒ 非零角度"，纯 P 跟匀速目标必然留稳态偏差（10 dps 留 11.1°；
+//      下降 1 m/s 留 10°，而下缘只剩 +10.56°）。积分累积到足以单独提供
+//      该速率/速度时误差归零。
 //
 // 日志纪律：仅状态切换点（刹车进出、降级切换）打印；热路径零日志、零分配。
 // =============================================================================
@@ -72,6 +84,29 @@ PidParams BuildDistancePidParams(const TrackingConfig& cfg) {
     return p;
 }
 
+/// 角度通道 PI 参数（§4.2/§5）。integral_gain=0 时 ki=0，PidController 退化为
+/// 纯比例（输出先钳位再做 slew，与旧实现的增益/限幅逐值等价）。
+/// 输出限幅取各自的速度/角速度上限：让条件积分在撞限幅时真正生效。
+/// 注意变化率限幅在 PID 之后，PID 看不到 slew 饱和——slew 把 30dps 走完只需
+/// 0.5s，卷绕有界，由 integral_limit 兜底。
+PidParams BuildHeadingPidParams(const TrackingConfig& cfg) {
+    PidParams p;
+    p.kp = cfg.heading.gain;
+    p.ki = cfg.heading.integral_gain;
+    p.integral_limit = cfg.heading.integral_limit;
+    p.output_limit = cfg.heading.yaw_rate_limit_dps;
+    return p;
+}
+
+PidParams BuildVerticalPidParams(const TrackingConfig& cfg) {
+    PidParams p;
+    p.kp = cfg.vertical.vz_gain_mps_per_deg;
+    p.ki = cfg.vertical.integral_gain;
+    p.integral_limit = cfg.vertical.integral_limit;
+    p.output_limit = cfg.vertical.vz_limit_mps;
+    return p;
+}
+
 }  // namespace
 
 TrackingControlLaw::TrackingControlLaw(const TrackingConfig& cfg,
@@ -81,6 +116,8 @@ TrackingControlLaw::TrackingControlLaw(const TrackingConfig& cfg,
       pixel_to_beta_(cfg.camera.fx_px, cfg.camera.cx_px),
       pixel_to_alpha_(cfg.camera.fy_px, cfg.camera.cy_px),
       distance_pid_(BuildDistancePidParams(cfg)),
+      yaw_pid_(BuildHeadingPidParams(cfg)),
+      vz_pid_(BuildVerticalPidParams(cfg)),
       yaw_deg_limiter_(cfg.heading.yaw_slew_limit_dps2),
       yaw_rate_limiter_(cfg.heading.yaw_slew_limit_dps2),
       vx_limiter_(cfg.accel_limit.ax_mps2),
@@ -102,6 +139,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
 
     auto ResetInternalControllers = [&]() {
         distance_pid_.Reset();
+        yaw_pid_.Reset();
+        vz_pid_.Reset();
         yaw_deg_limiter_.Reset();
         yaw_rate_limiter_.Reset();
         vx_limiter_.Reset();
@@ -155,19 +194,21 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // ---- ③ Coast：is_predicted == true → 清积分防饱和（§6.4） ----
     if (snapshot.track.is_predicted) {
         distance_pid_.ResetIntegral();
-        // 航向通道为纯比例增益映射（§4.2），无积分项，无需清理
+        // 角度通道的积分**保留**：Coast 只是坐标来源换成预测，角速度估计仍然
+        // 有效；清掉会让恢复实测瞬间丢失稳态角速率、重新引入偏差。
+        // 距离积分清空是因为预测距离不可信（§6.4）。
         out.coast_active = true;
     }
 
-    // ---- ④ 像素坐标 → 视线角（§4.1 水平 β / §5.1 垂直 α） ----
+    // ---- ④ 像素坐标 → 视线角（§4.1 水平 / §5.1 垂直） ----
     // 内参式：偏移自主点（标定 cx/cy）量起，右正/下正；PixelToAngle 内部
-    // 完成 (pixel − c)/f + atan。
+    // 完成 (pixel − c)/f + atan。这里得到的是**相机系**角度 β_cam/α_cam，
+    // 仅用于构造视线方向；两个通道的误差角一律取旋到 NED 之后的角度。
     const double beta_rad = pixel_to_beta_.Convert(snapshot.track.center_x);
     const double alpha_cam_rad = pixel_to_alpha_.Convert(snapshot.track.center_y);
-    const double beta_deg = beta_rad * kRadToDeg;
-    // 视线俯仰角**去姿态耦合**（2026-12-04 数据驱动修复，详见 §7.2）：
-    // 相机固连机体，像素角 α_cam 里混入了机体俯仰。把它们按 (右/下/前) → 机体 FRD
-    // → 局部 NED 旋转后取真实俯仰角（下正，与既有符号一致）。
+    // 视线方向**去姿态耦合**（2026-12-04 数据驱动修复，详见 §7.2）：
+    // 相机固连机体，像素角里混入了机体姿态。把视线按 (右/下/前) → 机体 FRD
+    // → 局部 NED 旋转后取真实角度。
     // SITL 实测证据：减速时 pitch 回正使 α 由 −0.8° 跳到 +6.9°，vz 给出 +0.69 m/s，
     // 1.2 s 把 1 m 悬停压到 0.29 m，触发整定包线安全回收——纯 P(α_cam) 无法区分
     // "目标真在下方"与"机体抬头导致目标落在画面下方"。
@@ -189,20 +230,31 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     const double ned_d = -sp + cp * sr * tan_beta + cp * cr * tan_alpha;
     const double alpha_deg =
         std::atan2(ned_d, std::hypot(ned_n, ned_e)) * kRadToDeg;
+    // 水平相对方位角同样取 NED 量（2026-12-04）：视线方位角减去当前航向。
+    // 为什么不能用 β_cam：相机固连机体，横滚会把高度方向的偏差混进图像横向
+    // 偏移——目标真方位 0、仰角 10°、横滚 20° 时 β_cam≈−3.45°，纯 P 会给出
+    // −3.1 dps 的错误偏航，闭环最终停在真方位 +3.67°（4 m 处 0.26 m）。
+    // 水平姿态下本式与 β_cam 恒等（回归安全）；俯仰对 β 的残余耦合也一并消除。
+    const double beta_rel_deg = WrapDeg180(std::atan2(ned_e, ned_n) * kRadToDeg -
+                                           snapshot.yaw_rad * kRadToDeg);
 
-    // ---- ⑤ 水平航向通道（§4.2：增益 → slew → 角速度限幅） ----
+    // ---- ⑤ 水平航向通道（§4.2：PI → slew → 角速度限幅） ----
     if (cfg_.heading.mode == HeadingMode::kRate) {
-        // 速率式：β → 偏航角速度指令，先变化率限幅再角速度限幅（FR-033）
-        const double target_rate = cfg_.heading.gain * beta_deg;
+        // 速率式：NED 相对方位角 → 偏航角速度指令，先变化率限幅再角速度限幅
+        // （FR-033）。integral_gain=0 时退化为纯 P（gain×β_rel）。
+        // 积分项在匀速横移下累积到 ω 所需的角速率，使 β_rel 归零；否则纯 P
+        // 稳态偏差 β_ss = ω/gain（10 dps → 11.1°，4 m 处瞄准偏 0.78 m）。
+        const double target_rate = yaw_pid_.Update(beta_rel_deg, dt_s);
         const double slewed = yaw_rate_limiter_.Limit(target_rate, dt_s);
         out.yaw_rate_dps = Clamp(slewed, -cfg_.heading.yaw_rate_limit_dps,
                                  cfg_.heading.yaw_rate_limit_dps);
     } else {
-        // 位置式：β → 航向修正量，变化率限幅（方向变化率上限，FR-033）后
-        // 与当前航向合成为绝对 NED 航向——ID 84 的 yaw 字段是绝对值，
-        // 直接发修正量会让机体转向"修正角"方向（A2 修复）。姿态已在 ①
-        // 通过超龄校验，yaw_rad 可用。
-        const double target_yaw = cfg_.heading.gain * beta_deg;
+        // 位置式：保持纯 P。输出是绝对航向偏置而非速率，积分语义不同
+        // （会变成航向零点偏置且无自回中），生产默认 rate 模式，不在闭环路径。
+        // β_rel → 航向修正量，变化率限幅（方向变化率上限，FR-033）后与当前
+        // 航向合成为绝对 NED 航向——ID 84 的 yaw 字段是绝对值，直接发修正量
+        // 会让机体转向"修正角"方向（A2 修复）。姿态已在 ① 通过超龄校验。
+        const double target_yaw = cfg_.heading.gain * beta_rel_deg;
         const double correction_deg = yaw_deg_limiter_.Limit(target_yaw, dt_s);
         out.yaw_deg = WrapDeg180(snapshot.yaw_rad * kRadToDeg + correction_deg);
     }
@@ -212,7 +264,10 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // 小误差自然映射为小垂直速度：无需单独的切换阈值与姿态微调支路，
     // 输出模式保持 kVelocityHeading，距离通道前向速度不会被丢弃（A1 修复）。
     {
-        const double vz_target = cfg_.vertical.vz_gain_mps_per_deg * alpha_deg;
+        // integral_gain=0 时退化为纯 P（vz_gain×α）。纯 P 跟匀速升降目标有
+        // 稳态偏差 α_ss = v_down/gain（下降 1 m/s 需 +10°，而画面下缘只到
+        // +10.56°）；积分的贡献等效于持续的 vz 偏置，把 α 拉回 0。
+        const double vz_target = vz_pid_.Update(alpha_deg, dt_s);
         const double slewed = vz_limiter_.Limit(vz_target, dt_s);  // 加速度限幅（§8）
         out.vz_mps = Clamp(slewed, -cfg_.vertical.vz_limit_mps,
                            cfg_.vertical.vz_limit_mps);
@@ -317,6 +372,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
 void TrackingControlLaw::Reset() {
     // 停止视觉闭环时清全部状态（§6.4）
     distance_pid_.Reset();
+    yaw_pid_.Reset();
+    vz_pid_.Reset();
     yaw_deg_limiter_.Reset();
     yaw_rate_limiter_.Reset();
     vx_limiter_.Reset();

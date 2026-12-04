@@ -33,6 +33,7 @@
 
 #include "common/topic.h"
 #include "common/types.h"
+#include "perception/target_tracker.h"
 
 namespace drone::perception {
 
@@ -45,8 +46,12 @@ struct VisualTargetMonitorConfig {
     std::chrono::milliseconds observation_timeout{500};
     int acquire_lock_frames = 5;   ///< 连续检测达到该帧数判定为锁定（ACQUIRING→LOCKED）
     int lost_frames = 10;          ///< 连续丢失达到该帧数判定为丢失
-    /// 像素中心与置信度的指数滑动平均系数，范围(0,1]；1.0 表示不平滑。
+    /// 像素中心与置信度的平滑系数（保留以兼容既有配置校验，实际位置平滑已由
+    /// 内部 TargetTracker 卡尔曼滤波接管；范围 (0,1]）。
     double smoothing_alpha = 0.3;
+    /// 多目标追踪器配置（卡尔曼平滑 + 贪婪关联 + 主目标锁定 + Coast 预测）。
+    /// 运行期 max_lost_frames 会至少覆盖 lost_frames，保证锁定宽限期内持续输出 Coast。
+    TargetTracker::Config tracker;
     /// 状态变化日志的最小间隔。检测间歇抖动时状态可能高频翻转，
     /// 按时间节流而不是按次数节流，保证“最后一次变化”仍会被记录。
     std::chrono::milliseconds transition_log_interval{1000};

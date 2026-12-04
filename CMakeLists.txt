@@ -101,6 +101,9 @@ set(PERCEPTION_SOURCES
     src/perception/target_estimator.cpp
     src/perception/stereo_ranger_core.cpp
     src/perception/stereo_ranger.cpp
+    src/perception/kalman_box_filter.cpp
+    src/perception/tracklet.cpp
+    src/perception/target_tracker.cpp
     src/perception/visual_target_monitor.cpp)
 if(DRONE_HAVE_RKNN)
     find_library(DRONE_RKNN_LIBRARY NAMES rknnrt)
@@ -719,6 +722,43 @@ if(BUILD_TESTING)
 
         include(GoogleTest)
         gtest_discover_tests(target_estimator_test)
+
+        # 多目标视觉追踪核心（自 target_tracker/ 移植，2026-12-04）
+        add_executable(kalman_box_filter_test
+            tests/perception/kalman_box_filter_test.cpp)
+        target_link_libraries(kalman_box_filter_test PRIVATE
+            drone_common drone_perception GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(kalman_box_filter_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(kalman_box_filter_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        include(GoogleTest)
+        gtest_discover_tests(kalman_box_filter_test)
+
+        add_executable(tracklet_test
+            tests/perception/tracklet_test.cpp)
+        target_link_libraries(tracklet_test PRIVATE
+            drone_common drone_perception GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(tracklet_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(tracklet_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        include(GoogleTest)
+        gtest_discover_tests(tracklet_test)
+
+        add_executable(target_tracker_test
+            tests/perception/target_tracker_test.cpp)
+        target_link_libraries(target_tracker_test PRIVATE
+            drone_common drone_perception GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(target_tracker_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(target_tracker_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        include(GoogleTest)
+        gtest_discover_tests(target_tracker_test)
 
         # 单目标视觉稳定性判定：帧级观测驱动的锁定/丢失影子状态机
         add_executable(visual_target_monitor_test

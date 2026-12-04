@@ -16,9 +16,10 @@
 - ①超龄判定：姿态缺失/过期或视觉超龄 → 降级保持（§7.1/§9.2）；
 - ②判丢（!tracked）→ 零速刹车并清积分/限幅器（§6.4）；
 - ③Coast（is_predicted）→ 清距离积分防饱和（§6.4）；
-- ④像素坐标 → 视线角：**内参针孔式 `atan((px−c)/f)`**（水平 β / 垂直 α）；
-- ⑤水平航向：速率式 β→yaw_rate_dps / 位置式 β+当前航向→yaw_deg（§4.2）；
-- ⑥垂直统一速度支路：α→vz（§5.2，小误差自然映射小速度）；
+- ④像素坐标 → 视线角：**内参针孔式 `atan((px−c)/f)`**，再随当前姿态旋到
+  局部 NED，取**真实俯仰角 α**与**相对自机航向的方位角 β_rel**（§4.1/§5.1）；
+- ⑤水平航向：速率式 β_rel→PI→yaw_rate_dps / 位置式 纯 P（§4.2）；
+- ⑥垂直统一速度支路：α→PI→vz（§5.2，小误差自然映射小速度）；
 - ⑦距离通道：Δd→PID→vx；无距离按配置降级（§6.2/§6.3）；
 - ⑧机体系→NED 随航向旋转输出（§2.3）。
 
@@ -67,6 +68,10 @@ Topic<FlightStateSnapshot>─┘   （S7 跟随状态机 10Hz 决策拍；观测
   改为 `PixelToAngle(f_px, c_px)` 内参式，偏移自主点量起。camera 组默认值
   即左目标定实测；**内参只对 1280×720 档有效，换档必须重新标定**。
   畸变不参与（中心区域 <0.5°；由测距 v1.0 立体校正承担）。
+- **两个角度通道都走 NED（2026-12-04）**：β_cam/α_cam 只用于构造视线方向，
+  旋到局部 NED 后分别取真实俯仰角与相对方位角。航向通道此前用 β_cam，
+  横滚会把高度偏差混进方位（详见 §7.4）。水平姿态下 β_rel 与 β_cam 恒等，
+  既有整定参数/回归用例不受影响。
 - **拆 target_tracker 依赖**：原库 ControlSnapshot.track 内嵌 TrackResult，
   移植后换自有精简 `VisualTrackSample`（tracked/is_predicted/center_x/y）。
 - **配置**：`config.json` 的 `visual_tracking` 段（control/camera/heading/
@@ -102,6 +107,10 @@ Topic<FlightStateSnapshot>─┘   （S7 跟随状态机 10Hz 决策拍；观测
 
 - 移植用例：pid/rate_limiter/staleness/frame_transform/tracking_control_law
   （26 例，超龄/刹车/Coast/航向两式/垂直/距离降级/非对称前后限幅防饱和/NED 旋转）；
+- 新增（2026-12-04，4 例）：`HeadingIsDecoupledFromBodyRoll`（横滚 20°+仰角 10°
+  → yaw_rate=0）、`HeadingUsesAzimuthRelativeToCurrentYaw`（真方位−航向）、
+  `HeadingIntegralRemovesConstantRateOffset`、`VerticalIntegralRemovesConstantDescentOffset`
+  （理想一阶被控对象 + 匀速目标，验证 PI 把稳态偏差压到 0）；
 - 新增：line_of_sight 内参式（含标定实测量值：cy=532 处 α=0、画面中心
   360 → α≈−9.68°）；tracking_config Validate 边界；visual_tracking_shadow
   （12 例：未接线启动失败、虚拟姿态两态、仅 kLocked 输出、kLost→刹车、
@@ -373,6 +382,9 @@ retreat_cap  = min(retreat_velocity_limit_mps, envelope)
 **修复后**：`dwell_static` + `step_lateral` 全程高度 **0.98~1.02 m**、vz 噪声 ±0.02 m/s；
 `step_vertical` 的 1→2→1→4 m 阶跃全部到位（tune_report 垂直通道 **0 项 FAIL**，此前是压地回收）。
 
+**注意（2026-12-04 更正）**：当时"航向通道仍用机体系相对方位角 β"的取舍是错的
+——相对量并不等于可以保留横滚污染。2026-12-04 已改为 NED 相对方位角，见 §7.4。
+
 ### 7.2.4 效果汇总（同一套脚本，三次跑对比）
 
 | 指标 | 首次（kp=1.0 无修复） | 加分离+包络 | +α 解耦（最终） | 门槛 |
@@ -388,6 +400,9 @@ retreat_cap  = min(retreat_velocity_limit_mps, envelope)
 1. 距离零过冲差 0.05~0.09 m 未达标 → 下一轮可试 `integral_separation_m` 1.0→0.5，
    或 `derivative_filter_coef` 0.6→0.75；不要再动 `kp`（已贴制动包络上沿）。
 2. 航向 2 项边际 FAIL：`heading.gain` 本次未改（仍 0.9），属既有边际，需单独整定。
+   2026-12-04 复核：这是纯 P 的**结构性**时间常数（τ=1/0.9=1.11 s，21.8° 阶跃
+   按 `τ·ln(β0/0.5)` 预测 4.19 s，实测 4.02 s）。PI 治的是匀速静差、不改善阶跃
+   收敛；要收掉它应提 `gain`（见 §7.4）。
 3. `target_expiry`（目标过期 → 停发 → PX4 退出 Offboard）阶段超时：状态机在目标过期后
    进了 **S12 返航**并持续发位置意图，PX4 因此留在 Offboard。这与本次改动无关
    （`distance_lost_ms` 恢复 3000 后现象不变），是**脚本前提与 S12 语义的冲突**，
@@ -437,3 +452,71 @@ retreat_cap  = min(retreat_velocity_limit_mps, envelope)
 判定线不变（`tune_report.py` 的 `DIST_OVERSHOOT_MARGIN_M=0.3`）。当前实测 0.35~0.39 m
 属**已知不达标**，上实机前必须收掉或由维护者重新裁决该阈值（注意：生产 `d_exp=4 m`，
 同样 0.3 m 的固定余量占保持距离 7.5%，比 d_exp=10 m 时严格得多，不能直接沿用）。
+
+## 7.4 角度通道去横滚耦合 + PI（2026-12-04）
+
+### 7.4.1 航向误差角：相机系 β → NED 相对方位角
+
+相机固连机体，像素横向偏移里混着高度方向的投影。目标真方位 ψ、真仰角 θ、
+机体横滚 φ（俯仰/航向取 0）时：
+
+```text
+β_cam = atan(d_y/d_x) = −atan(sinφ·tanθ)      ← 旧实现直接把它当航向误差
+```
+
+| 横滚 φ（θ=10°） | β_cam | 4 m 处瞄准偏差 |
+|---|---|---|
+| 10° | 1.75° | 0.12 m |
+| 20° | 3.45° | 0.24 m |
+| 30° | 5.04° | 0.35 m |
+
+旧实现在目标真方位 0 时也要转 `0.9×β_cam`（20° 横滚 → 3.1 dps），闭环停在
+β_cam=0，于是**真方位残差 = atan(tanφ·tanθ)**（20°: 3.67°、30°: 5.81°），
+比表里还大一点。修法与 α 完全同一套旋转：取视线在 NED 下的方位角减当前航向。
+
+**为什么整定场景测不出**：装置把主目标固定在 `up=1.0 m`、与悬停同高
+（`px4_link_smoke.cpp` 的 `kTuneBaseTargetUpM`），`step_lateral` 只激励 β、
+`step_vertical` 只激励 α，`sinφ·tanθ≈0`，且两通道从不交叉激励——横滚再大
+也乘不出误差。回归用例：`HeadingIsDecoupledFromBodyRoll`
+（roll=20°、仰角 10°、真方位 0 → yaw_rate=0、vz=−10°）。
+
+### 7.4.2 两个角度通道 P → PI
+
+速率型输出要求"非零角速率 ⇒ 非零角度"，纯 P 跟匀速目标必然留固定偏差：
+
+| 通道 | 纯 P 稳态偏差 | 量级 |
+|---|---|---|
+| 航向 | β_ss = ω/gain | 10 dps（4 m 处 0.7 m/s）→ 11.1° |
+| 垂直 | α_ss = v_down/gain | 下降 1 m/s → 10°（下缘只剩 +10.56°） |
+
+改成 `PidController`（P+I，速率型输出），配置键：
+
+| 键 | 值 | 含义 |
+|---|---|---|
+| `heading.integral_gain` | 0.25 | dps per 度·秒 |
+| `heading.integral_limit` | 120 | ∫β dt 钳位（度·秒），积分项满幅 30 dps |
+| `vertical.integral_gain` | 0.05 | m/s per 度·秒 |
+| `vertical.integral_limit` | 40 | ∫α dt 钳位，积分项满幅 2.0 m/s |
+
+省略这两个键 = 0 = 纯 P（既有配置/回滚路径行为逐值不变，`ConfigTest` 已锁）。
+闭环阻尼：航向 ζ≈0.9（ωn=√ki=0.5 rad/s），垂直 4 m 处 ζ≈0.85（10 m 处 ≈0.54，
+整定装置是 10 m，SITL 复跑时注意过冲）。**变化率限幅在 PID 之后**，条件积分
+看不到 slew 饱和，靠 `integral_limit` 兜底（slew 走完 30 dps 只需 0.5 s）。
+
+用例：`HeadingIntegralRemovesConstantRateOffset`、
+`VerticalIntegralRemovesConstantDescentOffset`（理想一阶对象 + 匀速目标
+200 拍，末拍偏差 <0.3° / <0.1 m）。
+
+### 7.4.3 已知边界与未完成
+
+1. **降级即复位**（P1-07）会抹掉刚学到的积分：视觉超龄 200 ms 再恢复，匀速目标
+   的偏差会重新出现约一个积分时间常数（航向 ≈ kp/ki = 3.6 s）。是否对
+   `kVisionStale` 保留角度积分，等实机遮挡数据裁决；当前保守地全复位。
+2. **PI 不改善阶跃收敛**：阶跃时间由 τ=1/gain=1.11 s 决定（21.8° 阶跃按
+   `τ·ln(β0/0.5)` 预测 4.19 s，实测 4.02 s）。要收掉 tune_report 的航向边际
+   FAIL 应提 `gain`（0.9→1.5~2；延迟 0.3 s 时相位裕度 75°→56°，仍安全），
+   需 SITL A/B。
+3. **整定剧本缺斜坡段**：现有 `step_lateral` 是阶跃并在每级保持，目标停住后
+   纯 P 也收敛到 β=0，**测不出 7.4.2 的收益**。需新增 `ramp_lateral` /
+   `ramp_vertical`（目标 0.7~1.0 m/s 匀速横移/下降，末 2 s 量稳态偏差；
+   纯 P 预期 8~16°，PI 预期 <1°）后才能出 SITL 证据，上实机前必须补。

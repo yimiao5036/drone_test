@@ -418,5 +418,87 @@ TEST(VisualTargetMonitorTest_P1,
     monitor.Stop();
 }
 
+// 2026-12-04 TargetTracker 接入验证：
+// 1) 多目标帧级观测下，主目标锁定后不被远处更高置信度干扰框抢占。
+TEST_F(VisualTargetMonitorTest,
+       LockedTargetNotHijackedByHigherConfidenceDistractor) {
+    ASSERT_TRUE(monitor_->Start());
+
+    auto make_multi = [](uint64_t seq,
+                         const std::vector<common::VisualDetectionBox>& boxes) {
+        common::VisualTargetObservation obs;
+        obs.header.sequence = seq;
+        obs.header.source_time_ms = 1;
+        obs.frame_sequence = seq;
+        obs.frame_width = 1280;
+        obs.frame_height = 720;
+        obs.candidate_count = static_cast<uint32_t>(boxes.size());
+        obs.detections = boxes;
+        obs.detected = !boxes.empty();
+        if (!boxes.empty()) {
+            const auto& b = boxes.front();
+            obs.confidence = b.confidence;
+            obs.bbox_x = b.x1;
+            obs.bbox_y = b.y1;
+            obs.bbox_w = b.x2 - b.x1;
+            obs.bbox_h = b.y2 - b.y1;
+            obs.center_pixel_x = (b.x1 + b.x2) * 0.5f;
+            obs.center_pixel_y = (b.y1 + b.y2) * 0.5f;
+        }
+        return obs;
+    };
+
+    const common::VisualDetectionBox target_a{0, 0.75f, 90.f, 90.f, 110.f, 110.f};
+    const common::VisualDetectionBox distractor_b{0, 0.99f, 890.f, 490.f, 910.f, 510.f};
+
+    for (uint64_t i = 1; i <= 3; ++i) {
+        Publish(make_multi(i, {target_a}));
+    }
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
+    }));
+    const int32_t locked_id = monitor_->LastStatus().track_id;
+    ASSERT_GE(locked_id, 0);
+
+    // 第 4 帧同时出现远处高置信度干扰目标 B：主目标必须继续锁定 A。
+    Publish(make_multi(4, {distractor_b, target_a}));
+    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 4; }));
+    ASSERT_TRUE(WaitFor([this] { return monitor_->LastStatus().frame_sequence == 4u; }));
+    const auto status = monitor_->LastStatus();
+    EXPECT_EQ(status.state, common::VisualTargetState::kLocked);
+    EXPECT_EQ(status.track_id, locked_id);
+    EXPECT_FALSE(status.is_predicted);
+    EXPECT_NEAR(status.center_pixel_x, 100.f, 5.f);
+    EXPECT_NEAR(status.center_pixel_y, 100.f, 5.f);
+}
+
+// 2) 运动目标锁定后短时漏检进入 Coast：输出 is_predicted=true 与前向预测位置/速度。
+TEST_F(VisualTargetMonitorTest,
+       CoastOutputsPredictedPositionAndVelocityDuringBriefMiss) {
+    ASSERT_TRUE(monitor_->Start());
+
+    Publish(MakeObservation(1, true, 100.f, 200.f, 0.9f));
+    Publish(MakeObservation(2, true, 120.f, 200.f, 0.9f));
+    Publish(MakeObservation(3, true, 140.f, 200.f, 0.9f));
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().state == common::VisualTargetState::kLocked &&
+               monitor_->LastStatus().frame_sequence == 3u;
+    }));
+    EXPECT_FALSE(monitor_->LastStatus().is_predicted);
+    EXPECT_GT(monitor_->LastStatus().velocity_pixel_x, 5.f);
+
+    // 第 4 帧空检测 → 保持 LOCKED 且进入 Coast（is_predicted=true），中心继续向右外推。
+    Publish(MakeObservation(4, false));
+    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 4; }));
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().consecutive_missed_frames == 1;
+    }));
+    const auto coast = monitor_->LastStatus();
+    EXPECT_EQ(coast.state, common::VisualTargetState::kLocked);
+    EXPECT_TRUE(coast.is_predicted);
+    EXPECT_GT(coast.center_pixel_x, 140.f);
+    EXPECT_GT(coast.velocity_pixel_x, 5.f);
+}
+
 }  // namespace
 }  // namespace drone::perception

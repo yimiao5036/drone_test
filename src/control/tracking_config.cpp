@@ -34,6 +34,15 @@ void TrackingConfig::Validate() const {
     if (!(heading.gain >= 0.0)) {
         throw std::invalid_argument("visual_tracking.heading.gain 不得为负");
     }
+    if (heading.integral_gain < 0.0 || heading.integral_limit < 0.0) {
+        throw std::invalid_argument(
+            "visual_tracking.heading.integral_gain/integral_limit 不得为负");
+    }
+    // 启用积分却给了不限幅（0）时，误差反号后积分需要很久回卷，一律拒绝
+    if (heading.integral_gain > 0.0 && !(heading.integral_limit > 0.0)) {
+        throw std::invalid_argument(
+            "visual_tracking.heading.integral_limit 在 integral_gain>0 时必须为正");
+    }
     if (!(heading.yaw_rate_limit_dps > 0.0) || !(heading.yaw_slew_limit_dps2 > 0.0)) {
         throw std::invalid_argument(
             "visual_tracking.heading.yaw_rate_limit_dps/yaw_slew_limit_dps2 必须为正");
@@ -41,6 +50,14 @@ void TrackingConfig::Validate() const {
     if (!(vertical.vz_gain_mps_per_deg >= 0.0) || !(vertical.vz_limit_mps > 0.0)) {
         throw std::invalid_argument(
             "visual_tracking.vertical.vz_gain_mps_per_deg 不得为负、vz_limit_mps 必须为正");
+    }
+    if (vertical.integral_gain < 0.0 || vertical.integral_limit < 0.0) {
+        throw std::invalid_argument(
+            "visual_tracking.vertical.integral_gain/integral_limit 不得为负");
+    }
+    if (vertical.integral_gain > 0.0 && !(vertical.integral_limit > 0.0)) {
+        throw std::invalid_argument(
+            "visual_tracking.vertical.integral_limit 在 integral_gain>0 时必须为正");
     }
     if (!(distance.d_exp_m > 0.0)) {
         throw std::invalid_argument("visual_tracking.distance.d_exp_m 必须为正");

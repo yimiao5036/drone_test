@@ -79,10 +79,20 @@ struct DetectionResult {
     float inference_time_ms = 0.f;///< 推理耗时
 };
 
-/// 单目标视觉观测（YOLO → 视觉稳定性判定/后续视觉跟踪）。
+/// 帧级观测中的单个检测框（像素坐标，供多目标追踪关联与主目标锁定使用）。
+struct VisualDetectionBox {
+    uint32_t class_id = 0;   ///< 类别：0=无人机
+    float confidence = 0.f;  ///< 检测置信度 [0,1]
+    float x1 = 0.f;          ///< 左上角 x（像素）
+    float y1 = 0.f;          ///< 左上角 y（像素）
+    float x2 = 0.f;          ///< 右下角 x（像素）
+    float y2 = 0.f;          ///< 右下角 y（像素）
+};
+
+/// 帧级视觉观测（YOLO → 视觉目标追踪与稳定性判定）。
 /// YoloDetector 对每一个成功完成推理的帧发布且仅发布一条：
-/// - 本帧检测到目标：detected=true，几何字段有效，取置信度最高者作为唯一目标；
-/// - 本帧没有目标：detected=false，几何字段无效。
+/// - 本帧检测到目标：detected=true，detections 包含本帧全部检测框，单目标字段保留置信度最高者以向后兼容；
+/// - 本帧没有目标：detected=false，detections 为空，单目标几何字段无效。
 /// 这是视觉链路的帧级节拍。解码帧会被实时队列丢弃（YOLO输入队列容量为1），
 /// 因此不能拿解码帧序号判断“本帧推理完成”，只有本消息能表达“该帧确实推理完成且结果为空”。
 struct VisualTargetObservation {
@@ -90,7 +100,7 @@ struct VisualTargetObservation {
     uint64_t frame_sequence = 0;  ///< 对应已完成推理的图像帧序号
     bool detected = false;        ///< 本帧是否检测到目标；false时后续几何字段无效
     uint32_t class_id = 0;        ///< 类别：0=无人机
-    float confidence = 0.f;       ///< 唯一目标置信度 [0,1]
+    float confidence = 0.f;       ///< 最高置信度候选的置信度 [0,1]
     float bbox_x = 0.f;           ///< 像素坐标框左上角 x
     float bbox_y = 0.f;           ///< 像素坐标框左上角 y
     float bbox_w = 0.f;           ///< 像素坐标框宽
@@ -101,6 +111,7 @@ struct VisualTargetObservation {
     uint32_t frame_width = 0;     ///< 图像有效宽，供归一化和后续标定使用
     uint32_t frame_height = 0;    ///< 图像有效高
     float inference_time_ms = 0.f;///< 本帧推理耗时
+    std::vector<VisualDetectionBox> detections;  ///< 本帧全部检测框（空帧为空，供 TargetTracker 关联）
 };
 
 /// 单目标视觉稳定性状态。当前仅影子发布，不驱动飞行控制。
@@ -124,7 +135,11 @@ struct VisualTargetStatus {
     float center_pixel_y = 0.f;         ///< 平滑后目标中心像素 y
     uint32_t frame_width = 0;           ///< 最近观测的图像宽
     uint32_t frame_height = 0;          ///< 最近观测的图像高
-    bool valid = false;                 ///< 是否处于可用锁定状态（当前仅诊断用途）
+    bool valid = false;                 ///< 是否处于可用锁定状态
+    bool is_predicted = false;          ///< true = Coast 预测态（本帧未实测，由卡尔曼外推）
+    int32_t track_id = -1;              ///< 主目标追踪轨道 ID；未跟踪时为 -1
+    float velocity_pixel_x = 0.f;       ///< 卡尔曼估计的目标中心像素速度 vx（像素/帧）
+    float velocity_pixel_y = 0.f;       ///< 卡尔曼估计的目标中心像素速度 vy（像素/帧）
 };
 
 /// 双目测距目标距离（StereoRanger → 视觉跟踪影子距离通道）。

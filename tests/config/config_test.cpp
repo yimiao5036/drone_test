@@ -139,6 +139,11 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.visual_tracking.camera.image_height, 720);
     // 2026-11-11：S7 跟随状态机 10Hz；影子独立 20Hz。
     EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
+    // 2026-12-04：角度通道积分项待 SITL 斜坡段复核，生产配置暂保持 0（纯 P）
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_gain, 0.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 120.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_gain, 0.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_limit, 40.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
     EXPECT_TRUE(config.visual_tracking_shadow.virtual_attitude_when_absent);
 }
@@ -155,6 +160,11 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     EXPECT_EQ(config.visual_tracking.heading.mode,
               drone::control::HeadingMode::kRate);
     EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
+    // 段缺席必须回退纯 P（积分为 0）——既有配置/回滚路径不得被新积分改变行为
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_gain, 0.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 0.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_gain, 0.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_limit, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
     std::filesystem::remove(path);
 }

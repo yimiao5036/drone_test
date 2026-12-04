@@ -5693,7 +5693,7 @@ private:
             latest_visual_status_->header.receive_time_ms > 0) {
             snapshot.track.tracked =
                 latest_visual_status_->state == common::VisualTargetState::kLocked;
-            snapshot.track.is_predicted = false;  // 主链路无预测坐标
+            snapshot.track.is_predicted = latest_visual_status_->is_predicted;
             snapshot.track.center_x =
                 static_cast<double>(latest_visual_status_->center_pixel_x);
             snapshot.track.center_y =

@@ -506,4 +506,126 @@ TEST(TrackingControlLawTest, ElevationIsDecoupledFromBodyPitch) {
         << "俯仰必须被正确补偿：机头下压 13° 叠加像素角 +1.69° ⇒ 真实俯仰角 ≈ +14.69°";
 }
 
+// ---- 航向通道去横滚耦合 + 角度通道积分（2026-12-04） ----
+
+TEST(TrackingControlLawTest, HeadingIsDecoupledFromBodyRoll) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.heading.gain = 1.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.heading.yaw_slew_limit_dps2 = 1e6;
+    cfg.vertical.vz_gain_mps_per_deg = 1.0;
+    cfg.vertical.vz_limit_mps = 100.0;
+    TrackingControlLaw law(cfg);
+
+    // 场景：目标真方位 0°、真仰角 10°（机体正前方偏上），机体横滚 20°。
+    // 相机固连机体，横滚把高度偏差转成图像横向偏移：
+    //   β_cam = atan(−sinφ·tanθ) ≈ −3.45°，α_cam ≈ −9.41°。
+    // 旧实现直接拿 β_cam 当航向误差，给出 0.9×(−3.45)≈−3.1 dps 的错误偏航，
+    // 闭环最终停在真方位 +3.67°（4 m 处 0.26 m 瞄准偏差）。
+    const double theta = 10.0 * kDegToRad;
+    const double roll = 20.0 * kDegToRad;
+    const double d_x = std::cos(theta);
+    const double d_y = -std::sin(roll) * std::sin(theta);
+    const double d_z = -std::cos(roll) * std::sin(theta);
+
+    auto snap = MakeSnapshot(1000);
+    snap.roll_rad = roll;
+    snap.track.center_x = 500.0 + 500.0 * (d_y / d_x);
+    snap.track.center_y = 500.0 + 500.0 * (d_z / d_x);
+    const auto out = law.Update(snap, 1000);
+
+    ASSERT_EQ(out.mode, ControlMode::kVelocityHeading);
+    EXPECT_NEAR(out.yaw_rate_dps, 0.0, 1e-6)
+        << "真方位为 0 时横滚不得产生偏航指令";
+    EXPECT_NEAR(out.vz_mps, -10.0, 1e-6)
+        << "垂直通道应给出去姿态耦合后的真实俯仰 −10°（相机系角度是 −9.41°）";
+}
+
+TEST(TrackingControlLawTest, HeadingUsesAzimuthRelativeToCurrentYaw) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.heading.gain = 1.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.heading.yaw_slew_limit_dps2 = 1e6;
+    TrackingControlLaw law(cfg);
+
+    // 目标真方位 50°、自机航向 30°：相对方位角必须是 20°，不是绝对 50°。
+    auto snap = MakeSnapshot(1000);
+    snap.yaw_rad = 30.0 * kDegToRad;
+    snap.track.center_x = 500.0 + 500.0 * std::tan(20.0 * kDegToRad);
+    const auto out = law.Update(snap, 1000);
+    EXPECT_NEAR(out.yaw_rate_dps, 20.0, 1e-6);
+}
+
+TEST(TrackingControlLawTest, HeadingIntegralRemovesConstantRateOffset) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.heading.gain = 0.9;
+    cfg.heading.yaw_rate_limit_dps = 30.0;
+    cfg.heading.yaw_slew_limit_dps2 = 1e6;
+    cfg.heading.integral_gain = 0.25;
+    cfg.heading.integral_limit = 120.0;
+    TrackingControlLaw law(cfg);
+
+    // 理想一阶被控对象：d(yaw)/dt = yaw_rate（单位均为度/秒）。
+    // 目标以 10 dps 匀速横移 20 s（4 m 处 ≈0.7 m/s）：纯 P 稳态偏差
+    // ω/0.9 = 11.1°；PI 必须把它压到 0，并由积分项单独提供 10 dps。
+    // 误差取"控制律本拍看到的" target_az − yaw（在 yaw 积分之前），
+    // 否则末拍会混入 1 拍的目标位移（≈1°）造成假失败。
+    const double omega_t = 10.0;
+    const double dt = 0.1;
+    double target_az = 0.0;
+    double yaw = 0.0;
+    double last_error_deg = 0.0;
+    ControlOutput out;
+    std::int64_t now = 1000;
+    for (int i = 0; i < 200; ++i) {
+        now += 100;
+        target_az += omega_t * dt;
+        last_error_deg = target_az - yaw;
+        auto snap = MakeSnapshot(now);
+        snap.yaw_rad = yaw * kDegToRad;
+        snap.track.center_x =
+            500.0 + 500.0 * std::tan(last_error_deg * kDegToRad);
+        out = law.Update(snap, now);
+        yaw += out.yaw_rate_dps * dt;
+    }
+    EXPECT_NEAR(last_error_deg, 0.0, 0.3)
+        << "匀速目标稳态方位偏差必须归零（纯 P 会停在 ω/0.9=11.1°）";
+    EXPECT_NEAR(out.yaw_rate_dps, omega_t, 0.3)
+        << "稳态偏航角速度应等于目标角速率";
+}
+
+TEST(TrackingControlLawTest, VerticalIntegralRemovesConstantDescentOffset) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.vertical.vz_gain_mps_per_deg = 0.1;
+    cfg.vertical.vz_limit_mps = 2.0;
+    cfg.vertical.integral_gain = 0.05;
+    cfg.vertical.integral_limit = 40.0;
+    TrackingControlLaw law(cfg);
+
+    // 理想高度被控对象：d(h)/dt = vz（下正）。目标在 4 m 处匀速下降 1 m/s。
+    // 纯 P 稳态偏差 α = 1/0.1 = 10°（画面下缘只剩 +10.56°，4 m 处偏 0.7 m）；
+    // PI 由积分项提供持续下降速度，俯仰角回到 0。
+    const double range_m = 4.0;
+    const double dt = 0.1;
+    double target_down = 0.0;
+    double self_down = 0.0;
+    double last_rel_down_m = 0.0;
+    ControlOutput out;
+    std::int64_t now = 1000;
+    for (int i = 0; i < 200; ++i) {
+        now += 100;
+        target_down += 1.0 * dt;
+        last_rel_down_m = target_down - self_down;
+        const double alpha_deg =
+            std::atan2(last_rel_down_m, range_m) * kRadToDeg;
+        auto snap = MakeSnapshot(now);
+        snap.track.center_y = 500.0 + 500.0 * std::tan(alpha_deg * kDegToRad);
+        out = law.Update(snap, now);
+        self_down += out.vz_mps * dt;
+    }
+    EXPECT_NEAR(last_rel_down_m, 0.0, 0.1)
+        << "匀速下降目标稳态高度偏差必须归零（纯 P 会停在 α/0.1=0.7 m）";
+    EXPECT_NEAR(out.vz_mps, 1.0, 0.05) << "稳态垂直速度应等于目标下降速度";
+}
+
 }  // namespace

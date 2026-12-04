@@ -98,9 +98,19 @@ void VisualTargetMonitorConfig::Validate() const {
 }
 
 struct VisualTargetMonitor::Impl {
-    explicit Impl(VisualTargetMonitorConfig value) : config(std::move(value)) {}
+    explicit Impl(VisualTargetMonitorConfig value)
+        : config(std::move(value)),
+          tracker(MakeTrackerConfig(config)) {}
+
+    static TargetTracker::Config MakeTrackerConfig(
+        const VisualTargetMonitorConfig& cfg) {
+        TargetTracker::Config tc = cfg.tracker;
+        tc.max_lost_frames = std::max(tc.max_lost_frames, cfg.lost_frames);
+        return tc;
+    }
 
     VisualTargetMonitorConfig config;
+    TargetTracker tracker;
     common::Topic<common::VisualTargetObservation>* input_topic = nullptr;
     common::Topic<common::VisualTargetObservation>::Subscription input_sub;
     common::Topic<common::VisualTargetStatus> status_output;
@@ -122,6 +132,10 @@ struct VisualTargetMonitor::Impl {
     double smoothed_cx = 0.0;
     double smoothed_cy = 0.0;
     double smoothed_confidence = 0.0;
+    bool is_predicted = false;
+    int32_t track_id = -1;
+    double velocity_x = 0.0;
+    double velocity_y = 0.0;
     uint64_t last_seen_ms = 0;             // 最近一次 detected=true 的时刻
     uint64_t last_observation_ms = 0;      // 最近一次任意观测到达时刻
     uint64_t frame_sequence = 0;
@@ -170,11 +184,16 @@ struct VisualTargetMonitor::Impl {
             return;
         }
         state = next;
-        // 2026-12-03 P1-01：掉出锁定或退回搜索时清空平滑器状态，
-        // 防止下次捕获新目标首帧混入旧目标像素坐标残影。
+        // 2026-12-03 P1-01 / 2026-12-04 TargetTracker：掉出锁定或退回搜索时复位追踪器，
+        // 防止下次捕获新目标首帧混入旧目标轨道与像素坐标残影。
         if (next == common::VisualTargetState::kLost ||
             next == common::VisualTargetState::kSearching) {
             smoothing_initialized = false;
+            tracker.Reset();
+            is_predicted = false;
+            track_id = -1;
+            velocity_x = 0.0;
+            velocity_y = 0.0;
         }
         state_log_pending = true;
         ++state_transition_count;
@@ -198,6 +217,11 @@ struct VisualTargetMonitor::Impl {
         smoothed_cx = 0.0;
         smoothed_cy = 0.0;
         smoothed_confidence = 0.0;
+        tracker.Reset();
+        is_predicted = false;
+        track_id = -1;
+        velocity_x = 0.0;
+        velocity_y = 0.0;
         last_seen_ms = 0;
         last_observation_ms = 0;
         frame_sequence = 0;
@@ -235,43 +259,92 @@ struct VisualTargetMonitor::Impl {
         last_observation_ms = now_ms;
         frame_width = observation.frame_width;
         frame_height = observation.frame_height;
-        // 2026-12-03 P1-01：仅在真实检出帧推进 frame_sequence，
-        // 防止 LOCKED 漏检宽限期内空帧递增 frame_sequence 导致下游虚增锁定帧数。
-        if (observation.detected) {
-            frame_sequence = observation.frame_sequence;
-        }
 
-        // 多候选只作诊断：当前按单目标约定已在上游取置信度最高者。
+        // 多候选诊断计数：多目标由内部 TargetTracker 做 ID 关联与主目标锁定，
+        // 保留计数用于现场观测多目标出现频率。
         if (observation.candidate_count > 1) {
             const uint64_t count = ++error_count;
             if (ShouldLogThrottled(count)) {
                 SPDLOG_WARN(
-                    "视觉稳定性判定收到多目标候选，按置信度最高者处理: candidates={} count={}",
+                    "视觉稳定性判定收到多目标候选，由追踪器维持主目标锁定: candidates={} count={}",
                     observation.candidate_count, count);
             }
         }
 
+        // 构造本帧全量检测列表送入 TargetTracker：
+        // - 优先使用帧级观测携带的全部检测框 observation.detections；
+        // - 若上游（如既有单测）仅填了单目标字段，则兼容合成为单框；
+        // - 空帧传入空列表，由 TargetTracker 推进 Coast 预测。
+        std::vector<Detection> dets;
+        if (!observation.detections.empty()) {
+            dets.reserve(observation.detections.size());
+            for (const auto& b : observation.detections) {
+                dets.push_back(Detection{b.x1, b.y1, b.x2, b.y2, b.confidence,
+                                         static_cast<int>(b.class_id)});
+            }
+        } else if (observation.detected) {
+            double x1 = observation.bbox_x;
+            double y1 = observation.bbox_y;
+            double x2 = observation.bbox_x + observation.bbox_w;
+            double y2 = observation.bbox_y + observation.bbox_h;
+            if (!(observation.bbox_w > 0.f && observation.bbox_h > 0.f)) {
+                x1 = observation.center_pixel_x - 10.0;
+                y1 = observation.center_pixel_y - 10.0;
+                x2 = observation.center_pixel_x + 10.0;
+                y2 = observation.center_pixel_y + 10.0;
+            }
+            dets.push_back(Detection{x1, y1, x2, y2, observation.confidence,
+                                     static_cast<int>(observation.class_id)});
+        }
+
+        std::optional<FrameShape> shape;
+        if (observation.frame_width > 0 && observation.frame_height > 0) {
+            shape = FrameShape{static_cast<int>(observation.frame_height),
+                               static_cast<int>(observation.frame_width)};
+        }
+        const TrackResult tr = tracker.Update(dets, shape);
+
         ++window_observation_count;
-        if (observation.detected) {
+        // 仅当主目标本帧有真实检测匹配（!is_predicted）才计入有效检出并推进 frame_sequence。
+        const bool primary_measured = tr.tracked && !tr.is_predicted;
+        if (primary_measured) {
+            frame_sequence = observation.frame_sequence;
             ++detected_observation_count;
             ++window_detected_count;
             consecutive_detected += 1;
             consecutive_missed = 0;
-            UpdateSmoothing(observation.center_pixel_x, observation.center_pixel_y,
-                            observation.confidence);
-            last_bbox_w = observation.bbox_w;
-            last_bbox_h = observation.bbox_h;
+            smoothed_cx = tr.center.first;
+            smoothed_cy = tr.center.second;
+            smoothed_confidence = tr.confidence;
+            smoothing_initialized = true;
+            is_predicted = false;
+            track_id = tr.primary_id.value_or(-1);
+            velocity_x = tr.velocity.first;
+            velocity_y = tr.velocity.second;
+            if (tr.box.has_value()) {
+                last_bbox_w = tr.box->x2 - tr.box->x1;
+                last_bbox_h = tr.box->y2 - tr.box->y1;
+            } else {
+                last_bbox_w = observation.bbox_w;
+                last_bbox_h = observation.bbox_h;
+            }
+            const double raw_cx = tr.raw.has_value()
+                                      ? (tr.raw->x1 + tr.raw->x2) * 0.5
+                                      : tr.center.first;
+            const double raw_cy = tr.raw.has_value()
+                                      ? (tr.raw->y1 + tr.raw->y2) * 0.5
+                                      : tr.center.second;
             // 只在相邻检测帧之间计算位移；丢失后重新出现不纳入，避免跳变污染。
             if (has_last_raw_center && consecutive_detected >= 2) {
-                const double dx = observation.center_pixel_x - last_raw_cx;
-                const double dy = observation.center_pixel_y - last_raw_cy;
+                const double dx = raw_cx - last_raw_cx;
+                const double dy = raw_cy - last_raw_cy;
                 const double speed = std::hypot(dx, dy);
                 window_speed_sum += speed;
                 window_speed_max = std::max(window_speed_max, speed);
                 ++window_speed_samples;
             }
-            last_raw_cx = observation.center_pixel_x;
-            last_raw_cy = observation.center_pixel_y;
+            last_raw_cx = raw_cx;
+            last_raw_cy = raw_cy;
             has_last_raw_center = true;
             last_seen_ms = now_ms;
             // 已锁定后只要再次看到目标就维持锁定，不因中间单帧漏检把
@@ -286,10 +359,21 @@ struct VisualTargetMonitor::Impl {
             return;
         }
 
-        // 本帧推理完成但没有目标：这是有效的丢失证据，与数据中断不同。
+        // 本帧推理完成但主目标未实测匹配（空帧或主目标被遮挡进入 Coast）：
         has_last_raw_center = false;  // 跨丢失不做位移计算
         consecutive_detected = 0;
         consecutive_missed += 1;
+        if (tr.tracked && tr.is_predicted &&
+            state == common::VisualTargetState::kLocked) {
+            // 锁定宽限期内采用卡尔曼 Coast 外推位置与速度，不推进 frame_sequence/last_seen_ms。
+            smoothed_cx = tr.center.first;
+            smoothed_cy = tr.center.second;
+            smoothed_confidence = tr.confidence;
+            is_predicted = true;
+            track_id = tr.primary_id.value_or(-1);
+            velocity_x = tr.velocity.first;
+            velocity_y = tr.velocity.second;
+        }
         if (consecutive_missed >= config.lost_frames) {
             SetState(common::VisualTargetState::kLost);
         } else if (state != common::VisualTargetState::kLocked) {
@@ -346,6 +430,10 @@ struct VisualTargetMonitor::Impl {
         status.frame_width = frame_width;
         status.frame_height = frame_height;
         status.valid = state == common::VisualTargetState::kLocked;
+        status.is_predicted = is_predicted;
+        status.track_id = track_id;
+        status.velocity_pixel_x = static_cast<float>(velocity_x);
+        status.velocity_pixel_y = static_cast<float>(velocity_y);
         return status;
     }
 

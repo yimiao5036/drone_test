@@ -65,7 +65,17 @@ struct TrackingCameraGroupConfig {
 /// heading 组：水平航向通道（§4）
 struct TrackingHeadingGroupConfig {
     HeadingMode mode = HeadingMode::kRate;  // 默认速率式（§4.2，见 HeadingMode 注释）
-    double gain = 1.0;                  // 增益：视线角(度) → 航向指令（占位，待整定）
+    double gain = 1.0;                  // 比例增益：相对方位角(度) → 角速度(度/秒)
+    /// 积分增益（度/秒 per 度·秒；0=纯比例，与 2026-10 整定行为完全等价）。
+    /// 为什么必须有：速率型输出要求"非零角速率 ⇒ 非零方位角"，纯 P 在目标匀速
+    /// 横移时稳态偏差 β_ss = ω/gain（10 dps 需 11.1°、2.1 m/s 横移在 4 m 处
+    /// 正好 30 dps），画面永久偏一侧、瞄准点随目标速度偏移。积分项累积到足以
+    /// 单独提供 ω 时 β 才归零（等价于慢速估计目标角速率）。
+    double integral_gain = 0.0;
+    /// 积分状态钳位（积分∫β dt 的上限，度·秒；启用积分时必须为正）。
+    /// 积分项满幅 = integral_gain × integral_limit（度/秒），应覆盖
+    /// yaw_rate_limit_dps，否则匀速目标仍会留残余偏差。
+    double integral_limit = 0.0;
     double yaw_rate_limit_dps = 30.0;   // 偏航角速度上限（度/秒，FR-033）
     double yaw_slew_limit_dps2 = 60.0;  // 方向变化率上限（度/秒^2，FR-033、S6 首条限幅）
 };
@@ -76,7 +86,15 @@ struct TrackingHeadingGroupConfig {
 /// 统一为速度支路：切换阈值与姿态微调参数随之移除。小误差经 vz_gain
 /// 线性映射为小垂直速度，行为连续且无模式翻转。
 struct TrackingVerticalGroupConfig {
-    double vz_gain_mps_per_deg = 0.1;    // 垂直速度增益：α(度) → 垂直速度(米/秒，占位)
+    double vz_gain_mps_per_deg = 0.1;    // 比例增益：α(度) → 垂直速度(米/秒)
+    /// 积分增益（米/秒 per 度·秒；0=纯比例，与既有整定行为等价）。
+    /// 纯 P 跟匀速升降目标时稳态俯仰偏差 α_ss = v_down/gain：下降 1 m/s 需
+    /// α=+10°，而画面下缘只到 +10.56°（主点 cy=532 偏下），权限只剩 5%；
+    /// 积分把该偏差压到 0，同时把向下速度权限从 P 项的 1.06 m/s 扩到分限幅。
+    double integral_gain = 0.0;
+    /// 积分状态钳位（∫α dt 的上限，度·秒；启用积分时必须为正）。
+    /// 积分项满幅 = integral_gain × integral_limit（米/秒），应覆盖 vz_limit_mps。
+    double integral_limit = 0.0;
     double vz_limit_mps = 2.0;           // 垂直速度限幅（米/秒）
 };
 

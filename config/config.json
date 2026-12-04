@@ -417,7 +417,7 @@
         "prefer_rga_dma_transfer": true
     },
     "visual_tracking": {
-        "_comment": "视觉跟踪控制律（影子运行，不接 Px4Link）。camera 组为 2026-09-23 左目标定实测内参（1280x720 档，cy 偏离画面中心为实测值）；heading/vertical/distance 参数已于 2026-10-14 经 SITL 整定（证据与指标见 include/control/tracking_control_law.md「参数整定记录」；heading.gain 1.0→0.9，vz_gain 与 distance PID 占位值实测达标冻结）。",
+        "_comment": "视觉跟踪控制律（影子运行，不接 Px4Link）。camera 组为 2026-09-23 左目标定实测内参（1280x720 档，cy 偏离画面中心为实测值）；heading/vertical/distance 参数已于 2026-10-14 经 SITL 整定（证据与指标见 include/control/tracking_control_law.md「参数整定记录」；heading.gain 1.0→0.9，vz_gain 与 distance PID 占位值实测达标冻结）。2026-12-04：航向误差角由相机系 β 改为 NED 相对方位角（横滚解耦）；heading/vertical 积分通道已就绪，生产暂保持 integral_gain=0.0（纯 P），待 config/px4_sitl.json 经 SITL 斜坡段（ramp_lateral/ramp_vertical）复核后再开启。",
         "control": {
             "frequency_hz": 10.0,
             "visual_stale_ms": 200,
@@ -436,11 +436,15 @@
         "heading": {
             "mode": "rate",
             "gain": 0.9,
+            "integral_gain": 0.0,
+            "integral_limit": 120.0,
             "yaw_rate_limit_dps": 30.0,
             "yaw_slew_limit_dps2": 60.0
         },
         "vertical": {
             "vz_gain_mps_per_deg": 0.1,
+            "integral_gain": 0.0,
+            "integral_limit": 40.0,
             "vz_limit_mps": 2.0
         },
         "distance": {

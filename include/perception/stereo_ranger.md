@@ -202,7 +202,7 @@ Topic 一览：
                                     # 右帧缺失降级、Stop 幂等与重启、
                                     # 预热按真实相机帧计数（不耗检测批次）、
                                     # 摘要静默抑制（静默不打印/活动恢复打印）
-  ctest --test-dir build --output-on-failure     # 基线 896/896
+  ctest --test-dir build --output-on-failure     # 基线 930/930
   ./build/stereo_ranger_bench 30    # 性能基准（开发机；输出各阶段 avg/p95，内部自动开诊断）
   ./build/stereo_ranger_bench 30 --no-stats   # 同上但关诊断（=生产默认），用于 A/B 诊断开销
   ```

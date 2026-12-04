@@ -57,9 +57,15 @@ private:
     VisualProfile profile_;  // 剖面标注（不参与数学）
 
     // ---- 预计算构件（构造期完成，热路径零分配） ----
-    PixelToAngle pixel_to_beta_;   // 水平：x_offset → β（§4.1）
-    PixelToAngle pixel_to_alpha_;  // 垂直：y_offset → α（§5.1）
+    PixelToAngle pixel_to_beta_;   // 水平：x_offset → β_cam（§4.1）
+    PixelToAngle pixel_to_alpha_;  // 垂直：y_offset → α_cam（§5.1）
     PidController distance_pid_;   // 距离通道 PID（§6.2）
+    /// 速率式航向 PI（§4.2）：误差是 NED 相对方位角（度），输出偏航角速度。
+    /// integral_gain=0 时退化为 2026-10 整定的纯 P（gain×β，逐位等价）。
+    PidController yaw_pid_;
+    /// 垂直速度 PI（§5）：误差是去姿态耦合后的真实俯仰角（度），输出 vz。
+    /// integral_gain=0 时退化为既有纯 P（vz_gain×α）。
+    PidController vz_pid_;
 
     // ---- 变化率限幅器（§8 / S6 首条指令限幅） ----
     SlewRateLimiter yaw_deg_limiter_;    // 位置式航向变化率（度/秒^2）

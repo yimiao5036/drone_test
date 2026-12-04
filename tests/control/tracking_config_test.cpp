@@ -58,6 +58,18 @@ TEST(TrackingConfigTest, RejectsBadChannelParams) {
     cfg = TrackingConfig{};
     cfg.accel_limit.az_mps2 = 0.0;
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    // 角度通道启用积分却没有状态钳位 → 误差反号后积分需很久回卷，拒绝
+    cfg = TrackingConfig{};
+    cfg.heading.integral_gain = 0.25;
+    cfg.heading.integral_limit = 0.0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.vertical.integral_gain = 0.05;
+    cfg.vertical.integral_limit = 0.0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    // integral_gain=0 时不要求 integral_limit（纯 P 回退路径）
+    cfg = TrackingConfig{};
+    EXPECT_NO_THROW(cfg.Validate());
 }
 
 }  // namespace
