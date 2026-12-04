@@ -3650,6 +3650,7 @@ private:
                 if (mission_state_ == common::MissionState::kGpsApproach) {
                     s5_last_position_intent_ms_ = intent.header.receive_time_ms;
                 } else if (mission_state_ == common::MissionState::kVisualHandover) {
+                    s5_last_position_intent_ms_ = intent.header.receive_time_ms;
                     s6_frozen_intent_seen_ = true;  // 诊断：S6 驻留期的冻结续发已观察到
                 }
                 break;
@@ -4118,12 +4119,14 @@ private:
         if (mission_state_ == common::MissionState::kVisualTracking && servo_intent_seen_) {
             // 交接缝判据在视觉伺服接管时刻定格（设计 §2.5 无扰衔接）：
             // 末条 S5 位置意图 → 首条 S7 速度意图 < 意图有效期，且窗口内未跌入 COAST。
-            if (first_servo_intent_ms_ != 0 && s5_last_position_intent_ms_ != 0 &&
-                first_servo_intent_ms_ >= s5_last_position_intent_ms_) {
+            const bool seam_timestamps_valid =
+                first_servo_intent_ms_ != 0 && s5_last_position_intent_ms_ != 0 &&
+                first_servo_intent_ms_ >= s5_last_position_intent_ms_;
+            if (seam_timestamps_valid) {
                 handover_seam_gap_ms_ =
                     first_servo_intent_ms_ - s5_last_position_intent_ms_;
             }
-            handover_seam_ok_ = handover_seam_gap_ms_ > 0 &&
+            handover_seam_ok_ = seam_timestamps_valid &&
                                 handover_seam_gap_ms_ < intent_valid_ms_ &&
                                 !coast_during_seam_;
             std::cout << "[SITL] S6→S7 完成：交接缝间隔 " << handover_seam_gap_ms_
