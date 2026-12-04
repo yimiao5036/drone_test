@@ -1935,6 +1935,10 @@ AppConfig LoadAppConfig(const std::string& path,
             heading, "integral_gain", config.visual_tracking.heading.integral_gain);
         config.visual_tracking.heading.integral_limit = ReadOptionalNonNegativeDouble(
             heading, "integral_limit", config.visual_tracking.heading.integral_limit);
+        config.visual_tracking.heading.integral_separation_deg =
+            ReadOptionalNonNegativeDouble(
+                heading, "integral_separation_deg",
+                config.visual_tracking.heading.integral_separation_deg);
         config.visual_tracking.heading.yaw_rate_limit_dps =
             ReadOptionalPositiveDouble(heading, "yaw_rate_limit_dps",
                                        config.visual_tracking.heading.yaw_rate_limit_dps);
@@ -1950,6 +1954,10 @@ AppConfig LoadAppConfig(const std::string& path,
             vertical, "integral_gain", config.visual_tracking.vertical.integral_gain);
         config.visual_tracking.vertical.integral_limit = ReadOptionalNonNegativeDouble(
             vertical, "integral_limit", config.visual_tracking.vertical.integral_limit);
+        config.visual_tracking.vertical.integral_separation_deg =
+            ReadOptionalNonNegativeDouble(
+                vertical, "integral_separation_deg",
+                config.visual_tracking.vertical.integral_separation_deg);
         config.visual_tracking.vertical.vz_limit_mps = ReadOptionalPositiveDouble(
             vertical, "vz_limit_mps", config.visual_tracking.vertical.vz_limit_mps);
         const json distance = visual_tracking.value("distance", json::object());

@@ -70,6 +70,13 @@ TEST(TrackingConfigTest, RejectsBadChannelParams) {
     // integral_gain=0 时不要求 integral_limit（纯 P 回退路径）
     cfg = TrackingConfig{};
     EXPECT_NO_THROW(cfg.Validate());
+    // 角度通道积分分离门限不得为负
+    cfg = TrackingConfig{};
+    cfg.heading.integral_separation_deg = -1.0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.vertical.integral_separation_deg = -0.5;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
 }
 
 }  // namespace

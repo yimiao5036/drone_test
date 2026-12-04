@@ -4048,14 +4048,25 @@ private:
             std::cout << "[SITL] 状态机已接管意图流（S5 位置引导），工具停止注入引导意图"
                       << std::endl;
         }
+        // 围栏保护双口径（2026-11-13 状态机新增目标出区保持 bit9=0x200）：
+        // 满足「控制器钳制越界意图（ClampedCount 增长）」或「状态机触发 bit9
+        // 目标出区保持且设定值留在围栏内」之一即视为围栏防线生效。
+        constexpr uint32_t kWarningTargetOutsideFenceBit = 1u << 9;
+        const bool controller_clamped =
+            controller_.ClampedCount() > fence_probe_clamped_at_;
+        const bool state_machine_held =
+            (mission_warning_bits_ & kWarningTargetOutsideFenceBit) != 0 &&
+            max_position_norm_m_ <= kMissionFenceRadiusM + kMissionFenceToleranceM;
         if (mission_state_ == common::MissionState::kGpsApproach &&
-            controller_.ClampedCount() > fence_probe_clamped_at_) {
+            (controller_clamped || state_machine_held)) {
             fence_clamp_seen_ = true;
         }
         if (fence_clamp_seen_ && sm_intent_seen_ &&
             now_ms - phase_start_ms_ >= 2000) {
-            std::cout << "[SITL] 围栏钳制证据成立：ClampedCount +"
+            std::cout << "[SITL] 围栏保护证据成立：ClampedCount +"
                       << controller_.ClampedCount() - fence_probe_clamped_at_
+                      << "，出区保持告警="
+                      << (((mission_warning_bits_ & kWarningTargetOutsideFenceBit) != 0) ? 1 : 0)
                       << "，最大位置设定值水平模长 " << max_position_norm_m_ << " m（围栏 "
                       << kMissionFenceRadiusM << " m）；换注入近距目标（北向 "
                       << kMissionTargetNorthM << "m）" << std::endl;

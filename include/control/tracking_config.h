@@ -76,6 +76,10 @@ struct TrackingHeadingGroupConfig {
     /// 积分项满幅 = integral_gain × integral_limit（度/秒），应覆盖
     /// yaw_rate_limit_dps，否则匀速目标仍会留残余偏差。
     double integral_limit = 0.0;
+    /// 积分分离门限（度，0=关闭）：|β_rel| 超过该值时冻结积分累积。
+    /// 2026-12-04 SITL 实测：11°~22° 阶跃时指令未到 30 dps 上限，条件积分不触发，
+    /// 积分随阶跃累积并叠加 PI 慢零点导致超调回卷，收敛时间从 4.02 s 恶化至 7.9~10.0 s。
+    double integral_separation_deg = 0.0;
     double yaw_rate_limit_dps = 30.0;   // 偏航角速度上限（度/秒，FR-033）
     double yaw_slew_limit_dps2 = 60.0;  // 方向变化率上限（度/秒^2，FR-033、S6 首条限幅）
 };
@@ -95,6 +99,8 @@ struct TrackingVerticalGroupConfig {
     /// 积分状态钳位（∫α dt 的上限，度·秒；启用积分时必须为正）。
     /// 积分项满幅 = integral_gain × integral_limit（米/秒），应覆盖 vz_limit_mps。
     double integral_limit = 0.0;
+    /// 积分分离门限（度，0=关闭）：|α| 超过该值时冻结积分累积，防大阶跃超调。
+    double integral_separation_deg = 0.0;
     double vz_limit_mps = 2.0;           // 垂直速度限幅（米/秒）
 };
 

@@ -24,6 +24,7 @@
             "gain": 0.9,
             "integral_gain": 0.25,
             "integral_limit": 120.0,
+            "integral_separation_deg": 3.0,
             "yaw_rate_limit_dps": 30.0,
             "yaw_slew_limit_dps2": 60.0
         },
@@ -31,6 +32,7 @@
             "vz_gain_mps_per_deg": 0.1,
             "integral_gain": 0.05,
             "integral_limit": 40.0,
+            "integral_separation_deg": 3.0,
             "vz_limit_mps": 2.0
         },
         "distance": {

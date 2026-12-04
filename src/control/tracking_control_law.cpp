@@ -95,6 +95,7 @@ PidParams BuildHeadingPidParams(const TrackingConfig& cfg) {
     p.ki = cfg.heading.integral_gain;
     p.integral_limit = cfg.heading.integral_limit;
     p.output_limit = cfg.heading.yaw_rate_limit_dps;
+    p.integral_separation_error = cfg.heading.integral_separation_deg;
     return p;
 }
 
@@ -104,6 +105,7 @@ PidParams BuildVerticalPidParams(const TrackingConfig& cfg) {
     p.ki = cfg.vertical.integral_gain;
     p.integral_limit = cfg.vertical.integral_limit;
     p.output_limit = cfg.vertical.vz_limit_mps;
+    p.integral_separation_error = cfg.vertical.integral_separation_deg;
     return p;
 }
 
@@ -295,8 +297,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // 含执行机构滞后的制动包络（2026-12-04 数据驱动）：
         // 要求 v²/(2·ax) + v·t_lag ≤ |Δd|，解出允许速度
         //   v ≤ −ax·t_lag + √((ax·t_lag)² + 2·ax·|Δd|)
-        // t_lag=0 时退化为纯运动学 √(2·ax·|Δd|)。SITL 实测终段"指令已到 0、
-        // 飞机仍前冲 0.45 m"，滞后约 0.5 s，故生产/SITL 取 velocity_lag_s=0.5。
+        // t_lag=0 时退化为纯运动学 √(2·ax·|Δd|)。SITL 复核表明 kp=1.0 时包络
+        // 在误差域内不构成瓶颈且 lag>0 会拖慢收敛，故生产/SITL 暂置 velocity_lag_s=0.0。
         const double lag_term = cfg_.accel_limit.ax_mps2 *
                                 std::max(0.0, cfg_.distance.velocity_lag_s);
         const double envelope_mps =
@@ -314,7 +316,10 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // 非对称速度边界，两者口径要分开记录。
         out.distance_pid_terms = distance_pid_.LastTerms();
         const double slewed = vx_limiter_.Limit(vx_raw, dt_s);  // 加速度限幅（§8）
-        out.vx_mps = Clamp(slewed, -retreat_cap, forward_cap);
+        // 制动包络已在 vx_raw 处生效；slew 之后仅保留硬速度边界，避免近零点
+        // 包络塌缩时绕过加速度限幅产生指令跳变，并与 vx_limiter_ 内部状态脱节。
+        out.vx_mps = Clamp(slewed, -cfg_.distance.retreat_velocity_limit_mps,
+                           cfg_.distance.approach_velocity_limit_mps);
         out.distance_pid_terms.output = out.vx_mps;  // 最终下发值（含 slew）
     } else {
         // 无可用目标距离：2026-12-03 P1-07 清空 PID 完整状态（含微分历史），

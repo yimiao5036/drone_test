@@ -628,4 +628,65 @@ TEST(TrackingControlLawTest, VerticalIntegralRemovesConstantDescentOffset) {
     EXPECT_NEAR(out.vz_mps, 1.0, 0.05) << "稳态垂直速度应等于目标下降速度";
 }
 
+TEST(TrackingControlLawTest, HeadingIntegralSeparationFreezesOnLargeStep) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.heading.gain = 0.9;
+    cfg.heading.yaw_rate_limit_dps = 30.0;
+    cfg.heading.yaw_slew_limit_dps2 = 1e6;
+    cfg.heading.integral_gain = 0.25;
+    cfg.heading.integral_limit = 120.0;
+    cfg.heading.integral_separation_deg = 3.0;
+    TrackingControlLaw law(cfg);
+
+    // 20° 大阶跃（> 3° 分离门限）连续 10 拍：输出未饱和（18 < 30 dps），
+    // 但积分必须被分离门限冻结，输出严格等于纯 P（0.9 × 20 = 18 dps）。
+    std::int64_t now = 1000;
+    ControlOutput out;
+    for (int i = 0; i < 10; ++i) {
+        now += 100;
+        auto snap = MakeSnapshot(now);
+        snap.track.center_x = 500.0 + 500.0 * std::tan(20.0 * kDegToRad);
+        out = law.Update(snap, now);
+    }
+    EXPECT_NEAR(out.yaw_rate_dps, 18.0, 1e-4)
+        << "超过 integral_separation_deg 时积分必须冻结，不得在未饱和大阶跃上累积";
+}
+
+TEST(TrackingControlLawTest, DistanceEnvelopeDoesNotBypassSlewNearZero) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.distance.d_exp_m = 4.0;
+    cfg.distance.kp = 1.0;
+    cfg.distance.ki = 0.0;
+    cfg.distance.kd = 0.0;
+    cfg.distance.approach_velocity_limit_mps = 10.0;
+    cfg.distance.retreat_velocity_limit_mps = 1.0;
+    cfg.accel_limit.ax_mps2 = 3.0;  // dt=0.1s 时单拍最大减速 0.3 m/s
+    TrackingControlLaw law(cfg);
+
+    // 先在远距把前向速度拉升到 ~1.5 m/s
+    std::int64_t now = 1000;
+    ControlOutput out;
+    for (int i = 0; i < 5; ++i) {
+        now += 100;
+        auto snap = MakeSnapshot(now);
+        snap.distance_valid = true;
+        snap.target_distance_m = 7.0;  // delta_d = +3.0 m
+        snap.distance_time_ms = now;
+        out = law.Update(snap, now);
+    }
+    const double prev_vx = out.vx_mps;
+    ASSERT_GT(prev_vx, 1.0);
+
+    // 下一拍距离骤降到 d_exp（delta_d = 0.01 m，envelope ≈ 0.24 m/s）：
+    // 制动包络只能在 slew 前钳制，最终输出单拍降幅不得超过 ax * dt = 0.3 m/s。
+    now += 100;
+    auto snap = MakeSnapshot(now);
+    snap.distance_valid = true;
+    snap.target_distance_m = 4.01;
+    snap.distance_time_ms = now;
+    out = law.Update(snap, now);
+    EXPECT_GE(out.vx_mps, prev_vx - 0.3 - 1e-6)
+        << "近零点制动包络不得在 vx_limiter_ 之后二次钳位绕过加速度限幅";
+}
+
 }  // namespace
