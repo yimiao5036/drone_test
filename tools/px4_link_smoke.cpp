@@ -545,14 +545,6 @@ json LoadJson(const std::string& path) {
     return ExpandExtends(LoadRawJson(path), path, 0);
 }
 
-uint8_t ReadUint8(const json& object, const char* key) {
-    const int value = object.at(key).get<int>();
-    if (value <= 0 || value > 255) {
-        throw std::invalid_argument(std::string(key) + " 必须在 1~255 之间");
-    }
-    return static_cast<uint8_t>(value);
-}
-
 std::chrono::milliseconds ReadPositiveMilliseconds(const json& object,
                                                    const char* key) {
     const int64_t value = object.at(key).get<int64_t>();
@@ -560,86 +552,6 @@ std::chrono::milliseconds ReadPositiveMilliseconds(const json& object,
         throw std::invalid_argument(std::string(key) + " 必须为正数");
     }
     return std::chrono::milliseconds(value);
-}
-
-Px4LinkConfig LoadPx4Config(const json& root) {
-    // 机载身份自 2026-09-02（多机区分配置改造）起与正式主程序一致：
-    // 读取 px4 节的 onboard_system_id/onboard_component_id，不再使用
-    // 历史顶层 mavlink 节（现网 config/*.json 已无此节）。
-    const json& px4 = root.at("px4");
-    const json& serial = px4.at("serial");
-    const json& udp = px4.at("udp");
-
-    Px4LinkConfig config;
-    config.transport = px4.at("transport").get<std::string>();
-    config.firmware_version = px4.at("firmware_version").get<std::string>();
-    config.onboard_system_id = ReadUint8(px4, "onboard_system_id");
-    config.onboard_component_id = ReadUint8(px4, "onboard_component_id");
-    config.target_system_id = ReadUint8(px4, "target_system_id");
-    config.target_component_id = ReadUint8(px4, "target_component_id");
-    config.mavlink_version = ReadUint8(px4, "mavlink_version");
-    config.heartbeat_send_interval =
-        ReadPositiveMilliseconds(px4, "heartbeat_send_interval_ms");
-    config.heartbeat_timeout = ReadPositiveMilliseconds(px4, "heartbeat_timeout_ms");
-    config.telemetry_timeout = ReadPositiveMilliseconds(px4, "telemetry_timeout_ms");
-    config.state_publish_interval =
-        ReadPositiveMilliseconds(px4, "state_publish_interval_ms");
-    config.reconnect_interval = ReadPositiveMilliseconds(px4, "reconnect_interval_ms");
-    config.command_ack_timeout =
-        ReadPositiveMilliseconds(px4, "command_ack_timeout_ms");
-    config.setpoint_send_interval =
-        ReadPositiveMilliseconds(px4, "setpoint_send_interval_ms");
-    config.setpoint_timeout = ReadPositiveMilliseconds(px4, "setpoint_timeout_ms");
-
-    const int64_t queue_capacity = px4.at("setpoint_queue_capacity").get<int64_t>();
-    if (queue_capacity <= 0) {
-        throw std::invalid_argument("setpoint_queue_capacity 必须为正数");
-    }
-    config.setpoint_queue_capacity = static_cast<std::size_t>(queue_capacity);
-    const int64_t command_capacity = px4.at("command_queue_capacity").get<int64_t>();
-    if (command_capacity <= 0) {
-        throw std::invalid_argument("command_queue_capacity 必须为正数");
-    }
-    config.command_queue_capacity = static_cast<std::size_t>(command_capacity);
-
-    for (const auto& item : px4.at("one_shot_message_requests")) {
-        const int64_t message_id = item.get<int64_t>();
-        if (message_id < 0 || message_id > 0xFFFFFF) {
-            throw std::invalid_argument("one_shot_message_requests 包含非法消息 ID");
-        }
-        config.one_shot_message_requests.push_back(static_cast<uint32_t>(message_id));
-    }
-    for (const auto& item : px4.at("message_interval_requests")) {
-        const int64_t message_id = item.at("message_id").get<int64_t>();
-        const int64_t interval_us = item.at("interval_us").get<int64_t>();
-        if (message_id < 0 || message_id > 0xFFFFFF ||
-            interval_us <= 0 || interval_us > std::numeric_limits<int32_t>::max()) {
-            throw std::invalid_argument("message_interval_requests 包含非法 ID 或周期");
-        }
-        config.message_interval_requests.push_back(
-            {static_cast<uint32_t>(message_id), static_cast<int32_t>(interval_us)});
-    }
-
-    config.serial.device = serial.at("device").get<std::string>();
-    config.serial.baud_rate = serial.at("baud_rate").get<int>();
-    config.serial.data_bits = ReadUint8(serial, "data_bits");
-    config.serial.stop_bits = ReadUint8(serial, "stop_bits");
-    const std::string parity = serial.at("parity").get<std::string>();
-    if (parity.size() != 1) {
-        throw std::invalid_argument("serial.parity 必须是单个字符 N/E/O");
-    }
-    config.serial.parity = parity.front();
-    config.serial.read_timeout = ReadPositiveMilliseconds(serial, "read_timeout_ms");
-    config.serial.write_timeout = ReadPositiveMilliseconds(serial, "write_timeout_ms");
-
-    config.udp.bind_address = udp.at("bind_address").get<std::string>();
-    config.udp.bind_port = static_cast<uint16_t>(udp.at("bind_port").get<int>());
-    config.udp.remote_address = udp.at("remote_address").get<std::string>();
-    config.udp.remote_port = static_cast<uint16_t>(udp.at("remote_port").get<int>());
-    config.udp.read_timeout = ReadPositiveMilliseconds(udp, "read_timeout_ms");
-    config.udp.write_timeout = ReadPositiveMilliseconds(udp, "write_timeout_ms");
-    config.Validate();
-    return config;
 }
 
 std::chrono::milliseconds ReadOptionalPositiveMilliseconds(
@@ -7861,7 +7773,7 @@ int main(int argc, char** argv) {
         }
         const std::string config_path = ResolveConfigPath(options.config_path);
         const json root = LoadJson(config_path);
-        const Px4LinkConfig config = LoadPx4Config(root);
+        const Px4LinkConfig config = drone::config::LoadPx4LinkConfig(config_path);
         const bool sitl_flight_test =
             options.sitl_takeoff_land || options.sitl_horizontal_motion ||
             options.sitl_offboard_loss;

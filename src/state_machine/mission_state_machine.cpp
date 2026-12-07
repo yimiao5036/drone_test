@@ -5085,8 +5085,8 @@ private:
         if (latest_visual_status_->state == common::VisualTargetState::kLocked &&
             latest_visual_status_->is_predicted &&
             latest_visual_status_->last_observation_ms > 0) {
-            const int64_t coast_max_ms =
-                std::max<int64_t>(visual_stale_ms_, 800);
+            const int64_t coast_max_ms = std::max<int64_t>(
+                visual_stale_ms_, control::kVisualCoastMaxFloorMs);
             return control::StalenessChecker::IsStale(
                        static_cast<int64_t>(
                            latest_visual_status_->last_observation_ms),
@@ -5735,8 +5735,8 @@ private:
                 latest_visual_status_->last_observation_ms);
         }
         // S7 视觉伺服控制律消费最近一次有效双目距离，避免偶发单帧 valid=false（如帧未配）
-        // 立刻打断距离通道 PID；持续无有效测距由控制律 distance_stale_ms（500ms）与
-        // 状态机 distance_lost_ms（3000ms）双重收口。
+        // 立刻打断距离通道 PID；持续无有效测距由控制律 distance_stale_ms 与
+        // 状态机 handover.distance_lost_ms 双重收口。
         if (last_valid_distance_.has_value() && last_valid_distance_->valid &&
             last_valid_distance_->header.receive_time_ms > 0) {
             snapshot.target_distance_m =

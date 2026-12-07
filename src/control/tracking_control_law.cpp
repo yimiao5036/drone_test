@@ -184,7 +184,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         snapshot.track.tracked && snapshot.track.is_predicted &&
         snapshot.observation_time_ms > 0;
     const std::int64_t coast_max_ms =
-        std::max<std::int64_t>(cfg_.control.visual_stale_ms, 800);
+        std::max<std::int64_t>(cfg_.control.visual_stale_ms,
+                               kVisualCoastMaxFloorMs);
     const bool vision_stale =
         has_coast_liveness
             ? (StalenessChecker::IsStale(snapshot.observation_time_ms, now_ms,

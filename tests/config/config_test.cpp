@@ -129,14 +129,27 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_FALSE(config.yolo.collect_npu_perf_detail);
     EXPECT_EQ(config.video_sender.encode.url,
               "rtsp://127.0.0.1:8554/drone_25_1");
-    // 视觉跟踪控制律：camera 组为 2026-09-23 物理左目（K_ref = SBS 右半）标定实测内参
+    // 视觉跟踪控制律：启用双目测距且未显式填 camera 时，单一真源自动从 stereo_rectify.k_ref
+    // （2026-09-23 物理左目 = SBS 右半）派生，并同步视频编码输出为 1280x720@30fps。
     EXPECT_TRUE(config.runtime.enable_visual_tracking);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px, 1006.59);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px, 1006.07);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px, 674.76);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px, 526.70);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px,
+                     config.stereo_rectify.k_ref[0]);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px,
+                     config.stereo_rectify.k_ref[4]);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px,
+                     config.stereo_rectify.k_ref[2]);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px,
+                     config.stereo_rectify.k_ref[5]);
     EXPECT_EQ(config.visual_tracking.camera.image_width, 1280);
     EXPECT_EQ(config.visual_tracking.camera.image_height, 720);
+    EXPECT_EQ(config.video_sender.encode.width, 1280u);
+    EXPECT_EQ(config.video_sender.encode.height, 720u);
+    EXPECT_EQ(config.video_sender.encode.fps, 30);
+    EXPECT_EQ(config.px4.setpoint_send_interval.count(), 40);
+    EXPECT_EQ(config.px4.one_shot_message_requests.size(), 3u);
+    EXPECT_EQ(config.px4.message_interval_requests.size(), 13u);
+    EXPECT_EQ(config.ground_station.gps_send_interval.count(), 200);
+    EXPECT_EQ(config.ground_station.home_send_interval.count(), 1000);
     // 2026-11-11：S7 跟随状态机 10Hz；影子独立 20Hz。
     EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
     // 2026-12-04：角度通道积分项待 SITL 斜坡段复核，生产配置暂保持 0（纯 P）
@@ -154,9 +167,9 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     const auto path = WriteTemporaryConfig(value, "drone_config_vt_default.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    // 段缺席回退默认值（即 2026-09-23 物理左目 K_ref 标定实测内参）
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px, 1006.59);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px, 526.70);
+    // 段缺席且启用双目测距时：camera 从校正矩阵基准目 K_ref 派生，其余回退默认值
+    EXPECT_NEAR(config.visual_tracking.camera.fx_px, 1006.59, 0.01);
+    EXPECT_NEAR(config.visual_tracking.camera.cy_px, 526.70, 0.01);
     EXPECT_EQ(config.visual_tracking.heading.mode,
               drone::control::HeadingMode::kRate);
     EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
@@ -2017,25 +2030,31 @@ TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
         drone::config::LoadAppConfig(config_dir + "/px4_sitl_assignment.json", "/opt/drone");
     EXPECT_EQ(assignment.px4.transport, "udp");
     EXPECT_TRUE(assignment.runtime.enable_control);
-    EXPECT_DOUBLE_EQ(assignment.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_NEAR(assignment.visual_tracking.camera.cx_px, 674.76, 0.01);
     EXPECT_DOUBLE_EQ(assignment.controller.max_speed_mps, 10.0);
     EXPECT_DOUBLE_EQ(assignment.interception.max_range_m, 8.0);
 
     const auto sitl =
         drone::config::LoadAppConfig(config_dir + "/px4_sitl.json", "/opt/drone");
     EXPECT_EQ(sitl.px4.transport, "udp");
-    EXPECT_DOUBLE_EQ(sitl.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_NEAR(sitl.visual_tracking.camera.cx_px, 674.76, 0.01);
     EXPECT_DOUBLE_EQ(sitl.controller.max_speed_mps, 10.0);
     EXPECT_DOUBLE_EQ(sitl.controller.max_accel_mps2, 3.0);
     EXPECT_TRUE(sitl.controller.enable_position_velocity_feedforward);
     EXPECT_DOUBLE_EQ(sitl.visual_tracking.distance.d_exp_m, 10.0);
     EXPECT_EQ(sitl.handover.distance_lost_ms.count(), 3000);
+    // LoadPx4LinkConfig 与 LoadAppConfig 共享同一 extends+协议默认解析路径
+    const auto sitl_px4 =
+        drone::config::LoadPx4LinkConfig(config_dir + "/px4_sitl.json");
+    EXPECT_EQ(sitl_px4.transport, "udp");
+    EXPECT_EQ(sitl_px4.setpoint_send_interval.count(), 40);
+    EXPECT_EQ(sitl_px4.message_interval_requests.size(), 13u);
 
     const auto sitl_return =
         drone::config::LoadAppConfig(config_dir + "/px4_sitl_return.json", "/opt/drone");
     EXPECT_EQ(sitl_return.px4.transport, "udp");
     EXPECT_TRUE(sitl_return.interception.enabled);
-    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_NEAR(sitl_return.visual_tracking.camera.cx_px, 674.76, 0.01);
     EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.distance.d_exp_m, 4.0);
     EXPECT_DOUBLE_EQ(sitl_return.controller.max_speed_mps, 10.0);
 }

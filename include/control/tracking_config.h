@@ -23,6 +23,11 @@
 
 namespace drone::control {
 
+/// 视觉 Coast 纯预测（LOCKED + is_predicted）最长兜底时长下限（毫秒）：
+/// TrackingControlLaw 与 MissionStateMachine 共享本单一常量，避免两处各自硬编码 800ms
+/// 导致状态机与控制律对 Coast 超时口径分裂。实际封顶取 max(visual_stale_ms, 本常量)。
+inline constexpr std::int64_t kVisualCoastMaxFloorMs = 800;
+
 /// 航向通道模式（§4.2：位置式/速率式按 PX4 Offboard 实测选择）
 ///
 /// 默认速率式：yaw_rate 指令天然是相对量，无坐标系歧义。位置式输出为

@@ -124,6 +124,14 @@ uint8_t ReadUint8(const json& object, const char* key) {
     return static_cast<uint8_t>(value);
 }
 
+uint8_t ReadOptionalUint8(const json& object, const char* key,
+                          uint8_t default_value) {
+    if (object.find(key) == object.end()) {
+        return default_value;
+    }
+    return ReadUint8(object, key);
+}
+
 // 读取合法 UDP/TCP 端口（1~65535）。
 uint16_t ReadPort(const json& object, const char* key) {
     const int value = object.at(key).get<int>();
@@ -131,6 +139,14 @@ uint16_t ReadPort(const json& object, const char* key) {
         throw std::invalid_argument(std::string(key) + " 必须在 1~65535 之间");
     }
     return static_cast<uint16_t>(value);
+}
+
+uint16_t ReadOptionalPort(const json& object, const char* key,
+                          uint16_t default_value) {
+    if (object.find(key) == object.end()) {
+        return default_value;
+    }
+    return ReadPort(object, key);
 }
 
 // 读取正数毫秒值，用于各类心跳/遥测/超时/发送间隔。
@@ -440,15 +456,25 @@ std::string ResolveVideoOutputRtsp(
 }
 
 // 解析地面站配置节：身份、心跳、时间同步、目标协议、遥测发送周期、串口参数。
+// 协议固定项（地面站 255/190、MAVLink v2、TIMESYNC/target_input/send_interval_ms、
+// 串口 8N1 与读写超时）支持在 JSON 中省略并回退生产默认值；显式提供时仍严格校验。
 communication::GroundStationLinkConfig ParseGroundStationConfig(
     const json& root) {
     const json& ground = root.at("ground_station");
-    const json& serial = ground.at("serial");
-    const json& rates = ground.at("send_interval_ms");
-    const json& time_sync = ground.at("time_sync");
-    const json& target_input = ground.at("target_input");
+    const json serial = ground.value("serial", json::object());
+    const json rates = ground.value("send_interval_ms", json::object());
+    const json time_sync = ground.value("time_sync", json::object());
+    const json target_input = ground.value("target_input", json::object());
 
     communication::GroundStationLinkConfig config;
+    // 生产地面站默认遥测节拍（与 2026-11 定型值一致，覆盖头文件保守旧值）
+    config.gps_send_interval = std::chrono::milliseconds(200);
+    config.home_send_interval = std::chrono::milliseconds(1000);
+    config.serial.device = "/dev/ttyS6";
+    config.serial.baud_rate = 115200;
+    config.serial.read_timeout = std::chrono::milliseconds(20);
+    config.serial.write_timeout = std::chrono::milliseconds(100);
+
     // 飞机二元身份：system=同类型编号，component=功能类别（网捕25/火箭26/干扰27）。
     config.aircraft_system_id = ReadUint8(ground, "aircraft_system_id");
     config.aircraft_component_id = ReadUint8(ground, "aircraft_component_id");
@@ -456,178 +482,223 @@ communication::GroundStationLinkConfig ParseGroundStationConfig(
     config.aircraft_number = ReadUint8(ground, "aircraft_number");
     config.callsign = ground.at("callsign").get<std::string>();
     // 地面站固定来源，生产为 255/190（MAV_TYPE_GCS 心跳）。
-    config.ground_system_id = ReadUint8(ground, "ground_system_id");
-    config.ground_component_id = ReadUint8(ground, "ground_component_id");
-    config.mavlink_version = ReadUint8(ground, "mavlink_version");
-    config.heartbeat_send_interval =
-        ReadPositiveMilliseconds(ground, "heartbeat_send_interval_ms");
-    config.heartbeat_timeout =
-        ReadPositiveMilliseconds(ground, "heartbeat_timeout_ms");
+    config.ground_system_id =
+        ReadOptionalUint8(ground, "ground_system_id", config.ground_system_id);
+    config.ground_component_id = ReadOptionalUint8(ground, "ground_component_id",
+                                                   config.ground_component_id);
+    config.mavlink_version =
+        ReadOptionalUint8(ground, "mavlink_version", config.mavlink_version);
+    config.heartbeat_send_interval = ReadOptionalPositiveMilliseconds(
+        ground, "heartbeat_send_interval_ms", config.heartbeat_send_interval);
+    config.heartbeat_timeout = ReadOptionalPositiveMilliseconds(
+        ground, "heartbeat_timeout_ms", config.heartbeat_timeout);
     // TIMESYNC 第一阶段参数：采样周期、同步窗口、超时、RTT/offset 门限与样本窗口。
-    config.enable_time_sync = time_sync.at("enabled").get<bool>();
-    config.time_sync_acquire_interval =
-        ReadPositiveMilliseconds(time_sync, "acquire_interval_ms");
-    config.time_sync_steady_interval =
-        ReadPositiveMilliseconds(time_sync, "steady_interval_ms");
-    config.time_sync_timeout =
-        ReadPositiveMilliseconds(time_sync, "sync_timeout_ms");
-    config.time_sync_max_rtt =
-        ReadPositiveMilliseconds(time_sync, "max_rtt_ms");
-    config.time_sync_max_offset_jump =
-        ReadPositiveMilliseconds(time_sync, "max_offset_jump_ms");
-    // 样本数与窗口容量必须为正数，用于中位数估计与低 RTT 样本窗口。
-    const int64_t minimum_samples =
-        time_sync.at("minimum_samples").get<int64_t>();
-    const int64_t window_capacity =
-        time_sync.at("window_capacity").get<int64_t>();
-    if (minimum_samples <= 0 || window_capacity <= 0) {
-        throw std::invalid_argument("TIMESYNC样本数和窗口容量必须为正数");
-    }
-    config.time_sync_minimum_samples =
-        static_cast<std::size_t>(minimum_samples);
-    config.time_sync_window_capacity =
-        static_cast<std::size_t>(window_capacity);
+    config.enable_time_sync =
+        time_sync.value("enabled", config.enable_time_sync);
+    config.time_sync_acquire_interval = ReadOptionalPositiveMilliseconds(
+        time_sync, "acquire_interval_ms", config.time_sync_acquire_interval);
+    config.time_sync_steady_interval = ReadOptionalPositiveMilliseconds(
+        time_sync, "steady_interval_ms", config.time_sync_steady_interval);
+    config.time_sync_timeout = ReadOptionalPositiveMilliseconds(
+        time_sync, "sync_timeout_ms", config.time_sync_timeout);
+    config.time_sync_max_rtt = ReadOptionalPositiveMilliseconds(
+        time_sync, "max_rtt_ms", config.time_sync_max_rtt);
+    config.time_sync_max_offset_jump = ReadOptionalPositiveMilliseconds(
+        time_sync, "max_offset_jump_ms", config.time_sync_max_offset_jump);
+    config.time_sync_minimum_samples = ReadOptionalPositiveSize(
+        time_sync, "minimum_samples", config.time_sync_minimum_samples);
+    config.time_sync_window_capacity = ReadOptionalPositiveSize(
+        time_sync, "window_capacity", config.time_sync_window_capacity);
     // 目标 UPDATE/ACK 协议的有效期上下限、剩余有效/传输延迟/未来容忍门限。
-    config.target_minimum_valid_for =
-        ReadPositiveMilliseconds(target_input, "minimum_valid_for_ms");
-    config.target_maximum_valid_for =
-        ReadPositiveMilliseconds(target_input, "maximum_valid_for_ms");
-    config.target_minimum_remaining_valid =
-        ReadPositiveMilliseconds(target_input, "minimum_remaining_valid_ms");
-    config.target_maximum_transport_delay =
-        ReadPositiveMilliseconds(target_input, "maximum_transport_delay_ms");
-    config.target_future_tolerance =
-        ReadPositiveMilliseconds(target_input, "future_tolerance_ms");
+    config.target_minimum_valid_for = ReadOptionalPositiveMilliseconds(
+        target_input, "minimum_valid_for_ms", config.target_minimum_valid_for);
+    config.target_maximum_valid_for = ReadOptionalPositiveMilliseconds(
+        target_input, "maximum_valid_for_ms", config.target_maximum_valid_for);
+    config.target_minimum_remaining_valid = ReadOptionalPositiveMilliseconds(
+        target_input, "minimum_remaining_valid_ms",
+        config.target_minimum_remaining_valid);
+    config.target_maximum_transport_delay = ReadOptionalPositiveMilliseconds(
+        target_input, "maximum_transport_delay_ms",
+        config.target_maximum_transport_delay);
+    config.target_future_tolerance = ReadOptionalPositiveMilliseconds(
+        target_input, "future_tolerance_ms", config.target_future_tolerance);
     // 各类标准遥测的下行发送周期（毫秒），按 JSON 节流限频。
-    config.attitude_send_interval = ReadPositiveMilliseconds(rates, "attitude");
-    config.local_position_send_interval =
-        ReadPositiveMilliseconds(rates, "local_position");
-    config.global_position_send_interval =
-        ReadPositiveMilliseconds(rates, "global_position");
-    config.gps_send_interval = ReadPositiveMilliseconds(rates, "gps");
-    config.extended_state_send_interval =
-        ReadPositiveMilliseconds(rates, "extended_state");
-    config.system_status_send_interval =
-        ReadPositiveMilliseconds(rates, "system_status");
-    config.battery_send_interval = ReadPositiveMilliseconds(rates, "battery");
-    config.home_send_interval = ReadPositiveMilliseconds(rates, "home");
-    // 2026-12-03 P2-1：健康/任务状态周期此前读的是 `ground_station.status_send_interval_ms`，
-    // 而生产配置把这两项和其它遥测周期一起写在 `send_interval_ms` 里——现场改配置
-    // 不会生效，一直吃代码默认值（1000ms/500ms）。改为直接复用它。
+    config.attitude_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "attitude", config.attitude_send_interval);
+    config.local_position_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "local_position", config.local_position_send_interval);
+    config.global_position_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "global_position", config.global_position_send_interval);
+    config.gps_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "gps", config.gps_send_interval);
+    config.extended_state_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "extended_state", config.extended_state_send_interval);
+    config.system_status_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "system_status", config.system_status_send_interval);
+    config.battery_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "battery", config.battery_send_interval);
+    config.home_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "home", config.home_send_interval);
+    // 2026-12-03 P2-1：健康/任务状态周期与其它遥测周期同在 `send_interval_ms` 读取。
     config.health_status_send_interval = ReadOptionalPositiveMilliseconds(
         rates, "health", config.health_status_send_interval);
     config.mission_status_send_interval = ReadOptionalPositiveMilliseconds(
         rates, "mission", config.mission_status_send_interval);
 
     // 地面站订阅 PX4 FlightStateSnapshot 的队列容量。
-    const int64_t queue_capacity =
-        ground.at("flight_state_queue_capacity").get<int64_t>();
-    if (queue_capacity <= 0) {
-        throw std::invalid_argument("ground_station飞行状态队列容量必须为正数");
-    }
-    config.flight_state_queue_capacity =
-        static_cast<std::size_t>(queue_capacity);
+    config.flight_state_queue_capacity = ReadOptionalPositiveSize(
+        ground, "flight_state_queue_capacity",
+        config.flight_state_queue_capacity);
 
     // 地面站串口参数（如 /dev/ttyS6 @115200 8N1），parity 必须是单个字符 N/E/O。
-    config.serial.device = serial.at("device").get<std::string>();
-    config.serial.baud_rate = serial.at("baud_rate").get<int>();
-    config.serial.data_bits = ReadUint8(serial, "data_bits");
-    config.serial.stop_bits = ReadUint8(serial, "stop_bits");
-    const std::string parity = serial.at("parity").get<std::string>();
+    config.serial.device = serial.value("device", config.serial.device);
+    config.serial.baud_rate = serial.value("baud_rate", config.serial.baud_rate);
+    config.serial.data_bits =
+        ReadOptionalUint8(serial, "data_bits", config.serial.data_bits);
+    config.serial.stop_bits =
+        ReadOptionalUint8(serial, "stop_bits", config.serial.stop_bits);
+    const std::string parity =
+        serial.value("parity", std::string(1, config.serial.parity));
     if (parity.size() != 1) {
         throw std::invalid_argument(
             "ground_station.serial.parity必须是单个字符N/E/O");
     }
     config.serial.parity = parity.front();
-    config.serial.read_timeout =
-        ReadPositiveMilliseconds(serial, "read_timeout_ms");
-    config.serial.write_timeout =
-        ReadPositiveMilliseconds(serial, "write_timeout_ms");
+    config.serial.read_timeout = ReadOptionalPositiveMilliseconds(
+        serial, "read_timeout_ms", config.serial.read_timeout);
+    config.serial.write_timeout = ReadOptionalPositiveMilliseconds(
+        serial, "write_timeout_ms", config.serial.write_timeout);
     config.Validate();
     return config;
 }
 
 // 解析 PX4 配置节：传输方式、身份、心跳/遥测/命令/setpoint 参数与串口/UDP。
+// 协议固定项（1/191 → 1/1、MAVLink v2、PX4 1.17.0 默认遥测流表、串口 8N1、默认
+// SITL UDP 端口）支持在 JSON 中省略并回退生产默认值；显式提供时仍严格校验。
 communication::Px4LinkConfig ParsePx4Config(const json& root) {
     const json& px4 = root.at("px4");
-    const json& serial = px4.at("serial");
-    const json& udp = px4.at("udp");
+    const json serial = px4.value("serial", json::object());
+    const json udp = px4.value("udp", json::object());
 
     communication::Px4LinkConfig config;
-    config.transport = px4.at("transport").get<std::string>();
-    config.firmware_version = px4.at("firmware_version").get<std::string>();
+    // 生产 PX4 1.17.0 默认链路参数（与 2026-11 现网定型值一致）
+    config.setpoint_send_interval = std::chrono::milliseconds(40);
+    config.serial.device = "/dev/ttyS1";
+    config.serial.baud_rate = 921600;
+    config.serial.read_timeout = std::chrono::milliseconds(20);
+    config.serial.write_timeout = std::chrono::milliseconds(100);
+    config.udp.bind_address = "127.0.0.1";
+    config.udp.bind_port = 14540;
+    config.udp.remote_address = "127.0.0.1";
+    config.udp.remote_port = 14580;
+    config.udp.read_timeout = std::chrono::milliseconds(20);
+    config.udp.write_timeout = std::chrono::milliseconds(100);
+
+    config.transport = px4.value("transport", config.transport);
+    config.firmware_version =
+        px4.value("firmware_version", config.firmware_version);
     // 机载电脑身份（生产 1/191）与目标 PX4 身份（生产 1/1）。
-    config.onboard_system_id = ReadUint8(px4, "onboard_system_id");
-    config.onboard_component_id = ReadUint8(px4, "onboard_component_id");
-    config.target_system_id = ReadUint8(px4, "target_system_id");
-    config.target_component_id = ReadUint8(px4, "target_component_id");
-    config.mavlink_version = ReadUint8(px4, "mavlink_version");
-    config.heartbeat_send_interval =
-        ReadPositiveMilliseconds(px4, "heartbeat_send_interval_ms");
-    config.heartbeat_timeout = ReadPositiveMilliseconds(px4, "heartbeat_timeout_ms");
-    config.telemetry_timeout = ReadPositiveMilliseconds(px4, "telemetry_timeout_ms");
-    config.state_publish_interval =
-        ReadPositiveMilliseconds(px4, "state_publish_interval_ms");
-    config.reconnect_interval = ReadPositiveMilliseconds(px4, "reconnect_interval_ms");
-    config.command_ack_timeout =
-        ReadPositiveMilliseconds(px4, "command_ack_timeout_ms");
-    config.setpoint_send_interval =
-        ReadPositiveMilliseconds(px4, "setpoint_send_interval_ms");
-    config.setpoint_timeout = ReadPositiveMilliseconds(px4, "setpoint_timeout_ms");
+    config.onboard_system_id =
+        ReadOptionalUint8(px4, "onboard_system_id", config.onboard_system_id);
+    config.onboard_component_id = ReadOptionalUint8(px4, "onboard_component_id",
+                                                    config.onboard_component_id);
+    config.target_system_id =
+        ReadOptionalUint8(px4, "target_system_id", config.target_system_id);
+    config.target_component_id = ReadOptionalUint8(px4, "target_component_id",
+                                                   config.target_component_id);
+    config.mavlink_version =
+        ReadOptionalUint8(px4, "mavlink_version", config.mavlink_version);
+    config.heartbeat_send_interval = ReadOptionalPositiveMilliseconds(
+        px4, "heartbeat_send_interval_ms", config.heartbeat_send_interval);
+    config.heartbeat_timeout = ReadOptionalPositiveMilliseconds(
+        px4, "heartbeat_timeout_ms", config.heartbeat_timeout);
+    config.telemetry_timeout = ReadOptionalPositiveMilliseconds(
+        px4, "telemetry_timeout_ms", config.telemetry_timeout);
+    config.state_publish_interval = ReadOptionalPositiveMilliseconds(
+        px4, "state_publish_interval_ms", config.state_publish_interval);
+    config.reconnect_interval = ReadOptionalPositiveMilliseconds(
+        px4, "reconnect_interval_ms", config.reconnect_interval);
+    config.command_ack_timeout = ReadOptionalPositiveMilliseconds(
+        px4, "command_ack_timeout_ms", config.command_ack_timeout);
+    config.setpoint_send_interval = ReadOptionalPositiveMilliseconds(
+        px4, "setpoint_send_interval_ms", config.setpoint_send_interval);
+    config.setpoint_timeout = ReadOptionalPositiveMilliseconds(
+        px4, "setpoint_timeout_ms", config.setpoint_timeout);
 
     // setpoint 丢旧留新，command 有序队列；两者容量都必须为正数。
-    const int64_t setpoint_capacity =
-        px4.at("setpoint_queue_capacity").get<int64_t>();
-    const int64_t command_capacity =
-        px4.at("command_queue_capacity").get<int64_t>();
-    if (setpoint_capacity <= 0 || command_capacity <= 0) {
-        throw std::invalid_argument("PX4 setpoint/command队列容量必须为正数");
-    }
-    config.setpoint_queue_capacity = static_cast<std::size_t>(setpoint_capacity);
-    config.command_queue_capacity = static_cast<std::size_t>(command_capacity);
+    config.setpoint_queue_capacity = ReadOptionalPositiveSize(
+        px4, "setpoint_queue_capacity", config.setpoint_queue_capacity);
+    config.command_queue_capacity = ReadOptionalPositiveSize(
+        px4, "command_queue_capacity", config.command_queue_capacity);
 
-    // 一次性遥测请求：AUTOPILOT_VERSION / HOME_POSITION 等。
-    for (const auto& item : px4.at("one_shot_message_requests")) {
-        const int64_t message_id = item.get<int64_t>();
-        if (message_id < 0 || message_id > 0xFFFFFF) {
-            throw std::invalid_argument("one_shot_message_requests包含非法消息ID");
+    // 一次性遥测请求：AUTOPILOT_VERSION(148) / HOME_POSITION(242) / GPS_GLOBAL_ORIGIN(49)。
+    if (px4.contains("one_shot_message_requests")) {
+        for (const auto& item : px4.at("one_shot_message_requests")) {
+            const int64_t message_id = item.get<int64_t>();
+            if (message_id < 0 || message_id > 0xFFFFFF) {
+                throw std::invalid_argument(
+                    "one_shot_message_requests包含非法消息ID");
+            }
+            config.one_shot_message_requests.push_back(
+                static_cast<uint32_t>(message_id));
         }
-        config.one_shot_message_requests.push_back(static_cast<uint32_t>(message_id));
+    } else {
+        config.one_shot_message_requests = {148U, 242U, 49U};
     }
-    // 频率性遥测请求：按 message_id + interval_us 设置消息发送周期。
-    for (const auto& item : px4.at("message_interval_requests")) {
-        const int64_t message_id = item.at("message_id").get<int64_t>();
-        const int64_t interval_us = item.at("interval_us").get<int64_t>();
-        if (message_id < 0 || message_id > 0xFFFFFF || interval_us <= 0 ||
-            interval_us > std::numeric_limits<int32_t>::max()) {
-            throw std::invalid_argument("message_interval_requests包含非法ID或周期");
+    // 频率性遥测请求：PX4 1.17.0 生产标准流周期表（省略时默认加载，显式提供则整体替换）。
+    if (px4.contains("message_interval_requests")) {
+        for (const auto& item : px4.at("message_interval_requests")) {
+            const int64_t message_id = item.at("message_id").get<int64_t>();
+            const int64_t interval_us = item.at("interval_us").get<int64_t>();
+            if (message_id < 0 || message_id > 0xFFFFFF || interval_us <= 0 ||
+                interval_us > std::numeric_limits<int32_t>::max()) {
+                throw std::invalid_argument(
+                    "message_interval_requests包含非法ID或周期");
+            }
+            config.message_interval_requests.push_back(
+                {static_cast<uint32_t>(message_id),
+                 static_cast<int32_t>(interval_us)});
         }
-        config.message_interval_requests.push_back(
-            {static_cast<uint32_t>(message_id), static_cast<int32_t>(interval_us)});
+    } else {
+        config.message_interval_requests = {
+            {1U, 1000000},   {24U, 100000},  {30U, 40000},   {32U, 40000},
+            {33U, 200000},   {65U, 200000},  {147U, 1000000}, {245U, 500000},
+            {49U, 1000000},  {141U, 200000}, {230U, 200000}, {241U, 1000000},
+            {132U, 100000},
+        };
     }
 
-    // PX4 生产串口参数（/dev/ttyS1 @115200 8N1）。
-    config.serial.device = serial.at("device").get<std::string>();
-    config.serial.baud_rate = serial.at("baud_rate").get<int>();
-    config.serial.data_bits = ReadUint8(serial, "data_bits");
-    config.serial.stop_bits = ReadUint8(serial, "stop_bits");
-    const std::string parity = serial.at("parity").get<std::string>();
+    // PX4 生产串口参数（/dev/ttyS1 @921600 8N1）。
+    config.serial.device = serial.value("device", config.serial.device);
+    config.serial.baud_rate = serial.value("baud_rate", config.serial.baud_rate);
+    config.serial.data_bits =
+        ReadOptionalUint8(serial, "data_bits", config.serial.data_bits);
+    config.serial.stop_bits =
+        ReadOptionalUint8(serial, "stop_bits", config.serial.stop_bits);
+    const std::string parity =
+        serial.value("parity", std::string(1, config.serial.parity));
     if (parity.size() != 1) {
         throw std::invalid_argument("px4.serial.parity必须是单个字符N/E/O");
     }
     config.serial.parity = parity.front();
-    config.serial.read_timeout =
-        ReadPositiveMilliseconds(serial, "read_timeout_ms");
-    config.serial.write_timeout =
-        ReadPositiveMilliseconds(serial, "write_timeout_ms");
+    config.serial.read_timeout = ReadOptionalPositiveMilliseconds(
+        serial, "read_timeout_ms", config.serial.read_timeout);
+    config.serial.write_timeout = ReadOptionalPositiveMilliseconds(
+        serial, "write_timeout_ms", config.serial.write_timeout);
 
-    // SITL / 网络数传的 UDP 参数；生产默认 transport=serial 时此节仅作校验用。
-    config.udp.bind_address = udp.at("bind_address").get<std::string>();
-    config.udp.bind_port = ReadPort(udp, "bind_port");
-    config.udp.remote_address = udp.at("remote_address").get<std::string>();
-    config.udp.remote_port = ReadPort(udp, "remote_port");
-    config.udp.read_timeout = ReadPositiveMilliseconds(udp, "read_timeout_ms");
-    config.udp.write_timeout = ReadPositiveMilliseconds(udp, "write_timeout_ms");
+    // SITL / 网络数传的 UDP 参数；生产默认 transport=serial 时允许省略。
+    config.udp.bind_address =
+        udp.value("bind_address", config.udp.bind_address);
+    config.udp.bind_port =
+        ReadOptionalPort(udp, "bind_port", config.udp.bind_port);
+    config.udp.remote_address =
+        udp.value("remote_address", config.udp.remote_address);
+    config.udp.remote_port =
+        ReadOptionalPort(udp, "remote_port", config.udp.remote_port);
+    config.udp.read_timeout = ReadOptionalPositiveMilliseconds(
+        udp, "read_timeout_ms", config.udp.read_timeout);
+    config.udp.write_timeout = ReadOptionalPositiveMilliseconds(
+        udp, "write_timeout_ms", config.udp.write_timeout);
     config.Validate();
     return config;
 }
@@ -1912,9 +1983,13 @@ AppConfig LoadAppConfig(const std::string& path,
         config.stereo_ranger.summary_log_interval);
     config.stereo_ranger.Validate();
 
-    // 视觉跟踪控制律（影子）：全部字段可选，缺席用默认值（camera 组默认值即
-    // 2026-09-23 标定实测）；Validate 做跨字段校验。
+    // 视觉跟踪控制律：全部字段可选；开启双目测距且未显式提供 visual_tracking.camera 时，
+    // 在校正矩阵加载后直接从 K_ref 自动派生（单一真源，避免手抄错眼）。
     const json visual_tracking = root.value("visual_tracking", json::object());
+    const bool explicit_vt_camera =
+        visual_tracking.contains("camera") &&
+        visual_tracking.at("camera").is_object() &&
+        !visual_tracking.at("camera").empty();
     {
         const json control = visual_tracking.value("control", json::object());
         config.visual_tracking.control.frequency_hz = ReadOptionalPositiveDouble(
@@ -2082,6 +2157,17 @@ AppConfig LoadAppConfig(const std::string& path,
                 "visual_tracking.distance.d_exp_m 必须落在 "
                 "interception.min_range_m~max_range_m 内（S7 保持距离须在 S9 入口窗口）");
         }
+        if (config.visual_tracking.distance.no_distance_action ==
+                control::NoDistanceAction::kExit &&
+            config.visual_tracking.distance.no_distance_exit_grace_ms >=
+                config.handover.distance_lost_ms.count()) {
+            SPDLOG_WARN(
+                "配置提示: visual_tracking.distance.no_distance_exit_grace_ms={}ms "
+                "不小于 handover.distance_lost_ms={}ms，S7 持续无距时会先由状态机退回 S5，"
+                "kNoDistanceExit 不会抢先触发",
+                config.visual_tracking.distance.no_distance_exit_grace_ms,
+                config.handover.distance_lost_ms.count());
+        }
     }
 
     if (root.find("ground_station") != root.end()) {
@@ -2164,29 +2250,43 @@ AppConfig LoadAppConfig(const std::string& path,
                 ")与 UVC 单目尺寸(" + std::to_string(single_eye_width) + "x" +
                 std::to_string(single_eye_height) + ")不一致");
         }
-        const auto& vt_cam = config.visual_tracking.camera;
-        if (vt_cam.image_width != config.stereo_rectify.view_width ||
-            vt_cam.image_height != config.stereo_rectify.view_height) {
-            throw std::invalid_argument(
-                "visual_tracking.camera 分辨率(" +
-                std::to_string(vt_cam.image_width) + "x" +
-                std::to_string(vt_cam.image_height) +
-                ")与双目校正矩阵尺寸(" +
-                std::to_string(config.stereo_rectify.view_width) + "x" +
-                std::to_string(config.stereo_rectify.view_height) + ")不一致");
-        }
-        constexpr double kIntrinsicTolerancePx = 1.0;
-        const double ref_fx = config.stereo_rectify.k_ref[0];
-        const double ref_fy = config.stereo_rectify.k_ref[4];
-        const double ref_cx = config.stereo_rectify.k_ref[2];
-        const double ref_cy = config.stereo_rectify.k_ref[5];
-        if (std::fabs(vt_cam.fx_px - ref_fx) > kIntrinsicTolerancePx ||
-            std::fabs(vt_cam.fy_px - ref_fy) > kIntrinsicTolerancePx ||
-            std::fabs(vt_cam.cx_px - ref_cx) > kIntrinsicTolerancePx ||
-            std::fabs(vt_cam.cy_px - ref_cy) > kIntrinsicTolerancePx) {
-            throw std::invalid_argument(
-                "visual_tracking.camera 内参与双目校正矩阵基准目 K_ref（物理左目）不一致"
-                "（误差超 1.0px，请核对是否误填了物理右目 K_aux 或换档未重标定）");
+        if (!explicit_vt_camera) {
+            // 单一真源派生：未显式填写 visual_tracking.camera 时直接从校正矩阵基准目 K_ref
+            // （物理左目 = 左目 Topic）填充，彻底消除双源手抄漂移。
+            config.visual_tracking.camera.image_width =
+                config.stereo_rectify.view_width;
+            config.visual_tracking.camera.image_height =
+                config.stereo_rectify.view_height;
+            config.visual_tracking.camera.fx_px = config.stereo_rectify.k_ref[0];
+            config.visual_tracking.camera.fy_px = config.stereo_rectify.k_ref[4];
+            config.visual_tracking.camera.cx_px = config.stereo_rectify.k_ref[2];
+            config.visual_tracking.camera.cy_px = config.stereo_rectify.k_ref[5];
+            config.visual_tracking.Validate();
+        } else {
+            const auto& vt_cam = config.visual_tracking.camera;
+            if (vt_cam.image_width != config.stereo_rectify.view_width ||
+                vt_cam.image_height != config.stereo_rectify.view_height) {
+                throw std::invalid_argument(
+                    "visual_tracking.camera 分辨率(" +
+                    std::to_string(vt_cam.image_width) + "x" +
+                    std::to_string(vt_cam.image_height) +
+                    ")与双目校正矩阵尺寸(" +
+                    std::to_string(config.stereo_rectify.view_width) + "x" +
+                    std::to_string(config.stereo_rectify.view_height) + ")不一致");
+            }
+            constexpr double kIntrinsicTolerancePx = 1.0;
+            const double ref_fx = config.stereo_rectify.k_ref[0];
+            const double ref_fy = config.stereo_rectify.k_ref[4];
+            const double ref_cx = config.stereo_rectify.k_ref[2];
+            const double ref_cy = config.stereo_rectify.k_ref[5];
+            if (std::fabs(vt_cam.fx_px - ref_fx) > kIntrinsicTolerancePx ||
+                std::fabs(vt_cam.fy_px - ref_fy) > kIntrinsicTolerancePx ||
+                std::fabs(vt_cam.cx_px - ref_cx) > kIntrinsicTolerancePx ||
+                std::fabs(vt_cam.cy_px - ref_cy) > kIntrinsicTolerancePx) {
+                throw std::invalid_argument(
+                    "visual_tracking.camera 内参与双目校正矩阵基准目 K_ref（物理左目）不一致"
+                    "（误差超 1.0px，请核对是否误填了物理右目 K_aux 或换档未重标定）");
+            }
         }
     }
     // 围栏区域缓存路径按可执行文件目录解析（与 config.h 注释及 models/ 口径一致，
@@ -2280,11 +2380,37 @@ AppConfig LoadAppConfig(const std::string& path,
     config.video_sender.encode.codec = video.value("output_codec", std::string("h264"));
     config.video_sender.encode.prefer_hardware =
         video.value("prefer_hardware_encode", true);
+    // UVC+双目拆分时图传输出分辨率与帧率默认继承单目采集尺寸与 uvc_fps（单一真源，
+    // 消除缺省 1920x1080 丢帧及 uvc_fps=30 vs fps=25 导致的 PTS 漂移）。
+    const int default_encode_width =
+        (config.video_source.camera_source == "uvc" &&
+         config.video_source.stereo_split)
+            ? static_cast<int>(config.uvc_camera.width / 2)
+            : 1920;
+    const int default_encode_height =
+        (config.video_source.camera_source == "uvc" &&
+         config.video_source.stereo_split)
+            ? static_cast<int>(config.uvc_camera.height)
+            : 1080;
+    const int default_encode_fps =
+        config.video_source.camera_source == "uvc"
+            ? static_cast<int>(config.uvc_camera.fps)
+            : 25;
     config.video_sender.encode.width = static_cast<uint32_t>(
-        ReadOptionalPositiveInt(video, "width", 1920));
+        ReadOptionalPositiveInt(video, "width", default_encode_width));
     config.video_sender.encode.height = static_cast<uint32_t>(
-        ReadOptionalPositiveInt(video, "height", 1080));
-    config.video_sender.encode.fps = ReadOptionalPositiveInt(video, "fps", 25);
+        ReadOptionalPositiveInt(video, "height", default_encode_height));
+    config.video_sender.encode.fps =
+        ReadOptionalPositiveInt(video, "fps", default_encode_fps);
+    if (config.runtime.enable_video &&
+        config.video_source.camera_source == "uvc" &&
+        static_cast<std::uint32_t>(config.video_sender.encode.fps) !=
+            config.uvc_camera.fps) {
+        SPDLOG_WARN(
+            "配置提示: video.fps={} 与 video.uvc_fps={} 不一致，编码器按帧序号打 PTS 时"
+            "可能导致 RTSP 时间流速漂移与缓冲堆积",
+            config.video_sender.encode.fps, config.uvc_camera.fps);
+    }
     {
         const int64_t bitrate = video.value("bitrate", 6LL * 1024 * 1024);
         if (bitrate <= 0) {
@@ -2337,6 +2463,11 @@ AppConfig LoadAppConfig(const std::string& path,
                     config.ground_station.heartbeat_timeout.count());
     }
     return config;
+}
+
+communication::Px4LinkConfig LoadPx4LinkConfig(const std::string& path) {
+    const json root = LoadJsonWithExtends(path);
+    return ParsePx4Config(root);
 }
 
 }  // namespace drone::config

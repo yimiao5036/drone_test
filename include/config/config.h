@@ -572,4 +572,8 @@ std::string ResolveConfigPath(const std::string& executable_directory,
 AppConfig LoadAppConfig(const std::string& path,
                         const std::string& executable_directory);
 
+/// 单独加载并校验 PX4 链路配置（支持 `extends` 继承与协议字段默认值），
+/// 供 `px4_link_smoke` 等工具与主程序共用同一解析逻辑，避免重复维护两套解析器。
+communication::Px4LinkConfig LoadPx4LinkConfig(const std::string& path);
+
 }  // namespace drone::config
