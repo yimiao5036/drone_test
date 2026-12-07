@@ -404,6 +404,41 @@ TEST_F(FlightControllerPipelineTest, UnknownControlSourceTreatedAsSafe) {
     EXPECT_FLOAT_EQ(out->z, 0.f);
 }
 
+TEST_F(FlightControllerPipelineTest,
+       BrakeHoverRampsSmoothlyFromVelocityWithinAccelLimit) {
+    // 回归用例（2026-12-07 SITL stage4-mission）：S7 速度跟踪中收到 kBrakeHover，
+    // 必须按 max_accel_mps2 经 slew 平滑减速至 0，不得单拍硬跳零突破加速度上限。
+    auto vel = MakeVelocityIntent(1.0, 0.0, 0.0);
+    vel.control_source = 1;
+    PublishIntent(vel);
+    for (int i = 0; i < 60; ++i) {
+        Tick();  // 收敛到 vx=1.0
+    }
+    double prev = 0.0;
+    while (auto out = TakeOutput()) {
+        prev = out->x;
+    }
+    ASSERT_NEAR(prev, 1.0, 1e-3);
+
+    common::ControlIntent brake;
+    brake.type = common::ControlIntentType::kBrakeHover;
+    brake.control_source = 1;
+    PublishIntent(brake);
+
+    for (int i = 0; i < 60; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_EQ(out->type, common::SetpointType::kVelocity);
+        EXPECT_TRUE(out->valid);
+        EXPECT_LE(std::fabs(static_cast<double>(out->x) - prev), kMaxStep + 1e-6)
+            << "kBrakeHover 第 " << i << " 拍减速度突破 max_accel_mps2";
+        EXPECT_LE(out->x, prev + 1e-6);
+        prev = out->x;
+    }
+    EXPECT_NEAR(prev, 0.0, 1e-5);
+}
+
 TEST_F(FlightControllerPipelineTest, PositionGuidePassthrough) {
     // 位置式（S5 远端引导）：限幅透传、不 slew、类型映射正确；
     // 完整联调测试归 Task 7

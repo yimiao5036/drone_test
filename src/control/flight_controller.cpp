@@ -610,7 +610,43 @@ private:
         }
     }
 
-    /// 发布零速刹停设定值：速度三分量为 0、valid=true。
+    /// ACTIVE 态下的判丢/悬停刹车意图（如 S7 短期 LOST）：
+    /// - 上一拍为速度式输出时，按 max_accel_mps2 经 slew 平滑减速至 0，避免高速追击
+    ///   瞬态丢目标时单拍硬跳零引发剧烈抬头与超限加速度（2026-12-07 SITL G3 实测定位）；
+    /// - 上一拍非速度式（位置/首拍）时直接输出零速并复位 slew。
+    /// 注：COAST 意图超龄紧急兜底仍直接走 PublishBrake 立即归零。
+    void PublishBrakeHover(const common::ControlIntent& intent, uint64_t now_ms) {
+        const bool from_velocity =
+            last_output_.type == common::SetpointType::kVelocity;
+        if (!from_velocity) {
+            last_source_ = intent.control_source;
+            last_type_ = intent.type;
+            PublishBrake(now_ms);
+            return;
+        }
+        if (intent.control_source != last_source_ || intent.type != last_type_) {
+            vx_slew_ = SlewRateLimiter(config_.max_accel_mps2, last_output_.x);
+            vy_slew_ = SlewRateLimiter(config_.max_accel_mps2, last_output_.y);
+            vz_slew_ = SlewRateLimiter(config_.max_accel_mps2, last_output_.z);
+        }
+        double dt_s = static_cast<double>(config_.period.count()) / 1000.0;
+        if (now_ms <= last_output_ms_) {
+            dt_s = 0.0;  // 时钟回退：冻结输出，保持上一值
+        }
+        common::Px4Setpoint setpoint;
+        setpoint.type = common::SetpointType::kVelocity;
+        setpoint.x = static_cast<float>(vx_slew_.Limit(0.0, dt_s));
+        setpoint.y = static_cast<float>(vy_slew_.Limit(0.0, dt_s));
+        setpoint.z = static_cast<float>(vz_slew_.Limit(0.0, dt_s));
+        setpoint.valid = true;
+        guide_valid_ = false;  // 刹车后位置引导点失效，恢复时从实际位置起步
+        last_source_ = intent.control_source;
+        last_type_ = intent.type;
+        last_output_ = setpoint;
+        Publish(std::move(setpoint), now_ms);
+    }
+
+    /// 发布零速刹停设定值：速度三分量为 0、valid=true（用于 COAST 紧急刹车）。
     /// 刹车后 slew 状态归零，保证恢复跟踪后指令从零渐变
     /// （SlewRateLimiter::Reset 语义，S6 首条指令突变抑制）。
     void PublishBrake(uint64_t now_ms) {
@@ -662,7 +698,7 @@ private:
                 PublishVelocity(intent, now_ms);
                 return;
             case common::ControlIntentType::kBrakeHover:
-                PublishBrake(now_ms);
+                PublishBrakeHover(intent, now_ms);
                 return;
             case common::ControlIntentType::kPositionGuide:
             case common::ControlIntentType::kTakeoff:
