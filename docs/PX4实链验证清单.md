@@ -144,9 +144,7 @@ echo "退出码=$?"
 
 ## 7. 阶段四控制接入门禁（2026-10-14 建立）
 
-本节收录阶段四控制接入路径（设计稿
-`docs/superpowers/specs/2026-10-13-阶段四控制接入路径-design.md`，实现 T1~T12）
-的门禁执行清单。**SITL 门禁（G1~G3）与实机分离**：不接真实 PX4，UDP 连 PX4 SITL。
+本节收录阶段四控制接入路径（实现 T1~T12）的门禁执行清单。**SITL 门禁（G1~G3）与实机分离**：不接真实 PX4，UDP 连 PX4 SITL。
 
 ### 7.1 SITL 门禁实跑（线下执行项）
 
@@ -179,7 +177,7 @@ v1.17.0 + Gazebo Harmonic 8.15 + `~/drone_test` 构建）；启动命令与前�
 |---|---|---|---|
 | 1 | G0~G4 全部通过 | 本文件 §7.1/§7.3 + `docs/开发进度.md` | ✅ 2026-10-28（G0 单测 604/604；G1~G3 SITL 全 PASS；G4-1~G4-5 全绿） |
 | 2 | 双目测距卷尺级精度验收 + fxB 绝对精度对齐 | 独立测试工程结论回填 | 🟡 调试期非阻塞（**2026-10-29 维护者裁决**：双目现在可用，不需要很高精度）。现状：室外 <8m 近距有效占比 99.2%（2026-10-20）；卷尺级/fxB 对齐未做，误差会让 S7 的 `d_exp=6m` 实际落在 5~7m 量级、S9 射程判据同量级偏差。**转正式打靶前必须复核** |
-| 3 | 控制律参数整定完成（非占位值：heading.gain / vertical.vz_gain / distance PID） | SITL/回放整定记录 | ✅ 2026-10-14（SITL `--sitl-stage4-tune` 五轮整定，全指标达标；终值 heading.gain=0.9、vz_gain=0.1、distance 0.5/0.05/0.1；记录与证据见 `include/control/tracking_control_law.md` §7 + `tools/tune_evidence/`；`d_exp` 已于 2026-11-11 定为 6.0m，调参后需按 6m 复跑零过冲） |
+| 3 | 控制律参数整定完成（非占位值：heading.gain / vertical.vz_gain / distance PID） | SITL/回放整定记录 | ✅ 2026-10-14（SITL `--sitl-stage4-tune` 五轮整定，全指标达标；终值 heading.gain=0.9、vz_gain=0.1、distance 0.5/0.05/0.1；证据见 `tools/tune_evidence/`；`d_exp` 已于 2026-11-30 定为 4.0m） |
 | 4 | 相机安装外参标定（消除全 0 准直假设，`target_estimator.visual.mount_*`） | 标定参数入库 | 🟡 调试期非阻塞（**2026-10-29 维护者裁决**：双目非固定安装、正在调试，平视向前即满足）。当前 `mount_*` 全 0 = 光轴与机体 +X 重合；双目架改动后若出现系统性左右偏，再补标定 |
 | 5 | 围栏参数按试飞场地冻结（`controller.max_radius_m/max_altitude_m`） | **改为场次操作** | 🟡 已由地面站接管（2026-10-29 维护者裁决）：每场起飞前在 Web「共享区域」划多边形 → `65018` 下发 → 机载 `config/zone.json` 缓存并自治执行；**同日傍晚圆形兜底围栏（100m/30m）已按维护者要求删除**，围栏只有多边形一种，无区域时不做几何钳制（靠 65019 `no_zone` 观测 + PX4 侧参数兜底），`fence.enabled` 默认改为开启 |
 | 6 | 室外实链只读验证通过（状态机越自检、NED 观测正常） | 本文件 §4/§6 回填 | ✅ 2026-10-15（SELF_CHECK→READY 两会话复现；目标 UPDATE→估计器出 NED→GPS_APPROACH；Home 漂移对照坐实 PX4/GNSS 侧行为；链路余量无超时。双目 0% 已于 2026-10-20 定位为超出 ≈7.95m 量程，<8m 近距有效占比 99.2%；卷尺级精度仍待验收。Web 地图视野修复待复核） |
@@ -271,7 +269,7 @@ echo "退出码=$?"
 
 ### 7.4 多机任务分配与自动起飞门禁（2026-10-22 建立）
 
-设计/协议见 `docs/superpowers/specs/2026-10-22-多机任务分配与自动起飞-design.md`。
+协议与状态机口径见 `docs/地面站目标位置与时间同步协议.md` 与 `docs/状态机设计.md`。
 机载已实现 65014/65015/65013 v2、`MissionAssignmentTracker`、S2→S3→S4→S5、
 `FlightController::kBootstrap` 与电池守卫。**SITL 专项 2026-10-22 已实跑**；
 台架（拆桨）与 G5 仍未执行。

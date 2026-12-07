@@ -20,22 +20,18 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINE_SOURCE = ROOT / "docs" / "README.md"
 BASELINE_RE = re.compile(r"当前基线：(\d+/\d+)")
 
-# 当前基线必须一致的位置（docs/README.md 是唯一源，不在此列表内）。
+# 当前基线必须一致的位置（docs/README.md 是唯一源；其余文档统一引用 docs/README.md，不再多处抄写）。
 # 只含日常维护的当前文档；docs/archive/ 属历史材料，已冻结、不参与基线同步。
 BASELINE_TARGETS = [
-    "README.md",
-    "docs/模块索引.md",
-    "docs/项目总览与数据流.md",
     "docs/开发进度.md",
-    "docs/部署与打包.md",
-    "docs/故障排查手册.md",
 ]
 
-# 检查相对链接的当前文档；archive/ 与 superpowers/ 属历史材料，不纳入日常链接门禁。
+# 检查相对链接的当前文档；archive/ 属历史材料，不纳入日常链接门禁。
 LINK_TARGETS = [
     "README.md",
     "AGENTS.md",
     "docs/README.md",
+    "docs/运行模式与模块状态定义.md",
     "docs/开发进度.md",
     "docs/开发历史.md",
     "docs/项目总览与数据流.md",
@@ -46,14 +42,12 @@ LINK_TARGETS = [
     "docs/部署与打包.md",
     "docs/状态机设计.md",
     "docs/物理追踪思路.md",
+    "docs/追踪算法-接近段速度律实现说明-2026-11-11.md",
+    "docs/降落与估计器保护重构方案-2026-11-25.md",
     "docs/电源与失效保护设计.md",
     "docs/多机身份与功能寻址设计.md",
     "docs/地面站目标位置与时间同步协议.md",
-    "docs/方案C锚点基准实施清单.md",
-    "docs/S5运动目标追踪改进方案.md",
     "docs/双目深度估计思路.md",
-    "docs/双目硬件事实确认记录.md",
-    "docs/视觉追踪技术路线.md",
     "docs/PX4实链验证清单.md",
     "docs/archive/README.md",
 ]
@@ -87,7 +81,7 @@ CHANGED_RULES = [
     ("src/application/", [
         "docs/项目总览与数据流.md", "docs/开发进度.md",
     ]),
-    ("tests/", ["docs/README.md（当前基线）", "docs/开发进度.md", "docs/故障排查手册.md"]),
+    ("tests/", ["docs/README.md（当前基线）", "docs/开发进度.md"]),
     ("config/config.json", ["docs/部署与打包.md", "docs/开发进度.md"]),
 ]
 

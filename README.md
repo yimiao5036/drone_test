@@ -128,7 +128,7 @@ drone_test/
 # 主工程构建与全量验证
 cmake -S . -B build
 cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure     # 941/941
+ctest --test-dir build --output-on-failure     # 最新基线见 docs/README.md
 python3 tools/check_docs.py                    # 文档基线/链接检查
 ./build/drone_control                          # 生成 logs/0001_xxx.log
 ./build/drone_control --config /路径/config.json
