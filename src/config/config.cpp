@@ -1366,16 +1366,20 @@ AppConfig LoadAppConfig(const std::string& path,
         throw std::invalid_argument(
             "handover.lock_frames 已更名为 handover.enter_s6_lock_frames，请更新配置");
     }
-    config.handover.enter_s6_lock_frames = handover.value(
-        "enter_s6_lock_frames", config.handover.enter_s6_lock_frames);
+    config.handover.enter_s6_lock_frames = static_cast<uint32_t>(
+        ReadOptionalPositiveInt(
+            handover, "enter_s6_lock_frames",
+            static_cast<int>(config.handover.enter_s6_lock_frames)));
     config.handover.fow_margin_deg = ReadOptionalPositiveDouble(
         handover, "fow_margin_deg", config.handover.fow_margin_deg);
     config.handover.innovation_gate_m = ReadOptionalPositiveDouble(
         handover, "innovation_gate_m", config.handover.innovation_gate_m);
     config.handover.timeout = ReadOptionalPositiveMilliseconds(
         handover, "timeout_ms", config.handover.timeout);
-    config.handover.exit_lost_frames =
-        handover.value("exit_lost_frames", config.handover.exit_lost_frames);
+    config.handover.exit_lost_frames = static_cast<uint32_t>(
+        ReadOptionalPositiveInt(
+            handover, "exit_lost_frames",
+            static_cast<int>(config.handover.exit_lost_frames)));
     config.handover.distance_lost_ms = ReadOptionalPositiveMilliseconds(
         handover, "distance_lost_ms", config.handover.distance_lost_ms);
     // 到点判定与"到点后视觉未识别"（2026-11-05）：半径用正数读取，保持/告警
@@ -1677,9 +1681,16 @@ AppConfig LoadAppConfig(const std::string& path,
             config.fence.target_outside_release_hold);
     config.fence.follow_zone_action =
         fence.value("follow_zone_action", config.fence.follow_zone_action);
-    config.fence.violation_action = static_cast<common::FenceAction>(
-        fence.value("violation_action",
-                    static_cast<int>(config.fence.violation_action)));
+    {
+        const int violation_action = fence.value(
+            "violation_action", static_cast<int>(config.fence.violation_action));
+        if (violation_action < 0 ||
+            violation_action > static_cast<int>(common::FenceAction::kLand)) {
+            throw std::invalid_argument("fence.violation_action 必须为 0/1/2");
+        }
+        config.fence.violation_action =
+            static_cast<common::FenceAction>(violation_action);
+    }
     config.fence.status_period = ReadOptionalPositiveMilliseconds(
         fence, "status_period_ms", config.fence.status_period);
     config.fence.report_period = ReadOptionalPositiveMilliseconds(
@@ -1697,8 +1708,20 @@ AppConfig LoadAppConfig(const std::string& path,
         fence, "default_zone_id", config.fence.default_zone_id);
     config.fence.default_version = ReadOptionalUint16(
         fence, "default_version", config.fence.default_version);
-    config.fence.default_action = static_cast<common::FenceAction>(
-        fence.value("default_action", static_cast<int>(config.fence.default_action)));
+    {
+        // 先按 int 校验再转 uint8_t 枚举，避免 256/257/负数截断回绕绕过越界检查。
+        const int default_action = fence.value(
+            "default_action", static_cast<int>(config.fence.default_action));
+        if (default_action < 0 ||
+            default_action > static_cast<int>(common::FenceAction::kLand)) {
+            SPDLOG_WARN("fence.default_action={} 越界，回退 return(1)",
+                        default_action);
+            config.fence.default_action = common::FenceAction::kReturn;
+        } else {
+            config.fence.default_action =
+                static_cast<common::FenceAction>(default_action);
+        }
+    }
     NormalizeFenceDefaults(config.fence);
     config.fence.Validate();
     // 控制器钳制余量与围栏配置保持单一真源：FlightController 不读 fence 节。
@@ -2125,6 +2148,46 @@ AppConfig LoadAppConfig(const std::string& path,
             ConfigDirectoryOf(path), config.stereo_ranger.rectify_matrices_path);
         config.stereo_rectify =
             LoadStereoRectifyMatrices(config.stereo_ranger.rectify_matrices_path);
+        // 单目分辨率与物理左目内参（K_ref）加载期交叉校验（2026-12-07 审计修复）：
+        // 1) UVC SBS 拆出的单目分辨率必须与校正矩阵 view 尺寸一致；
+        // 2) visual_tracking.camera 必须与校正矩阵的基准目（K_ref = SBS 右半 = 物理左目）
+        //    一致（容差 1.0px，兼容 JSON 两位小数四舍五入），杜绝手抄错眼（如 K_aux 偏 54px）
+        //    或换档未重标定导致的系统性瞄准偏置。
+        const int single_eye_width = static_cast<int>(config.uvc_camera.width / 2);
+        const int single_eye_height = static_cast<int>(config.uvc_camera.height);
+        if (config.stereo_rectify.view_width != single_eye_width ||
+            config.stereo_rectify.view_height != single_eye_height) {
+            throw std::invalid_argument(
+                "双目校正矩阵尺寸(" +
+                std::to_string(config.stereo_rectify.view_width) + "x" +
+                std::to_string(config.stereo_rectify.view_height) +
+                ")与 UVC 单目尺寸(" + std::to_string(single_eye_width) + "x" +
+                std::to_string(single_eye_height) + ")不一致");
+        }
+        const auto& vt_cam = config.visual_tracking.camera;
+        if (vt_cam.image_width != config.stereo_rectify.view_width ||
+            vt_cam.image_height != config.stereo_rectify.view_height) {
+            throw std::invalid_argument(
+                "visual_tracking.camera 分辨率(" +
+                std::to_string(vt_cam.image_width) + "x" +
+                std::to_string(vt_cam.image_height) +
+                ")与双目校正矩阵尺寸(" +
+                std::to_string(config.stereo_rectify.view_width) + "x" +
+                std::to_string(config.stereo_rectify.view_height) + ")不一致");
+        }
+        constexpr double kIntrinsicTolerancePx = 1.0;
+        const double ref_fx = config.stereo_rectify.k_ref[0];
+        const double ref_fy = config.stereo_rectify.k_ref[4];
+        const double ref_cx = config.stereo_rectify.k_ref[2];
+        const double ref_cy = config.stereo_rectify.k_ref[5];
+        if (std::fabs(vt_cam.fx_px - ref_fx) > kIntrinsicTolerancePx ||
+            std::fabs(vt_cam.fy_px - ref_fy) > kIntrinsicTolerancePx ||
+            std::fabs(vt_cam.cx_px - ref_cx) > kIntrinsicTolerancePx ||
+            std::fabs(vt_cam.cy_px - ref_cy) > kIntrinsicTolerancePx) {
+            throw std::invalid_argument(
+                "visual_tracking.camera 内参与双目校正矩阵基准目 K_ref（物理左目）不一致"
+                "（误差超 1.0px，请核对是否误填了物理右目 K_aux 或换档未重标定）");
+        }
     }
     // 围栏区域缓存路径按可执行文件目录解析（与 config.h 注释及 models/ 口径一致，
     // 例如 "config/zone.json" → "<exe>/config/zone.json"，避免二次拼接成
@@ -2150,10 +2213,10 @@ AppConfig LoadAppConfig(const std::string& path,
     config.camera.reconnect_delay = std::chrono::milliseconds(
         video.value("reconnect_delay_ms", 3000));
 
-    config.decoder.pool_capacity = static_cast<std::size_t>(
-        video.value("decoder_pool_capacity", 16));
+    config.decoder.pool_capacity =
+        ReadOptionalPositiveSize(video, "decoder_pool_capacity", 16);
     config.decoder.stride_alignment = static_cast<uint32_t>(
-        video.value("stride_alignment", 64));
+        ReadOptionalPositiveInt(video, "stride_alignment", 64));
     // 2026-12-03 P2-1：`video.stride_alignment` / `video.reconnect_delay_ms` 是
     // 视频链路唯二的水平 stride 与重连间隔来源，此前只写进了 RTSP 侧
     // （decoder/compositor/camera），UVC 采集（`uvc_camera`）与双目拆分
@@ -2171,8 +2234,8 @@ AppConfig LoadAppConfig(const std::string& path,
         executable_directory);
     config.yolo.conf_threshold = yolo.value("conf_threshold", 0.25f);
     config.yolo.nms_threshold = yolo.value("nms_threshold", 0.45f);
-    config.yolo.input_queue_capacity = static_cast<std::size_t>(
-        yolo.value("input_queue_capacity", 2));
+    config.yolo.input_queue_capacity =
+        ReadOptionalPositiveSize(yolo, "input_queue_capacity", 2);
     config.yolo.npu_core_mode = yolo.value("npu_core_mode", std::string("all"));
     config.yolo.collect_npu_internal_perf =
         yolo.value("collect_npu_internal_perf", false);
@@ -2187,12 +2250,12 @@ AppConfig LoadAppConfig(const std::string& path,
             "yolo.npu_core_mode仅支持auto/core0/core01/core012/all");
     }
 
-    config.compositor.pool_capacity = static_cast<std::size_t>(
-        video.value("compositor_pool_capacity", 8));
+    config.compositor.pool_capacity =
+        ReadOptionalPositiveSize(video, "compositor_pool_capacity", 8);
     config.compositor.stride_alignment = config.decoder.stride_alignment;
     config.compositor.draw_text = true;
-    config.compositor.max_detection_frame_lag =
-        yolo.value("max_detection_frame_lag", 10ULL);
+    config.compositor.max_detection_frame_lag = static_cast<std::uint64_t>(
+        ReadOptionalNonNegativeInt(yolo, "max_detection_frame_lag", 10));
     const auto class_names = yolo.find("class_names");
     if (class_names != yolo.end()) {
         if (!class_names->is_array() || class_names->empty()) {
@@ -2217,14 +2280,22 @@ AppConfig LoadAppConfig(const std::string& path,
     config.video_sender.encode.codec = video.value("output_codec", std::string("h264"));
     config.video_sender.encode.prefer_hardware =
         video.value("prefer_hardware_encode", true);
-    config.video_sender.encode.width = static_cast<uint32_t>(video.value("width", 1920));
-    config.video_sender.encode.height = static_cast<uint32_t>(video.value("height", 1080));
-    config.video_sender.encode.fps = video.value("fps", 25);
-    config.video_sender.encode.bitrate = video.value("bitrate", 6LL * 1024 * 1024);
-    config.video_sender.encode.gop =
-        video.value("gop", config.video_sender.encode.fps * 2);
-    config.video_sender.input_queue = static_cast<std::size_t>(
-        video.value("sender_input_queue", 2));
+    config.video_sender.encode.width = static_cast<uint32_t>(
+        ReadOptionalPositiveInt(video, "width", 1920));
+    config.video_sender.encode.height = static_cast<uint32_t>(
+        ReadOptionalPositiveInt(video, "height", 1080));
+    config.video_sender.encode.fps = ReadOptionalPositiveInt(video, "fps", 25);
+    {
+        const int64_t bitrate = video.value("bitrate", 6LL * 1024 * 1024);
+        if (bitrate <= 0) {
+            throw std::invalid_argument("video.bitrate 必须为正数");
+        }
+        config.video_sender.encode.bitrate = bitrate;
+    }
+    config.video_sender.encode.gop = ReadOptionalPositiveInt(
+        video, "gop", config.video_sender.encode.fps * 2);
+    config.video_sender.input_queue =
+        ReadOptionalPositiveSize(video, "sender_input_queue", 2);
 
     // 2026-12-03 P2-1：`px4` 节此前无条件解析（`root.at("px4")`），即使
     // `runtime.enable_px4=false`（只跑视频/视觉/图传）也强制整节存在且自洽，

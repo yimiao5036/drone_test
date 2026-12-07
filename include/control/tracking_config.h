@@ -63,17 +63,18 @@ struct TrackingControlGroupConfig {
     double visual_fps_hz = 30.0;
 };
 
-/// camera 组：标定内参（2026-09-23 左目实测 @1280×720，单目链路使用左目；
-/// 主点 cy 偏离画面中心约 172px，不得假设居中）。
+/// camera 组：标定内参（2026-09-23 物理左目实测 @1280×720，对应 SBS 右半幅 =
+/// `stereo_rectify_uvc_1280x720.json` 的 `K_ref` = 主工程左目 Topic `LeftOutput()`；
+/// 主点 cy 偏离画面中心约 167px，不得假设居中）。
 /// 内参只对采集档位（2560×720 SBS → 单目 1280×720）有效；换档位必须重新
-/// 标定或按比例换算（优先重新标定）。
+/// 标定并重跑 `export_rectify.py`，`config.cpp` 在启用双目测距时会与 `K_ref` 交叉校验。
 struct TrackingCameraGroupConfig {
     int image_width = 1280;      // 画面宽度 W（像素）
     int image_height = 720;      // 画面高度 H（像素）
-    double fx_px = 1007.82;      // 水平像素焦距（标定实测）
-    double fy_px = 1008.02;      // 垂直像素焦距（标定实测）
-    double cx_px = 620.73;       // 主点 x（标定实测，非画面中心 640）
-    double cy_px = 532.07;       // 主点 y（标定实测，非画面中心 360）
+    double fx_px = 1006.59;      // 水平像素焦距（物理左目 K_ref 标定实测）
+    double fy_px = 1006.07;      // 垂直像素焦距（物理左目 K_ref 标定实测）
+    double cx_px = 674.76;       // 主点 x（物理左目 K_ref 标定实测，非画面中心 640）
+    double cy_px = 526.70;       // 主点 y（物理左目 K_ref 标定实测，非画面中心 360）
 };
 
 /// heading 组：水平航向通道（§4）

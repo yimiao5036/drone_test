@@ -478,7 +478,7 @@ std::string ResolveConfigPath(const std::string& requested) {
     throw std::runtime_error("未找到 config/config.json，请使用 --config 指定路径");
 }
 
-json LoadJson(const std::string& path) {
+json LoadRawJson(const std::string& path) {
     std::ifstream input(path);
     if (!input.is_open()) {
         throw std::runtime_error("无法打开配置文件: " + path);
@@ -488,6 +488,61 @@ json LoadJson(const std::string& path) {
     } catch (const std::exception& error) {
         throw std::runtime_error("配置文件解析失败: " + std::string(error.what()));
     }
+}
+
+json MergeJsonOverlay(json base, const json& overlay) {
+    if (!base.is_object() || !overlay.is_object()) {
+        return overlay;
+    }
+    for (auto it = overlay.begin(); it != overlay.end(); ++it) {
+        const auto existing = base.find(it.key());
+        if (existing != base.end()) {
+            *existing = MergeJsonOverlay(std::move(*existing), it.value());
+        } else {
+            base[it.key()] = it.value();
+        }
+    }
+    return base;
+}
+
+json ExpandExtends(json value, const std::string& self_path, int depth) {
+    constexpr int kMaxExtendsDepth = 4;
+    if (!value.is_object()) {
+        return value;
+    }
+    const auto extends_it = value.find("extends");
+    if (extends_it == value.end()) {
+        return value;
+    }
+    if (!extends_it->is_string() || extends_it->get<std::string>().empty()) {
+        throw std::invalid_argument(
+            "配置 " + self_path + " 的 extends 必须是非空字符串路径");
+    }
+    if (depth >= kMaxExtendsDepth) {
+        throw std::invalid_argument(
+            "配置 " + self_path + " 的 extends 嵌套超过 " +
+            std::to_string(kMaxExtendsDepth) + " 层（疑似循环继承）");
+    }
+    const std::string parent_rel = extends_it->get<std::string>();
+    const auto sep = self_path.find_last_of("/\\");
+    const std::string self_dir =
+        sep == std::string::npos ? std::string(".") : self_path.substr(0, sep);
+    const std::string parent_path =
+        (!parent_rel.empty() && (parent_rel.front() == '/' || parent_rel.front() == '\\'))
+            ? parent_rel
+            : (self_dir + "/" + parent_rel);
+    value.erase("extends");
+    json parent = ExpandExtends(LoadRawJson(parent_path), parent_path, depth + 1);
+    if (!parent.is_object()) {
+        throw std::invalid_argument(
+            "配置 " + self_path + " 的 extends 目标根必须是 JSON 对象: " +
+            parent_path);
+    }
+    return MergeJsonOverlay(std::move(parent), value);
+}
+
+json LoadJson(const std::string& path) {
+    return ExpandExtends(LoadRawJson(path), path, 0);
 }
 
 uint8_t ReadUint8(const json& object, const char* key) {

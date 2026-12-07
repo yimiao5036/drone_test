@@ -965,10 +965,10 @@ constexpr double kPi = 3.14159265358979323846;
 ///   航向 β = atan((px − cx)/fx)，速率式 yaw_rate = gain·β（gain 默认 1.0）
 ///   垂直 α = atan((py − cy)/fy)，vz = vz_gain·α（vz_gain 默认 0.1）
 ///   距离 Δd = 15 − d_exp，vx = kp·Δd（kp 用例注入 0.1，占位默认 0 无法验证映射）
-constexpr double kDefaultFx = 1007.82;
-constexpr double kDefaultFy = 1008.02;
-constexpr double kDefaultCx = 620.73;
-constexpr double kDefaultCy = 532.07;
+constexpr double kDefaultFx = 1006.59;
+constexpr double kDefaultFy = 1006.07;
+constexpr double kDefaultCx = 674.76;
+constexpr double kDefaultCy = 526.70;
 constexpr double kDefaultVzGain = 0.1;
 constexpr double kServoDistanceKp = 0.1;
 constexpr double kDefaultDExpM = 10.0;
@@ -981,10 +981,13 @@ double ServoExpectedBetaDeg() {
     return std::atan((kServoVisualX - kDefaultCx) / kDefaultFx) * 180.0 / kPi;
 }
 
-/// 期望垂直速度（米/秒）：α≈−0.004°（像素 y=532 略高于主点 cy=532.07）。
+/// 期望垂直速度（米/秒）：与 TrackingControlLaw 3D 姿态解耦公式一致（零姿态时
+/// α = atan2(tan_α, sqrt(1 + tan_β²))）。
 double ServoExpectedVz() {
+    const double tan_beta = (kServoVisualX - kDefaultCx) / kDefaultFx;
+    const double tan_alpha = (kServoVisualY - kDefaultCy) / kDefaultFy;
     const double alpha_deg =
-        std::atan((kServoVisualY - kDefaultCy) / kDefaultFy) * 180.0 / kPi;
+        std::atan2(tan_alpha, std::hypot(1.0, tan_beta)) * 180.0 / kPi;
     return kDefaultVzGain * alpha_deg;
 }
 

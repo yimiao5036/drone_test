@@ -129,12 +129,12 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_FALSE(config.yolo.collect_npu_perf_detail);
     EXPECT_EQ(config.video_sender.encode.url,
               "rtsp://127.0.0.1:8554/drone_25_1");
-    // 视觉跟踪控制律（影子）：camera 组为 2026-09-23 左目标定实测内参
+    // 视觉跟踪控制律：camera 组为 2026-09-23 物理左目（K_ref = SBS 右半）标定实测内参
     EXPECT_TRUE(config.runtime.enable_visual_tracking);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px, 1007.82);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px, 1008.02);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px, 620.73);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px, 532.07);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px, 1006.59);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px, 1006.07);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px, 526.70);
     EXPECT_EQ(config.visual_tracking.camera.image_width, 1280);
     EXPECT_EQ(config.visual_tracking.camera.image_height, 720);
     // 2026-11-11：S7 跟随状态机 10Hz；影子独立 20Hz。
@@ -154,9 +154,9 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     const auto path = WriteTemporaryConfig(value, "drone_config_vt_default.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    // 段缺席回退默认值（即 2026-09-23 标定实测内参）
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px, 1007.82);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px, 532.07);
+    // 段缺席回退默认值（即 2026-09-23 物理左目 K_ref 标定实测内参）
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px, 1006.59);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px, 526.70);
     EXPECT_EQ(config.visual_tracking.heading.mode,
               drone::control::HeadingMode::kRate);
     EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
@@ -286,6 +286,9 @@ TEST(ConfigTest, ParsesUvcStereoConfiguration) {
     value["video"]["stereo_split"] = true;
     value["video"]["uvc_width"] = 3840;
     value["video"]["uvc_height"] = 1080;
+    // 本用例测试 3840x1080 UVC 拆分解析，不提供对应的 1920x1080 双目校正矩阵
+    value["runtime"]["enable_stereo_ranging"] = false;
+    value["runtime"]["enable_visual_position_fusion"] = false;
     const auto path = WriteTemporaryConfig(value, "drone_config_uvc_stereo.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
@@ -2006,13 +2009,109 @@ TEST(ConfigTest, ExtendsRejectsCycleOverDepthLimit) {
 }
 
 TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
-    // 仓库内 SITL 配置走 extends：合并结果必须与主配置口径一致（能加载、能过校验），
-    // 且关键差异项（SITL 传输、射程窗口）来自子配置。
-    const auto sitl = std::string(TEST_SOURCE_DIR) +
-                      "/config/px4_sitl_assignment.json";
-    const auto config = drone::config::LoadAppConfig(sitl, "/opt/drone");
-    EXPECT_EQ(config.px4.transport, "udp");
-    EXPECT_TRUE(config.runtime.enable_control);
+    // 仓库内全部 SITL 配置均走 extends 继承 config.json：合并结果必须与主配置口径一致
+    // （左目 K_ref 内参、controller.max_speed_mps 等不漂移），且仅覆盖 SITL 差异项。
+    const std::string config_dir = std::string(TEST_SOURCE_DIR) + "/config";
+
+    const auto assignment =
+        drone::config::LoadAppConfig(config_dir + "/px4_sitl_assignment.json", "/opt/drone");
+    EXPECT_EQ(assignment.px4.transport, "udp");
+    EXPECT_TRUE(assignment.runtime.enable_control);
+    EXPECT_DOUBLE_EQ(assignment.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_DOUBLE_EQ(assignment.controller.max_speed_mps, 10.0);
+    EXPECT_DOUBLE_EQ(assignment.interception.max_range_m, 8.0);
+
+    const auto sitl =
+        drone::config::LoadAppConfig(config_dir + "/px4_sitl.json", "/opt/drone");
+    EXPECT_EQ(sitl.px4.transport, "udp");
+    EXPECT_DOUBLE_EQ(sitl.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_DOUBLE_EQ(sitl.controller.max_speed_mps, 10.0);
+    EXPECT_DOUBLE_EQ(sitl.controller.max_accel_mps2, 3.0);
+    EXPECT_TRUE(sitl.controller.enable_position_velocity_feedforward);
+    EXPECT_DOUBLE_EQ(sitl.visual_tracking.distance.d_exp_m, 10.0);
+    EXPECT_EQ(sitl.handover.distance_lost_ms.count(), 3000);
+
+    const auto sitl_return =
+        drone::config::LoadAppConfig(config_dir + "/px4_sitl_return.json", "/opt/drone");
+    EXPECT_EQ(sitl_return.px4.transport, "udp");
+    EXPECT_TRUE(sitl_return.interception.enabled);
+    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.camera.cx_px, 674.76);
+    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.distance.d_exp_m, 4.0);
+    EXPECT_DOUBLE_EQ(sitl_return.controller.max_speed_mps, 10.0);
+}
+
+TEST(ConfigTest, RejectsStereoCameraIntrinsicsOrResolutionMismatch) {
+    // 1) 误填物理右目 K_aux 内参（cx=620.73 偏 54px）必须加载期 fail-fast
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["camera"]["fx_px"] = 1007.82;
+        value["visual_tracking"]["camera"]["fy_px"] = 1008.02;
+        value["visual_tracking"]["camera"]["cx_px"] = 620.73;
+        value["visual_tracking"]["camera"]["cy_px"] = 532.07;
+        const auto path = WriteTemporaryConfig(value, "drone_config_wrong_eye_kaux.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    // 2) UVC 单目尺寸与校正矩阵 view 尺寸不一致必须拒绝
+    {
+        json value = ReadSourceConfig();
+        value["video"]["uvc_width"] = 3840;
+        value["video"]["uvc_height"] = 1080;
+        const auto path = WriteTemporaryConfig(value, "drone_config_uvc_rectify_mismatch.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    // 3) visual_tracking.camera 分辨率与校正矩阵不一致必须拒绝
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["camera"]["image_width"] = 1920;
+        value["visual_tracking"]["camera"]["image_height"] = 1080;
+        const auto path = WriteTemporaryConfig(value, "drone_config_vt_rectify_mismatch.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+}
+
+TEST(ConfigTest, RejectsNarrowCastWrapAroundAndNegativeUnsignedFields) {
+    // fence.violation_action=257 不得截断成 1(kReturn) 绕过校验
+    {
+        json value = ReadSourceConfig();
+        value["fence"]["violation_action"] = 257;
+        const auto path = WriteTemporaryConfig(value, "drone_config_fence_action_wrap.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    // fence.default_action=256 不得截断成 0(kHold)，应按越界回退 kReturn(1)
+    {
+        json value = ReadSourceConfig();
+        value["fence"]["default_action"] = 256;
+        const auto path = WriteTemporaryConfig(value, "drone_config_fence_default_wrap.json");
+        const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        EXPECT_EQ(config.fence.default_action, drone::common::FenceAction::kReturn);
+        std::filesystem::remove(path);
+    }
+    // handover.enter_s6_lock_frames 负数不得回绕成极大 uint32
+    {
+        json value = ReadSourceConfig();
+        value["handover"]["enter_s6_lock_frames"] = -1;
+        const auto path = WriteTemporaryConfig(value, "drone_config_handover_neg.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    // video.width 负数不得回绕成极大 uint32
+    {
+        json value = ReadSourceConfig();
+        value["video"]["width"] = -1280;
+        const auto path = WriteTemporaryConfig(value, "drone_config_video_width_neg.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
 }
 
 // 2026-12-03 视觉距离通道 PID 整定护栏（配合 config.json 参数调整）。

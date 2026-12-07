@@ -1,4 +1,5 @@
 {
+    "extends": "config.json",
     "runtime": {
         "enable_visual_position_fusion": false
     },
@@ -8,17 +9,9 @@
             "baud_rate": 115200
         }
     },
-    "interception": {
-        "max_range_m": 10.0
-    },
     "ground_station": {
         "serial": {
             "device": "/tmp/gcs_app"
         }
-    },
-    "yolo": {
-        "model_path": "models/yolov26_ReLU6_09_13-rk3588_384_640.rknn",
-        "conf_threshold": 0.3
-    },
-    "extends": "config.json"
+    }
 }

@@ -18,71 +18,82 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_SOURCE = ROOT / "docs" / "README.md"
-BASELINE_RE = re.compile(r"当前基线：(\d+/\d+)")
+BASELINE_RE = re.compile(r"当前基线：(\d+)/(\d+)")
 
-# 当前基线必须一致的位置（docs/README.md 是唯一源；其余文档统一引用 docs/README.md，不再多处抄写）。
-# 只含日常维护的当前文档；docs/archive/ 属历史材料，已冻结、不参与基线同步。
-BASELINE_TARGETS = [
-    "docs/开发进度.md",
-]
-
-# 检查相对链接的当前文档；archive/ 属历史材料，不纳入日常链接门禁。
-LINK_TARGETS = [
-    "README.md",
-    "AGENTS.md",
-    "docs/README.md",
-    "docs/运行模式与模块状态定义.md",
-    "docs/开发进度.md",
-    "docs/开发历史.md",
-    "docs/项目总览与数据流.md",
-    "docs/模块索引.md",
-    "docs/故障排查手册.md",
-    "docs/新增设备接入指南.md",
-    "docs/数据接口文档.md",
-    "docs/部署与打包.md",
-    "docs/状态机设计.md",
-    "docs/物理追踪思路.md",
-    "docs/追踪算法-接近段速度律实现说明-2026-11-11.md",
-    "docs/降落与估计器保护重构方案-2026-11-25.md",
-    "docs/电源与失效保护设计.md",
-    "docs/多机身份与功能寻址设计.md",
-    "docs/地面站目标位置与时间同步协议.md",
-    "docs/双目深度估计思路.md",
-    "docs/PX4实链验证清单.md",
-    "docs/archive/README.md",
-]
+# 当前基线唯一同步点：精确匹配 docs/开发进度.md「当前验证基线」中的主工程行，
+# 避免仅在「最近变更」出现过同串导致假绿。
+PROGRESS_DOC = "docs/开发进度.md"
+PROGRESS_BASELINE_RE = re.compile(r"主工程：(\d+/\d+)\s*测试通过")
 
 CHANGED_RULES = [
     ("src/video_transmission/", [
         "docs/模块索引.md", "docs/故障排查手册.md", "docs/开发进度.md",
     ]),
+    ("include/video_transmission/", [
+        "docs/模块索引.md", "docs/数据接口文档.md", "docs/开发进度.md",
+    ]),
     ("src/video/", [
         "docs/模块索引.md", "docs/故障排查手册.md",
         "docs/项目总览与数据流.md", "docs/开发进度.md",
     ]),
+    ("include/video/", [
+        "docs/模块索引.md", "docs/数据接口文档.md", "docs/开发进度.md",
+    ]),
     ("src/perception/", [
         "docs/模块索引.md", "docs/数据接口文档.md",
         "docs/故障排查手册.md", "docs/开发进度.md",
+    ]),
+    ("include/perception/", [
+        "docs/模块索引.md", "docs/数据接口文档.md", "docs/开发进度.md",
     ]),
     ("src/communication/", [
         "docs/数据接口文档.md", "docs/模块索引.md",
         "docs/故障排查手册.md", "docs/地面站目标位置与时间同步协议.md",
         "docs/开发进度.md",
     ]),
+    ("include/communication/", [
+        "docs/数据接口文档.md", "docs/模块索引.md",
+        "docs/地面站目标位置与时间同步协议.md", "docs/开发进度.md",
+    ]),
     ("src/state_machine/", [
         "docs/状态机设计.md", "docs/项目总览与数据流.md", "docs/开发进度.md",
+    ]),
+    ("include/state_machine/", [
+        "docs/状态机设计.md", "docs/数据接口文档.md", "docs/开发进度.md",
     ]),
     ("src/control/", [
         "docs/物理追踪思路.md", "docs/开发进度.md",
     ]),
+    ("include/control/", [
+        "docs/物理追踪思路.md", "docs/数据接口文档.md", "docs/开发进度.md",
+    ]),
     ("src/config/", [
         "docs/部署与打包.md", "docs/故障排查手册.md", "docs/开发进度.md",
+    ]),
+    ("include/config/", [
+        "docs/部署与打包.md", "docs/模块索引.md", "docs/开发进度.md",
     ]),
     ("src/application/", [
         "docs/项目总览与数据流.md", "docs/开发进度.md",
     ]),
+    ("include/application/", [
+        "docs/项目总览与数据流.md", "docs/开发进度.md",
+    ]),
+    ("src/common/", [
+        "docs/数据接口文档.md", "docs/模块索引.md", "docs/开发进度.md",
+    ]),
+    ("include/common/", [
+        "docs/数据接口文档.md", "docs/模块索引.md", "docs/开发进度.md",
+    ]),
+    ("src/health/", [
+        "docs/项目总览与数据流.md", "docs/模块索引.md", "docs/开发进度.md",
+    ]),
+    ("include/health/", [
+        "docs/数据接口文档.md", "docs/模块索引.md", "docs/开发进度.md",
+    ]),
     ("tests/", ["docs/README.md（当前基线）", "docs/开发进度.md"]),
-    ("config/config.json", ["docs/部署与打包.md", "docs/开发进度.md"]),
+    ("config/", ["docs/部署与打包.md", "docs/开发进度.md"]),
+    ("tools/", ["对应 tools/*.md", "docs/部署与打包.md", "docs/新增设备接入指南.md"]),
 ]
 
 
@@ -96,33 +107,62 @@ def current_baseline() -> str:
     match = BASELINE_RE.search(read(BASELINE_SOURCE))
     if not match:
         raise SystemExit("docs/README.md 中未找到“当前基线：N/N”")
-    return match.group(1)
+    passed, total = match.group(1), match.group(2)
+    if passed != total:
+        raise SystemExit(f"docs/README.md 基线未全绿: {passed}/{total}")
+    return f"{passed}/{total}"
 
 
 def check_baseline(baseline: str) -> list[str]:
     errors = []
-    for rel in BASELINE_TARGETS:
-        path = ROOT / rel
-        if not path.exists():
-            errors.append(f"缺少基线文件: {rel}")
-        elif baseline not in read(path):
-            errors.append(f"基线不一致: {rel}（应包含 {baseline}）")
+    path = ROOT / PROGRESS_DOC
+    if not path.exists():
+        return [f"缺少基线文件: {PROGRESS_DOC}"]
+    match = PROGRESS_BASELINE_RE.search(read(path))
+    if not match:
+        errors.append(f"基线格式缺失: {PROGRESS_DOC} 中未找到“主工程：N/N 测试通过”")
+    elif match.group(1) != baseline:
+        errors.append(
+            f"基线不一致: {PROGRESS_DOC} 当前验证基线为 {match.group(1)}（应为 {baseline}）"
+        )
     return errors
 
 
-def strip_code_fences(text: str) -> str:
-    return re.sub(r"```.*?```", "", text, flags=re.S)
+def discover_link_targets() -> list[str]:
+    """自动发现全部当前有效文档（含根 README/AGENTS、docs/*.md、目录索引与 tools/*.md）。
+    docs/archive/ 下历史归档正文已冻结，仅检查 docs/archive/README.md。
+    """
+    targets: list[str] = ["README.md", "AGENTS.md"]
+    docs_dir = ROOT / "docs"
+    if docs_dir.exists():
+        for md in sorted(docs_dir.glob("*.md")):
+            targets.append(md.relative_to(ROOT).as_posix())
+    for extra in ("docs/archive/README.md", "docs/硬件资料/README.md"):
+        if (ROOT / extra).exists():
+            targets.append(extra)
+    tools_dir = ROOT / "tools"
+    if tools_dir.exists():
+        for md in sorted(tools_dir.glob("*.md")):
+            targets.append(md.relative_to(ROOT).as_posix())
+    return targets
+
+
+def strip_code(text: str) -> str:
+    # 先移除围栏代码块，再移除行内代码，避免示例代码里的 [a](b) 误报断链。
+    text = re.sub(r"```.*?```", "", text, flags=re.S)
+    text = re.sub(r"`[^`\n]+`", "", text)
+    return text
 
 
 def check_links() -> list[str]:
     errors = []
     link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-    for rel in LINK_TARGETS:
+    for rel in discover_link_targets():
         path = ROOT / rel
         if not path.exists():
             errors.append(f"缺少链接检查文件: {rel}")
             continue
-        text = strip_code_fences(read(path))
+        text = strip_code(read(path))
         for raw in link_re.findall(text):
             target = raw.strip().strip("<>")
             target = target.split(' "')[0].strip()
@@ -138,16 +178,15 @@ def check_links() -> list[str]:
 
 
 def changed_files() -> list[str]:
+    # 关闭 core.quotepath，保证中文路径以 UTF-8 原文返回而非八进制转义串。
     commands = [
-        ["git", "diff", "--name-only"],
-        ["git", "diff", "--cached", "--name-only"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "-c", "core.quotepath=false", "diff", "--name-only"],
+        ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only"],
+        ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
     ]
     files: set[str] = set()
     for command in commands:
         try:
-            # 仓库里有中文路径，Windows 默认按 GBK 解码 git 输出会抛 UnicodeDecodeError，
-            # 导致 --changed 静默拿不到改动列表，这里固定 UTF-8 并容错。
             output = subprocess.run(
                 command,
                 cwd=ROOT,

@@ -246,7 +246,7 @@
     "approach": {
         "_comment": "S5 接近段速度律（2026-11-11 起唯一 S5 引导方式）：产出 (p_ref, v_ref)，位置环只做速度锚点。旧 speed_mps/lead_time/guide_lowpass 实现已删除；速度上限来自 controller.max_speed_mps，本处不重复定义。",
         "speed_law": {
-            "_comment": "来源 docs/接近段速度律-数学分析-2026-11-09.md §6；速度上限由 controller.max_speed_mps 注入。",
+            "_comment": "来源 docs/追踪算法-接近段速度律实现说明-2026-11-11.md；速度上限由 controller.max_speed_mps 注入。",
             "accel_plan_mps2": 3.0,
             "decel_plan_mps2": 3.0,
             "accel_phys_mps2": 9.8,
@@ -418,7 +418,7 @@
         "prefer_rga_dma_transfer": true
     },
     "visual_tracking": {
-        "_comment": "视觉跟踪控制律（影子运行，不接 Px4Link）。camera 组为 2026-09-23 左目标定实测内参（1280x720 档，cy 偏离画面中心为实测值）；heading/vertical/distance 参数已于 2026-10-14 经 SITL 整定（证据与指标见 include/control/tracking_control_law.md「参数整定记录」；heading.gain 1.0→0.9，vz_gain 与 distance PID 占位值实测达标冻结）。2026-12-04：航向误差角由相机系 β 改为 NED 相对方位角（横滚解耦）；heading/vertical 积分通道已就绪，生产暂保持 integral_gain=0.0（纯 P），待 config/px4_sitl.json 经 SITL 斜坡段（ramp_lateral/ramp_vertical）复核后再开启。",
+        "_comment": "视觉跟踪控制律（S7 伺服与影子复用，见 docs/物理追踪思路.md）。camera 组为 2026-09-23 物理左目实测内参（SBS 右半 = stereo_rectify_uvc_1280x720.json 的 K_ref = 左目 Topic，1280x720 档）；heading/vertical/distance 参数已于 2026-10-14 经 SITL 整定（heading.gain 1.0→0.9，vz_gain 与 distance PID 实测达标冻结）。2026-12-04：航向误差角由相机系 β 改为 NED 相对方位角（横滚解耦）；heading/vertical 积分通道已就绪，生产暂保持 integral_gain=0.0（纯 P），待 config/px4_sitl.json 经 SITL 斜坡段（ramp_lateral/ramp_vertical）复核后再开启。",
         "control": {
             "frequency_hz": 10.0,
             "visual_stale_ms": 200,
@@ -426,13 +426,13 @@
             "attitude_stale_ms": 300
         },
         "camera": {
-            "_comment": "2026-09-23 左目标定实测（config/camera_calibration_uvc_1280x720.json）；只对 1280x720 档有效，换档必须重标定",
+            "_comment": "2026-09-23 物理左目标定实测（SBS 右半 = stereo_rectify_uvc_1280x720.json 的 K_ref，对应 camera_calibration_uvc_1280x720.json 的 right）；只对 1280x720 档有效，换档必须重标定并重跑 export_rectify.py",
             "image_width": 1280,
             "image_height": 720,
-            "fx_px": 1007.82,
-            "fy_px": 1008.02,
-            "cx_px": 620.73,
-            "cy_px": 532.07
+            "fx_px": 1006.59,
+            "fy_px": 1006.07,
+            "cx_px": 674.76,
+            "cy_px": 526.70
         },
         "heading": {
             "mode": "rate",

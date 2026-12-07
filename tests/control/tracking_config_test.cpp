@@ -14,11 +14,13 @@ namespace {
 using drone::control::TrackingConfig;
 
 TEST(TrackingConfigTest, DefaultsAreValid) {
-    // 默认值即 2026-09-23 标定实测内参，必须直接可用
+    // 默认值即 2026-09-23 物理左目（K_ref）标定实测内参，必须直接可用
     TrackingConfig cfg;
     EXPECT_NO_THROW(cfg.Validate());
-    EXPECT_DOUBLE_EQ(cfg.camera.fx_px, 1007.82);
-    EXPECT_DOUBLE_EQ(cfg.camera.cy_px, 532.07);  // 偏中心实测值，非 360
+    EXPECT_DOUBLE_EQ(cfg.camera.fx_px, 1006.59);
+    EXPECT_DOUBLE_EQ(cfg.camera.fy_px, 1006.07);
+    EXPECT_DOUBLE_EQ(cfg.camera.cx_px, 674.76);
+    EXPECT_DOUBLE_EQ(cfg.camera.cy_px, 526.70);  // 偏中心实测值，非 360
 }
 
 TEST(TrackingConfigTest, RejectsBadControlGroup) {
