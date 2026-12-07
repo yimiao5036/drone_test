@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""文档一致性检查（基线数字、相对链接、模块实现文档、按改动提示）。
+"""文档一致性检查（基线数字、相对链接、按改动提示）。
 
 用法：
   python3 tools/check_docs.py
   python3 tools/check_docs.py --changed
 
-退出码：0=通过；1=基线/链接/模块文档检查失败。
+退出码：0=通过；1=基线/链接检查失败。
 --changed 只打印“改动了这些源码，建议核对哪些文档”，不改变退出码。
 """
 from __future__ import annotations
@@ -21,8 +21,7 @@ BASELINE_SOURCE = ROOT / "docs" / "README.md"
 BASELINE_RE = re.compile(r"当前基线：(\d+/\d+)")
 
 # 当前基线必须一致的位置（docs/README.md 是唯一源，不在此列表内）。
-# 只含日常维护的当前文档；docs/archive/ 与 docs/superpowers/ 属历史材料，
-# 已冻结、不参与基线同步（2026-10-30 决定：历史条目只追加，写当次数字即可）。
+# 只含日常维护的当前文档；docs/archive/ 属历史材料，已冻结、不参与基线同步。
 BASELINE_TARGETS = [
     "README.md",
     "docs/模块索引.md",
@@ -30,7 +29,6 @@ BASELINE_TARGETS = [
     "docs/开发进度.md",
     "docs/部署与打包.md",
     "docs/故障排查手册.md",
-    "include/perception/stereo_ranger.md",
 ]
 
 # 检查相对链接的当前文档；archive/ 与 superpowers/ 属历史材料，不纳入日常链接门禁。
@@ -62,39 +60,35 @@ LINK_TARGETS = [
 
 CHANGED_RULES = [
     ("src/video_transmission/", [
-        "include/video_transmission/video_sender.md",
         "docs/模块索引.md", "docs/故障排查手册.md", "docs/开发进度.md",
     ]),
     ("src/video/", [
-        "include/video/*.md", "docs/模块索引.md", "docs/故障排查手册.md",
+        "docs/模块索引.md", "docs/故障排查手册.md",
         "docs/项目总览与数据流.md", "docs/开发进度.md",
     ]),
     ("src/perception/", [
-        "include/perception/*.md", "docs/模块索引.md", "docs/数据接口文档.md",
+        "docs/模块索引.md", "docs/数据接口文档.md",
         "docs/故障排查手册.md", "docs/开发进度.md",
     ]),
     ("src/communication/", [
-        "include/communication/*.md", "docs/数据接口文档.md", "docs/模块索引.md",
+        "docs/数据接口文档.md", "docs/模块索引.md",
         "docs/故障排查手册.md", "docs/地面站目标位置与时间同步协议.md",
         "docs/开发进度.md",
     ]),
     ("src/state_machine/", [
-        "include/state_machine/*.md", "docs/状态机设计.md",
-        "docs/项目总览与数据流.md", "docs/开发进度.md",
+        "docs/状态机设计.md", "docs/项目总览与数据流.md", "docs/开发进度.md",
     ]),
     ("src/control/", [
-        "include/control/*.md", "docs/物理追踪思路.md", "docs/开发进度.md",
+        "docs/物理追踪思路.md", "docs/开发进度.md",
     ]),
     ("src/config/", [
-        "include/config/配置管理.md", "docs/部署与打包.md",
-        "docs/故障排查手册.md", "docs/开发进度.md",
+        "docs/部署与打包.md", "docs/故障排查手册.md", "docs/开发进度.md",
     ]),
     ("src/application/", [
-        "include/application/主程序集成.md", "docs/项目总览与数据流.md",
-        "docs/开发进度.md",
+        "docs/项目总览与数据流.md", "docs/开发进度.md",
     ]),
     ("tests/", ["docs/README.md（当前基线）", "docs/开发进度.md", "docs/故障排查手册.md"]),
-    ("config/config.json", ["include/config/配置管理.md", "docs/部署与打包.md", "docs/开发进度.md"]),
+    ("config/config.json", ["docs/部署与打包.md", "docs/开发进度.md"]),
 ]
 
 
@@ -146,22 +140,6 @@ def check_links() -> list[str]:
             resolved = (path.parent / target).resolve()
             if not resolved.exists():
                 errors.append(f"断链: {rel} -> {raw}")
-    return errors
-
-
-def check_module_docs() -> list[str]:
-    errors = []
-    index = ROOT / "docs" / "模块索引.md"
-    if not index.exists():
-        return ["缺少 docs/模块索引.md"]
-    text = read(index)
-    for token in set(re.findall(r"`([^`]+\.md)`", text)):
-        if not token.startswith("include/"):
-            continue
-        if any(ch in token for ch in "*<>"):
-            continue
-        if not (ROOT / token).exists():
-            errors.append(f"模块索引中的实现文档不存在: {token}")
     return errors
 
 
@@ -229,7 +207,6 @@ def main() -> int:
     errors = []
     errors.extend(check_baseline(baseline))
     errors.extend(check_links())
-    errors.extend(check_module_docs())
 
     if errors:
         print(f"文档检查失败（当前基线 {baseline}，共 {len(errors)} 项）：")
@@ -237,7 +214,7 @@ def main() -> int:
             print(f"- {error}")
         return 1
 
-    print(f"文档检查通过：基线 {baseline}，链接与模块文档一致。")
+    print(f"文档检查通过：基线 {baseline}，链接一致。")
     return 0
 
 
