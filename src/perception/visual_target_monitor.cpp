@@ -136,7 +136,7 @@ struct VisualTargetMonitor::Impl {
             (last_seen_ms > 0 && now_ms >= last_seen_ms) ? (now_ms - last_seen_ms) : 0;
         csv_logger->info(
             "{},monitor,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},{:.1f},"
-            "{},{},{},,,,,,,,{},{:.1f},{:.1f},{:.1f},,,,,,,,",
+            "{},{},{},,,,,,,,,{},{:.1f},{:.1f},{:.1f},,,,,,,,",
             now_ms, obs.frame_sequence, StateName(state), track_id,
             is_predicted ? 1 : 0, smoothed_confidence, smoothed_cx, smoothed_cy,
             velocity_x, velocity_y, last_bbox_w, last_bbox_h,
@@ -155,11 +155,14 @@ struct VisualTargetMonitor::Impl {
     double smoothed_confidence = 0.0;
     bool is_predicted = false;
     int32_t track_id = -1;
+    uint32_t class_id = 0;
     double velocity_x = 0.0;
     double velocity_y = 0.0;
     uint64_t last_seen_ms = 0;             // 最近一次 detected=true 的时刻
     uint64_t last_observation_ms = 0;      // 最近一次任意观测到达时刻
     uint64_t frame_sequence = 0;
+    uint64_t observation_frame_sequence = 0;  // 最近一次任意观测的帧序号（含 Coast）
+    double inference_frame_stride = 1.0;      // 推理跨越的解码帧步长 EMA（[1, 10]）
     uint32_t frame_width = 0;
     uint32_t frame_height = 0;
     // 最近一次有效检测的框尺寸：判断“目标是否太小”的直接依据。
@@ -213,6 +216,7 @@ struct VisualTargetMonitor::Impl {
             tracker.Reset();
             is_predicted = false;
             track_id = -1;
+            class_id = 0;
             velocity_x = 0.0;
             velocity_y = 0.0;
         }
@@ -241,11 +245,14 @@ struct VisualTargetMonitor::Impl {
         tracker.Reset();
         is_predicted = false;
         track_id = -1;
+        class_id = 0;
         velocity_x = 0.0;
         velocity_y = 0.0;
         last_seen_ms = 0;
         last_observation_ms = 0;
         frame_sequence = 0;
+        observation_frame_sequence = 0;
+        inference_frame_stride = 1.0;
         frame_width = 0;
         frame_height = 0;
         last_bbox_w = 0.0;
@@ -258,26 +265,20 @@ struct VisualTargetMonitor::Impl {
         window_speed_samples = 0;
     }
 
-    /// 平滑目标中心与置信度。首帧直接采用观测值，避免从0开始收敛。
-    void UpdateSmoothing(double cx, double cy, double confidence) {
-        const double alpha = config.smoothing_alpha;
-        if (!smoothing_initialized) {
-            smoothed_cx = cx;
-            smoothed_cy = cy;
-            smoothed_confidence = confidence;
-            smoothing_initialized = true;
-            return;
-        }
-        smoothed_cx = smoothed_cx * (1.0 - alpha) + cx * alpha;
-        smoothed_cy = smoothed_cy * (1.0 - alpha) + cy * alpha;
-        smoothed_confidence =
-            smoothed_confidence * (1.0 - alpha) + confidence * alpha;
-    }
-
     void HandleObservation(const common::VisualTargetObservation& observation) {
         const uint64_t now_ms = SteadyNowMs();
         ++observation_count;
         last_observation_ms = now_ms;
+        if (observation_frame_sequence > 0 &&
+            observation.frame_sequence > observation_frame_sequence) {
+            const double raw_stride = std::clamp(
+                static_cast<double>(observation.frame_sequence -
+                                    observation_frame_sequence),
+                1.0, 10.0);
+            inference_frame_stride =
+                inference_frame_stride * 0.7 + raw_stride * 0.3;
+        }
+        observation_frame_sequence = observation.frame_sequence;
         frame_width = observation.frame_width;
         frame_height = observation.frame_height;
 
@@ -340,6 +341,7 @@ struct VisualTargetMonitor::Impl {
             smoothing_initialized = true;
             is_predicted = false;
             track_id = tr.primary_id.value_or(-1);
+            class_id = static_cast<uint32_t>(std::max(0, tr.class_id));
             velocity_x = tr.velocity.first;
             velocity_y = tr.velocity.second;
             if (tr.box.has_value()) {
@@ -394,6 +396,7 @@ struct VisualTargetMonitor::Impl {
             smoothed_confidence = tr.confidence;
             is_predicted = true;
             track_id = tr.primary_id.value_or(-1);
+            class_id = static_cast<uint32_t>(std::max(0, tr.class_id));
             velocity_x = tr.velocity.first;
             velocity_y = tr.velocity.second;
         }
@@ -460,6 +463,10 @@ struct VisualTargetMonitor::Impl {
         status.velocity_pixel_y = static_cast<float>(velocity_y);
         status.bbox_w = static_cast<float>(last_bbox_w);
         status.bbox_h = static_cast<float>(last_bbox_h);
+        status.observation_frame_sequence = observation_frame_sequence;
+        status.last_observation_ms = last_observation_ms;
+        status.class_id = class_id;
+        status.inference_frame_stride = static_cast<float>(inference_frame_stride);
         return status;
     }
 
@@ -573,13 +580,17 @@ struct VisualTargetMonitor::Impl {
         uint64_t next_publish_ms = SteadyNowMs();
         while (running.load()) {
             const auto message = input_sub.WaitTakeFor(wait_span);
+            bool received_observation = false;
             if (message) {
                 HandleObservation(**message);
+                received_observation = true;
             }
             const uint64_t now_ms = SteadyNowMs();
             CheckObservationTimeout(now_ms);
             MaybeLog(now_ms);
-            if (now_ms >= next_publish_ms) {
+            // 收到新观测时立即发布状态（消除 100ms 发布延迟对控制律新鲜度与 30fps
+            // 图传稳框造成的跳步/误超龄）；无观测时保留 publish_interval 周期心跳。
+            if (received_observation || now_ms >= next_publish_ms) {
                 PublishStatus(now_ms);
                 next_publish_ms = SaturatingAddMs(
                     now_ms,

@@ -442,5 +442,103 @@ TEST_F(FrameCompositorTest,
     compositor.Stop();
 }
 
+TEST_F(FrameCompositorTest,
+       CoastDoesNotDoubleExtrapolateAndStrideScalesLeadAndStopClearsState) {
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::DetectionResult> detections;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetDetectionInput(detections);
+    compositor.SetVisualStatusInput(visual_status);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    // 1) Coast 期间 is_predicted=true：即使 frame_sequence=1 落后当前帧 3，
+    //    也不得再叠加 velocity*lead_frames（中心应留在 30，左上 x=25，而非 38→33）。
+    const std::uint64_t seq1 = source_pool_->Acquire().Info().sequence;  // 释放回池
+    (void)source_pool_->Acquire();  // sequence=2，立即归还
+    auto frame3 = source_pool_->Acquire();  // sequence=3
+    ASSERT_TRUE(frame3.Valid());
+    std::memset(frame3.Data(), 128, source_pool_->SlotSize());
+
+    common::VisualTargetStatus coast_st;
+    coast_st.state = common::VisualTargetState::kLocked;
+    coast_st.valid = true;
+    coast_st.is_predicted = true;
+    coast_st.frame_sequence = seq1;
+    coast_st.observation_frame_sequence = frame3.Info().sequence;
+    coast_st.center_pixel_x = 30.f;
+    coast_st.center_pixel_y = 30.f;
+    coast_st.velocity_pixel_x = 4.f;
+    coast_st.bbox_w = 10.f;
+    coast_st.bbox_h = 10.f;
+    coast_st.confidence = 0.9f;
+    (void)visual_status.Emplace(coast_st);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame3));
+    auto msg1 = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg1.has_value());
+    const auto& ann1 = **msg1;
+    const std::size_t coast_box_px = 25u * ann1.Info().hor_stride + 25u;
+    const std::size_t double_extrap_px = 25u * ann1.Info().hor_stride + 38u;
+    EXPECT_EQ(std::to_integer<unsigned char>(ann1.Data()[coast_box_px]), 82u)
+        << "Coast 框应直接绘制 KF 预测位置 (25,25)";
+    EXPECT_EQ(std::to_integer<unsigned char>(ann1.Data()[double_extrap_px]), 128u)
+        << "Coast 期间不得再次按帧序差二次外推";
+
+    // 2) 实测帧 + inference_frame_stride=2.0：领先 2 解码帧仅按 1 个 YOLO 步外推
+    //    cx = 20 + 4 * (2/2) = 24 → 左上 x = 19。
+    const std::uint64_t seq4 = source_pool_->Acquire().Info().sequence;  // sequence=4
+    (void)source_pool_->Acquire();  // sequence=5
+    auto frame6 = source_pool_->Acquire();  // sequence=6
+    ASSERT_TRUE(frame6.Valid());
+    std::memset(frame6.Data(), 128, source_pool_->SlotSize());
+
+    common::VisualTargetStatus strided_st;
+    strided_st.state = common::VisualTargetState::kLocked;
+    strided_st.valid = true;
+    strided_st.is_predicted = false;
+    strided_st.frame_sequence = seq4;
+    strided_st.observation_frame_sequence = seq4;
+    strided_st.inference_frame_stride = 2.f;
+    strided_st.center_pixel_x = 20.f;
+    strided_st.center_pixel_y = 30.f;
+    strided_st.velocity_pixel_x = 4.f;
+    strided_st.bbox_w = 10.f;
+    strided_st.bbox_h = 10.f;
+    strided_st.confidence = 0.9f;
+    (void)visual_status.Emplace(strided_st);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame6));
+    auto msg2 = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg2.has_value());
+    const auto& ann2 = **msg2;
+    const std::size_t strided_box_px = 25u * ann2.Info().hor_stride + 19u;
+    EXPECT_EQ(std::to_integer<unsigned char>(ann2.Data()[strided_box_px]), 82u)
+        << "抽帧时应按 inference_frame_stride 换算外推步长";
+
+    // 3) Stop 后重启：不得残留旧 visual_status，无新状态时输出干净背景帧。
+    compositor.Stop();
+    ASSERT_TRUE(compositor.Start());
+    auto frame7 = source_pool_->Acquire();
+    ASSERT_TRUE(frame7.Valid());
+    std::memset(frame7.Data(), 128, source_pool_->SlotSize());
+    (void)decoded.Emplace(std::move(frame7));
+    auto msg3 = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg3.has_value());
+    const auto& ann3 = **msg3;
+    EXPECT_EQ(std::to_integer<unsigned char>(ann3.Data()[strided_box_px]), 128u)
+        << "Stop/Start 重启后旧平滑框状态必须清空";
+    compositor.Stop();
+}
+
 }  // namespace
 }  // namespace drone::video

@@ -6,14 +6,21 @@
 // 速率式 yaw_rate_dps 进 ControlIntent、摘要静默抑制（§19）。
 // =============================================================================
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
 #include "../common/log_capture.h"
+#include "common/logger.h"
 #include "control/visual_tracking_shadow.h"
 
 namespace {
@@ -379,6 +386,94 @@ TEST_F(VisualTrackingShadowTest, TransientInvalidDistanceKeepsFreshValidDistance
     EXPECT_LT(found->target_x, 0.0f)
         << "有效距离仍在 distance_stale_ms 内，单帧 valid=false 不得立刻退回前向慢凑";
     shadow_->Stop();
+}
+
+TEST_F(VisualTrackingShadowTest, TelemetryCsvMatchesHeaderColumnsAndRecordsVy) {
+    // 回归用例（2026-12-07）：校验 shadow 遥测 CSV 行列数与表头严格一致（36 列），
+    // 且包含 NED vy_mps、末尾 self_vz 不发生右移溢出。
+    std::ostringstream csv_stream;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(csv_stream);
+    auto csv_logger = std::make_shared<spdlog::logger>(
+        drone::common::kVisualTelemetryCsvLoggerName, sink);
+    csv_logger->set_pattern("%v");
+    csv_logger->set_level(spdlog::level::info);
+    spdlog::drop(drone::common::kVisualTelemetryCsvLoggerName);
+    spdlog::register_logger(csv_logger);
+    struct LoggerGuard {
+        ~LoggerGuard() {
+            spdlog::drop(drone::common::kVisualTelemetryCsvLoggerName);
+        }
+    } guard;
+
+    auto tracking = MakeTrackingConfig();
+    tracking.distance.d_exp_m = 4.0;
+    tracking.distance.kp = 1.0;
+    tracking.distance.ki = 0.0;
+    tracking.distance.kd = 0.0;
+    tracking.accel_limit.ax_mps2 = 100.0;
+    shadow_ = std::make_unique<VisualTrackingShadow>(tracking, MakeShadowConfig());
+    shadow_->SetVisualInput(status_topic_);
+    shadow_->SetFlightInput(flight_topic_);
+    shadow_->SetDistanceInput(distance_topic_);
+    ASSERT_TRUE(shadow_->Start());
+
+    // 机头朝正东（yaw = pi/2），目标在 6m（前向速度 +2m/s → NED vx≈0, vy≈+2），
+    // 自机速度 self_vz = -0.35 用于验证最后一列未溢出。
+    constexpr float kHalfPi = 1.57079632679f;
+    for (int i = 0; i < 6; ++i) {
+        auto flight = std::make_shared<FlightStateSnapshot>();
+        flight->header.receive_time_ms = static_cast<std::uint64_t>(NowMs());
+        flight->attitude_valid = true;
+        flight->yaw_rad = kHalfPi;
+        flight->vx_mps = 0.1f;
+        flight->vy_mps = 0.2f;
+        flight->vz_mps = -0.35f;
+        (void)flight_topic_.Publish(flight);
+        PublishDistance(distance_topic_, true, 6.0f);
+        PublishStatus(status_topic_, VisualTargetState::kLocked, 640.f, 360.f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    shadow_->Stop();
+
+    auto split = [](const std::string& line) {
+        std::vector<std::string> cols;
+        std::size_t start = 0;
+        while (true) {
+            const std::size_t pos = line.find(',', start);
+            if (pos == std::string::npos) {
+                cols.push_back(line.substr(start));
+                break;
+            }
+            cols.push_back(line.substr(start, pos - start));
+            start = pos + 1;
+        }
+        return cols;
+    };
+
+    const auto header_cols = split(drone::common::kVisualTelemetryCsvHeader);
+    ASSERT_EQ(header_cols.size(), 36u);
+
+    std::istringstream lines(csv_stream.str());
+    std::string line;
+    std::vector<std::string> last_cols;
+    int shadow_rows = 0;
+    while (std::getline(lines, line)) {
+        if (line.empty()) continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto cols = split(line);
+        ASSERT_EQ(cols.size(), header_cols.size()) << "CSV 行列数与表头不一致: " << line;
+        EXPECT_EQ(cols[1], "shadow");
+        last_cols = cols;
+        ++shadow_rows;
+    }
+    ASSERT_GT(shadow_rows, 0);
+    // 校验关键列索引：20=vx_mps, 21=vy_mps, 35=self_vz
+    EXPECT_EQ(header_cols[20], "vx_mps");
+    EXPECT_EQ(header_cols[21], "vy_mps");
+    EXPECT_EQ(header_cols[35], "self_vz");
+    EXPECT_GT(std::stod(last_cols[21]), 1.0) << "正东飞行时 vy_mps 应记录东向速度";
+    EXPECT_NEAR(std::stod(last_cols[35]), -0.35, 1e-2)
+        << "最后一列 self_vz 必须对齐且不溢出";
 }
 
 }  // namespace

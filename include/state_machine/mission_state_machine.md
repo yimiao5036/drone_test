@@ -898,8 +898,11 @@ distance_stale_ms}`同源传入。控制律内部超龄阈值取`tracking.contro
     与卡尔曼预测的水平距离）；该接口未注入或返回 NaN 时不放行交接。
   - **S7 退出收口四条路径**（缺一都会让 S7 在异常下永不退出或意图挂死）：
     ① 视觉状态断流——监视器线程死亡/链路中断时无 `LOST` 消息可计数、帧序冻结，
-    按「最近一条 `VisualTargetStatus` 的接收年龄 > `visual_stale`」直接退出
-    （与 S6 进入判据同一新鲜度阈值、同一`StalenessChecker`判定，见`VisualStatusStale`）；
+    按 `VisualStreamStaleInTracking` 直接退出：常规态检查 `header.receive_time_ms`
+    不超 `visual_stale`（与 S6 进入判据 `VisualStatusStale` 同源）；合法 Coast 期间
+    （`LOCKED && is_predicted && last_observation_ms > 0`，2026-12-07 增）改按
+    `last_observation_ms <= visual_stale` 判链路存活且实测年龄不超 `max(visual_stale, 800ms)`，
+    避免短时 Coast 被 200ms 实测阈值提前截胡，同时保留 YOLO 卡死立即退出底线；
     ② 测距失效计时——`valid=false` 或超龄即累计，连续达 `distance_lost_ms` 退出，
     中途恢复有效立刻清零（`distance_lost_since_ms_`），覆盖"测距丢失但视觉仍
     锁定、控制律 `no_distance_action` 不触发退出"的场景；

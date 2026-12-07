@@ -16,12 +16,18 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
 #include "../common/log_capture.h"
+#include "common/logger.h"
 #include "common/topic.h"
 #include "common/types.h"
 #include "perception/visual_target_monitor.h"
@@ -498,6 +504,78 @@ TEST_F(VisualTargetMonitorTest,
     EXPECT_TRUE(coast.is_predicted);
     EXPECT_GT(coast.center_pixel_x, 140.f);
     EXPECT_GT(coast.velocity_pixel_x, 5.f);
+    EXPECT_EQ(coast.observation_frame_sequence, 4u);
+    EXPECT_GE(coast.last_observation_ms, coast.last_seen_ms);
+}
+
+TEST(VisualTargetMonitorImmediatePublishTest,
+     PublishesImmediatelyOnObservationAndTracksStrideClassAndCsvColumns) {
+    // 回归用例（2026-12-07）：
+    // 1) 即使 publish_interval=5000ms，收到观测也必须立即发布，消除 100ms 人为延迟与 10Hz 跳步；
+    // 2) 正确输出 inference_frame_stride、class_id、observation_frame_sequence、last_observation_ms；
+    // 3) monitor CSV 行列数与 36 列表头严格一致。
+    std::ostringstream csv_stream;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(csv_stream);
+    auto csv_logger = std::make_shared<spdlog::logger>(
+        common::kVisualTelemetryCsvLoggerName, sink);
+    csv_logger->set_pattern("%v");
+    csv_logger->set_level(spdlog::level::info);
+    spdlog::drop(common::kVisualTelemetryCsvLoggerName);
+    spdlog::register_logger(csv_logger);
+    struct LoggerGuard {
+        ~LoggerGuard() {
+            spdlog::drop(common::kVisualTelemetryCsvLoggerName);
+        }
+    } guard;
+
+    VisualTargetMonitorConfig config = MakeConfig();
+    config.publish_interval = std::chrono::milliseconds(5000);
+    config.acquire_lock_frames = 2;
+    VisualTargetMonitor monitor(config);
+    common::Topic<common::VisualTargetObservation> topic;
+    monitor.SetInput(topic);
+    ASSERT_TRUE(monitor.Start());
+
+    auto obs1 = MakeObservation(10, true, 200.f, 150.f, 0.9f);
+    obs1.class_id = 1;
+    auto obs2 = MakeObservation(12, true, 210.f, 150.f, 0.9f);
+    obs2.class_id = 1;
+    (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(obs1));
+    (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(obs2));
+
+    // 500ms 内即可收到最新状态（远小于 publish_interval=5000ms）
+    ASSERT_TRUE(WaitFor(
+        [&monitor] {
+            return monitor.LastStatus().state == common::VisualTargetState::kLocked &&
+                   monitor.LastStatus().frame_sequence == 12u;
+        },
+        500));
+    const auto st = monitor.LastStatus();
+    EXPECT_EQ(st.class_id, 1u);
+    EXPECT_EQ(st.observation_frame_sequence, 12u);
+    EXPECT_GT(st.last_observation_ms, 0u);
+    EXPECT_GT(st.inference_frame_stride, 1.0f);
+    monitor.Stop();
+
+    auto count_cols = [](const std::string& line) {
+        std::size_t count = 1;
+        for (char c : line) {
+            if (c == ',') ++count;
+        }
+        return count;
+    };
+    const std::size_t expected_cols = count_cols(common::kVisualTelemetryCsvHeader);
+    ASSERT_EQ(expected_cols, 36u);
+    std::istringstream lines(csv_stream.str());
+    std::string line;
+    int rows = 0;
+    while (std::getline(lines, line)) {
+        if (line.empty()) continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        EXPECT_EQ(count_cols(line), expected_cols) << "monitor CSV 列数不匹配: " << line;
+        ++rows;
+    }
+    EXPECT_GE(rows, 2);
 }
 
 }  // namespace

@@ -174,8 +174,26 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         return FinishAndLog("姿态过期/缺失，禁止控制");
     }
     // 视觉追踪结果超龄：不得继续生成正常指令（§7.1）
-    if (StalenessChecker::IsStale(snapshot.track_time_ms, now_ms,
-                                  cfg_.control.visual_stale_ms)) {
+    // Coast 期间上游保持 track_time_ms=last_seen_ms（P1-01 不伪造实测新鲜度），
+    // 同时以 observation_time_ms 表达视觉推理链路存活时间：
+    // - 合法 Coast：要求链路存活（observation_time_ms <= visual_stale_ms）且
+    //   纯预测持续时长不超过兜底上限（max(visual_stale_ms, 800ms)）；
+    // - YOLO 卡死：observation_time_ms 立即超龄并进入 kDegradedHold；
+    // - 未提供 observation_time_ms（如旧单测）：沿用原 track_time_ms <= visual_stale_ms。
+    const bool has_coast_liveness =
+        snapshot.track.tracked && snapshot.track.is_predicted &&
+        snapshot.observation_time_ms > 0;
+    const std::int64_t coast_max_ms =
+        std::max<std::int64_t>(cfg_.control.visual_stale_ms, 800);
+    const bool vision_stale =
+        has_coast_liveness
+            ? (StalenessChecker::IsStale(snapshot.observation_time_ms, now_ms,
+                                         cfg_.control.visual_stale_ms) ||
+               StalenessChecker::IsStale(snapshot.track_time_ms, now_ms,
+                                         coast_max_ms))
+            : StalenessChecker::IsStale(snapshot.track_time_ms, now_ms,
+                                        cfg_.control.visual_stale_ms);
+    if (vision_stale) {
         out.mode = ControlMode::kDegradedHold;
         out.degraded_reason = DegradedReason::kVisionStale;
         return FinishAndLog("视觉追踪结果超龄");
@@ -259,8 +277,9 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     out.beta_rel_deg = beta_rel_deg;
     out.alpha_deg = alpha_deg;
 
-    // 视觉目标像素速度前馈（2026-12-04）：将追踪器卡尔曼估计的像素速度
-    // (px/frame) 经标称帧率与焦距换算为表观角速率（度/秒），再经横滚解耦。
+    // 视觉目标像素速度前馈（2026-12-04，默认 0.0 关闭）：
+    // 警示（2026-12-07 审查）：此处为未补偿自机角速率的图像表观光流，在接入 IMU
+    // (p,q,r) 做 ω_target = ω_cam + ω_self 补偿及真实 dt 换算前，禁止在实机/SITL 开启。
     double heading_ff_dps = 0.0;
     double alpha_rate_ff_radps = 0.0;
     if (cfg_.control.velocity_feedforward_gain > 0.0 && vel_finite) {

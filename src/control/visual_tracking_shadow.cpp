@@ -155,6 +155,8 @@ struct VisualTrackingShadow::Impl {
             snapshot.track.velocity_y_px_per_frame = last_status.velocity_pixel_y;
             snapshot.track_time_ms =
                 static_cast<std::int64_t>(last_status.header.receive_time_ms);
+            snapshot.observation_time_ms =
+                static_cast<std::int64_t>(last_status.last_observation_ms);
         }
         // 距离：双目测距影子输入（可选）；有效则透传，超龄判定由控制律执行
         snapshot.distance_valid = false;
@@ -343,7 +345,7 @@ struct VisualTrackingShadow::Impl {
                 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
                 csv_logger->info(
                     "{},shadow,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},"
-                    "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f},"
+                    "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f}"
                     ",,,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
                     now_ms, last_status.frame_sequence,
                     VisualStateCode(last_status.state), last_status.track_id,
@@ -359,7 +361,7 @@ struct VisualTrackingShadow::Impl {
                         : 0.0,
                     ModeCode(last_out.mode),
                     DegradedCode(last_out.degraded_reason), last_out.vx_mps,
-                    last_out.vz_mps, last_out.yaw_rate_dps,
+                    last_out.vy_mps, last_out.vz_mps, last_out.yaw_rate_dps,
                     last_out.beta_rel_deg, last_out.alpha_deg,
                     snapshot.roll_rad * kRadToDeg,
                     snapshot.pitch_rad * kRadToDeg,

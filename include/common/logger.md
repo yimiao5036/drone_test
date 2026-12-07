@@ -20,6 +20,13 @@
 std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
     const std::string& log_dir,                      // 日志目录，如 "logs/"
     spdlog::level::level_enum level = spdlog::level::debug);
+
+// 视觉遥测异步 CSV（与主日志同编号前缀：<编号>_<时间>_visual.csv）
+inline constexpr char kVisualTelemetryCsvLoggerName[] = "drone_visual_csv";
+inline constexpr char kVisualTelemetryCsvHeader[] = "...";  // 36 列（含 NED vy_mps）
+std::shared_ptr<spdlog::logger> InitializeVisualTelemetryCsv(
+    const std::string& log_dir = "logs/",
+    bool enabled = true);
 ```
 
 - 幂等：重复调用返回同一个实例。
@@ -32,6 +39,7 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
 - **异步线程池与冲刷**：队列 8192 条、1 个工作线程；`WARN` 及以上立即冲刷（`flush_on(warn)`，2026-12-03 补齐），`INFO` 每 3 秒定期冲刷（`src/common/logger.cpp` 常量）；`main.cpp` 在收到 `SIGINT`/`SIGTERM`/`SIGHUP` 或退出/异常路径调用 `spdlog::shutdown()` 确保尾段日志落盘。
 - **文件命名规则**：`编号_日期时间.log`（如 `0009_20260812_155342.log`），编号自动递增；
   系统时间不可信（早于 2020-01-01）时时间部分改用 12 位随机 hex，避免文件名冲突。
+- **视觉遥测异步 CSV（2026-12-04 增，2026-12-07 补 `vy_mps` 并修齐 36 列）**：复用同一异步线程池与运行前缀生成 `<stem>_visual.csv`，纯 CSV 行落盘（`pattern="%v"`）。`monitor` / `shadow` / `s7` 三处写入共享 36 列表头 `kVisualTelemetryCsvHeader`，单测直接校验列数对齐，离线可用 `tools/visual_log_report.py` 分析。
 - **等级参数**：由 main 从 JSON 配置读取传入，`spdlog::level::from_str` 解析。
 
 ## 4. 日志行为约定（全局日志纪律）

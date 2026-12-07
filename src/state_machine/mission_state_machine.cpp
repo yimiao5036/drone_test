@@ -4980,7 +4980,7 @@ private:
     /// 未达门限保持 S7，短时丢失的图像空间 coast 由 Task 9 的视觉伺服承担
     /// （监视器按 publish_interval≈100ms 发布，健康流不会触及 200ms 超龄阈值）。
     void EvaluateVisualTrackingExit(uint64_t now_ms) {
-        if (VisualStatusStale(now_ms)) {
+        if (VisualStreamStaleInTracking(now_ms)) {
             ResetHandoverHysteresis();
             TransitionTo(common::MissionState::kGpsApproach, kReasonVisionStreamLost);
             return;
@@ -5072,6 +5072,31 @@ private:
         return control::StalenessChecker::IsStale(
             static_cast<int64_t>(latest_visual_status_->header.receive_time_ms),
             static_cast<int64_t>(now_ms), visual_stale_ms_);
+    }
+
+    /// S7 跟踪期视觉流断流判据：与 TrackingControlLaw 保持同口径。
+    /// 合法 Coast 期间（LOCKED + is_predicted）上游不再推进 header.receive_time_ms
+    /// （P1-01），改用 last_observation_ms 判视觉链路存活并限制纯预测最长时长，
+    /// 避免短时 Coast 被 200ms 实测阈值提前截胡，同时保留 YOLO 卡死立即退出的底线。
+    bool VisualStreamStaleInTracking(uint64_t now_ms) const {
+        if (!latest_visual_status_) {
+            return true;
+        }
+        if (latest_visual_status_->state == common::VisualTargetState::kLocked &&
+            latest_visual_status_->is_predicted &&
+            latest_visual_status_->last_observation_ms > 0) {
+            const int64_t coast_max_ms =
+                std::max<int64_t>(visual_stale_ms_, 800);
+            return control::StalenessChecker::IsStale(
+                       static_cast<int64_t>(
+                           latest_visual_status_->last_observation_ms),
+                       static_cast<int64_t>(now_ms), visual_stale_ms_) ||
+                   control::StalenessChecker::IsStale(
+                       static_cast<int64_t>(
+                           latest_visual_status_->header.receive_time_ms),
+                       static_cast<int64_t>(now_ms), coast_max_ms);
+        }
+        return VisualStatusStale(now_ms);
     }
 
     /// 进入判据整体核验：视觉状态新鲜 + 卡尔曼估计存活 + 四项判据（纯函数）。
@@ -5706,6 +5731,8 @@ private:
                 static_cast<double>(latest_visual_status_->velocity_pixel_y);
             snapshot.track_time_ms = static_cast<int64_t>(
                 latest_visual_status_->header.receive_time_ms);
+            snapshot.observation_time_ms = static_cast<int64_t>(
+                latest_visual_status_->last_observation_ms);
         }
         // S7 视觉伺服控制律消费最近一次有效双目距离，避免偶发单帧 valid=false（如帧未配）
         // 立刻打断距离通道 PID；持续无有效测距由控制律 distance_stale_ms（500ms）与
@@ -5769,7 +5796,7 @@ private:
                     : 0;
             csv->info(
                 "{},s7,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},"
-                "{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.2f},,,,,"
+                "{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f},,,,,"
                 "{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
                 now_ms, vs.frame_sequence,
                 vs.state == common::VisualTargetState::kLocked
@@ -5785,11 +5812,12 @@ private:
                 vs.consecutive_detected_frames, vs.consecutive_missed_frames,
                 age_ms, snapshot.distance_valid ? 1 : 0,
                 snapshot.distance_valid ? snapshot.target_distance_m : 0.0,
-                mode_code, deg_code, output.vx_mps, output.vz_mps,
-                output.yaw_rate_dps, output.beta_rel_deg, output.alpha_deg,
-                snapshot.roll_rad * kRadToDeg, snapshot.pitch_rad * kRadToDeg,
-                snapshot.yaw_rad * kRadToDeg, snapshot.velocity_x_mps,
-                snapshot.velocity_y_mps, snapshot.velocity_z_mps);
+                mode_code, deg_code, output.vx_mps, output.vy_mps,
+                output.vz_mps, output.yaw_rate_dps, output.beta_rel_deg,
+                output.alpha_deg, snapshot.roll_rad * kRadToDeg,
+                snapshot.pitch_rad * kRadToDeg, snapshot.yaw_rad * kRadToDeg,
+                snapshot.velocity_x_mps, snapshot.velocity_y_mps,
+                snapshot.velocity_z_mps);
         }
         if (!output.valid) {
             return std::nullopt;

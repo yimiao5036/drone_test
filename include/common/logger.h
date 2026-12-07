@@ -38,6 +38,14 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
 /// 业务模块可直接通过 spdlog::get(kVisualTelemetryCsvLoggerName) 按需写入，未初始化时返回空）。
 inline constexpr char kVisualTelemetryCsvLoggerName[] = "drone_visual_csv";
 
+/// 视觉遥测 CSV 表头（36 列，供初始化写入与单测校验列对齐）。
+inline constexpr char kVisualTelemetryCsvHeader[] =
+    "t_ms,source,frame_seq,state,track_id,is_predicted,conf,cx,cy,vx_px,vy_px,"
+    "bbox_w,bbox_h,consec_det,consec_miss,age_ms,dist_valid,dist_m,ctrl_mode,"
+    "degraded_reason,vx_mps,vy_mps,vz_mps,yaw_rate_dps,candidate_count,luma_mean,"
+    "overexposed_pct,e2e_latency_ms,beta_rel_deg,alpha_deg,roll_deg,pitch_deg,"
+    "yaw_deg,self_vx,self_vy,self_vz";
+
 /// 初始化与主日志同编号/同前缀的视觉遥测异步 CSV 文件（<编号>_<时间>_visual.csv）。
 /// 复用 spdlog 全局异步线程池，仅写入纯 CSV 行（无时间/级别前缀），热路径零阻塞。
 /// @param log_dir 日志输出目录（与 InitializeAsyncLogger 一致）

@@ -80,8 +80,8 @@ struct Tracklet {
     void Predict();
 
     /// TRACKLET_UPDATE：框 [x1,y1,x2,y2] → [cx,cy,w,h] → kf.update；
-    /// lost_count 清零、hits+1、age+1，更新
-    /// last_center / last_box / last_raw_box / confidence / cls_id。
+    /// lost_count 清零、hits+1、age+1；用卡尔曼后验状态更新平滑后的
+    /// last_center / last_box，同时保留 last_raw_box / confidence / cls_id。
     void Update(const BoxXYXY& box, double conf, int cls);
 
     /// 未匹配计丢失：lost_count+1、age+1（§7 步骤 4）。

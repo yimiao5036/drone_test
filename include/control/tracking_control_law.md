@@ -50,8 +50,7 @@ Topic<VisualTargetStatus> ─┐
 Topic<FlightStateSnapshot>─┘   （S7 跟随状态机 10Hz 决策拍；观测组件按 shadow.frequency_hz 独立节拍）
 ```
 
-- 状态映射：`VisualTargetStatus.state==kLocked` → tracked=true，其余 false；
-  is_predicted 恒 false（主链路无预测）。
+- **状态映射**：`VisualTargetStatus.state==kLocked` → tracked=true，其余 false；透传 `is_predicted` 与 `last_observation_ms`（链路存活时间）。Coast 期间若 `observation_time_ms > 0`，要求链路存活（`<= visual_stale_ms`）且纯预测不超 `max(visual_stale_ms, 800ms)` 兜底上限，既保留 P1-01 防 YOLO 卡死底线，又避免合法 Coast 被 200ms 实测阈值提前截胡（2026-12-07 修复；状态机 S7 `EvaluateVisualTrackingExit` 同口径）。
 - 虚拟姿态：姿态缺失/超龄（PX4 未连接或未上电；2026-10-10 起现场 PX4 已到位，
   正常应走真实姿态）时，`shadow.virtual_attitude_when_absent`（默认 true）以零姿态
   继续计算仅供观察（首次进入 INFO 标注）；false 保持真实语义（每拍降级保持）。
@@ -89,6 +88,8 @@ Topic<FlightStateSnapshot>─┘   （S7 跟随状态机 10Hz 决策拍；观测
   `vx_raw` 在进入 `vx_limiter_.Limit()` 前先钳制到 `[-retreat_velocity_limit_mps, +approach_velocity_limit_mps]`
   （无距离降级支路 `kSlowApproach`/`kExit` 出口亦防御性限幅），防止近距负向 PID 超过后退上限把
   限幅器内部状态拉过 `-1.0 m/s` 并在瞬态失距时越界输出。
+- **PID 积分分离反向回卷（2026-12-07 修复）**：当 `|error| > integral_separation_error` 时，仅冻结同向积分累积；若误差与已有积分反号，允许积分向零回卷并在过零处止步，消除反向大阶跃时旧积分锁死对抗 P 项的问题。
+- **像素速度外推/前馈警示（2026-12-07 审查）**：`prediction_lead_frames` 与 `velocity_feedforward_gain` 当前默认 `0.0` 关闭；相机固连机体下的像素速度是相对表观光流（`ω_target - ω_self`），在未接入自机 IMU 角速率补偿与真实帧间隔 `dt` 前禁止在实机/SITL 中开启。
 - **装配**：DroneApplication 在 visual_monitor 之后创建/启动/停止；
   姿态输入可选（px4_link 存在才接）。
 

@@ -739,4 +739,48 @@ TEST(TrackingControlLawTest, VelocityFeedforwardAddsAngularRateAndVerticalSpeed)
     EXPECT_NEAR(out.vz_mps, 0.4, 1e-4);
 }
 
+TEST(TrackingControlLawTest, CoastUsesObservationLivenessAndStillDegradesOnHang) {
+    // 回归用例（2026-12-07）：
+    // 1) 合法 Coast 期间 track_time_ms 停在最后实测时刻（P1-01），只要 observation_time_ms
+    //    在 visual_stale_ms(200ms) 内且未超 Coast 兜底上限(800ms)，应保持 Coast 跟踪；
+    // 2) 若 YOLO 卡死导致 observation_time_ms 超过 visual_stale_ms，立即降级 kVisionStale；
+    // 3) 若纯 Coast 持续超过 800ms 兜底上限，即使空帧持续到达也强制降级 kVisionStale。
+    TrackingConfig cfg = MakeConfig();
+    cfg.control.visual_stale_ms = 200;
+    TrackingControlLaw law(cfg);
+
+    // t=1000 正常实测
+    auto snap = MakeSnapshot(1000);
+    snap.track.is_predicted = false;
+    snap.observation_time_ms = 1000;
+    auto out = law.Update(snap, 1000);
+    ASSERT_EQ(out.mode, ControlMode::kVelocityHeading);
+    ASSERT_FALSE(out.coast_active);
+
+    // t=1350：距离最后实测已 350ms (>200ms)，但处于 Coast 且空帧观察新鲜（1340ms）
+    snap.attitude_time_ms = 1350;
+    snap.track.is_predicted = true;
+    snap.track_time_ms = 1000;
+    snap.observation_time_ms = 1340;
+    out = law.Update(snap, 1350);
+    EXPECT_EQ(out.mode, ControlMode::kVelocityHeading)
+        << "合法 Coast 期间链路存活不应被 200ms 实测阈值提前截胡";
+    EXPECT_TRUE(out.coast_active);
+
+    // t=1600：视觉线程卡死（observation_time_ms 停在 1340 → 距今 260ms > 200ms）
+    snap.attitude_time_ms = 1600;
+    out = law.Update(snap, 1600);
+    EXPECT_EQ(out.mode, ControlMode::kDegradedHold)
+        << "Coast 期间视觉链路卡死必须立即降级";
+    EXPECT_EQ(out.degraded_reason, DegradedReason::kVisionStale);
+
+    // t=1900：即使 observation_time_ms 仍新鲜，纯预测已持续 900ms (>800ms 上限) → 强制降级
+    snap.attitude_time_ms = 1900;
+    snap.observation_time_ms = 1890;
+    out = law.Update(snap, 1900);
+    EXPECT_EQ(out.mode, ControlMode::kDegradedHold)
+        << "纯预测超过 800ms 兜底上限必须强制降级";
+    EXPECT_EQ(out.degraded_reason, DegradedReason::kVisionStale);
+}
+
 }  // namespace

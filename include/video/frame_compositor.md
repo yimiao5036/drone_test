@@ -31,6 +31,7 @@ kDetection(DetectionResult) ──────┘
   配置缺失时类别默认 `UAV/OBS`、旧框最多沿用 10 帧。
 - `SetDecodedInput(Topic<FrameHandle>&)`：绑定解码帧（队列容量 4，丢最旧）。
 - `SetDetectionInput(Topic<DetectionResult>&)`：绑定检测结果（队列容量 32，缓存供对齐）。
+- `SetVisualStatusInput(Topic<VisualTargetStatus>&)`（可选，2026-12-04 增）：绑定视觉稳定/追踪平滑状态（队列容量 4），目标处于 `ACQUIRING/LOCKED` 且有效时优先绘制平滑主目标框，否则回退原始检测框。
 - `AnnotatedOutput()` → `Topic<FrameHandle>&`。
 - 状态：`AnnotatedCount/DroppedFrameCount/ErrorCount`。
 
@@ -68,9 +69,14 @@ kDetection(DetectionResult) ──────┘
 首帧确定分辨率后按 `pool_capacity` + `stride_alignment` 创建。池满 `Acquire` 返回空句柄
 → 不阻塞、计 `DroppedFrameCount`（WARN 节流）。
 
+### 回传平滑稳框（2026-12-04 增，2026-12-07 修正）
+绑定 `SetVisualStatusInput` 后，处于 `ACQUIRING/LOCKED` 且框尺寸有效时优先使用 `VisualTargetStatus` 绘制主目标框：
+- 以 `observation_frame_sequence`（缺省回退 `frame_sequence`）作为参考帧序号；当解码帧领先或重连归零倒退超过 `max_detection_frame_lag` 时自动过期并回退原始检测框。
+- **去双重外推与抽帧步长换算**：Coast（`is_predicted=true`）期间 `VisualTargetMonitor` 已用卡尔曼预测推进中心，叠加器不再叠加二次外推；实测帧按 `(current_seq - ref_seq) / max(1, inference_frame_stride)` 换算 YOLO 推理步长（上限 3 步），避免抽帧时过冲。
+- 透传 `VisualTargetStatus.class_id`，不再硬编码类别 0。
+
 ### 生命周期与重启
-像 `YoloDetector`：`Stop` `Reset` 订阅唤醒线程；`Start` 通过保存的 `decoded_topic_`/
-`detection_topic_` 在 `IsOpen()==false` 时重新订阅，支持停机后再启动。
+像 `YoloDetector`：`Stop` 先 `Reset` 订阅唤醒线程并 `join`，随后清空 `pending_detections` 与 `latest_visual_status` 缓存（2026-12-07 修复重启/重连旧框残留）；`Start` 通过保存的 topic 指针在 `IsOpen()==false` 时重新订阅，支持停机后再启动。
 
 ### 延迟统计
 

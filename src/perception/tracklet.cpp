@@ -79,9 +79,15 @@ void Tracklet::Predict() {
 
 void Tracklet::Update(const BoxXYXY& box, double conf, int cls) {
     // §7 TRACKLET_UPDATE：框 → [cx,cy,w,h] → kf.update
-    kf.Update(ToCenterSize(box));
-    last_center = {(box.x1 + box.x2) / 2.0, (box.y1 + box.y2) / 2.0};
-    last_box = box;
+    const BoxCXCYWH meas = ToCenterSize(box);
+    kf.Update(meas);
+    // 用卡尔曼后验状态输出平滑中心与框，避免实测帧退化为未滤波原始裸框；
+    // 极端新息下若滤波宽高退化为非正，回退实测宽高（最小 1px）防下游异常。
+    const auto& st = kf.State();
+    const double smooth_w = st[2] > 1.0 ? st[2] : std::max(meas.w, 1.0);
+    const double smooth_h = st[3] > 1.0 ? st[3] : std::max(meas.h, 1.0);
+    last_center = {st[0], st[1]};
+    last_box = ToXYXY(BoxCXCYWH{st[0], st[1], smooth_w, smooth_h});
     last_raw_box = box;      // 实测关联到的原始检测框（Coast 期间保留不更新）
     confidence = conf;
     cls_id = cls;

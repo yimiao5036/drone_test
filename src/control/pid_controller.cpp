@@ -28,13 +28,23 @@ double PidController::Update(double error, double dt_s) {
         return last_output_;
     }
 
-    // ---- 积分：候选值先钳位（积分限幅）+ 积分分离（大误差冻结累积） ----
-    const bool integrate_allowed =
-        params_.integral_separation_error <= 0.0 ||
-        std::fabs(error) <= params_.integral_separation_error;
+    // ---- 积分：候选值先钳位（积分限幅）+ 积分分离（大误差仅冻结同向累积，允许反向回卷） ----
+    // 2026-12-07 修复反向大误差死锁：若已有非零积分而误差突然反向阶跃到分离门限外，
+    // 允许积分向零回卷（并在大误差区过零时止步于 0，不向反方向推深），避免旧积分锁死对抗 P 项。
+    const bool outside_sep =
+        params_.integral_separation_error > 0.0 &&
+        std::fabs(error) > params_.integral_separation_error;
+    const bool unwinding_existing_integral =
+        (integral_ > 0.0 && error < 0.0) || (integral_ < 0.0 && error > 0.0);
+    const bool integrate_allowed = !outside_sep || unwinding_existing_integral;
     double integral_candidate = integral_;
     if (integrate_allowed) {
         integral_candidate = integral_ + error * dt_s;
+        if (outside_sep && unwinding_existing_integral &&
+            ((integral_ > 0.0 && integral_candidate < 0.0) ||
+             (integral_ < 0.0 && integral_candidate > 0.0))) {
+            integral_candidate = 0.0;
+        }
         if (params_.integral_limit > 0.0) {
             integral_candidate = Clamp(integral_candidate,
                                        -params_.integral_limit,

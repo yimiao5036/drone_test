@@ -145,6 +145,10 @@ struct VisualTargetStatus {
     float velocity_pixel_y = 0.f;       ///< 卡尔曼估计的目标中心像素速度 vy（像素/帧）
     float bbox_w = 0.f;                 ///< 平滑后目标框宽（像素，供图传稳框叠加）
     float bbox_h = 0.f;                 ///< 平滑后目标框高（像素，供图传稳框叠加）
+    uint64_t observation_frame_sequence = 0;  ///< 最近一次完成推理的帧序号（含 Coast 空帧；frame_sequence 仅实测推进）
+    uint64_t last_observation_ms = 0;         ///< 最近一次视觉观测到达时刻（链路存活时间；Coast 期间继续推进）
+    uint32_t class_id = 0;                    ///< 主目标类别 ID（透传给图传叠加，不再硬编码 0）
+    float inference_frame_stride = 1.f;       ///< 推理帧步长（每次推理跨越的解码帧数，用于图传稳框换算速度单位）
 };
 
 /// 双目测距目标距离（StereoRanger → 视觉跟踪影子距离通道）。

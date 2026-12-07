@@ -154,13 +154,41 @@ TEST(TrackletTest, UpdateResetsLostAndIncrementsHits) {
     EXPECT_EQ(t.age, age_before + 1);  // age+1
     EXPECT_DOUBLE_EQ(t.confidence, 0.75);
     EXPECT_EQ(t.cls_id, 2);
-    EXPECT_DOUBLE_EQ(t.last_center.first, 160.0);   // (150+170)/2
-    EXPECT_DOUBLE_EQ(t.last_center.second, 170.0);  // (160+180)/2
+    // Update 应使用卡尔曼后验状态输出平滑中心与框（位于先验 100 与观测 160/170 之间），
+    // 同时在 last_raw_box 中完整保留原始检测框。
+    const auto& st = t.kf.State();
+    EXPECT_DOUBLE_EQ(t.last_center.first, st[0]);
+    EXPECT_DOUBLE_EQ(t.last_center.second, st[1]);
+    EXPECT_GT(t.last_center.first, 100.0);
+    EXPECT_LT(t.last_center.first, 160.0);
+    EXPECT_GT(t.last_center.second, 100.0);
+    EXPECT_LT(t.last_center.second, 170.0);
     ASSERT_TRUE(t.last_box.has_value());
-    EXPECT_DOUBLE_EQ(t.last_box->x1, box.x1);
+    EXPECT_NEAR((t.last_box->x1 + t.last_box->x2) * 0.5, st[0], 1e-9);
+    EXPECT_NEAR((t.last_box->y1 + t.last_box->y2) * 0.5, st[1], 1e-9);
     ASSERT_TRUE(t.last_raw_box.has_value());  // 实测框同步记录
+    EXPECT_DOUBLE_EQ(t.last_raw_box->x1, box.x1);
     EXPECT_DOUBLE_EQ(t.last_raw_box->x2, box.x2);
     EXPECT_FALSE(t.IsCoasting());
+}
+
+TEST(TrackletTest, UpdateSmoothsSingleFrameJitterAndKeepsRawBox) {
+    // 连续多帧稳定在 (200, 150, 40x40) 后出现一帧 20px 抖动，
+    // 卡尔曼后验中心位移必须明显小于原始跳变量，且 last_raw_box 保持原值。
+    Tracklet t(0, {200.0, 150.0, 40.0, 40.0}, 0.9, 0, 8);
+    for (int i = 0; i < 6; ++i) {
+        t.Predict();
+        t.Update({180.0, 130.0, 220.0, 170.0}, 0.9, 0);
+    }
+    t.Predict();
+    const BoxXYXY jitter{200.0, 130.0, 240.0, 170.0};  // 中心跳变 +20px 至 220
+    t.Update(jitter, 0.9, 0);
+    EXPECT_GT(t.last_center.first, 200.0);
+    EXPECT_LT(t.last_center.first, 215.0)
+        << "卡尔曼后验应抑制单帧像素跳动，不应直接输出原始裸框 220";
+    ASSERT_TRUE(t.last_raw_box.has_value());
+    EXPECT_DOUBLE_EQ(t.last_raw_box->x1, jitter.x1);
+    EXPECT_DOUBLE_EQ(t.last_raw_box->x2, jitter.x2);
 }
 
 TEST(TrackletTest, MarkMissIncrementsLostAndAge) {

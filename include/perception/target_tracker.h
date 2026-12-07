@@ -54,6 +54,7 @@ struct TrackResult {
     int n_active = 0;                           // 当前活跃轨道总数
     std::optional<BoxXYXY> raw;                 // 关联到的原始检测框；Coast 时为空（§2.3）
     std::pair<double, double> velocity{0.0, 0.0};  // 卡尔曼估计的中心像素速度 (vx, vy)（像素/帧）
+    int class_id = 0;                           // 主目标最近一次匹配的类别 ID（透传给下游叠加）
 };
 
 /// 多目标追踪过滤器（§1.1 / §3.3）

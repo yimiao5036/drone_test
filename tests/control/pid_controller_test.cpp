@@ -143,4 +143,38 @@ TEST(PidControllerTest, AsymmetricLimitsTriggerAntiWindupAtNegativeBound) {
         << "非对称限幅下负向饱和点(-1.0)应立即冻结积分，误差翻正后立即恢复正向响应";
 }
 
+TEST(PidControllerTest, IntegralSeparationUnwindsOnReverseLargeStepWithoutOvershoot) {
+    // 回归用例（2026-12-07）：积分分离门限 1.0，小误差区累积正积分后，
+    // 1) 同向大误差(+3.0) 必须冻结积分不继续推深；
+    // 2) 反向大误差(-3.0) 必须允许旧正积分回卷并止步于 0，不得锁死对抗 P 项，
+    //    也不得在大误差区反向累积出负积分。
+    PidParams p;
+    p.kp = 0.0;
+    p.ki = 1.0;
+    p.kd = 0.0;
+    p.integral_limit = 10.0;
+    p.integral_separation_error = 1.0;
+    PidController pid(p);
+
+    // 小误差区累积正积分至 +1.0
+    EXPECT_DOUBLE_EQ(pid.Update(0.5, 1.0), 0.5);
+    EXPECT_DOUBLE_EQ(pid.Update(0.5, 1.0), 1.0);
+
+    // 同向大误差 +3.0 (>1.0)：冻结在 +1.0
+    EXPECT_DOUBLE_EQ(pid.Update(3.0, 1.0), 1.0);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 1.0);
+
+    // 反向大误差 -2.0 (>1.0)，dt=0.25：回卷 1.0 + (-2.0*0.25) = +0.5
+    EXPECT_DOUBLE_EQ(pid.Update(-2.0, 0.25), 0.5);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 0.5);
+
+    // 再来一拍反向大误差 -2.0，dt=1.0：过零止步于 0.0，不得反向推深到 -1.5
+    EXPECT_DOUBLE_EQ(pid.Update(-2.0, 1.0), 0.0);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 0.0);
+
+    // 后续保持 -2.0：积分留在 0.0
+    EXPECT_DOUBLE_EQ(pid.Update(-2.0, 1.0), 0.0);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 0.0);
+}
+
 }  // namespace

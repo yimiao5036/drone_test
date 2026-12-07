@@ -59,7 +59,11 @@ enum class DegradedReason : std::uint8_t {
 struct ControlSnapshot {
     // ---- 视觉追踪结果（控制律主输入） ----
     VisualTrackSample track;
-    std::int64_t track_time_ms = 0;     // 取样单调时钟（毫秒），<=0 视为从未取样
+    std::int64_t track_time_ms = 0;     // 最近一次实测时间（单调时钟毫秒），<=0 视为从未取样
+    // 最近一次视觉推理观测到达时间（链路存活时间，毫秒；0=未单独提供，退回 track_time_ms）。
+    // Coast 期间 track_time_ms 保持最后实测时刻（P1-01），observation_time_ms 继续随空帧推进，
+    // 用于区分"YOLO 仍在推理的合法 Coast"与"视觉线程卡死/断流"。
+    std::int64_t observation_time_ms = 0;
 
     // ---- 目标距离（双目立体测距，§6.3：distance_valid == false 时不得
     //      当作目标距离） ----

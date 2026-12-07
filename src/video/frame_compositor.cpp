@@ -418,28 +418,43 @@ struct FrameCompositor::Impl {
             !(latest_visual_status.bbox_h > 0.f)) {
             return false;
         }
-        if (current_frame_sequence > latest_visual_status.frame_sequence &&
-            current_frame_sequence - latest_visual_status.frame_sequence >
+        const std::uint64_t ref_sequence =
+            latest_visual_status.observation_frame_sequence > 0
+                ? latest_visual_status.observation_frame_sequence
+                : latest_visual_status.frame_sequence;
+        // 正向超帧滞后，或断流重连导致帧序号归零倒退超过容限，均视为过期回退。
+        if (current_frame_sequence > ref_sequence &&
+            current_frame_sequence - ref_sequence >
                 config.max_detection_frame_lag) {
             return false;
         }
-        double lead_frames = 0.0;
-        if (current_frame_sequence > latest_visual_status.frame_sequence) {
-            // 按帧序差轻度外推（上限 3 帧），消除解码帧率与推理帧率异步导致的跳步抖动
-            lead_frames = std::min<double>(
-                static_cast<double>(current_frame_sequence -
-                                    latest_visual_status.frame_sequence),
+        if (ref_sequence > current_frame_sequence &&
+            ref_sequence - current_frame_sequence >
+                config.max_detection_frame_lag) {
+            return false;
+        }
+        double lead_steps = 0.0;
+        // Coast 期间 VisualTargetMonitor 已按卡尔曼预测推进中心，不得再次叠加外推；
+        // 实测帧按推理步长换算解码帧差（速度单位为 px/YOLO 帧），避免抽帧时过冲。
+        if (!latest_visual_status.is_predicted &&
+            current_frame_sequence > ref_sequence) {
+            const double stride = std::max<double>(
+                1.0, static_cast<double>(
+                         latest_visual_status.inference_frame_stride));
+            lead_steps = std::min<double>(
+                static_cast<double>(current_frame_sequence - ref_sequence) /
+                    stride,
                 3.0);
         }
         const float cx = latest_visual_status.center_pixel_x +
                          static_cast<float>(latest_visual_status.velocity_pixel_x *
-                                            lead_frames);
+                                            lead_steps);
         const float cy = latest_visual_status.center_pixel_y +
                          static_cast<float>(latest_visual_status.velocity_pixel_y *
-                                            lead_frames);
+                                            lead_steps);
         out_det = common::DetectionResult{};
         out_det.frame_sequence = current_frame_sequence;
-        out_det.class_id = 0;
+        out_det.class_id = latest_visual_status.class_id;
         out_det.confidence = latest_visual_status.confidence;
         out_det.bbox_w = latest_visual_status.bbox_w;
         out_det.bbox_h = latest_visual_status.bbox_h;
@@ -573,7 +588,8 @@ struct FrameCompositor::Impl {
         ++annotated_count;
     }
 
-    // 停止通过 Reset 订阅唤醒 WaitTakeFor，再等待唯一消费线程退出。
+    // 停止通过 Reset 订阅唤醒 WaitTakeFor，再等待唯一消费线程退出并清理缓存状态，
+    // 防止重启或断流重连后旧框/旧视觉状态残留。
     void Stop() {
         if (!thread.joinable()) {
             return;
@@ -581,6 +597,13 @@ struct FrameCompositor::Impl {
         stop_requested = true;
         decoded_sub.Reset();  // 唤醒 WaitTakeFor
         thread.join();
+        detection_sub.Reset();
+        visual_status_sub.Reset();
+        pending_detections.clear();
+        latest_detection_frame_sequence = 0;
+        has_detection_frame_sequence = false;
+        latest_visual_status = common::VisualTargetStatus{};
+        has_visual_status = false;
     }
 };
 

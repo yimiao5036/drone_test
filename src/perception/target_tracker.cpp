@@ -306,6 +306,7 @@ TrackResult TargetTracker::SelectPrimary(std::optional<FrameShape> frame_shape) 
     result.raw = is_predicted ? std::nullopt : chosen->last_raw_box;
     const auto& kf_state = chosen->kf.State();
     result.velocity = {kf_state[4], kf_state[5]};
+    result.class_id = chosen->cls_id;
     return result;
 }
 

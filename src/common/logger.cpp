@@ -36,13 +36,6 @@ constexpr char kLoggerName[] = "drone_async_logger";
 // 记录本次主日志的文件名前缀（如 "0013_20261204_114248"），供同名配对 CSV 使用
 std::string g_current_run_stem;
 
-constexpr char kVisualCsvHeader[] =
-    "t_ms,source,frame_seq,state,track_id,is_predicted,conf,cx,cy,vx_px,vy_px,"
-    "bbox_w,bbox_h,consec_det,consec_miss,age_ms,dist_valid,dist_m,ctrl_mode,"
-    "degraded_reason,vx_mps,vz_mps,yaw_rate_dps,candidate_count,luma_mean,"
-    "overexposed_pct,e2e_latency_ms,beta_rel_deg,alpha_deg,roll_deg,pitch_deg,"
-    "yaw_deg,self_vx,self_vy,self_vz";
-
 // 系统时间早于 2020-01-01 UTC 视为不可信（RTC 未初始化或时间明显错误），
 // 此时日志文件名不写时间，改用随机字符
 constexpr std::time_t kTrustedTimeEpoch = 1577836800;
@@ -199,7 +192,7 @@ std::shared_ptr<spdlog::logger> InitializeVisualTelemetryCsv(
         kVisualTelemetryCsvLoggerName, csv_path.string(), false);
     csv_logger->set_pattern("%v");
     csv_logger->set_level(spdlog::level::info);
-    csv_logger->info(kVisualCsvHeader);
+    csv_logger->info(kVisualTelemetryCsvHeader);
 
     SPDLOG_INFO("视觉遥测异步 CSV 已初始化: {}", csv_path.string());
     return csv_logger;
