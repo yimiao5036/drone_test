@@ -49,7 +49,7 @@
         "prefer_rga_dma_transfer": true
     },
     "yolo": {
-        "model_path": "models/yolo_v6_rk3588_2026_11_18.rknn",
+        "model_path": "models/V8_best-rk3588.rknn",
         "conf_threshold": 0.35,
         "nms_threshold": 0.45,
         "input_queue_capacity": 1,
