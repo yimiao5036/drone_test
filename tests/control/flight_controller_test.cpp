@@ -1597,6 +1597,154 @@ TEST(FlightControllerPositionGuideCatchUpTest,
         << "引导点前移不得越过目标点（剩余段不足时贴目标，不产生负坐标）";
 }
 
+// 回归（2026-12-10 补全边界）：
+// 1) 机身带横向偏航时只沿 guide→target 投影前移，不改变横向航线（y 保持 0）；
+// 2) 机身落后引导点或在 0.05m 死区内不误触发前移、不倒退；
+// 3) 机身滑入距目标 <0.10m 区间时不得跳过追赶而把引导点遗留在后方；
+// 4) 机身惯性越过目标点时引导点直接贴齐目标（不越过目标，也不留在后方倒拽）。
+TEST(FlightControllerPositionGuideCatchUpTest,
+     GuideClampsToTargetNearOrPastGoalAndPreservesLateralTrack) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.coast_timeout = 1000ms;
+    config.max_accel_mps2 = 1.5;
+    config.position_guide_speed_mps = 6.0;
+    config.enable_position_velocity_feedforward = false;
+
+    const auto make_intent = [](float target_x, float cap, uint64_t expiry) {
+        common::ControlIntent intent;
+        intent.type = common::ControlIntentType::kPositionGuide;
+        intent.control_source = 0;
+        intent.reason_code = common::kControlIntentReasonRequestControl | 8U;
+        intent.target_x = target_x;
+        intent.target_y = 0.0f;
+        intent.target_z = -5.0f;
+        intent.max_speed_mps = cap;
+        intent.valid_until_ms = expiry;
+        return intent;
+    };
+
+    // 场景 A：横向偏移不横移 + 落后/死区内不触发 + 距目标 <0.10m 仍追赶不倒拽。
+    {
+        common::Topic<common::ControlIntent> intents;
+        MockPx4Link px4_link;
+        FlightController controller(config);
+        controller.SetInput(intents);
+        controller.SetPx4LinkSource(&px4_link);
+        auto output = controller.SetpointOutput().Subscribe(64);
+
+        uint64_t now_ms = 1000;
+        common::FlightStateSnapshot snapshot = MakeOffboardSnapshot();
+        snapshot.local_x_m = 10.0f;
+        snapshot.local_y_m = 0.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg1 = output.TryTake();
+        ASSERT_TRUE(msg1.has_value());
+        const float after_tick1_x = (*msg1)->x;  // 9.9925
+
+        // A1) 机身落后于引导点（ahead < 0）：只正常推进 cap×dt，不倒退。
+        now_ms += 50;
+        snapshot.local_x_m = 10.5f;
+        snapshot.local_y_m = 0.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg2 = output.TryTake();
+        ASSERT_TRUE(msg2.has_value());
+        EXPECT_NEAR((*msg2)->x, after_tick1_x - 0.0075f, 1e-4f)
+            << "机身落后于引导点时应正常按限速推进，不得被拉回";
+
+        // A2) 机身仅超前 0.03m（<= 0.05m 死区）：不触发追赶跳跃。
+        const float after_tick2_x = (*msg2)->x;  // 9.9850
+        now_ms += 50;
+        snapshot.local_x_m = after_tick2_x - 0.03f;
+        snapshot.local_y_m = 0.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg3 = output.TryTake();
+        ASSERT_TRUE(msg3.has_value());
+        EXPECT_NEAR((*msg3)->x, after_tick2_x - 0.0075f, 1e-4f)
+            << "超前量在 0.05m 死区内不得触发追赶";
+
+        // A3) 机身带 2.5m 横向偏移冲到 x=5.0：仅沿原航线前移，y 保持 0。
+        now_ms += 50;
+        snapshot.local_x_m = 5.0f;
+        snapshot.local_y_m = 2.5f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg4 = output.TryTake();
+        ASSERT_TRUE(msg4.has_value());
+        EXPECT_NEAR((*msg4)->x, 5.0f - 0.0075f, 1e-3f);
+        EXPECT_NEAR((*msg4)->y, 0.0f, 1e-5f)
+            << "引导点前移必须严格沿 guide→target 航线，不得跟随横向偏移";
+
+        // A4) 机身滑入距目标 <0.10m 区间（x=0.05），此时引导点仍在 x≈4.99：
+        //     不得跳过追赶把引导点遗留在 4.99m 后方，应前移到 0.05 再推进。
+        now_ms += 50;
+        snapshot.local_x_m = 0.05f;
+        snapshot.local_y_m = 0.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg5 = output.TryTake();
+        ASSERT_TRUE(msg5.has_value());
+        EXPECT_NEAR((*msg5)->x, 0.05f - 0.0075f, 1e-3f)
+            << "机身距目标小于 0.10m 时仍须前移追赶，不得把引导点留在后方倒拽";
+        EXPECT_GE((*msg5)->x, 0.0f);
+    }
+
+    // 场景 B：引导点滞后在 x≈2.0，机身惯性越过目标冲到 x=-0.3：
+    // 引导点必须直接贴齐目标 0.0（不越过目标成负数，也不留在 +2.0 倒拽）。
+    {
+        common::Topic<common::ControlIntent> intents;
+        MockPx4Link px4_link;
+        FlightController controller(config);
+        controller.SetInput(intents);
+        controller.SetPx4LinkSource(&px4_link);
+        auto output = controller.SetpointOutput().Subscribe(64);
+
+        uint64_t now_ms = 2000;
+        common::FlightStateSnapshot snapshot = MakeOffboardSnapshot();
+        snapshot.local_x_m = 2.0f;
+        snapshot.local_y_m = 0.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        ASSERT_TRUE(output.TryTake().has_value());
+
+        now_ms += 50;
+        snapshot.local_x_m = -0.3f;
+        snapshot.local_y_m = 0.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_intent(0.0f, 0.15f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto overshoot_msg = output.TryTake();
+        ASSERT_TRUE(overshoot_msg.has_value());
+        EXPECT_NEAR((*overshoot_msg)->x, 0.0f, 1e-5f)
+            << "机身越过目标点后，引导点必须直接贴齐目标点而非滞留在后方倒拽";
+        EXPECT_NEAR((*overshoot_msg)->y, 0.0f, 1e-5f);
+    }
+}
+
 // 回归（P1-12）：
 // 1) 垂直前馈受 min(max_feedforward_mps, position_guide_vz_mps) 约束（不误用 10m/s 水平上限）；
 // 2) yaw 与 yaw_rate 同置时显式裁决互斥，不导致 Px4Link 整帧拒发；

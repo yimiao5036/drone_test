@@ -1039,13 +1039,15 @@ private:
                     guide_valid_ = false;
                 }
             }
-            // 引导点追赶（2026-12-10）：机身已越过引导点时，把引导点沿
-            // guide→target 方向前移到机身在该线段上的投影，随后再按本拍速率推进。
+            // 引导点水平追赶（2026-12-10，仅作用于水平 XY）：机身已越过引导点时，
+            // 把引导点沿 guide→target 方向前移到机身在该线段上的投影（并钳制到
+            // [guide, target] 线段内），随后再按本拍速率推进。
             // 三条约束保证不改变限速语义：
             //   1) 只沿原航线前移，不做横向平移（引导点仍落在 guide→target 线上）；
-            //   2) 只在机身落在**线段内部**时生效（机身已越过目标交给下方贴目标分支）；
-            //   3) 前移量永远等于机身自身沿航线的超前后，因此本拍输出仍只比机身
-            //      多 cap×dt，指令速度仍被 cap 严格限制。
+            //   2) 投影抵达或超出 target（机身贴近或小幅过冲目标）时直接贴齐 target，
+            //      绝不越过目标，也不因跳过追赶而把引导点遗留在机身背后倒拽；
+            //   3) 前移量不超过机身自身沿航线的超前量，本拍推进步长仍受 horiz_rate×dt
+            //      （含 cap 与无前馈时的 √(2·a·d) 制动曲线）严格约束。
             if (state.local_position_valid) {
                 const double catch_x = target_x - guide_x_;
                 const double catch_y = target_y - guide_y_;
@@ -1056,16 +1058,23 @@ private:
                     const double ahead =
                         (static_cast<double>(state.local_x_m) - guide_x_) * ux +
                         (static_cast<double>(state.local_y_m) - guide_y_) * uy;
-                    if (ahead > kGuideCatchUpDeadbandM &&
-                        ahead < catch_span - kGuideCatchUpMinSpanM) {
-                        guide_x_ += ux * ahead;
-                        guide_y_ += uy * ahead;
+                    if (ahead > kGuideCatchUpDeadbandM) {
+                        const double advance = std::min(ahead, catch_span);
+                        if (advance >= catch_span) {
+                            // 机身已抵达或越过目标：直接贴齐目标点，消除浮点尾差。
+                            guide_x_ = target_x;
+                            guide_y_ = target_y;
+                        } else {
+                            guide_x_ += ux * advance;
+                            guide_y_ += uy * advance;
+                        }
                         const uint64_t count = ++guide_catch_up_count_;
                         if (ShouldLogThrottled(count)) {
                             SPDLOG_WARN(
                                 "位置引导点前移(机身已超过引导点): reason={} "
                                 "前移={:.2f}m 剩余={:.2f}m 累计={}",
-                                guide_reason, ahead, catch_span - ahead, count);
+                                guide_reason, advance, catch_span - advance,
+                                count);
                         }
                     }
                 }
