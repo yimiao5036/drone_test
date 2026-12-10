@@ -172,6 +172,66 @@ constexpr double kLandingLowAltitudeDriftSpeedMps = 0.5;
 constexpr uint64_t kLandingIntentUnusableFrames = 10;
 /// S13a 下降摘要日志周期（1Hz）：现场核对"降没降、降多快、离目标多远"。
 constexpr uint64_t kLandingDiagIntervalMs = 1000;
+/// S13a 低空档上方过渡带宽度（m，冻结值）：在 [slow_zone, slow_zone + 1.5]
+/// （默认 5.0→3.5 m）内从主降速线性过渡到低速档，等效减速度 ~0.18 m/s²，
+/// 消除 3.5 m 阶跃刹车顿挫并与 PX4 EKF2_RNG_A_HMAX=5.0 m 对齐。
+constexpr double kLandingSlowRampWidthM = 1.5;
+/// S13a 交段目标上方末端减速带宽度（m，冻结值）：在 [target, target + 0.6]
+/// （默认 1.8→1.2 m）内从低速档线性减速到 kLandingMinSpeedMps，
+/// 等效减速度 ~0.07 m/s²，进入 1.2+0.15 m 容差带时垂速已自然收敛到 0.20 m/s 以内。
+constexpr double kLandingFinalDecelWidthM = 0.6;
+/// S13a 末端最低限速（m/s）：FlightController 中 max_speed_mps <= 0 的语义是
+/// “解除限速直通”，故绝不能下发 0；保留 0.05 m/s 下界，贴齐 1.2 m 目标时自然收口到 0。
+constexpr double kLandingMinSpeedMps = 0.05;
+/// S13a 8m 雷达高空量程边界迟滞参数（2026-12-10，冻结值）：
+/// - 当前 RadarAglM() 直接读取雷达镜头到地面原始距离（装机离地约 0.09~0.11 m），
+///   切入上限 7.5 m 直接相对 8 m 硬量程留 0.5 m 余量，避开 7.8~8.0 m 临界抖动区；
+/// - 5.0 m < 雷达 ≤ 7.5 m 时需连续稳定有效 5 拍（500 ms）才单向切入雷达 AGL；
+/// - 雷达 ≤ 5.0 m（已完全进入可靠量程与 EKF2_RNG_A_HMAX）时立即锁定，不延迟低空切入；
+/// - 锁定后偶发 1~4 拍脱锁按最后雷达基准 + EKF 垂向增量平滑续算，连续无效 5 拍（500 ms）
+///   才退化回气压 AGL / EKF 差分，彻底杜绝 8 m 边缘“气压↔雷达”来回闪切。
+constexpr double kLandingRadarAcquireMaxM = 7.5;
+constexpr double kLandingRadarImmediateLockM = 5.0;
+constexpr uint32_t kLandingRadarAcquireFrames = 5;
+constexpr uint32_t kLandingRadarReleaseFrames = 5;
+
+/// S13a 分段线性下降速度剖面（纯函数，单调连续、绝不返回 <= 0）：
+///   [slow_zone + 1.5, +∞)          → descend_speed_mps（默认 0.80 m/s）
+///   (slow_zone, slow_zone + 1.5)   → 线性过渡 0.80 → 0.30 m/s
+///   [target + 0.6, slow_zone]      → descend_slow_speed_mps（默认 0.30 m/s）
+///   (target, target + 0.6)         → 线性减速 0.30 → 0.05 m/s
+///   (-∞, target]                   → 0.05 m/s（贴齐目标点自然收口到 0 m/s）
+double ComputeLandingDescentSpeed(double relative_alt_m,
+                                  const config::LandingConfig& cfg) {
+    const double fast_speed =
+        std::max(kLandingMinSpeedMps, cfg.descend_speed_mps);
+    const double slow_speed = std::clamp(cfg.descend_slow_speed_mps,
+                                         kLandingMinSpeedMps, fast_speed);
+    const double min_speed = std::min(kLandingMinSpeedMps, slow_speed);
+    const double target_alt = std::max(0.0, cfg.descend_target_ag_m);
+    const double slow_zone = std::max(target_alt, cfg.descend_slow_zone_m);
+
+    if (relative_alt_m >= slow_zone + kLandingSlowRampWidthM) {
+        return fast_speed;
+    }
+    if (relative_alt_m > slow_zone) {
+        const double ratio =
+            (relative_alt_m - slow_zone) / kLandingSlowRampWidthM;
+        return slow_speed + (fast_speed - slow_speed) * ratio;
+    }
+
+    const double final_decel_width =
+        std::min(kLandingFinalDecelWidthM, slow_zone - target_alt);
+    const double final_decel_top = target_alt + final_decel_width;
+    if (relative_alt_m >= final_decel_top) {
+        return slow_speed;
+    }
+    if (relative_alt_m <= target_alt || final_decel_width <= 1e-6) {
+        return min_speed;
+    }
+    const double ratio = (relative_alt_m - target_alt) / final_decel_width;
+    return min_speed + (slow_speed - min_speed) * ratio;
+}
 /// 地面站任务指令（65020）协议版本（与 GroundStationLink 同源约定）。
 constexpr uint8_t kMissionCommandProtocolVersion = 1;
 /// 目标恢复迟滞：连续 N 个决策拍看到新鲜估计才退出保持（防抖动来回切换；
@@ -7285,6 +7345,110 @@ private:
         landing_descent_phase_ = false;
         landing_handover_hold_since_ms_ = 0;
         landing_intent_unusable_streak_ = 0;
+        landing_radar_locked_ = false;
+        landing_radar_hold_valid_ = false;
+        landing_radar_acquire_streak_ = 0;
+        landing_radar_lost_streak_ = 0;
+    }
+
+    /// S13a 8m 雷达量程边界迟滞（2026-12-10）：
+    /// 仅作用于 S13a 下降决策高度，不改动 `common::AboveTakeoffM()` 纯函数与
+    /// `EstimatorGuard` 原始雷达观测。避免 8m 边界附近在气压 AGL 与雷达 AGL 之间反复闪切。
+    void ApplyS13aRadarHysteresis(const common::FlightStateSnapshot& flight,
+                                  uint64_t now_ms,
+                                  LandingGeometry& geo) {
+        if (!radar_.enabled) {
+            return;
+        }
+        common::RadarRejectReason radar_reject = common::RadarRejectReason::kNone;
+        const auto radar_raw = common::RadarAglM(
+            flight, now_ms, radar_.ToGateParams(), &radar_reject);
+
+        if (landing_radar_locked_) {
+            if (radar_raw.has_value()) {
+                landing_radar_lost_streak_ = 0;
+                landing_last_radar_agl_m_ = *radar_raw;
+                landing_last_radar_local_z_m_ =
+                    static_cast<double>(flight.local_z_m);
+                landing_radar_hold_valid_ = true;
+                geo.relative_alt_m = *radar_raw;
+                geo.height_source = common::HeightSource::kRadar;
+                geo.radar_reject = common::RadarRejectReason::kNone;
+                return;
+            }
+            ++landing_radar_lost_streak_;
+            if (landing_radar_lost_streak_ < kLandingRadarReleaseFrames &&
+                landing_radar_hold_valid_) {
+                // 偶发 1~4 拍脱锁：按最近锁定雷达高度 + EKF 期间垂向增量平滑续算，
+                // 避免瞬间跳回气压引发 0.5~0.8 m 目标高度阶跃。
+                const double held_agl = std::max(
+                    0.0, landing_last_radar_agl_m_ +
+                             (landing_last_radar_local_z_m_ -
+                              static_cast<double>(flight.local_z_m)));
+                geo.relative_alt_m = held_agl;
+                geo.height_source = common::HeightSource::kRadar;
+                geo.radar_reject = radar_reject;
+                return;
+            }
+            // 连续失效达 5 拍（500 ms）：退出雷达锁定，退化为气压 AGL / EKF 差分。
+            landing_radar_locked_ = false;
+            landing_radar_hold_valid_ = false;
+            landing_radar_acquire_streak_ = 0;
+            SPDLOG_INFO(
+                "S13a 雷达连续无效 {} 拍，高度源退化为 {}（{:.2f}m，原因={}）",
+                landing_radar_lost_streak_,
+                common::HeightSourceText(geo.height_source),
+                geo.relative_alt_m, common::RadarRejectReasonText(radar_reject));
+            return;
+        }
+
+        // 未锁定雷达状态：≤5.0m 立即锁；5.0~7.5m 需连续 5 拍有效才锁；>7.5m 保持气压/EKF。
+        if (radar_raw.has_value()) {
+            if (*radar_raw <= kLandingRadarImmediateLockM) {
+                landing_radar_locked_ = true;
+                landing_radar_acquire_streak_ = kLandingRadarAcquireFrames;
+            } else if (*radar_raw <= kLandingRadarAcquireMaxM) {
+                ++landing_radar_acquire_streak_;
+                if (landing_radar_acquire_streak_ >= kLandingRadarAcquireFrames) {
+                    landing_radar_locked_ = true;
+                }
+            } else {
+                landing_radar_acquire_streak_ = 0;
+            }
+        } else {
+            landing_radar_acquire_streak_ = 0;
+        }
+
+        if (landing_radar_locked_) {
+            landing_radar_lost_streak_ = 0;
+            landing_last_radar_agl_m_ = *radar_raw;
+            landing_last_radar_local_z_m_ =
+                static_cast<double>(flight.local_z_m);
+            landing_radar_hold_valid_ = true;
+            geo.relative_alt_m = *radar_raw;
+            geo.height_source = common::HeightSource::kRadar;
+            geo.radar_reject = common::RadarRejectReason::kNone;
+            if (landing_height_source_logged_) {
+                SPDLOG_INFO(
+                    "S13a 高度源切入雷达AGL: 雷达={:.2f}m（连续有效 {} 拍）",
+                    *radar_raw, landing_radar_acquire_streak_);
+            }
+            return;
+        }
+
+        // 雷达未达锁定门槛但原始读数有效（如 7.5~8.0 m 边缘或稳定拍数不足）：
+        // 压回气压 AGL（次选 EKF 差分），避免边缘来回闪切。
+        if (geo.height_source == common::HeightSource::kRadar) {
+            if (const auto baro = common::BaroAboveTakeoffM(flight);
+                baro.has_value()) {
+                geo.relative_alt_m = *baro;
+                geo.height_source = common::HeightSource::kBaro;
+            } else if (geo.ekf_relative_alt_m.has_value()) {
+                geo.relative_alt_m = *geo.ekf_relative_alt_m;
+                geo.height_source = common::HeightSource::kEkf;
+            }
+            geo.radar_reject = common::RadarRejectReason::kNone;
+        }
     }
 
     /// S13a：机载受控下降（Offboard 位置引导，2026-11-25 重构精简）。
@@ -7333,7 +7497,7 @@ private:
             return;
         }
         // 2) 几何量不可用 → 保护 3（控制权保持）：每拍都必须能发布意图。
-        const auto geo = ComputeLandingGeometry(flight, now_ms);
+        auto geo = ComputeLandingGeometry(flight, now_ms);
         if (!geo.has_value()) {
             ++landing_intent_unusable_streak_;
             const uint64_t count = ++landing_intent_fail_count_;
@@ -7351,18 +7515,23 @@ private:
             }
             return;
         }
+        // 2.2) S13a 雷达量程边界迟滞：避免 8 m 边缘在气压 AGL 与雷达 AGL 间闪切。
+        ApplyS13aRadarHysteresis(flight, now_ms, *geo);
         // 2.5) 高度源退化可见性：装雷达后如果某一段没用上雷达，如实说明原因（只 INFO）。
         if (radar_.enabled && !landing_height_source_logged_) {
             landing_height_source_logged_ = true;
             if (geo->height_source == common::HeightSource::kRadar) {
                 SPDLOG_INFO("S13a 高度源: 雷达AGL（{:.2f}m）", geo->relative_alt_m);
             } else {
+                const char* const reason_text =
+                    (geo->radar_reject == common::RadarRejectReason::kNone)
+                        ? "等待量程边界迟滞锁定(≤7.5m连续稳定)"
+                        : common::RadarRejectReasonText(geo->radar_reject);
                 SPDLOG_INFO(
                     "S13a 高度源: {}（{:.2f}m）——雷达未用上，原因={}；"
                     "这是设计内的逐级退化，不是故障",
                     common::HeightSourceText(geo->height_source),
-                    geo->relative_alt_m,
-                    common::RadarRejectReasonText(geo->radar_reject));
+                    geo->relative_alt_m, reason_text);
             }
         }
         // 3) 保护 2：低空水平漂移——宁可让 PX4 落，也不在低空画圈。
@@ -7389,13 +7558,14 @@ private:
             EnterLandingHandover();
             return;
         }
-        // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；推进速度按高度分档。
+        // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；
+        // 推进速度走分段线性剖面（5.0→3.5m 线性过渡到低速档，1.8→1.2m 线性减速到 0.05m/s）。
         // 2026-12-03 P1-04：当高度源非纯 EKF（如测距雷达/真气压 AGL）时，
         // 以实测 AGL 与目标 AGL 的差值换算至 PX4 local_z 坐标系，
         // 避免地形起伏或高度基准偏置导致“空中干悬 120s”或“Offboard 压地”。
         const bool low_zone = geo->relative_alt_m <= landing_.descend_slow_zone_m;
-        const double speed_limit = low_zone ? landing_.descend_slow_speed_mps
-                                            : landing_.descend_speed_mps;
+        const double speed_limit =
+            ComputeLandingDescentSpeed(geo->relative_alt_m, landing_);
         const double descent_target_z =
             (geo->height_source == common::HeightSource::kEkf)
                 ? (geo->base_z - landing_.descend_target_ag_m)
@@ -7712,6 +7882,12 @@ private:
                 landing_intent_unusable_streak_ = 0;
                 landing_descent_timeout_warned_ = false;
                 landing_height_source_logged_ = false;
+                landing_radar_locked_ = false;
+                landing_radar_hold_valid_ = false;
+                landing_radar_acquire_streak_ = 0;
+                landing_radar_lost_streak_ = 0;
+                landing_last_radar_agl_m_ = 0.0;
+                landing_last_radar_local_z_m_ = 0.0;
                 landing_px4_reject_warned_ = false;
                 landing_intent_fail_count_ = 0;
                 landing_diag_last_ms_ = 0;
@@ -8351,6 +8527,13 @@ private:
     bool landing_descent_timeout_warned_ = false;  ///< 超时告警只打一次
     /// 高度源首次说明：每段降落只打一条"这次用的哪个高度源"。
     bool landing_height_source_logged_ = false;
+    /// S13a 8m 雷达量程边界迟滞状态（仅 S13a 决策线程访问，进入/退出 S13a 时复位）。
+    bool landing_radar_locked_ = false;
+    bool landing_radar_hold_valid_ = false;
+    uint32_t landing_radar_acquire_streak_ = 0;
+    uint32_t landing_radar_lost_streak_ = 0;
+    double landing_last_radar_agl_m_ = 0.0;
+    double landing_last_radar_local_z_m_ = 0.0;
     bool landing_px4_reject_warned_ = false;       ///< AUTO.LAND 非 0 ACK 告警只打一次
     uint64_t landing_intent_fail_count_ = 0;       ///< 下降意图停发累计（节流告警）
     uint64_t landing_diag_last_ms_ = 0;            ///< 1Hz 下降摘要节流

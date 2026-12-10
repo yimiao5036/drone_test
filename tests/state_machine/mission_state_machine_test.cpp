@@ -10510,4 +10510,167 @@ TEST(MissionStateMachineTest,
     machine.Stop();
 }
 
+// 回归（2026-12-10 S13a 下降平滑）：
+// 1) 5.0→3.5m 之间从主降速 0.80 线性过渡到低速档 0.30（消除 3.5m 阶跃刹车顿挫）；
+// 2) 1.8→1.2m 之间从 0.30 线性减速到 0.05m/s（保留正下界不触发控制器“≤0 解除限速”）。
+TEST(MissionStateMachineTest,
+     Landing_S13aDescentSpeedLinearRampAtSlowZoneAndHandoverTarget) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(MakeLandingDescentTestConfig());
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 先在 6.0m（≥5.0m）进入 S13a：应输出主降速 0.80m/s。
+    ASSERT_TRUE(PublishFlight(flight_topic, MakeReturnHomeFlight(0.f, 0.f, -6.0f)));
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    auto wait_speed = [&](float alt_m, float vz_mps, float expected_speed,
+                          const char* stage) {
+        // 先清空旧意图再持续推当前高度快照，避免读到上一阶段缓存。
+        while (intent_sub.TryTake().has_value()) {
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        float last_speed = -1.f;
+        while (std::chrono::steady_clock::now() < deadline) {
+            EXPECT_TRUE(PublishFlight(
+                flight_topic,
+                MakeReturnHomeFlight(0.f, 0.f, -alt_m, 0.f, 0.f, vz_mps)));
+            auto msg = intent_sub.WaitTakeFor(60ms);
+            if (!msg) {
+                continue;
+            }
+            const auto& intent = **msg;
+            if ((intent.reason_code & 0xFFU) != 12U) {
+                continue;
+            }
+            last_speed = intent.max_speed_mps;
+            if (std::fabs(last_speed - expected_speed) < 0.02f) {
+                return true;
+            }
+        }
+        ADD_FAILURE() << stage << ": alt=" << alt_m
+                      << "m 期望限速=" << expected_speed
+                      << "m/s 实测最后限速=" << last_speed << "m/s";
+        return false;
+    };
+
+    ASSERT_TRUE(wait_speed(6.0f, 0.0f, 0.80f, "高空主降速段(6.0m)"));
+    ASSERT_TRUE(wait_speed(4.25f, 0.0f, 0.55f, "3.5m上方过渡带中点(4.25m)"));
+    ASSERT_TRUE(wait_speed(2.5f, 0.0f, 0.30f, "低速稳降段(2.5m)"));
+    ASSERT_TRUE(wait_speed(1.5f, 0.0f, 0.175f, "1.2m上方末端减速带中点(1.5m)"));
+    // 在 1.2m 处给 vz=0.25m/s（高于交段门槛 0.20m/s）保持在 S13a，校验末端正下界 0.05m/s。
+    ASSERT_TRUE(wait_speed(1.2f, 0.25f, 0.05f, "交段目标点正下界(1.2m，不得为0)"));
+    EXPECT_EQ(CountCommands(sender, 176U), 0U)
+        << "垂速未收敛时应继续在 S13a 按 0.05m/s 下界贴齐，不提前交段";
+    machine.Stop();
+}
+
+// 回归（2026-12-10 S13a 8m 雷达边界迟滞）：
+// 1) 雷达在 7.5~8.0m 量程边缘时不切入雷达，维持气压 AGL（防 8m 边缘闪切）；
+// 2) 降到 ≤7.5m 并连续稳定 5 拍（500ms）后单向切入雷达 AGL；
+// 3) 锁定后偶发 1~2 拍脱锁按最近雷达基准 + EKF 增量保持，不跳回气压；
+// 4) 连续失效 ≥5 拍（500ms）后干净退化回气压 AGL。
+TEST(MissionStateMachineTest,
+     Landing_S13aRadarHysteresisPreventsEdgeFlickerAndDegradesOnSustainedLoss) {
+    auto config = MakeLandingDescentTestConfig();
+    config.radar.enabled = true;
+    config.radar.stale = 250ms;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto make_snap = [](float local_z, float baro_agl, bool radar_valid,
+                        float radar_m) {
+        auto snap = MakeRadarLandingFlight(local_z, radar_valid ? radar_m : 0.f);
+        SetBaroAgl(snap, baro_agl);
+        if (!radar_valid) {
+            snap.distance_valid = false;
+            snap.distance_m = 0.f;
+        }
+        return snap;
+    };
+
+    // 1) 8m 边界（radar=7.9m > 7.5m，baro=8.4m，local_z=-8.0m）：
+    //    应留在气压 AGL → target_z = -8.0 + (8.4 - 1.2) = -0.8m（而非雷达 -1.3m）。
+    ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-8.0f, 8.4f, true, 7.9f)));
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    bool saw_baro_at_edge = false;
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-8.0f, 8.4f, true, 7.9f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            EXPECT_NEAR((*msg)->target_z, -0.8f, 0.1f)
+                << "雷达 7.9m(>7.5m) 处不得提前切入雷达，必须保持气压 AGL";
+            saw_baro_at_edge = true;
+        }
+    }
+    ASSERT_TRUE(saw_baro_at_edge);
+
+    // 2) 降到 7.0m（≤7.5m，baro=7.8m，local_z=-7.4m）连续稳定 ≥5 拍（>500ms）：
+    //    单向切入雷达 AGL → target_z = -7.4 + (7.0 - 1.2) = -1.6m（而非气压 -0.8m）。
+    while (intent_sub.TryTake().has_value()) {
+    }
+    bool locked_to_radar = false;
+    const auto lock_deadline = std::chrono::steady_clock::now() + 2000ms;
+    while (std::chrono::steady_clock::now() < lock_deadline && !locked_to_radar) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-7.4f, 7.8f, true, 7.0f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            if (std::fabs((*msg)->target_z - (-1.6f)) < 0.1f) {
+                locked_to_radar = true;
+            }
+        }
+    }
+    ASSERT_TRUE(locked_to_radar)
+        << "雷达在 ≤7.5m 连续稳定 5 拍后必须切入雷达 AGL（target_z=-1.6m）";
+
+    // 3) 锁定后短时脱锁 1~2 拍（~180ms < 500ms），local_z 下降 0.1m 到 -7.3m：
+    //    held_agl = 7.0 + (-7.4 - (-7.3)) = 6.9m → target_z 维持 -1.6m，不跳回气压 -0.7m。
+    while (intent_sub.TryTake().has_value()) {
+    }
+    bool held_during_brief_loss = false;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-7.3f, 7.8f, false, 0.f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            EXPECT_NEAR((*msg)->target_z, -1.6f, 0.1f)
+                << "雷达偶发短时脱锁期间应平滑保持基准，不得立即跳回气压 AGL";
+            held_during_brief_loss = true;
+        }
+    }
+    EXPECT_TRUE(held_during_brief_loss);
+
+    // 4) 持续脱锁 ≥5 拍（>500ms）：退出雷达锁定并干净退化到气压 AGL（target_z=-0.7m）。
+    bool degraded_to_baro = false;
+    const auto deg_deadline = std::chrono::steady_clock::now() + 2000ms;
+    while (std::chrono::steady_clock::now() < deg_deadline && !degraded_to_baro) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-7.3f, 7.8f, false, 0.f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            if (std::fabs((*msg)->target_z - (-0.7f)) < 0.1f) {
+                degraded_to_baro = true;
+            }
+        }
+    }
+    EXPECT_TRUE(degraded_to_baro)
+        << "雷达连续失效 ≥5 拍后必须退化回气压 AGL（target_z=-0.7m）";
+    machine.Stop();
+}
+
 }  // namespace
