@@ -19,10 +19,15 @@
  * - **L2 严重估计器故障（`kFault`，瞬时命中即锁存，不可降级）**：
  *   1. `kStatustext`：`warn_statustext_valid` 有新时间戳且文本含 `ekf`/`estimator`（大小写不敏感）；
  *   2. `kEstimatorFlag`：`estimator_status_valid` 且 `(estimator_flags & bad_estimator_flag_mask) != 0`
- *      （默认 `0xC00` = bit10 `GPS_GLITCH` | bit11 `ACCEL_ERROR`，位语义经 PX4 v1.17
- *      `ekf_helper.cpp::get_ekf_soln_status()` 核实；bit0~bit9 为“可用”语义，不得当故障位）；
- *   3. `kLocalPositionStale`：`local_position_time_ms` 距今 > `local_position_stale_ms`（默认 1000 ms）；
- *   4. `kVerticalJump` / `kHorizontalJump`：单拍跳变（扣速度位移 + 余量）。
+ *      （默认 `0x800` = 仅 bit11 `ACCEL_ERROR`，位语义经 PX4 v1.17
+ *      `ekf_helper.cpp::get_ekf_soln_status()` 核实；bit10 `GPS_GLITCH` 仅为 EKF2 单帧拒收
+ *      GNSS 新息，飞控已自主隔离，不再作 L2 瞬时拉闸故障位）；
+ *   3. `kEstimatorSolutionLost`：在观测过核心可用位健康基线后，空中解锁态下
+ *      `(estimator_flags & required_estimator_flag_mask) != required_estimator_flag_mask`
+ *      （默认 `0x13` = bit0 `ATTITUDE` | bit1 `VELOCITY_HORIZ` | bit4 `POS_HORIZ_ABS`，
+ *      代表 PX4 自己宣布核心解算失效）；
+ *   4. `kLocalPositionStale`：`local_position_time_ms` 距今 > `local_position_stale_ms`（默认 1000 ms）；
+ *   5. `kVerticalJump` / `kHorizontalJump`：单拍跳变（扣速度位移 + 余量）。
  *
  * **明确不做**：不判传感器健康位（归 PX4 解锁门禁与起飞前门禁）、不看振动、
  * 不用新息检验比、不猜测高度分歧时“谁坏”。
@@ -54,6 +59,7 @@ enum class EstimatorIssue : uint8_t {
     kHeightMismatch,      ///< 雷达/真气压 AGL 与 EKF 相对高度持续不一致（L1）
     kStatustext,          ///< warn_statustext 出现 EKF/估计器关键字（L2）
     kLocalPositionStale,  ///< LOCAL_POSITION_NED 长时间未更新（L2）
+    kEstimatorSolutionLost,  ///< PX4 核心解算可用位（姿态/水平速度/绝对位置）丢失（L2）
 };
 
 /// 判据中文文案（日志与事件用，禁止在别处另写一份）。
@@ -69,11 +75,19 @@ enum class HeightCompareSource : uint8_t {
 /// 高度对比源中文文案。
 const char* HeightCompareSourceLabel(HeightCompareSource source);
 
-/// `ESTIMATOR_STATUS.flags` 的故障位（PX4 v1.17 `ekf_helper.cpp::get_ekf_soln_status()`）。
-/// bit0~bit9 是"该路可用/可用性"语义（attitude、vel、pos、pred_pos_horiz_abs…），
-/// **不能**当故障位；故障位只有下面两个。
-constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 10;    ///< 1024：GNSS pos/vel 新息 test_ratio > 1
-constexpr uint16_t kEstimatorFlagAccelError = 1u << 11;   ///< 2048：bad_acc_vertical || bad_acc_clipping
+/// `ESTIMATOR_STATUS.flags` 的核心可用位与故障位（PX4 v1.17 `ekf_helper.cpp::get_ekf_soln_status()`）。
+/// - bit0~bit9 为"可用性"语义：核心位正常飞行时恒为 1，掉 0 代表飞控自己宣布解算失效；
+/// - bit10 `GPS_GLITCH` 仅代表单帧 GNSS pos/vel 新息 test_ratio > 1（PX4 EKF2 已自主拒收），
+///   不再作为 L2 瞬时拉闸故障位，仅作观测日志；
+/// - bit11 `ACCEL_ERROR` 为真实加速度计故障/削波，保留为 L2 瞬时故障位。
+constexpr uint16_t kEstimatorFlagAttitude = 1u << 0;         ///< 1：姿态解算可用
+constexpr uint16_t kEstimatorFlagVelocityHoriz = 1u << 1;    ///< 2：水平速度解算可用
+constexpr uint16_t kEstimatorFlagPosHorizAbs = 1u << 4;      ///< 16：绝对水平位置解算可用
+constexpr uint16_t kEstimatorFlagRequiredCore =
+    kEstimatorFlagAttitude | kEstimatorFlagVelocityHoriz |
+    kEstimatorFlagPosHorizAbs;                               ///< 0x13：核心解算必选位
+constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 10;       ///< 1024：GNSS pos/vel 单帧新息拒收（仅观测）
+constexpr uint16_t kEstimatorFlagAccelError = 1u << 11;      ///< 2048：bad_acc_vertical || bad_acc_clipping
 
 /// 判据阈值。生产值来自 `config.json` 的 `estimator_guard` 节，由 `MissionStateMachine`
 /// 构造期换算注入（`config::EstimatorGuardConfig` → 本结构，唯一转换点）；
@@ -93,10 +107,15 @@ struct EstimatorGuardThresholds {
     uint64_t height_mismatch_hold_ms = 3000;
     /// LOCAL_POSITION_NED 新鲜度门限（默认 1000 ms，抗串口偶发抖动，仍远小于 2000 ms telemetry_timeout）。
     uint64_t local_position_stale_ms = 1000;
-    /// `ESTIMATOR_STATUS.flags` 掩码：置位的位视为 L2 故障。
-    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR。设为 0 可关闭该判据。
-    uint16_t bad_estimator_flag_mask = kEstimatorFlagGpsGlitch |
-                                       kEstimatorFlagAccelError;
+    /// `ESTIMATOR_STATUS.flags` 故障掩码：置位的位视为 L2 故障。
+    /// 默认 `0x800` = 仅 bit11 `ACCEL_ERROR`（2026-12-09 实飞复盘移除 bit10 `GPS_GLITCH`）。
+    /// 设为 0 可关闭该判据。
+    uint16_t bad_estimator_flag_mask = kEstimatorFlagAccelError;
+    /// `ESTIMATOR_STATUS.flags` 核心可用性掩码：在观测过健康基线后，空中解锁态下
+    /// 任一必选位掉 0 视为飞控自己宣布解算失效（L2 `kEstimatorSolutionLost`）。
+    /// 默认 `0x13` = bit0 `ATTITUDE` | bit1 `VELOCITY_HORIZ` | bit4 `POS_HORIZ_ABS`。
+    /// 设为 0 可关闭该判据。
+    uint16_t required_estimator_flag_mask = kEstimatorFlagRequiredCore;
 };
 
 /// 判据结果。
@@ -155,6 +174,8 @@ private:
     double prev_local_z_ = 0.0;
     uint64_t mismatch_since_ms_ = 0;
     uint64_t statustext_checked_ms_ = 0;
+    /// 是否已观测过核心可用位全部健康（避免未初始化/合成 0 标志误判解算丢失）。
+    bool seen_required_flags_healthy_ = false;
 };
 
 }  // namespace drone::state_machine

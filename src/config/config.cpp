@@ -1619,6 +1619,9 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.bad_estimator_flag_mask = ReadOptionalUint16(
         estimator_guard, "bad_estimator_flag_mask",
         config.estimator_guard.bad_estimator_flag_mask);
+    config.estimator_guard.required_estimator_flag_mask = ReadOptionalUint16(
+        estimator_guard, "required_estimator_flag_mask",
+        config.estimator_guard.required_estimator_flag_mask);
     config.estimator_guard.Validate();
 
     // 任务级重置动作（mission 节，2026-11-17 P4b）：全部可选，缺席回退默认值。

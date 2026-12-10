@@ -302,9 +302,14 @@ struct EstimatorGuardConfig {
     /// `LOCAL_POSITION_NED` 新鲜度门限（L2 瞬时判据，默认 1000 ms，抗串口偶发抖动）。
     std::chrono::milliseconds local_position_stale{1000};
 
-    /// `ESTIMATOR_STATUS.flags` 位掩码（L2 瞬时判据）。
-    /// 默认 `0xC00` = bit10 GPS_GLITCH + bit11 ACCEL_ERROR；0 = 关闭该判据。
-    uint16_t bad_estimator_flag_mask = 0xC00;
+    /// `ESTIMATOR_STATUS.flags` 故障位掩码（L2 瞬时判据）。
+    /// 默认 `0x800` = 仅 bit11 ACCEL_ERROR（2026-12-09 实飞复盘移除 bit10 GPS_GLITCH：
+    /// bit10 仅为 PX4 单帧拒收 GNSS 新息，飞控已自主隔离）；0 = 关闭该判据。
+    uint16_t bad_estimator_flag_mask = 0x800;
+    /// `ESTIMATOR_STATUS.flags` 核心可用性位掩码（L2 瞬时判据）：观测过健康基线后，
+    /// 空中解锁态下必选位掉 0 视为飞控自己宣布解算失效。
+    /// 默认 `0x13` = bit0 ATTITUDE | bit1 VELOCITY_HORIZ | bit4 POS_HORIZ_ABS；0 = 关闭。
+    uint16_t required_estimator_flag_mask = 0x13;
 
     void Validate() const;
 };

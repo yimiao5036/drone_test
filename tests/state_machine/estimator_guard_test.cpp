@@ -379,13 +379,14 @@ TEST(EstimatorGuardTest, 判据锁存后不因恢复自动清除) {
     EXPECT_FALSE(guard.Update(NormalState(stamp), stamp, true).degraded);
 }
 
-TEST(EstimatorGuardTest, 默认掩码识别accel_error与gps_glitch但不把可用位当故障) {
-    // 默认 0xC00 = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（PX4 get_ekf_soln_status 确认）。
+TEST(EstimatorGuardTest, 默认掩码仅识别accel_error不因单帧gps_glitch或可用位误判) {
+    // 2026-12-09 实飞复盘（日志 0019）：默认掩码改为 0x800（仅 bit11 ACCEL_ERROR）；
+    // bit10 GPS_GLITCH 仅为 PX4 EKF2 单帧拒收 GNSS 新息，飞控已自主隔离，不再瞬时拉闸。
     {
         EstimatorGuard guard;
         auto state = NormalState(1000);
         state.estimator_status_valid = true;
-        state.estimator_flags = kEstimatorFlagAccelError;
+        state.estimator_flags = kEstimatorFlagRequiredCore | kEstimatorFlagAccelError;
         const auto result = guard.Update(state, 1000, true);
         ASSERT_TRUE(result.degraded);
         EXPECT_EQ(result.issue, EstimatorIssue::kEstimatorFlag);
@@ -393,29 +394,98 @@ TEST(EstimatorGuardTest, 默认掩码识别accel_error与gps_glitch但不把可�
         EXPECT_EQ(static_cast<uint16_t>(result.magnitude), kEstimatorFlagAccelError);
     }
     {
+        // 默认配置下，核心解算仍健康时单帧 GPS_GLITCH 不触发 L2 冻结。
         EstimatorGuard guard;
         auto state = NormalState(1000);
         state.estimator_status_valid = true;
-        state.estimator_flags = kEstimatorFlagGpsGlitch;
-        const auto result = guard.Update(state, 1000, true);
-        ASSERT_TRUE(result.degraded);
-        EXPECT_EQ(static_cast<uint16_t>(result.magnitude), kEstimatorFlagGpsGlitch);
-    }
-    {
-        // bit0（ESTIMATOR_ATTITUDE）= "姿态可用"，是**正常**状态，绝不能当故障。
-        EstimatorGuard guard;
-        auto state = NormalState(1000);
-        state.estimator_status_valid = true;
-        state.estimator_flags = 0x3FFu;  // bit0~bit9 全部"可用"（含 512 PRED_POS_HORIZ_ABS）
+        state.estimator_flags = kEstimatorFlagRequiredCore | kEstimatorFlagGpsGlitch;
         EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
     }
     {
-        // 0 值不能算命中（掩码与结果都为 0 时不能误判）。
+        // 若用户显式把 bit10 配进 bad_estimator_flag_mask，仍按显式掩码触发。
+        EstimatorGuardThresholds thresholds;
+        thresholds.bad_estimator_flag_mask =
+            kEstimatorFlagGpsGlitch | kEstimatorFlagAccelError;
+        EstimatorGuard guard(thresholds);
+        auto state = NormalState(1000);
+        state.estimator_status_valid = true;
+        state.estimator_flags = kEstimatorFlagRequiredCore | kEstimatorFlagGpsGlitch;
+        const auto result = guard.Update(state, 1000, true);
+        ASSERT_TRUE(result.degraded);
+        EXPECT_EQ(result.issue, EstimatorIssue::kEstimatorFlag);
+        EXPECT_EQ(static_cast<uint16_t>(result.magnitude), kEstimatorFlagGpsGlitch);
+    }
+    {
+        // bit0~bit9 全部"可用"（含 512 PRED_POS_HORIZ_ABS）是正常状态，绝不能当故障。
+        EstimatorGuard guard;
+        auto state = NormalState(1000);
+        state.estimator_status_valid = true;
+        state.estimator_flags = 0x3FFu;
+        EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
+    }
+    {
+        // 从未观测过健康基线时，0 值不能算命中（兼容未填写 flags 的合成场景）。
         EstimatorGuard guard;
         auto state = NormalState(1000);
         state.estimator_status_valid = true;
         state.estimator_flags = 0;
         EXPECT_FALSE(guard.Update(state, 1000, true).degraded);
+    }
+}
+
+TEST(EstimatorGuardTest, 核心解算可用位在空中掉位触发L2且未观测健康基线不误报) {
+    // 1) 地面阶段已观测过核心可用位全部就绪（0x13），空中解锁后丢失 POS_HORIZ_ABS(bit4)
+    //    → 立即判 L2 飞控核心解算不可用，magnitude 为缺失位掩码 0x10。
+    {
+        EstimatorGuard guard;
+        auto ground = NormalState(1000);
+        ground.estimator_status_valid = true;
+        ground.estimator_flags = 0x37Fu;
+        ASSERT_FALSE(guard.Update(ground, 1000, /*armed=*/false).degraded);
+
+        auto lost_pos = NormalState(1200);
+        lost_pos.estimator_status_valid = true;
+        lost_pos.estimator_flags =
+            static_cast<uint16_t>(0x37Fu & ~kEstimatorFlagPosHorizAbs);
+        const auto result = guard.Update(lost_pos, 1200, /*armed=*/true);
+        ASSERT_TRUE(result.degraded);
+        EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(result.issue, EstimatorIssue::kEstimatorSolutionLost);
+        EXPECT_EQ(static_cast<uint16_t>(result.magnitude),
+                  kEstimatorFlagPosHorizAbs);
+    }
+    // 2) 空中健康后丢失 ATTITUDE(bit0) → 触发 L2，magnitude 为 0x01。
+    {
+        EstimatorGuard guard;
+        auto ok = NormalState(1000);
+        ok.estimator_status_valid = true;
+        ok.estimator_flags = kEstimatorFlagRequiredCore;
+        ASSERT_FALSE(guard.Update(ok, 1000, true).degraded);
+
+        auto lost_att = NormalState(1200);
+        lost_att.estimator_status_valid = true;
+        lost_att.estimator_flags =
+            static_cast<uint16_t>(kEstimatorFlagRequiredCore & ~kEstimatorFlagAttitude);
+        const auto result = guard.Update(lost_att, 1200, true);
+        ASSERT_TRUE(result.degraded);
+        EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(result.issue, EstimatorIssue::kEstimatorSolutionLost);
+        EXPECT_EQ(static_cast<uint16_t>(result.magnitude), kEstimatorFlagAttitude);
+    }
+    // 3) required_estimator_flag_mask = 0 关闭该判据。
+    {
+        EstimatorGuardThresholds thresholds;
+        thresholds.required_estimator_flag_mask = 0;
+        EstimatorGuard guard(thresholds);
+        auto ok = NormalState(1000);
+        ok.estimator_status_valid = true;
+        ok.estimator_flags = 0x3FFu;
+        ASSERT_FALSE(guard.Update(ok, 1000, true).degraded);
+
+        auto lost = NormalState(1200);
+        lost.estimator_status_valid = true;
+        lost.estimator_flags = 0;
+        EXPECT_FALSE(guard.Update(lost, 1200, true).degraded);
     }
 }
 
@@ -447,7 +517,8 @@ TEST(EstimatorGuardTest, 判据文案非空且可读) {
                        EstimatorIssue::kEstimatorFlag,
                        EstimatorIssue::kHeightMismatch,
                        EstimatorIssue::kStatustext,
-                       EstimatorIssue::kLocalPositionStale}) {
+                       EstimatorIssue::kLocalPositionStale,
+                       EstimatorIssue::kEstimatorSolutionLost}) {
         const char* label = EstimatorIssueLabel(issue);
         ASSERT_NE(label, nullptr);
         EXPECT_GT(std::string(label).size(), 0u);

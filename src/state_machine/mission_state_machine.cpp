@@ -446,6 +446,7 @@ EstimatorGuardThresholds ToEstimatorThresholds(
     thresholds.local_position_stale_ms =
         static_cast<uint64_t>(cfg.local_position_stale.count());
     thresholds.bad_estimator_flag_mask = cfg.bad_estimator_flag_mask;
+    thresholds.required_estimator_flag_mask = cfg.required_estimator_flag_mask;
     return thresholds;
 }
 
@@ -589,7 +590,7 @@ public:
         SPDLOG_INFO(
             "估计器保护配置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
             "雷达不一致>{:.2f}m 真气压不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
-            "估计器故障位掩码=0x{:x}）",
+            "故障位掩码=0x{:x} 必选可用位掩码=0x{:x}）",
             estimator_guard_enabled_
                 ? "启用（L1/L2 统一置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK、停发意图并冻结任务）"
                 : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
@@ -599,7 +600,8 @@ public:
             estimator_guard_.Thresholds().height_mismatch_m,
             estimator_guard_.Thresholds().height_mismatch_hold_ms,
             estimator_guard_.Thresholds().local_position_stale_ms,
-            estimator_guard_.Thresholds().bad_estimator_flag_mask);
+            estimator_guard_.Thresholds().bad_estimator_flag_mask,
+            estimator_guard_.Thresholds().required_estimator_flag_mask);
         // 重置动作（2026-11-17 P4b）：把"重置会不会重启飞控"在启动日志里说清楚——
         // 现场按重置按钮前必须先知道飞控要断 20~30 s。
         SPDLOG_INFO(
@@ -807,6 +809,8 @@ public:
         mission_end_logged_ = false;
         // 估计器保护锁存（2026-11-25 重构）：恢复只允许「重置任务状态」或程序重启。
         estimator_guard_.Reset();
+        gps_glitch_obs_count_ = 0;
+        last_gps_glitch_stamp_ms_ = 0;
         estimator_degraded_.store(false, std::memory_order_release);
         estimator_severity_.store(
             static_cast<uint8_t>(EstimatorSeverity::kOk),
@@ -1394,6 +1398,23 @@ private:
                " EKF=" + fmt(ekf_agl);
     }
 
+    /// 格式化 PX4 `ESTIMATOR_STATUS(230)` 标志位与归一化新息检验比（供保护与观测日志排查）。
+    static std::string FormatEstimatorDiag(
+        const common::FlightStateSnapshot& flight) {
+        if (!flight.estimator_status_valid) {
+            return "est=N/A";
+        }
+        char buf[128] = {};
+        std::snprintf(buf, sizeof(buf),
+                      "flags=0x%x ratios(v=%.2f ph=%.2f pv=%.2f mag=%.2f)",
+                      static_cast<unsigned int>(flight.estimator_flags),
+                      flight.estimator_vel_ratio,
+                      flight.estimator_pos_horiz_ratio,
+                      flight.estimator_pos_vert_ratio,
+                      flight.estimator_mag_ratio);
+        return std::string(buf);
+    }
+
     /// 估计器保护统一处置入口（2026-11-25 重构：L1/L2 可升级两级模型）。
     ///
     /// 每拍把最新 `FlightStateSnapshot` 与雷达门禁参数喂给 `EstimatorGuard`：
@@ -1413,6 +1434,24 @@ private:
             return;
         }
         const common::FlightStateSnapshot& flight = *latest_flight_;
+        // bit10 GPS_GLITCH（PX4 EKF2 单帧 GNSS 位置/速度新息超门限拒收）：飞控已自主
+        // 隔离该帧，不触发冻结，仅按帧时间戳去重后节流记 WARN 供事后排查（2026-12-09）。
+        if (flight.armed && flight.estimator_status_valid &&
+            (flight.estimator_flags & kEstimatorFlagGpsGlitch) != 0 &&
+            (estimator_guard_.Thresholds().bad_estimator_flag_mask &
+             kEstimatorFlagGpsGlitch) == 0 &&
+            (flight.estimator_status_time_ms == 0 ||
+             flight.estimator_status_time_ms != last_gps_glitch_stamp_ms_)) {
+            last_gps_glitch_stamp_ms_ = flight.estimator_status_time_ms;
+            ++gps_glitch_obs_count_;
+            if (gps_glitch_obs_count_ == 1 || gps_glitch_obs_count_ % 100 == 0) {
+                SPDLOG_WARN(
+                    "PX4 GNSS 新息拒收观测（GPS_GLITCH，飞控已自主隔离，不冻结任务）: "
+                    "{} state={} count={}",
+                    FormatEstimatorDiag(flight),
+                    MissionStateName(CurrentState()), gps_glitch_obs_count_);
+            }
+        }
         const EstimatorGuardResult result = estimator_guard_.Update(
             flight, now_ms, flight.armed, radar_.ToGateParams());
         if (!result.degraded) {
@@ -1423,11 +1462,11 @@ private:
                 estimator_mode_unavailable_logged_ = true;
                 SPDLOG_WARN(
                     "估计器保护判据命中（命令接口未注入：只读运行，不处置）: "
-                    "级别={} 判据={} 数值={:.2f} {} armed={}",
+                    "级别={} 判据={} 数值={:.2f} {} {} armed={}",
                     EstimatorSeverityLabel(result.severity),
                     EstimatorIssueLabel(result.issue), result.magnitude,
                     FormatThreeHeights(flight, now_ms),
-                    flight.armed ? 1 : 0);
+                    FormatEstimatorDiag(flight), flight.armed ? 1 : 0);
             }
             return;
         }
@@ -1441,6 +1480,7 @@ private:
             estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
             UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/true);
             const std::string heights = FormatThreeHeights(flight, now_ms);
+            const std::string est_diag = FormatEstimatorDiag(flight);
             const char* mode_state =
                 estimator_mode_confirmed_
                     ? "已确认（HOLD 4/3）"
@@ -1449,18 +1489,18 @@ private:
             if (result.severity == EstimatorSeverity::kFault) {
                 SPDLOG_ERROR(
                     "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
-                    "判据={} 数值={:.2f} {} 模式命令={} state={}",
+                    "判据={} 数值={:.2f} {} {} 模式命令={} state={}",
                     EstimatorSeverityLabel(result.severity),
                     EstimatorIssueLabel(result.issue), result.magnitude, heights,
-                    mode_state, MissionStateName(CurrentState()));
+                    est_diag, mode_state, MissionStateName(CurrentState()));
             } else {
                 SPDLOG_WARN(
                     "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
-                    "判据={}({}) 数值={:.2f} {} 模式命令={} state={}",
+                    "判据={}({}) 数值={:.2f} {} {} 模式命令={} state={}",
                     EstimatorSeverityLabel(result.severity),
                     EstimatorIssueLabel(result.issue),
                     HeightCompareSourceLabel(result.height_compare_source),
-                    result.magnitude, heights, mode_state,
+                    result.magnitude, heights, est_diag, mode_state,
                     MissionStateName(CurrentState()));
             }
         } else if (result.severity == EstimatorSeverity::kFault &&
@@ -1484,10 +1524,11 @@ private:
             }
             SPDLOG_ERROR(
                 "估计器保护升级 [L1高度预警 -> L2严重故障]: 判据={} 数值={:.2f} "
-                "{} 飞控模式={}/{} HOLD确认={} state={}",
+                "{} {} 飞控模式={}/{} HOLD确认={} state={}",
                 EstimatorIssueLabel(result.issue), result.magnitude,
-                FormatThreeHeights(flight, now_ms), flight.flight_mode,
-                flight.flight_sub_mode, estimator_mode_confirmed_ ? "是" : "否",
+                FormatThreeHeights(flight, now_ms), FormatEstimatorDiag(flight),
+                flight.flight_mode, flight.flight_sub_mode,
+                estimator_mode_confirmed_ ? "是" : "否",
                 MissionStateName(CurrentState()));
         } else {
             UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/false);
@@ -7447,6 +7488,9 @@ private:
     bool estimator_mode_unavailable_logged_ = false;
     /// 冻结存活摘要节流（10s 一条）。
     uint64_t estimator_freeze_diag_ms_ = 0;
+    /// PX4 bit10 GPS_GLITCH 单帧拒收观测节流计数与去重时间戳（仅观测日志，不冻结）。
+    uint64_t gps_glitch_obs_count_ = 0;
+    uint64_t last_gps_glitch_stamp_ms_ = 0;
     /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
     const config::MissionConfig mission_;
     /// 起飞前门禁配置（preflight_gate 节，2026-11-18 H 项；构造注入）。

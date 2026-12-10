@@ -119,10 +119,9 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.uvc_camera.fps, 30u);
     EXPECT_EQ(config.stereo_splitter.width, 2560u);
     EXPECT_EQ(config.stereo_splitter.height, 720u);
-    // 生产配置已切换 384x640 矩形输入模型（提交 cdde006）；
-    // 2026-11-18 更新模型（提交 f18deb0）换成 yolo_v6_rk3588_2026_11_18.rknn
+    // 生产配置已切换 384x640 矩形输入模型；2026-12-09 提交 f35bbef 更新为 V8_best-rk3588.rknn
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/yolo_v6_rk3588_2026_11_18.rknn");
+              "/opt/drone/models/V8_best-rk3588.rknn");
     EXPECT_EQ(config.yolo.input_queue_capacity, 1u);
     EXPECT_EQ(config.yolo.npu_core_mode, "all");
     EXPECT_FALSE(config.yolo.collect_npu_internal_perf);
@@ -1605,8 +1604,9 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.5);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
-    // 默认掩码 = bit10 GPS_GLITCH + bit11 ACCEL_ERROR（0xC00）。
-    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0xC00u);
+    // 默认故障掩码 = 仅 bit11 ACCEL_ERROR（0x800），必选可用位 = 0x13。
+    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x800u);
+    EXPECT_EQ(config.estimator_guard.required_estimator_flag_mask, 0x13u);
     std::filesystem::remove(path);
 }
 
@@ -1634,7 +1634,8 @@ TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaultsAndIgnoreLegacyEscape
     EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.5);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
-    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0xC00u);
+    EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x800u);
+    EXPECT_EQ(config.estimator_guard.required_estimator_flag_mask, 0x13u);
     std::filesystem::remove(path);
 }
 
@@ -1677,22 +1678,26 @@ TEST(ConfigTest, EstimatorGuardFlagMaskPreservedWhenExplicit) {
     json explicit_mask = ReadSourceConfig();
     json mask = json::object();
     mask["bad_estimator_flag_mask"] = 1;
+    mask["required_estimator_flag_mask"] = 0x17;
     explicit_mask["estimator_guard"] = mask;
     const auto mask_path = WriteTemporaryConfig(
         explicit_mask, "drone_config_estimator_guard_masks.json");
     const auto masked =
         drone::config::LoadAppConfig(mask_path.string(), "/opt/drone");
     EXPECT_EQ(masked.estimator_guard.bad_estimator_flag_mask, 1u);
+    EXPECT_EQ(masked.estimator_guard.required_estimator_flag_mask, 0x17u);
     std::filesystem::remove(mask_path);
 
     json zero_mask = ReadSourceConfig();
     json zero = json::object();
     zero["bad_estimator_flag_mask"] = 0;
+    zero["required_estimator_flag_mask"] = 0;
     zero_mask["estimator_guard"] = zero;
     const auto zero_path = WriteTemporaryConfig(
         zero_mask, "drone_config_estimator_guard_masks_zero.json");
     const auto zeroed = drone::config::LoadAppConfig(zero_path.string(), "/opt/drone");
     EXPECT_EQ(zeroed.estimator_guard.bad_estimator_flag_mask, 0u);
+    EXPECT_EQ(zeroed.estimator_guard.required_estimator_flag_mask, 0u);
     std::filesystem::remove(zero_path);
 }
 

@@ -59,6 +59,8 @@ const char* EstimatorIssueLabel(EstimatorIssue issue) {
             return "PX4 估计器告警文本";
         case EstimatorIssue::kLocalPositionStale:
             return "局部位置遥测超时";
+        case EstimatorIssue::kEstimatorSolutionLost:
+            return "飞控核心解算不可用";
     }
     return "未知判据";
 }
@@ -140,12 +142,18 @@ EstimatorGuardResult EstimatorGuard::Update(
         return result_;
     }
 
-    // 未上锁：只维护基线与 warn_statustext 水位。地面上的 EKF 重置无害，
-    // 上电阶段的对齐抖动也不该报警；若之前已锁存 L1 则保持 L1 不自动清除。
+    // 未上锁：只维护基线与 warn_statustext 水位，并记录核心可用位是否已就绪。
+    // 地面上的 EKF 重置无害，上电阶段的对齐抖动也不该报警；若之前已锁存 L1 则保持 L1。
     if (!armed) {
         RememberLocalPosition(state);
         mismatch_since_ms_ = 0;
         statustext_checked_ms_ = state.warn_statustext_time_ms;
+        if (thresholds_.required_estimator_flag_mask != 0 &&
+            state.estimator_status_valid &&
+            (state.estimator_flags & thresholds_.required_estimator_flag_mask) ==
+                thresholds_.required_estimator_flag_mask) {
+            seen_required_flags_healthy_ = true;
+        }
         return result_;
     }
 
@@ -201,14 +209,28 @@ EstimatorGuardResult EstimatorGuard::Update(
         }
     }
 
-    // 4) ESTIMATOR_STATUS.flags：PX4 自述的估计器故障位（默认 0xC00 = bit10 GPS_GLITCH
-    //    | bit11 ACCEL_ERROR；bit0~bit9 是可用语义，0 表示关闭）。
+    // 4) ESTIMATOR_STATUS.flags：PX4 自述的估计器故障位（默认 0x800 = 仅 bit11
+    //    ACCEL_ERROR；bit10 GPS_GLITCH 仅为单帧新息拒收，不作瞬时拉闸故障位）。
     if (thresholds_.bad_estimator_flag_mask != 0 &&
         state.estimator_status_valid &&
         (state.estimator_flags & thresholds_.bad_estimator_flag_mask) != 0) {
         return HitFault(EstimatorIssue::kEstimatorFlag, now_ms,
                         static_cast<double>(state.estimator_flags &
                                             thresholds_.bad_estimator_flag_mask));
+    }
+
+    // 4b) ESTIMATOR_STATUS.flags 核心解算可用位丢失（默认 0x13 = 姿态 | 水平速度 |
+    //     绝对水平位置）：仅在已观测过健康基线后触发，防止未就绪或合成 0 标志误报。
+    if (thresholds_.required_estimator_flag_mask != 0 &&
+        state.estimator_status_valid) {
+        const uint16_t missing_bits = static_cast<uint16_t>(
+            thresholds_.required_estimator_flag_mask & ~state.estimator_flags);
+        if (missing_bits == 0) {
+            seen_required_flags_healthy_ = true;
+        } else if (seen_required_flags_healthy_) {
+            return HitFault(EstimatorIssue::kEstimatorSolutionLost, now_ms,
+                            static_cast<double>(missing_bits));
+        }
     }
 
     // ---- L1 高度不一致预警（已处于 L1 时保持原结果，等待 L2 升级或 Reset）----
