@@ -1598,4 +1598,80 @@ TEST(FlightControllerP1Test, EnforcesVerticalFeedforwardCapAmslMinAndYawMutex) {
         << "AMSL 围栏在 ned_ref_valid=false 时不得以 base_z=0 错误钳制高度";
 }
 
+// 回归（2026-12-10 空中 HOLD → Offboard 自愈恢复预授权）：
+// 1) 仅当 armed + AUTO.LOITER(4/3) + kPositionGuide(bit31|bit30) 时进入空中 kBootstrap 预发悬停流；
+// 2) 飞控切回 Offboard(6/0) 后无缝转入 kActive；
+// 3) 飞手处于手动模式（POSCTL 3/0 或 STABILIZED 7/0）时绝不进入 bootstrap、零抢控。
+TEST(FlightControllerP1Test, AirborneOffboardReentryBootstrapOnlyInHoldMode) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.bootstrap_timeout = 3000ms;
+
+    common::Topic<common::ControlIntent> intents;
+    MockPx4Link px4_link;
+    FlightController controller(config);
+    controller.SetInput(intents);
+    controller.SetPx4LinkSource(&px4_link);
+    auto output = controller.SetpointOutput().Subscribe(32);
+
+    uint64_t now_ms = 5000;
+    auto make_reentry_intent = [&](uint64_t t) {
+        common::ControlIntent intent;
+        intent.type = common::ControlIntentType::kPositionGuide;
+        intent.control_source = 0;
+        intent.reason_code = common::kControlIntentReasonRequestControl |
+                             common::kControlIntentReasonOffboardReentry | 13U;
+        intent.target_x = 12.f;
+        intent.target_y = -4.f;
+        intent.target_z = -6.f;
+        intent.valid_until_ms = t + 300;
+        return intent;
+    };
+
+    // 1) 手动模式 POSCTL(3/0) 下绝不得打开空中 bootstrap。
+    auto manual_snap = MakeOffboardSnapshot();
+    manual_snap.attitude_valid = true;
+    manual_snap.flight_mode = 3;
+    manual_snap.flight_sub_mode = 0;
+    px4_link.SetState(manual_snap);
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    make_reentry_intent(now_ms)))
+                    .accepted);
+    controller.TestTick(now_ms);
+    EXPECT_EQ(controller.Authority(), ControlAuthority::kIdle)
+        << "飞手手动模式下绝不得打开空中 Offboard 恢复 bootstrap";
+    EXPECT_FALSE(output.TryTake().has_value());
+
+    // 2) 飞控处于 AUTO.LOITER(HOLD 4/3) 时打开空中 bootstrap 并下发悬停位置流。
+    now_ms += 50;
+    auto hold_snap = MakeOffboardSnapshot();
+    hold_snap.attitude_valid = true;
+    hold_snap.flight_mode = 4;
+    hold_snap.flight_sub_mode = 3;
+    px4_link.SetState(hold_snap);
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    make_reentry_intent(now_ms)))
+                    .accepted);
+    controller.TestTick(now_ms);
+    EXPECT_EQ(controller.Authority(), ControlAuthority::kBootstrap);
+    auto boot_sp = output.TryTake();
+    ASSERT_TRUE(boot_sp.has_value());
+    EXPECT_TRUE((*boot_sp)->valid);
+    EXPECT_NEAR((*boot_sp)->x, 12.f, 1e-4f);
+    EXPECT_NEAR((*boot_sp)->y, -4.f, 1e-4f);
+    EXPECT_NEAR((*boot_sp)->z, -6.f, 1e-4f);
+
+    // 3) 飞控切回 Offboard(6/0) 后转入 kActive。
+    now_ms += 50;
+    auto ob_snap = MakeOffboardSnapshot();
+    ob_snap.attitude_valid = true;
+    px4_link.SetState(ob_snap);
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    make_reentry_intent(now_ms)))
+                    .accepted);
+    controller.TestTick(now_ms);
+    EXPECT_EQ(controller.Authority(), ControlAuthority::kActive);
+}
+
 }  // namespace drone::control

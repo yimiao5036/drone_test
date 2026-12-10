@@ -9991,4 +9991,420 @@ TEST(MissionStateMachineTest, ReturnHome_AwayFromHomeVelocityDoesNotBootstrapRet
     machine.Stop();
 }
 
+// 回归（2026-12-10 悬停复核自愈 + 起飞点 WGS84 重投影返航）：
+// 1) 起飞时锁定物理起飞点 WGS84；S5 触发单拍 9m 跳变 → 切 AUTO.LOITER(HOLD 4/3)；
+// 2) 悬停期间模拟 GPS_GLOBAL_ORIGIN 南移约 11.1m 且 PX4 HOME_POSITION 被改偏；
+// 3) 连续稳满 recover_verify_hold 后自动发空中恢复意图（bit31|bit30）并切回 Offboard(6/0)；
+// 4) 切回 Offboard(6/0) 后自动解冻转入 S12 返航，且返航水平目标精确落回起飞点 WGS84
+//    按新 GPS_GLOBAL_ORIGIN 重投影后的北向约 +11.1m（而非旧局部 0 或漂移后的 Home）。
+TEST(MissionStateMachineTest,
+     EstimatorGuard_HoverVerifyAutoRecoversAndReprojectsTakeoffWgs84) {
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.auto_recover_return = true;
+    config.estimator_guard.max_recover_attempts = 2;
+    config.estimator_guard.recover_verify_hold = 300ms;
+    config.estimator_guard.recover_verify_timeout = 3000ms;
+    config.estimator_guard.recover_offboard_timeout = 2000ms;
+    config.takeoff.bootstrap_lead = 100ms;
+    config.return_home.command_retry = 150ms;
+    config.fence.zone_cache_path.clear();
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 起飞时物理坐标：lat=30.0000000, lon=104.0000000, alt=500.0m；
+    // 初始 GPS_GLOBAL_ORIGIN 与起飞点重合，局部位置 (0, 0, 0)。
+    auto make_snap = [&](uint64_t now_ms, uint8_t main_mode, uint8_t sub_mode,
+                         float lx, float ly, float lz, float baro_mono_m,
+                         int32_t ref_lat_1e7, int32_t home_lat_1e7) {
+        auto f = MakeEstimatorGuardFlight(lz, now_ms, /*armed=*/true);
+        f.flight_mode = main_mode;
+        f.flight_sub_mode = sub_mode;
+        f.local_x_m = lx;
+        f.local_y_m = ly;
+        f.vx_mps = 0.0f;
+        f.vy_mps = 0.0f;
+        f.vz_mps = 0.0f;
+        f.attitude_valid = true;
+        f.roll_rad = 0.0f;
+        f.pitch_rad = 0.0f;
+        f.yaw_rad = 0.0f;
+        f.estimator_status_valid = true;
+        f.estimator_flags = state_machine::kEstimatorFlagRequiredCore;
+        f.global_position_valid = true;
+        f.latitude_1e7 = 300000000;
+        f.longitude_1e7 = 1040000000;
+        f.altitude_mm = 500000;
+        f.ned_ref_valid = true;
+        f.ned_ref_lat_1e7 = ref_lat_1e7;
+        f.ned_ref_lon_1e7 = 1040000000;
+        f.ned_ref_alt_mm = 500000;
+        f.home_valid = true;
+        f.home_lat_1e7 = home_lat_1e7;
+        f.home_lon_1e7 = 1040000000;
+        f.home_altitude_mm = 500000;
+        f.home_local_z_valid = true;
+        f.home_local_z_m = 0.0f;
+        f.takeoff_ref_valid = true;
+        f.takeoff_ref_local_z_m = 0.0f;
+        f.baro_altitude_valid = true;
+        f.baro_takeoff_ref_valid = true;
+        f.baro_takeoff_ref_monotonic_m = 500.0f;
+        f.baro_monotonic_m = baro_mono_m;
+        return f;
+    };
+
+    // 1) 在地面/起飞点预置任务分配，锁住起飞物理 WGS84 (30.0000000, 104.0000000, 500m)。
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, 0.f, 0.f, 0.f, 500.f,
+                      300000000, 300000000))).accepted);
+    std::this_thread::sleep_for(150ms);
+    common::MissionAssignment assignment;
+    assignment.assignment_id = 77;
+    assignment.target_id = 1;
+    machine.SeedAcceptedAssignmentForTest(assignment);
+    machine.ForceStateForTest(common::MissionState::kGpsApproach);
+    std::this_thread::sleep_for(150ms);
+
+    // 2) 飞到 (40, 0, -6)m，然后单拍 z 跳变 -6 → -15m（9m）触发 L2 → 切 HOLD(4/3)。
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, 40.f, 0.f, -6.f, 506.f,
+                      300000000, 300000000))).accepted);
+    std::this_thread::sleep_for(150ms);
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, 40.f, 0.f, -15.f, 506.f,
+                      300000000, 300000000))).accepted);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !machine.EstimatorDegraded()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded());
+
+    // 3) 模拟 PX4 切入 HOLD(4/3)，同时 GPS_GLOBAL_ORIGIN 南移 0.0001°（约 11.1m），
+    //    且 PX4 HOME_POSITION 被错误改偏到北移 0.0005°（约 55m），真气压与 EKF 均稳在 6m。
+    const int32_t shifted_ref_lat_1e7 = 299999000;
+    const int32_t drifted_home_lat_1e7 = 300005000;
+    bool saw_reentry_intent = false;
+    bool saw_offboard_cmd = false;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !(saw_reentry_intent && saw_offboard_cmd)) {
+            ASSERT_TRUE(flight_topic.Publish(
+                std::make_shared<const common::FlightStateSnapshot>(
+                    make_snap(TestMonotonicMs(), 4, 3, 51.1f, 0.f, -6.f, 506.f,
+                              shifted_ref_lat_1e7, drifted_home_lat_1e7))).accepted);
+            while (auto msg = intent_sub.TryTake()) {
+                const auto& intent = **msg;
+                if ((intent.reason_code &
+                     common::kControlIntentReasonOffboardReentry) != 0U) {
+                    saw_reentry_intent = true;
+                }
+            }
+            for (const auto& call : sender.History()) {
+                if (call.command == 176U && call.params[1] == 6.0f &&
+                    call.params[2] == 0.0f) {
+                    saw_offboard_cmd = true;
+                }
+            }
+            std::this_thread::sleep_for(50ms);
+        }
+    }
+    ASSERT_TRUE(saw_reentry_intent)
+        << "悬停复核连续稳满后必须发布 bit30 空中 Offboard 恢复保持意图";
+    ASSERT_TRUE(saw_offboard_cmd)
+        << "预发悬停流满 bootstrap_lead 后必须发送 DO_SET_MODE(Offboard 6/0)";
+
+    // 4) 模拟 PX4 切回 Offboard(6/0)：应立即解冻转入 S12 返航，且返航目标 x ≈ +11.1m
+    //    （起飞点 WGS84 按南移后的新 GPS_GLOBAL_ORIGIN 重投影），绝非旧 0 或漂偏的 +55m Home。
+    bool saw_reprojected_return = false;
+    float return_target_x = 0.f;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !saw_reprojected_return) {
+            ASSERT_TRUE(flight_topic.Publish(
+                std::make_shared<const common::FlightStateSnapshot>(
+                    make_snap(TestMonotonicMs(), 6, 0, 51.1f, 0.f, -6.f, 506.f,
+                              shifted_ref_lat_1e7, drifted_home_lat_1e7))).accepted);
+            while (auto msg = intent_sub.TryTake()) {
+                const auto& intent = **msg;
+                if ((intent.reason_code & 0xFFU) == 8U) {  // kReasonReturnHome
+                    return_target_x = intent.target_x;
+                    saw_reprojected_return = true;
+                }
+            }
+            std::this_thread::sleep_for(50ms);
+        }
+    }
+    EXPECT_FALSE(machine.EstimatorDegraded()) << "重进 Offboard 成功后应解冻";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kReturnHome);
+    ASSERT_TRUE(saw_reprojected_return);
+    EXPECT_NEAR(return_target_x, 11.1f, 0.3f)
+        << "自愈返航目标必须指向起飞 WGS84 按新 EKF 锚点重投影的物理起飞点（约 +11.1m）";
+
+    machine.Stop();
+}
+
+// 回归（2026-12-10 防 11-17 恶性重置伪自愈）：
+// 悬停复核期间若真气压与 EKF 高度持续偏差 > recover_max_height_diff_m，复核必须超时并
+// 永久锁死 HOLD（严禁切回 Offboard 或返航）。
+TEST(MissionStateMachineTest,
+     EstimatorGuard_HoverVerifyFailsOnBaroMismatchAndLocksPermanently) {
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.auto_recover_return = true;
+    config.estimator_guard.max_recover_attempts = 2;
+    config.estimator_guard.recover_verify_hold = 200ms;
+    config.estimator_guard.recover_verify_timeout = 500ms;
+    config.fence.zone_cache_path.clear();
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto make_snap = [](uint64_t now_ms, uint8_t main_mode, uint8_t sub_mode,
+                        float lz, float baro_mono_m) {
+        auto f = MakeEstimatorGuardFlight(lz, now_ms, /*armed=*/true);
+        f.flight_mode = main_mode;
+        f.flight_sub_mode = sub_mode;
+        f.attitude_valid = true;
+        f.estimator_status_valid = true;
+        f.estimator_flags = state_machine::kEstimatorFlagRequiredCore;
+        f.takeoff_ref_valid = true;
+        f.takeoff_ref_local_z_m = 0.0f;
+        f.baro_altitude_valid = true;
+        f.baro_takeoff_ref_valid = true;
+        f.baro_takeoff_ref_monotonic_m = 500.0f;
+        f.baro_monotonic_m = baro_mono_m;
+        return f;
+    };
+
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, -10.f, 510.f))).accepted);
+    std::this_thread::sleep_for(120ms);
+    // 复现 11-17：EKF 高度重置到 +0.74m（地下），真气压仍在 30m（差 ~30.7m）。
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, 0.74f, 530.f))).accepted);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !machine.EstimatorDegraded()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded());
+
+    // 悬停于 HOLD(4/3) 超过 recover_verify_timeout(500ms)，但气压与 EKF 始终差 30m。
+    for (int i = 0; i < 12; ++i) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), 4, 3, 0.74f, 530.f))).accepted);
+        std::this_thread::sleep_for(60ms);
+    }
+    // 即使超时后气压重新对齐，也已永久锁死，绝不得发 Offboard(6/0) 返航。
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), 4, 3, -10.f, 510.f))).accepted);
+        std::this_thread::sleep_for(60ms);
+    }
+    EXPECT_TRUE(machine.EstimatorDegraded()) << "复核超时后必须永久锁死 HOLD";
+    for (const auto& call : sender.History()) {
+        if (call.command == 176U) {
+            EXPECT_FALSE(call.params[1] == 6.0f && call.params[2] == 0.0f)
+                << "独立高度源不一致导致复核失败时严禁切回 Offboard(6/0)";
+        }
+    }
+    machine.Stop();
+}
+
+// 回归（2026-12-10 自愈额度上限 2 次 + auto_recover_return=false 地面站 65020 确认模式）：
+// 1) auto_recover_return=false 时，复核通过不自动切 Offboard，但解除 65020 返航拒绝；
+// 2) 连续消耗完 2 次自愈额度后，第 3 次触发保护直接永久锁死 HOLD，拒绝 65020 返航。
+TEST(MissionStateMachineTest,
+     EstimatorGuard_RecoverAttemptsCappedAtTwoAndSupportsGcsCommandMode) {
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.auto_recover_return = false;
+    config.estimator_guard.max_recover_attempts = 2;
+    config.estimator_guard.recover_verify_hold = 200ms;
+    config.estimator_guard.recover_verify_timeout = 3000ms;
+    config.estimator_guard.recover_offboard_timeout = 2000ms;
+    config.takeoff.bootstrap_lead = 100ms;
+    config.return_home.command_retry = 150ms;
+    config.fence.zone_cache_path.clear();
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    common::Topic<common::MissionCommand> cmd_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetMissionCommandInput(cmd_topic);
+    machine.SetCommandSender(&sender);
+    auto ack_sub = machine.MissionCommandAckOutput().Subscribe(32);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto make_snap = [](uint64_t now_ms, uint8_t main_mode, uint8_t sub_mode,
+                        float lz) {
+        auto f = MakeEstimatorGuardFlight(lz, now_ms, /*armed=*/true);
+        f.flight_mode = main_mode;
+        f.flight_sub_mode = sub_mode;
+        f.attitude_valid = true;
+        f.estimator_status_valid = true;
+        f.estimator_flags = state_machine::kEstimatorFlagRequiredCore;
+        f.takeoff_ref_valid = true;
+        f.takeoff_ref_local_z_m = 0.0f;
+        f.baro_altitude_valid = true;
+        f.baro_takeoff_ref_valid = true;
+        f.baro_takeoff_ref_monotonic_m = 500.0f;
+        f.baro_monotonic_m = 500.0f - lz;
+        return f;
+    };
+
+    machine.ForceStateForTest(common::MissionState::kGpsApproach);
+    std::this_thread::sleep_for(120ms);
+
+    // 跑满 2 次自愈返航循环（第 1 次和第 2 次都应被 65020 受理并恢复 Offboard）。
+    for (uint32_t round = 1; round <= 2; ++round) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), 6, 0, -5.f))).accepted);
+        std::this_thread::sleep_for(120ms);
+        // 触发单拍 9m 跳变
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), 6, 0, -14.f))).accepted);
+        {
+            const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+            while (std::chrono::steady_clock::now() < deadline &&
+                   !machine.EstimatorDegraded()) {
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+        ASSERT_TRUE(machine.EstimatorDegraded()) << "第 " << round << " 次应触发冻结";
+
+        // 悬停 HOLD(4/3) 稳满 200ms 以上（auto_recover_return=false，不会自动切 6/0）。
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(flight_topic.Publish(
+                std::make_shared<const common::FlightStateSnapshot>(
+                    make_snap(TestMonotonicMs(), 4, 3, -14.f))).accepted);
+            std::this_thread::sleep_for(60ms);
+        }
+        ASSERT_TRUE(machine.EstimatorDegraded())
+            << "auto_recover_return=false 时未收到 65020 前应保持 HOLD";
+
+        // 下发 65020 主动返航 → 应回 kAccepted，随后 PX4 切回 6/0 解冻进 S12。
+        common::MissionCommand cmd;
+        cmd.protocol_version = 1;
+        cmd.command_id = 900 + round;
+        cmd.type = common::MissionCommandType::kReturnHome;
+        ASSERT_TRUE(cmd_topic.Publish(
+            std::make_shared<const common::MissionCommand>(cmd)).accepted);
+        bool accepted = false;
+        const auto ack_deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < ack_deadline && !accepted) {
+            ASSERT_TRUE(flight_topic.Publish(
+                std::make_shared<const common::FlightStateSnapshot>(
+                    make_snap(TestMonotonicMs(), 4, 3, -14.f))).accepted);
+            while (auto msg = ack_sub.TryTake()) {
+                if ((*msg)->command_id == cmd.command_id &&
+                    (*msg)->result == common::MissionCommandResult::kAccepted) {
+                    accepted = true;
+                }
+            }
+            std::this_thread::sleep_for(50ms);
+        }
+        ASSERT_TRUE(accepted) << "第 " << round << " 次复核通过后 65020 返航应被受理";
+
+        // 模拟 PX4 切回 Offboard(6/0) → 完成解冻进入 S12。
+        const auto ob_deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < ob_deadline &&
+               machine.EstimatorDegraded()) {
+            ASSERT_TRUE(flight_topic.Publish(
+                std::make_shared<const common::FlightStateSnapshot>(
+                    make_snap(TestMonotonicMs(), 6, 0, -14.f))).accepted);
+            std::this_thread::sleep_for(50ms);
+        }
+        ASSERT_FALSE(machine.EstimatorDegraded())
+            << "第 " << round << " 次切回 Offboard 后应完成解冻";
+        EXPECT_EQ(machine.CurrentState(), common::MissionState::kReturnHome);
+    }
+
+    // 第 3 次触发保护：已达 max_recover_attempts=2 上限，直接永久锁死并拒绝 65020 返航。
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, -5.f))).accepted);
+    std::this_thread::sleep_for(120ms);
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            make_snap(TestMonotonicMs(), 6, 0, -14.f))).accepted);
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !machine.EstimatorDegraded()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded());
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), 4, 3, -14.f))).accepted);
+        std::this_thread::sleep_for(60ms);
+    }
+    common::MissionCommand third_cmd;
+    third_cmd.protocol_version = 1;
+    third_cmd.command_id = 903;
+    third_cmd.type = common::MissionCommandType::kReturnHome;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(third_cmd)).accepted);
+    bool rejected = false;
+    const auto rej_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < rej_deadline && !rejected) {
+        ASSERT_TRUE(flight_topic.Publish(
+            std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), 4, 3, -14.f))).accepted);
+        while (auto msg = ack_sub.TryTake()) {
+            if ((*msg)->command_id == third_cmd.command_id &&
+                (*msg)->result == common::MissionCommandResult::kRejected) {
+                rejected = true;
+            }
+        }
+        std::this_thread::sleep_for(50ms);
+    }
+    EXPECT_TRUE(rejected) << "用满 2 次自愈额度后第 3 次触发必须永久锁死并拒绝 65020 返航";
+    EXPECT_TRUE(machine.EstimatorDegraded());
+    machine.Stop();
+}
+
 }  // namespace

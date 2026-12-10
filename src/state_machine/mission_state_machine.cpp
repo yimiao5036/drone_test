@@ -22,6 +22,7 @@
 #include "state_machine/mission_state_machine.h"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -156,6 +157,10 @@ constexpr uint32_t kReasonTargetOutsideFence = 11;
 /// 设计稿写"types.h"，实际沿用本文件既有的低位原因码常量集中定义（7~11 均在
 /// 此），避免同一枚举分散两处；docs/数据接口文档.md §3.5 同步登记该码。
 constexpr uint32_t kReasonLandingDescent = 12;
+/// 估计器悬停自愈复核通过后的空中 Offboard 恢复保持意图低位原因码（13，2026-12-10）：
+/// 搭配 kControlIntentReasonRequestControl | kControlIntentReasonOffboardReentry，
+/// 仅在 PX4 处于 AUTO.LOITER(HOLD 4/3) 时预发悬停流以安全切回 Offboard(6/0) 执行 S12 返航。
+constexpr uint32_t kReasonEstimatorRecover = 13;
 /// S13a 低空水平漂移保护门限（冻结值、不进配置）：
 /// 相对高度 ≤ descend_slow_zone_m（3.5m）时，水平误差 > 1.0m 或地速 > 0.5m/s 即交 PX4。
 /// 宁可让 PX4 落，也不在低空画圈。
@@ -254,6 +259,23 @@ constexpr uint8_t kPx4FlightSubModeAutoLand = 6;
 bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
     return main_mode == 1U || main_mode == 2U || main_mode == 3U ||
            main_mode == 5U || main_mode == 7U;
+}
+
+bool HasEstimatorTextKeyword(const std::string& text) {
+    std::string lower;
+    lower.reserve(text.size());
+    for (char ch : text) {
+        lower.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return lower.find("ekf") != std::string::npos ||
+           lower.find("estimator") != std::string::npos;
+}
+
+bool IsValidGeodetic1e7(int32_t lat_1e7, int32_t lon_1e7) {
+    return !(lat_1e7 == 0 && lon_1e7 == 0) &&
+           lat_1e7 >= -900000000 && lat_1e7 <= 900000000 &&
+           lon_1e7 >= -1800000000 && lon_1e7 <= 1800000000;
 }
 /// 局部 NED 坐标系编码（types.h 文件头约定：3=局部NED）。
 /// 视觉伺服输出（机体系→NED 旋转在控制律内完成）按该坐标系标注。
@@ -492,6 +514,7 @@ public:
           interception_(config.interception),
           return_home_(config.return_home),
           landing_(config.landing),
+          estimator_guard_cfg_(config.estimator_guard),
           estimator_guard_(ToEstimatorThresholds(config.estimator_guard)),
           estimator_guard_enabled_(config.estimator_guard.enabled),
           mission_(config.mission),
@@ -586,22 +609,28 @@ public:
             landing_.handover_alt_tolerance_m, landing_.handover_vz_mps,
             landing_.handover_horizontal_m, landing_.handover_hold.count(),
             landing_.descent_timeout.count());
-        // 估计器保护（2026-11-25 重构）：L1/L2 可升级两级，统一切 HOLD(4/3) 并冻结任务。
+        // 估计器保护（2026-11-25 重构 + 2026-12-10 严谨判据与悬停自愈返航）：
         SPDLOG_INFO(
             "估计器保护配置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
-            "雷达不一致>{:.2f}m 真气压不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
-            "故障位掩码=0x{:x} 必选可用位掩码=0x{:x}）",
+            "雷达不一致>{:.2f}m@Home{:.0f}m内 真气压不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
+            "故障位掩码=0x{:x} 必选可用位掩码=0x{:x} "
+            "自愈返航={} 上限={}次 复核={}ms/总窗={}ms）",
             estimator_guard_enabled_
-                ? "启用（L1/L2 统一置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK、停发意图并冻结任务）"
+                ? "启用（L1/L2 统一置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK，悬停复核通过后按起飞WGS84重投影返航）"
                 : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
             estimator_guard_.Thresholds().z_jump_m,
             estimator_guard_.Thresholds().xy_jump_m,
             estimator_guard_.Thresholds().radar_height_mismatch_m,
+            estimator_guard_cfg_.radar_compare_near_home_m,
             estimator_guard_.Thresholds().height_mismatch_m,
             estimator_guard_.Thresholds().height_mismatch_hold_ms,
             estimator_guard_.Thresholds().local_position_stale_ms,
             estimator_guard_.Thresholds().bad_estimator_flag_mask,
-            estimator_guard_.Thresholds().required_estimator_flag_mask);
+            estimator_guard_.Thresholds().required_estimator_flag_mask,
+            estimator_guard_cfg_.auto_recover_return ? "自动" : "地面站确认",
+            estimator_guard_cfg_.max_recover_attempts,
+            estimator_guard_cfg_.recover_verify_hold.count(),
+            estimator_guard_cfg_.recover_verify_timeout.count());
         // 重置动作（2026-11-17 P4b）：把"重置会不会重启飞控"在启动日志里说清楚——
         // 现场按重置按钮前必须先知道飞控要断 20~30 s。
         SPDLOG_INFO(
@@ -769,11 +798,17 @@ public:
         takeoff_disarm_sent_ = false;
         takeoff_ack_baseline_matched_ = 0;
         takeoff_unavailable_latched_ = false;
-        // 返航水平目标（2026-11-04）：本次任务的起飞原点随任务一起复位。
+        // 返航水平目标（2026-11-04 + 2026-12-10 起飞 WGS84 锚定）：本次任务的起飞原点随任务一起复位。
         return_origin_valid_ = false;
         return_origin_x_ = 0.f;
         return_origin_y_ = 0.f;
         return_origin_z_ = 0.f;
+        return_origin_wgs84_.reset();
+        return_origin_ref_valid_ = false;
+        return_origin_ref_lat_1e7_ = 0;
+        return_origin_ref_lon_1e7_ = 0;
+        return_origin_ref_alt_mm_ = 0;
+        return_use_wgs84_reproject_ = false;
         // 电池守卫复位（Task 8）：中止锁存与防抖计时清空。
         battery_abort_latched_ = false;
         battery_low_since_ms_.reset();
@@ -824,6 +859,24 @@ public:
         estimator_mode_unavailable_logged_ = false;
         estimator_degraded_since_ms_ = 0;
         estimator_freeze_diag_ms_ = 0;
+        estimator_freeze_stage_ = EstimatorFreezeStage::kNone;
+        estimator_recover_count_ = 0;
+        recover_verify_started_ms_ = 0;
+        recover_stable_since_ms_ = 0;
+        recover_prev_local_valid_ = false;
+        recover_prev_local_stamp_ms_ = 0;
+        recover_prev_local_x_ = 0.0;
+        recover_prev_local_y_ = 0.0;
+        recover_prev_local_z_ = 0.0;
+        recover_statustext_watermark_ms_ = 0;
+        recover_last_fail_reason_.clear();
+        recover_offboard_started_ms_ = 0;
+        recover_offboard_cmd_ms_ = 0;
+        recover_offboard_cmd_attempts_ = 0;
+        recover_triggered_by_gcs_ = false;
+        recover_hold_x_ = 0.f;
+        recover_hold_y_ = 0.f;
+        recover_hold_z_ = 0.f;
         // PX4 重启等待（2026-11-17 P4b）：清零。调用方（ExecuteResetStateCommand）
         // 在清理完成后才置 pending 并发 246，避免自己把自己清掉。
         px4_reboot_pending_ = false;
@@ -1415,17 +1468,421 @@ private:
         return std::string(buf);
     }
 
-    /// 估计器保护统一处置入口（2026-11-25 重构：L1/L2 可升级两级模型）。
-    ///
-    /// 每拍把最新 `FlightStateSnapshot` 与雷达门禁参数喂给 `EstimatorGuard`：
-    /// - 只读运行（`command_sender_ == nullptr`）：只打 WARN，不锁存冻结；
-    /// - 控制运行（`command_sender_ != nullptr`）：
-    ///   ① 首次进入 L1(`kHeightWarning`) 或 L2(`kFault`)：立即置 65013 bit14、
-    ///      发 `DO_SET_MODE(AUTO.LOITER 4/3)`（HOLD 悬停，核对 ACK 或模式 4/3，
-    ///      最多重试 3 次，确认即停）、停发一切控制意图并冻结任务推进；
-    ///   ② L1 → L2 升级：补打 ERROR 升级日志，若尚未确认处于 HOLD/人工接管模式
-    ///      则允许再尝试一次切 HOLD；
-    ///   ③ 冻结期间在 `kLanding && landed && !armed` 时正常收口到 S14（绝不发 DISARM）。
+    /// 当前位置是否处于平坦起降区（起飞/降落段或水平距起飞点 ≤ radar_compare_near_home_m）。
+    /// 远离 Home 巡航/追击经过非平坦外场地形时返回 false，避免雷达 AGL vs EKF ATO 误报 L1。
+    bool IsNearTakeoffOrLanding(const common::FlightStateSnapshot& flight) const {
+        const auto state = CurrentState();
+        if (state == common::MissionState::kTakeoff ||
+            state == common::MissionState::kLanding) {
+            return true;
+        }
+        if (estimator_guard_cfg_.radar_compare_near_home_m <= 0.0 ||
+            !flight.local_position_valid) {
+            return false;
+        }
+        const auto home_xy = ReturnHorizontalTarget();
+        if (!home_xy.has_value()) {
+            return false;
+        }
+        const double dist_m = std::hypot(
+            static_cast<double>(flight.local_x_m) -
+                static_cast<double>(home_xy->north_m),
+            static_cast<double>(flight.local_y_m) -
+                static_cast<double>(home_xy->east_m));
+        return dist_m <= estimator_guard_cfg_.radar_compare_near_home_m;
+    }
+
+    /// 悬停复核与返航高度用的 EKF 相对起飞高度（m，向上为正）。
+    /// 当 GPS_GLOBAL_ORIGIN 高度锚点较起飞时发生变化时，使用起飞 WGS84 重投影后的地面 local_z。
+    std::optional<double> EkfAboveTakeoffForRecovery(
+        const common::FlightStateSnapshot& flight) const {
+        if (!flight.local_position_valid) {
+            return std::nullopt;
+        }
+        if (return_origin_wgs84_.has_value() && flight.ned_ref_valid &&
+            return_origin_ref_valid_ &&
+            flight.ned_ref_alt_mm != return_origin_ref_alt_mm_) {
+            const double anchor_alt_m =
+                static_cast<double>(flight.ned_ref_alt_mm) * 1e-3;
+            const double ground_local_z =
+                anchor_alt_m - return_origin_wgs84_->altitude_m;
+            return ground_local_z - static_cast<double>(flight.local_z_m);
+        }
+        return common::EkfAboveTakeoffLockedM(flight);
+    }
+
+    /// 估计器悬停复核单拍 5 项严谨健康核验：返回不通过原因串，全部通过返回 nullptr。
+    const char* CheckRecoveryHealthTick(
+        const common::FlightStateSnapshot& flight, uint64_t now_ms) {
+        const auto& th = estimator_guard_.Thresholds();
+        // 1) 链路、解锁态与局部位置新鲜度
+        if (!flight.connected || !flight.armed) {
+            return "未连接或已上锁";
+        }
+        if (!flight.local_position_valid || !flight.local_position_time_valid ||
+            flight.local_position_time_ms == 0 ||
+            now_ms < flight.local_position_time_ms ||
+            now_ms - flight.local_position_time_ms > th.local_position_stale_ms) {
+            return "局部位置失效或超龄";
+        }
+        // 2) 飞控状态位健康（无 ACCEL_ERROR 且 0x13 必选解算位全有效）
+        if (!flight.estimator_status_valid) {
+            return "无ESTIMATOR_STATUS";
+        }
+        if (th.bad_estimator_flag_mask != 0 &&
+            (flight.estimator_flags & th.bad_estimator_flag_mask) != 0) {
+            return "飞控故障位仍置位";
+        }
+        if (th.required_estimator_flag_mask != 0 &&
+            (flight.estimator_flags & th.required_estimator_flag_mask) !=
+                th.required_estimator_flag_mask) {
+            return "核心解算位缺失";
+        }
+        // 3) 复核期间无新增单拍跳变、无新增 EKF 告警文本
+        if (flight.warn_statustext_valid &&
+            flight.warn_statustext_time_ms > recover_statustext_watermark_ms_) {
+            recover_statustext_watermark_ms_ = flight.warn_statustext_time_ms;
+            if (flight.warn_statustext_severity <= 4 &&
+                HasEstimatorTextKeyword(flight.warn_statustext_text)) {
+                return "复核期间出现新EKF告警文本";
+            }
+        }
+        if (recover_prev_local_valid_ &&
+            flight.local_position_time_ms != recover_prev_local_stamp_ms_) {
+            const double dt_s =
+                flight.local_position_time_ms > recover_prev_local_stamp_ms_
+                    ? static_cast<double>(flight.local_position_time_ms -
+                                          recover_prev_local_stamp_ms_) /
+                          1000.0
+                    : 0.0;
+            const double dz = std::fabs(
+                static_cast<double>(flight.local_z_m) - recover_prev_local_z_);
+            const double vz = std::fabs(static_cast<double>(flight.vz_mps));
+            const double dxy = std::hypot(
+                static_cast<double>(flight.local_x_m) - recover_prev_local_x_,
+                static_cast<double>(flight.local_y_m) - recover_prev_local_y_);
+            const double vxy = std::hypot(static_cast<double>(flight.vx_mps),
+                                          static_cast<double>(flight.vy_mps));
+            const bool z_jumped =
+                dz > th.z_jump_m && dz > vz * dt_s + th.z_jump_speed_margin_m;
+            const bool xy_jumped =
+                dxy > th.xy_jump_m &&
+                dxy > vxy * dt_s + th.xy_jump_speed_margin_m;
+            recover_prev_local_stamp_ms_ = flight.local_position_time_ms;
+            recover_prev_local_x_ = static_cast<double>(flight.local_x_m);
+            recover_prev_local_y_ = static_cast<double>(flight.local_y_m);
+            recover_prev_local_z_ = static_cast<double>(flight.local_z_m);
+            if (z_jumped || xy_jumped) {
+                return "复核期间发生二次跳变";
+            }
+        } else if (!recover_prev_local_valid_) {
+            recover_prev_local_valid_ = true;
+            recover_prev_local_stamp_ms_ = flight.local_position_time_ms;
+            recover_prev_local_x_ = static_cast<double>(flight.local_x_m);
+            recover_prev_local_y_ = static_cast<double>(flight.local_y_m);
+            recover_prev_local_z_ = static_cast<double>(flight.local_z_m);
+        }
+        // 4) 独立高度源一致（核心防 11-17 同款 GNSS 偏 20~40m 恶性重置伪自愈）
+        const auto ekf_alt = EkfAboveTakeoffForRecovery(flight);
+        if (!ekf_alt.has_value()) {
+            return "缺少EKF相对高度基准";
+        }
+        bool checked_independent_height = false;
+        if (const auto baro_agl = common::BaroAboveTakeoffM(flight);
+            baro_agl.has_value()) {
+            checked_independent_height = true;
+            if (std::fabs(*baro_agl - *ekf_alt) >
+                estimator_guard_cfg_.recover_max_height_diff_m) {
+                return "真气压与EKF高度仍不一致";
+            }
+        }
+        if (IsNearTakeoffOrLanding(flight) && radar_.enabled) {
+            if (const auto radar_agl =
+                    common::RadarAglM(flight, now_ms, radar_.ToGateParams());
+                radar_agl.has_value()) {
+                checked_independent_height = true;
+                if (std::fabs(*radar_agl - *ekf_alt) >
+                    estimator_guard_cfg_.recover_max_height_diff_m) {
+                    return "雷达与EKF高度仍不一致";
+                }
+            }
+        }
+        if (!checked_independent_height) {
+            return "缺少独立高度源核验";
+        }
+        // 5) 悬停姿态与速度收敛（确保飞控已稳住而非大倾角狂甩）
+        if (!flight.attitude_valid) {
+            return "姿态无效";
+        }
+        const double roll_deg =
+            std::fabs(static_cast<double>(flight.roll_rad) * kRadToDeg);
+        const double pitch_deg =
+            std::fabs(static_cast<double>(flight.pitch_rad) * kRadToDeg);
+        if (roll_deg > estimator_guard_cfg_.recover_max_tilt_deg ||
+            pitch_deg > estimator_guard_cfg_.recover_max_tilt_deg) {
+            return "悬停倾角过大";
+        }
+        const double horiz_speed = std::hypot(
+            static_cast<double>(flight.vx_mps),
+            static_cast<double>(flight.vy_mps));
+        const double vert_speed =
+            std::fabs(static_cast<double>(flight.vz_mps));
+        if (horiz_speed > estimator_guard_cfg_.recover_max_horiz_speed_mps ||
+            vert_speed > estimator_guard_cfg_.recover_max_vert_speed_mps) {
+            return "悬停速度未收敛";
+        }
+        return nullptr;
+    }
+
+    /// 悬停复核推进：确认 PX4 进入 AUTO.LOITER(4/3) 后累计连续达标时长；
+    /// 满 recover_verify_hold 放行自愈返航（或解锁 65020）；超总窗或人工接管转永久锁死。
+    void AdvanceEstimatorRecoveryVerify(
+        uint64_t now_ms, const common::FlightStateSnapshot& flight) {
+        if (!flight.armed || IsPx4ManualTakeoverMode(flight.flight_mode)) {
+            estimator_freeze_stage_ = EstimatorFreezeStage::kPermanentLock;
+            SPDLOG_WARN(
+                "估计器悬停复核中止并永久锁死: {}（mode={}/{} armed={}）",
+                !flight.armed ? "已上锁" : "飞手手动接管",
+                flight.flight_mode, flight.flight_sub_mode,
+                flight.armed ? 1 : 0);
+            return;
+        }
+        if (now_ms >= recover_verify_started_ms_ &&
+            now_ms - recover_verify_started_ms_ >=
+                static_cast<uint64_t>(
+                    estimator_guard_cfg_.recover_verify_timeout.count())) {
+            estimator_freeze_stage_ = EstimatorFreezeStage::kPermanentLock;
+            SPDLOG_ERROR(
+                "估计器悬停复核超时（{}ms 内未能连续稳定 {}ms，末次未达标原因={}），"
+                "判定为真实故障，永久锁死 HOLD 冻结（严禁返航）",
+                estimator_guard_cfg_.recover_verify_timeout.count(),
+                estimator_guard_cfg_.recover_verify_hold.count(),
+                recover_last_fail_reason_.empty()
+                    ? "未进入HOLD"
+                    : recover_last_fail_reason_);
+            return;
+        }
+        const bool in_hold =
+            flight.flight_mode == kPx4FlightMainModeAuto &&
+            flight.flight_sub_mode == kPx4FlightSubModeAutoLoiter;
+        if (!in_hold) {
+            recover_stable_since_ms_ = 0;
+            recover_last_fail_reason_ = "等待飞控确认进入HOLD(4/3)";
+            return;
+        }
+        if (const char* fail_reason = CheckRecoveryHealthTick(flight, now_ms)) {
+            recover_stable_since_ms_ = 0;
+            recover_last_fail_reason_ = fail_reason;
+            return;
+        }
+        if (recover_stable_since_ms_ == 0) {
+            recover_stable_since_ms_ = now_ms;
+            recover_last_fail_reason_.clear();
+        }
+        const uint64_t stable_ms = now_ms >= recover_stable_since_ms_
+                                       ? now_ms - recover_stable_since_ms_
+                                       : 0;
+        if (stable_ms <
+            static_cast<uint64_t>(
+                estimator_guard_cfg_.recover_verify_hold.count())) {
+            return;
+        }
+        if (estimator_guard_cfg_.auto_recover_return) {
+            SPDLOG_WARN(
+                "估计器悬停复核通过（连续稳定 {}ms，第 {}/{} 次机会，{} {}），"
+                "开始重进 Offboard 并按起飞点 WGS84 重投影返航",
+                stable_ms, estimator_recover_count_ + 1,
+                estimator_guard_cfg_.max_recover_attempts,
+                FormatThreeHeights(flight, now_ms), FormatEstimatorDiag(flight));
+            BeginEstimatorRecoveryOffboard(now_ms, flight, /*by_gcs=*/false);
+        } else {
+            estimator_freeze_stage_ = EstimatorFreezeStage::kReadyForCommand;
+            SPDLOG_WARN(
+                "估计器悬停复核通过（连续稳定 {}ms，第 {}/{} 次机会，{} {}），"
+                "已解除 65020 返航拒绝，保持 HOLD 等待地面站确认返航",
+                stable_ms, estimator_recover_count_ + 1,
+                estimator_guard_cfg_.max_recover_attempts,
+                FormatThreeHeights(flight, now_ms), FormatEstimatorDiag(flight));
+        }
+    }
+
+    /// 发布空中 Offboard 恢复悬停意图（bit31|bit30）：在 PX4 仍处于 AUTO.LOITER(4/3) 时
+    /// 驱动 FlightController 进入空中 kBootstrap 预发 20Hz 位置设定值流。
+    void PublishEstimatorRecoverHoldIntent(uint64_t now_ms) {
+        common::ControlIntent intent;
+        intent.header.sequence = ++intent_sequence_;
+        intent.header.source_time_ms = now_ms;
+        intent.header.receive_time_ms = now_ms;
+        intent.header.valid_for_ms = intent_valid_for_ms_;
+        intent.header.source_id = 1;
+        intent.header.health = 1;
+        intent.header.frame_id = kFrameLocalNed;
+        intent.control_source = 0;
+        intent.type = common::ControlIntentType::kPositionGuide;
+        intent.target_x = recover_hold_x_;
+        intent.target_y = recover_hold_y_;
+        intent.target_z = recover_hold_z_;
+        intent.max_speed_mps = static_cast<float>(return_home_.climb_rate_mps);
+        intent.valid_until_ms = now_ms + intent_valid_for_ms_;
+        intent.reason_code = common::kControlIntentReasonRequestControl |
+                             common::kControlIntentReasonOffboardReentry |
+                             kReasonEstimatorRecover;
+        last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = intent.control_source;
+        (void)intent_output_.Publish(
+            std::make_shared<const common::ControlIntent>(std::move(intent)));
+    }
+
+    /// 启动空中 HOLD → Offboard(6/0) 恢复阶段（占用 1 次自愈额度）。
+    void BeginEstimatorRecoveryOffboard(
+        uint64_t now_ms, const common::FlightStateSnapshot& flight,
+        bool by_gcs) {
+        ++estimator_recover_count_;
+        estimator_freeze_stage_ = EstimatorFreezeStage::kReenteringOffboard;
+        recover_offboard_started_ms_ = now_ms;
+        recover_offboard_cmd_ms_ = 0;
+        recover_offboard_cmd_attempts_ = 0;
+        recover_triggered_by_gcs_ = by_gcs;
+        recover_hold_x_ = flight.local_x_m;
+        recover_hold_y_ = flight.local_y_m;
+        recover_hold_z_ = flight.local_z_m;
+        PublishEstimatorRecoverHoldIntent(now_ms);
+    }
+
+    /// 空中恢复失败收口：停发恢复意图、重切 HOLD 并永久锁死。
+    void AbortOffboardReentryToLock(uint64_t now_ms,
+                                    const common::FlightStateSnapshot& flight,
+                                    const char* reason) {
+        estimator_freeze_stage_ = EstimatorFreezeStage::kPermanentLock;
+        estimator_mode_confirmed_ = false;
+        estimator_mode_attempts_ = 0;
+        estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
+        UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/true);
+        SPDLOG_ERROR(
+            "估计器自愈重进 Offboard 失败并永久锁死 HOLD: 原因={} mode={}/{} "
+            "已用额度={}/{}",
+            reason, flight.flight_mode, flight.flight_sub_mode,
+            estimator_recover_count_, estimator_guard_cfg_.max_recover_attempts);
+    }
+
+    /// 推进空中 HOLD(4/3) → Offboard(6/0) 切回：预发悬停流满 bootstrap_lead 后发 176(6/0)，
+    /// 观察到飞控已切回 Offboard(6/0) 即解冻并转入 S12 返航（使用起飞 WGS84 重投影）。
+    void AdvanceEstimatorOffboardReentry(
+        uint64_t now_ms, const common::FlightStateSnapshot& flight) {
+        if (!flight.armed || IsPx4ManualTakeoverMode(flight.flight_mode)) {
+            estimator_freeze_stage_ = EstimatorFreezeStage::kPermanentLock;
+            SPDLOG_WARN(
+                "估计器自愈重进 Offboard 中止: {}（mode={}/{} armed={}），永久锁死",
+                !flight.armed ? "已上锁" : "飞手手动接管",
+                flight.flight_mode, flight.flight_sub_mode,
+                flight.armed ? 1 : 0);
+            return;
+        }
+        // 重进过程中仍要求飞控健康（排除倾角/速度以外的硬故障与高度突分歧）
+        if (const char* fail_reason = CheckRecoveryHealthTick(flight, now_ms)) {
+            AbortOffboardReentryToLock(now_ms, flight, fail_reason);
+            return;
+        }
+        const bool in_offboard =
+            flight.flight_mode == kPx4FlightMainModeOffboard &&
+            flight.flight_sub_mode == kPx4FlightSubModeOffboard;
+        if (in_offboard) {
+            CompleteEstimatorRecoveryToReturnHome(now_ms, flight);
+            return;
+        }
+        if (now_ms >= recover_offboard_started_ms_ &&
+            now_ms - recover_offboard_started_ms_ >=
+                static_cast<uint64_t>(
+                    estimator_guard_cfg_.recover_offboard_timeout.count())) {
+            AbortOffboardReentryToLock(now_ms, flight, "等待切回Offboard(6/0)超时");
+            return;
+        }
+        PublishEstimatorRecoverHoldIntent(now_ms);
+        const uint64_t elapsed_ms =
+            now_ms >= recover_offboard_started_ms_
+                ? now_ms - recover_offboard_started_ms_
+                : 0;
+        const uint64_t lead_ms =
+            static_cast<uint64_t>(takeoff_.bootstrap_lead.count());
+        const uint64_t retry_ms =
+            static_cast<uint64_t>(return_home_.command_retry.count());
+        if (elapsed_ms >= lead_ms &&
+            (recover_offboard_cmd_attempts_ == 0 ||
+             (now_ms >= recover_offboard_cmd_ms_ &&
+              now_ms - recover_offboard_cmd_ms_ >= retry_ms))) {
+            ++recover_offboard_cmd_attempts_;
+            recover_offboard_cmd_ms_ = now_ms;
+            (void)command_sender_->SendCommand(
+                kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled,
+                kPx4MainModeOffboard, kPx4SubModeOffboard, 0.f, 0.f, 0.f, 0.f);
+            SPDLOG_INFO(
+                "估计器自愈返航: 已发 DO_SET_MODE(Offboard 6/0) 尝试第 {} 次",
+                recover_offboard_cmd_attempts_);
+        }
+    }
+
+    /// 飞控已确认切回 Offboard(6/0)：清冻结、重武装 EstimatorGuard（保留已用自愈计数），
+    /// 启用起飞点 WGS84 重投影并切入 S12 返航。
+    void CompleteEstimatorRecoveryToReturnHome(
+        uint64_t now_ms, const common::FlightStateSnapshot& flight) {
+        (void)now_ms;
+        estimator_guard_.Reset();
+        estimator_degraded_.store(false, std::memory_order_release);
+        estimator_severity_.store(
+            static_cast<uint8_t>(EstimatorSeverity::kOk),
+            std::memory_order_release);
+        estimator_freeze_stage_ = EstimatorFreezeStage::kNone;
+        estimator_mode_queued_ = false;
+        estimator_mode_confirmed_ = false;
+        estimator_mode_attempts_ = 0;
+        estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
+        estimator_mode_ms_ = 0;
+        estimator_degraded_since_ms_ = 0;
+        estimator_freeze_diag_ms_ = 0;
+
+        // 启用起飞物理点 WGS84 按当前 GPS_GLOBAL_ORIGIN 重投影，避免飞回漂移/重置后的 Home。
+        return_use_wgs84_reproject_ = true;
+        mission_abort_latched_ = true;
+        StopPositionIntent("估计器悬停自愈返航");
+        ResetTargetHold();
+        return_climb_phase_ = true;
+        return_cruise_z_.reset();
+        return_px4_takeover_ = false;
+        return_home_wait_logged_ = false;
+        return_best_distance_m_ = std::numeric_limits<double>::max();
+        return_progress_ms_ = 0;
+        return_stall_warned_ms_ = 0;
+        arrival_stable_since_ms_ = 0;
+
+        const auto prev_state = CurrentState();
+        const auto abort_reason =
+            recover_triggered_by_gcs_
+                ? common::MissionAssignmentReason::kCancelledByGcs
+                : common::MissionAssignmentReason::kMissionFault;
+        if (prev_state != common::MissionState::kReturnHome &&
+            assignment_tracker_.HasActiveAssignment()) {
+            assignment_tracker_.AbortAirborne();
+            RememberTakeoffAbort(abort_reason);
+        }
+        const auto target_xy = ReturnHorizontalTarget();
+        SPDLOG_WARN(
+            "估计器自愈返航启动（已用额度 {}/{}，触发={}）: Offboard(6/0) 已恢复，"
+            "起飞WGS84重投影目标=({:.2f},{:.2f}) 当前=({:.2f},{:.2f},{:.2f}) → S12 返航",
+            estimator_recover_count_, estimator_guard_cfg_.max_recover_attempts,
+            recover_triggered_by_gcs_ ? "地面站65020" : "自动",
+            target_xy.has_value() ? static_cast<double>(target_xy->north_m) : 0.0,
+            target_xy.has_value() ? static_cast<double>(target_xy->east_m) : 0.0,
+            static_cast<double>(flight.local_x_m),
+            static_cast<double>(flight.local_y_m),
+            static_cast<double>(flight.local_z_m));
+        if (prev_state != common::MissionState::kReturnHome) {
+            TransitionTo(common::MissionState::kReturnHome,
+                         "估计器悬停复核自愈通过，按起飞点WGS84重投影返航");
+            PublishTakeoffAbortAck(abort_reason);
+        }
+    }
+
+    /// 估计器保护统一处置入口（2026-11-25 重构 + 2026-12-10 悬停复核与自愈返航）。
     void EvaluateEstimatorGuard(uint64_t now_ms) {
         if (!estimator_guard_enabled_) {
             return;
@@ -1452,8 +1909,10 @@ private:
                     MissionStateName(CurrentState()), gps_glitch_obs_count_);
             }
         }
+        const bool allow_radar_compare = IsNearTakeoffOrLanding(flight);
         const EstimatorGuardResult result = estimator_guard_.Update(
-            flight, now_ms, flight.armed, radar_.ToGateParams());
+            flight, now_ms, flight.armed, radar_.ToGateParams(),
+            allow_radar_compare);
         if (!result.degraded) {
             return;
         }
@@ -1477,8 +1936,33 @@ private:
             estimator_severity_.store(static_cast<uint8_t>(result.severity),
                                       std::memory_order_release);
             estimator_degraded_since_ms_ = result.since_ms;
+            estimator_mode_queued_ = false;
+            estimator_mode_confirmed_ = false;
+            estimator_mode_attempts_ = 0;
             estimator_mode_max_attempts_ = kEstimatorModeMaxAttempts;
             UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/true);
+
+            const bool can_verify =
+                estimator_guard_cfg_.max_recover_attempts > 0 &&
+                estimator_recover_count_ <
+                    estimator_guard_cfg_.max_recover_attempts &&
+                CurrentState() != common::MissionState::kLanding &&
+                flight.armed;
+            if (can_verify) {
+                estimator_freeze_stage_ = EstimatorFreezeStage::kVerifying;
+                recover_verify_started_ms_ = now_ms;
+                recover_stable_since_ms_ = 0;
+                recover_prev_local_valid_ = flight.local_position_valid;
+                recover_prev_local_stamp_ms_ = flight.local_position_time_ms;
+                recover_prev_local_x_ = static_cast<double>(flight.local_x_m);
+                recover_prev_local_y_ = static_cast<double>(flight.local_y_m);
+                recover_prev_local_z_ = static_cast<double>(flight.local_z_m);
+                recover_statustext_watermark_ms_ = flight.warn_statustext_time_ms;
+                recover_last_fail_reason_.clear();
+            } else {
+                estimator_freeze_stage_ = EstimatorFreezeStage::kPermanentLock;
+            }
+
             const std::string heights = FormatThreeHeights(flight, now_ms);
             const std::string est_diag = FormatEstimatorDiag(flight);
             const char* mode_state =
@@ -1489,18 +1973,25 @@ private:
             if (result.severity == EstimatorSeverity::kFault) {
                 SPDLOG_ERROR(
                     "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
-                    "判据={} 数值={:.2f} {} {} 模式命令={} state={}",
+                    "判据={} 数值={:.2f} {} {} 模式命令={} 阶段={}({}/{}) state={}",
                     EstimatorSeverityLabel(result.severity),
                     EstimatorIssueLabel(result.issue), result.magnitude, heights,
-                    est_diag, mode_state, MissionStateName(CurrentState()));
+                    est_diag, mode_state,
+                    can_verify ? "悬停复核" : "永久锁死",
+                    estimator_recover_count_,
+                    estimator_guard_cfg_.max_recover_attempts,
+                    MissionStateName(CurrentState()));
             } else {
                 SPDLOG_WARN(
                     "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
-                    "判据={}({}) 数值={:.2f} {} {} 模式命令={} state={}",
+                    "判据={}({}) 数值={:.2f} {} {} 模式命令={} 阶段={}({}/{}) state={}",
                     EstimatorSeverityLabel(result.severity),
                     EstimatorIssueLabel(result.issue),
                     HeightCompareSourceLabel(result.height_compare_source),
                     result.magnitude, heights, est_diag, mode_state,
+                    can_verify ? "悬停复核" : "永久锁死",
+                    estimator_recover_count_,
+                    estimator_guard_cfg_.max_recover_attempts,
                     MissionStateName(CurrentState()));
             }
         } else if (result.severity == EstimatorSeverity::kFault &&
@@ -1509,18 +2000,33 @@ private:
                 static_cast<uint8_t>(EstimatorSeverity::kFault),
                 std::memory_order_release);
             estimator_degraded_since_ms_ = result.since_ms;
-            const bool in_hold =
-                flight.flight_mode == kPx4FlightMainModeAuto &&
-                flight.flight_sub_mode == kPx4FlightSubModeAutoLoiter;
-            const bool manual_takeover =
-                IsPx4ManualTakeoverMode(flight.flight_mode);
-            if (!estimator_mode_confirmed_ && !in_hold && !manual_takeover) {
-                if (estimator_mode_attempts_ >= estimator_mode_max_attempts_) {
-                    estimator_mode_max_attempts_ = estimator_mode_attempts_ + 1;
-                }
-                UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/true);
+            if (estimator_freeze_stage_ ==
+                EstimatorFreezeStage::kReenteringOffboard) {
+                AbortOffboardReentryToLock(now_ms, flight, "重进期间L1升级L2故障");
             } else {
-                UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/false);
+                if (estimator_freeze_stage_ ==
+                    EstimatorFreezeStage::kReadyForCommand) {
+                    estimator_freeze_stage_ = EstimatorFreezeStage::kVerifying;
+                    recover_verify_started_ms_ = now_ms;
+                }
+                recover_stable_since_ms_ = 0;
+                const bool in_hold =
+                    flight.flight_mode == kPx4FlightMainModeAuto &&
+                    flight.flight_sub_mode == kPx4FlightSubModeAutoLoiter;
+                const bool manual_takeover =
+                    IsPx4ManualTakeoverMode(flight.flight_mode);
+                if (!estimator_mode_confirmed_ && !in_hold && !manual_takeover) {
+                    if (estimator_mode_attempts_ >=
+                        estimator_mode_max_attempts_) {
+                        estimator_mode_max_attempts_ =
+                            estimator_mode_attempts_ + 1;
+                    }
+                    UpdateEstimatorHoldModeCommand(now_ms, flight,
+                                                   /*force_now=*/true);
+                } else {
+                    UpdateEstimatorHoldModeCommand(now_ms, flight,
+                                                   /*force_now=*/false);
+                }
             }
             SPDLOG_ERROR(
                 "估计器保护升级 [L1高度预警 -> L2严重故障]: 判据={} 数值={:.2f} "
@@ -1531,7 +2037,43 @@ private:
                 estimator_mode_confirmed_ ? "是" : "否",
                 MissionStateName(CurrentState()));
         } else {
-            UpdateEstimatorHoldModeCommand(now_ms, flight, /*force_now=*/false);
+            switch (estimator_freeze_stage_) {
+                case EstimatorFreezeStage::kVerifying:
+                    UpdateEstimatorHoldModeCommand(now_ms, flight,
+                                                   /*force_now=*/false);
+                    AdvanceEstimatorRecoveryVerify(now_ms, flight);
+                    break;
+                case EstimatorFreezeStage::kReadyForCommand:
+                    UpdateEstimatorHoldModeCommand(now_ms, flight,
+                                                   /*force_now=*/false);
+                    if (!flight.armed ||
+                        IsPx4ManualTakeoverMode(flight.flight_mode)) {
+                        estimator_freeze_stage_ =
+                            EstimatorFreezeStage::kPermanentLock;
+                    } else if (const char* fail_reason =
+                                   CheckRecoveryHealthTick(flight, now_ms)) {
+                        estimator_freeze_stage_ =
+                            EstimatorFreezeStage::kVerifying;
+                        recover_verify_started_ms_ = now_ms;
+                        recover_stable_since_ms_ = 0;
+                        recover_last_fail_reason_ = fail_reason;
+                        SPDLOG_WARN(
+                            "估计器待返航确认期间指标退化（{}），退回悬停复核",
+                            fail_reason);
+                    }
+                    break;
+                case EstimatorFreezeStage::kReenteringOffboard:
+                    AdvanceEstimatorOffboardReentry(now_ms, flight);
+                    if (!EstimatorDegraded()) {
+                        return;  // 已完成自愈并解冻，本拍交由 EvaluateReturnHome 发布 S12
+                    }
+                    break;
+                case EstimatorFreezeStage::kPermanentLock:
+                case EstimatorFreezeStage::kNone:
+                    UpdateEstimatorHoldModeCommand(now_ms, flight,
+                                                   /*force_now=*/false);
+                    break;
+            }
         }
 
         // 降落段收口：已落地且已上锁仍正常走 S14；绝不在此主动发 DISARM。
@@ -1550,12 +2092,30 @@ private:
         if (estimator_freeze_diag_ms_ == 0 ||
             now_ms - estimator_freeze_diag_ms_ >= kEstimatorFreezeDiagIntervalMs) {
             estimator_freeze_diag_ms_ = now_ms;
+            const char* stage_label = "永久锁死";
+            switch (estimator_freeze_stage_) {
+                case EstimatorFreezeStage::kVerifying:
+                    stage_label = "悬停复核中";
+                    break;
+                case EstimatorFreezeStage::kReadyForCommand:
+                    stage_label = "复核通过待65020返航";
+                    break;
+                case EstimatorFreezeStage::kReenteringOffboard:
+                    stage_label = "重进Offboard中";
+                    break;
+                case EstimatorFreezeStage::kPermanentLock:
+                case EstimatorFreezeStage::kNone:
+                    stage_label = "永久锁死";
+                    break;
+            }
             SPDLOG_INFO(
-                "估计器保护冻结中 [{}]: state={} 判据={} 已持续={}s "
-                "HOLD确认={} 尝试={}/{} 飞控模式={}/{}（不发意图/不返航/不降落/不上锁）",
+                "估计器保护冻结中 [{}]: state={} 判据={} 阶段={} 额度={}/{} 已持续={}s "
+                "HOLD确认={} 尝试={}/{} 飞控模式={}/{}",
                 EstimatorSeverityLabel(EstimatorGuardSeverity()),
                 MissionStateName(CurrentState()),
                 EstimatorIssueLabel(estimator_guard_.result().issue),
+                stage_label, estimator_recover_count_,
+                estimator_guard_cfg_.max_recover_attempts,
                 now_ms >= estimator_degraded_since_ms_
                     ? (now_ms - estimator_degraded_since_ms_) / 1000
                     : 0,
@@ -2949,9 +3509,33 @@ private:
         // 机载不再执行自动返航；必须显式拒绝 65020 type=1，避免假受理并切 S12 误导地面站。
         // 恢复只能人工接管落地后走 65020 type=2（kResetState，前面已独立分派）。
         if (EstimatorFreezeActive()) {
+            // 悬停复核已通过且处于待地面站确认态（auto_recover_return=false）：
+            // 允许地面站下发 65020 主动返航触发重进 Offboard 并按起飞点 WGS84 重投影返航。
+            if (estimator_freeze_stage_ ==
+                    EstimatorFreezeStage::kReadyForCommand &&
+                latest_flight_.has_value()) {
+                RecordExecutedMissionCommandId(command.command_id);
+                RememberDeferredReturnAck(command);
+                SPDLOG_WARN(
+                    "任务指令（主动返航）已受理（估计器悬停复核已通过，开始重进 Offboard 返航）"
+                    " command_id={} state={}",
+                    command.command_id, static_cast<int>(state));
+                PublishMissionCommandAck(command,
+                                         common::MissionCommandResult::kAccepted,
+                                         common::MissionCommandReason::kNone);
+                BeginEstimatorRecoveryOffboard(now_ms, *latest_flight_,
+                                               /*by_gcs=*/true);
+                return;
+            }
             SPDLOG_WARN(
-                "任务指令（主动返航）已拒绝: 估计器保护冻结中（不返航，请人工接管）"
+                "任务指令（主动返航）已拒绝: 估计器保护冻结中（{}）"
                 " command_id={} state={}",
+                estimator_freeze_stage_ == EstimatorFreezeStage::kVerifying
+                    ? "悬停复核中"
+                    : (estimator_freeze_stage_ ==
+                               EstimatorFreezeStage::kReenteringOffboard
+                           ? "正在重进Offboard"
+                           : "永久锁死，不返航请人工接管"),
                 command.command_id, static_cast<int>(state));
             PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
                                      common::MissionCommandReason::kMissionFault);
@@ -6026,22 +6610,60 @@ private:
     /// Home 在 EKF 锚点坐标系下的局部 NED（返航目标）。
     /// 使用 Home 经纬度 + 锚点换算，避免依赖 HOME_POSITION.x/y/z（MAVLink
     /// 报文未携带 PX4 的 valid_lpos 标志）；home/锚点/当前位置任一无效返回 nullopt。
-    /// 记录本次任务的起飞原点（S3 接受分配时）。返航水平目标优先用它，
-    /// 避免 PX4 Home 经纬度漂移把返航点带偏。
+    /// 记录本次任务的起飞原点（S3 接受分配时）：同时保存局部 NED、EKF 锚点与物理起飞点 WGS84。
+    /// 常规飞行无原点变化时直接用局部原点（零漂移）；若发生 EKF 原点重设或悬停自愈返航，
+    /// 用物理起飞点 WGS84 按当前最新 `GPS_GLOBAL_ORIGIN` 重投影，避免飞回漂移/重置后的 Home。
     void RememberTakeoffOrigin(const common::FlightStateSnapshot& flight) {
         return_origin_valid_ = true;
         return_origin_x_ = flight.local_x_m;
         return_origin_y_ = flight.local_y_m;
         return_origin_z_ = flight.local_z_m;
+        return_origin_ref_valid_ = flight.ned_ref_valid;
+        return_origin_ref_lat_1e7_ = flight.ned_ref_lat_1e7;
+        return_origin_ref_lon_1e7_ = flight.ned_ref_lon_1e7;
+        return_origin_ref_alt_mm_ = flight.ned_ref_alt_mm;
+        return_use_wgs84_reproject_ = false;
+        return_origin_wgs84_.reset();
+        if (flight.global_position_valid &&
+            IsValidGeodetic1e7(flight.latitude_1e7, flight.longitude_1e7)) {
+            return_origin_wgs84_ = perception::GeodeticCoordinate{
+                static_cast<double>(flight.latitude_1e7) * 1e-7,
+                static_cast<double>(flight.longitude_1e7) * 1e-7,
+                static_cast<double>(flight.altitude_mm) * 1e-3};
+        } else if (flight.home_valid &&
+                   IsValidGeodetic1e7(flight.home_lat_1e7, flight.home_lon_1e7)) {
+            return_origin_wgs84_ = perception::GeodeticCoordinate{
+                static_cast<double>(flight.home_lat_1e7) * 1e-7,
+                static_cast<double>(flight.home_lon_1e7) * 1e-7,
+                static_cast<double>(flight.home_altitude_mm) * 1e-3};
+        }
     }
 
-    /// 返航水平目标（局部 NED，2026-11-04 现场回归）：
-    /// 优先用 S3 记录的**起飞原点**——它与 `local_position` 同一坐标系，不受
-    /// PX4 Home 经纬度漂移影响（现场 25 分钟内 Home 水平漂 5~16 m，用它换算会
-    /// 让返航点偏离真实起飞点，表现为“飞到起飞点附近又拐弯、落到坡上”）。
-    /// 无起飞原点（如 65020 人工返航且未走任务分配）时退回 Home 经纬度换算。
-    /// 高度不在这里取：返航高度统一走 `RelativeAltitudeBaseZ()` 的 EKF 差分口径。
+    /// 返航水平目标（局部 NED，2026-11-04 + 2026-12-10 起飞 WGS84 重投影）：
+    /// - 若发生 EKF 锚点变化或处于估计器自愈返航：优先将起飞时锁定的物理 WGS84 按当前
+    ///   `GPS_GLOBAL_ORIGIN` 重投影回局部 NED（不受重置后 Home 偏移影响）；
+    /// - 否则优先用 S3 记录的起飞局部原点；无原点时退回 Home 经纬度换算。
     std::optional<common::Vec2Ned> ReturnHorizontalTarget() const {
+        if (return_origin_wgs84_.has_value() && latest_flight_.has_value() &&
+            latest_flight_->ned_ref_valid) {
+            const auto& flight = *latest_flight_;
+            const bool ref_changed =
+                return_origin_ref_valid_ &&
+                (flight.ned_ref_lat_1e7 != return_origin_ref_lat_1e7_ ||
+                 flight.ned_ref_lon_1e7 != return_origin_ref_lon_1e7_);
+            if (return_use_wgs84_reproject_ || ref_changed) {
+                const perception::GeodeticCoordinate anchor{
+                    static_cast<double>(flight.ned_ref_lat_1e7) * 1e-7,
+                    static_cast<double>(flight.ned_ref_lon_1e7) * 1e-7,
+                    static_cast<double>(flight.ned_ref_alt_mm) * 1e-3};
+                if (const auto ned = perception::GeodeticToLocalNed(
+                        anchor, *return_origin_wgs84_);
+                    ned.has_value()) {
+                    return common::Vec2Ned{static_cast<float>(ned->north_m),
+                                           static_cast<float>(ned->east_m)};
+                }
+            }
+        }
         if (return_origin_valid_) {
             return common::Vec2Ned{return_origin_x_, return_origin_y_};
         }
@@ -6310,8 +6932,14 @@ private:
         // 老装配（无 HOME_POSITION.z / 起飞快照）退回 Home 换算，保持旧行为。
         double base_z = 0.0;
         bool altitude_known = false;
-        if (const auto ekf_base = common::RelativeAltitudeBaseZ(flight);
-            ekf_base.has_value()) {
+        if (return_origin_wgs84_.has_value() && flight.ned_ref_valid &&
+            return_origin_ref_valid_ &&
+            flight.ned_ref_alt_mm != return_origin_ref_alt_mm_) {
+            base_z = static_cast<double>(flight.ned_ref_alt_mm) * 1e-3 -
+                     return_origin_wgs84_->altitude_m;
+            altitude_known = true;
+        } else if (const auto ekf_base = common::RelativeAltitudeBaseZ(flight);
+                   ekf_base.has_value()) {
             base_z = *ekf_base;
             altitude_known = true;
         } else if (const auto home = HomeLocalNed(); home.has_value()) {
@@ -7466,6 +8094,7 @@ private:
     /// 阈值只在构造期从 config 换算一次；`enabled=false` 是回滚开关。
     /// **仅决策线程调用 `Update()`**（判据内部有跨拍状态），读取 `degraded()`
     /// 供日志/摘要；对外暴露的降级状态走 `estimator_degraded_`（原子）。
+    config::EstimatorGuardConfig estimator_guard_cfg_;
     EstimatorGuard estimator_guard_;
     const bool estimator_guard_enabled_;
     /// 降级锁存（原子：决策线程写，测试/SITL 线程读）。置位前必须先注入命令接口
@@ -7474,6 +8103,32 @@ private:
     /// 当前锁存的保护级别（kOk / L1 kHeightWarning / L2 kFault，原子）。
     std::atomic<uint8_t> estimator_severity_{
         static_cast<uint8_t>(EstimatorSeverity::kOk)};
+    /// 估计器冻结后悬停复核与自愈返航生命周期（2026-12-10）。
+    enum class EstimatorFreezeStage : uint8_t {
+        kNone = 0,
+        kVerifying,
+        kReadyForCommand,
+        kReenteringOffboard,
+        kPermanentLock,
+    };
+    EstimatorFreezeStage estimator_freeze_stage_ = EstimatorFreezeStage::kNone;
+    uint32_t estimator_recover_count_ = 0;  ///< 本架次已消耗的自愈返航次数（上限默认 2）
+    uint64_t recover_verify_started_ms_ = 0;
+    uint64_t recover_stable_since_ms_ = 0;
+    bool recover_prev_local_valid_ = false;
+    uint64_t recover_prev_local_stamp_ms_ = 0;
+    double recover_prev_local_x_ = 0.0;
+    double recover_prev_local_y_ = 0.0;
+    double recover_prev_local_z_ = 0.0;
+    uint64_t recover_statustext_watermark_ms_ = 0;
+    std::string recover_last_fail_reason_;
+    uint64_t recover_offboard_started_ms_ = 0;
+    uint64_t recover_offboard_cmd_ms_ = 0;
+    uint32_t recover_offboard_cmd_attempts_ = 0;
+    bool recover_triggered_by_gcs_ = false;
+    float recover_hold_x_ = 0.f;
+    float recover_hold_y_ = 0.f;
+    float recover_hold_z_ = 0.f;
     /// 当前级别首次命中时刻（用于"已持续 Ns"摘要）。
     uint64_t estimator_degraded_since_ms_ = 0;
     /// AUTO.LOITER(HOLD 4/3) 模式命令是否已入队 / 已确认（ACK ACCEPTED 或飞控模式 4/3）。
@@ -7571,6 +8226,14 @@ private:
     float return_origin_x_ = 0.f;
     float return_origin_y_ = 0.f;
     float return_origin_z_ = 0.f;
+    /// 起飞时刻锁定的物理起飞点 WGS84 与对应 EKF 投影锚点（2026-12-10）：
+    /// 仅在 GPS_GLOBAL_ORIGIN 变更或估计器悬停自愈返航时用于按新锚点重投影。
+    std::optional<perception::GeodeticCoordinate> return_origin_wgs84_;
+    bool return_origin_ref_valid_ = false;
+    int32_t return_origin_ref_lat_1e7_ = 0;
+    int32_t return_origin_ref_lon_1e7_ = 0;
+    int32_t return_origin_ref_alt_mm_ = 0;
+    bool return_use_wgs84_reproject_ = false;
     uint64_t takeoff_ack_baseline_matched_ = 0;  ///< S3 入口 ACK 匹配计数基线
     /// 起飞中止后 PX4 状态不确定（断连/离地状态不明）：per-boot 锁存，
     /// availability=unavailable 且新分配回 not_ready，直到 Start() 复位。

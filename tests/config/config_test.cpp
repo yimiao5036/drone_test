@@ -1596,17 +1596,28 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
         WriteTemporaryConfig(value, "drone_config_estimator_guard_default.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
     EXPECT_TRUE(config.estimator_guard.enabled);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 0.5);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 2.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_speed_margin_m, 0.1);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 2.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_speed_margin_m, 0.3);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.5);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.5);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 3.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 2.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.radar_compare_near_home_m, 10.0);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
     // 默认故障掩码 = 仅 bit11 ACCEL_ERROR（0x800），必选可用位 = 0x13。
     EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x800u);
     EXPECT_EQ(config.estimator_guard.required_estimator_flag_mask, 0x13u);
+    // 默认悬停自愈返航配置（2026-12-10）：全自动、单次飞行最多 2 次、连续稳定 6s/总窗 20s。
+    EXPECT_TRUE(config.estimator_guard.auto_recover_return);
+    EXPECT_EQ(config.estimator_guard.max_recover_attempts, 2u);
+    EXPECT_EQ(config.estimator_guard.recover_verify_hold.count(), 6000);
+    EXPECT_EQ(config.estimator_guard.recover_verify_timeout.count(), 20000);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.recover_max_height_diff_m, 2.5);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.recover_max_horiz_speed_mps, 0.8);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.recover_max_vert_speed_mps, 0.5);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.recover_max_tilt_deg, 15.0);
+    EXPECT_EQ(config.estimator_guard.recover_offboard_timeout.count(), 4000);
     std::filesystem::remove(path);
 }
 
@@ -1630,12 +1641,15 @@ TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaultsAndIgnoreLegacyEscape
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 1.2);
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.8);
     // 未写的键仍是默认值。
-    EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 1.0);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 2.5);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 2.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 3.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.radar_compare_near_home_m, 10.0);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
     EXPECT_EQ(config.estimator_guard.bad_estimator_flag_mask, 0x800u);
     EXPECT_EQ(config.estimator_guard.required_estimator_flag_mask, 0x13u);
+    EXPECT_TRUE(config.estimator_guard.auto_recover_return);
+    EXPECT_EQ(config.estimator_guard.max_recover_attempts, 2u);
     std::filesystem::remove(path);
 }
 
@@ -1670,6 +1684,26 @@ TEST(ConfigTest, EstimatorGuardOutOfRangeRejected) {
     EXPECT_THROW((void)drone::config::LoadAppConfig(radar_path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(radar_path);
+
+    // 悬停复核总窗不得小于连续稳定时长，最大自愈次数不得为负或超上限。
+    json bad_recover = ReadSourceConfig();
+    bad_recover["estimator_guard"] = json::object();
+    bad_recover["estimator_guard"]["recover_verify_hold_ms"] = 8000;
+    bad_recover["estimator_guard"]["recover_verify_timeout_ms"] = 5000;
+    const auto recover_path = WriteTemporaryConfig(
+        bad_recover, "drone_config_estimator_guard_bad_recover.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(recover_path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(recover_path);
+
+    json bad_attempts = ReadSourceConfig();
+    bad_attempts["estimator_guard"] = json::object();
+    bad_attempts["estimator_guard"]["max_recover_attempts"] = -1;
+    const auto attempts_path = WriteTemporaryConfig(
+        bad_attempts, "drone_config_estimator_guard_bad_attempts.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(attempts_path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(attempts_path);
 }
 
 // flags 掩码：显式非 0 原样保存（位值由 ESTIMATOR_STATUS_FLAGS 定义），

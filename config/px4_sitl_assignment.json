@@ -9,6 +9,10 @@
             "baud_rate": 115200
         }
     },
+    "radar": {
+        "enabled": false,
+        "preflight_required": false
+    },
     "ground_station": {
         "serial": {
             "device": "/tmp/gcs_app"

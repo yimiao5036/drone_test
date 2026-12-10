@@ -18,6 +18,10 @@
             "d_exp_m": 10.0
         }
     },
+    "radar": {
+        "enabled": false,
+        "preflight_required": false
+    },
     "handover": {
         "distance_lost_ms": 3000
     }

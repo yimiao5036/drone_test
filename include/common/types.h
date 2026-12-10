@@ -737,6 +737,10 @@ struct ControlIntent {
 /// 仅当最新通过入口门禁的意图携带该位时才允许 IDLE→ACTIVE；进入 IDLE 时
 /// 锁存清零，回 ACTIVE 必须重新显式请求。状态机侧置位在阶段四 Task 7 落地。
 constexpr uint32_t kControlIntentReasonRequestControl = 1u << 31;
+/// bit30 = 空中 Offboard 恢复预授权（估计器悬停复核自愈返航专用）。
+/// FlightController 仅在 PX4 已解锁且处于 AUTO.LOITER(HOLD 4/3) 时才放行
+/// 空中 kBootstrap 预发悬停流，绝不抢占任何手动接管模式。
+constexpr uint32_t kControlIntentReasonOffboardReentry = 1u << 30;
 
 /// PX4 设定值类型（飞行控制器 → PX4 通信）。
 enum class SetpointType : uint8_t {

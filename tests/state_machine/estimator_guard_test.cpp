@@ -120,18 +120,18 @@ TEST(EstimatorGuardTest, 局部位置遥测超时默认1000ms判L2故障) {
     EXPECT_EQ(result.issue, EstimatorIssue::kLocalPositionStale);
 }
 
-TEST(EstimatorGuardTest, 无雷达时真气压与EKF不一致超2_5m持续三秒命中L1) {
+TEST(EstimatorGuardTest, 无雷达时真气压与EKF不一致超3_0m持续三秒命中L1) {
     EstimatorGuard guard;
     uint64_t stamp = 1000;
-    // 先验证 2.2m（<= 默认 2.5m 门限）持续 4s 不会误报（放宽至 2.5m 留足气压漂移余量）。
+    // 先验证 2.8m（<= 默认 3.0m 门限）持续 4s 不会误报（兼容普通 GNSS 2m CEP 波动）。
     for (int i = 0; i < 40; ++i) {
         auto state = NormalState(stamp);
-        state.baro_monotonic_m = 497.8f;  // 气压 AGL = 7.8m，与 EKF 10m 差 2.2m
+        state.baro_monotonic_m = 497.2f;  // 气压 AGL = 7.2m，与 EKF 10m 差 2.8m
         EXPECT_FALSE(guard.Update(state, stamp, true).degraded);
         stamp += 100;
     }
 
-    // EKF 说 10m、真气压说 1m（差 9m > 2.5m）：持续 3000ms 命中 L1 kHeightWarning。
+    // EKF 说 10m、真气压说 1m（差 9m > 3.0m）：持续 3000ms 命中 L1 kHeightWarning。
     const uint64_t diverge_start = stamp;
     for (int i = 0; i < 40; ++i) {
         auto state = NormalState(stamp);
@@ -171,13 +171,13 @@ TEST(EstimatorGuardTest, 高度不一致只报差值不判谁坏) {
     EXPECT_NEAR(last.magnitude, 6.0, 0.01);
 }
 
-TEST(EstimatorGuardTest, 低空雷达有效时优先使用1_5m门限不可用时回退真气压2_5m) {
+TEST(EstimatorGuardTest, 低空雷达有效时优先使用2_0m门限不可用时回退真气压3_0m) {
     common::RadarGateParams gate;
     gate.enabled = true;
     gate.min_signal_quality = 30;
     gate.stale_ms = 200;
 
-    // 1) 雷达有效：EKF 4.0m、真气压 4.0m（一致），但雷达 2.0m（差 2.0m > 1.5m）→ 命中 L1（雷达 vs EKF）。
+    // 1) 雷达有效：EKF 4.0m、真气压 4.0m（一致），但雷达 1.5m（差 2.5m > 2.0m）→ 命中 L1（雷达 vs EKF）。
     {
         EstimatorGuard guard;
         uint64_t stamp = 1000;
@@ -189,12 +189,12 @@ TEST(EstimatorGuardTest, 低空雷达有效时优先使用1_5m门限不可用时
             state.distance_valid = true;
             state.distance_time_valid = true;
             state.distance_time_ms = stamp;
-            state.distance_m = 2.0f;          // 雷达 2.0m，差 2.0m > 1.5m
+            state.distance_m = 1.5f;          // 雷达 1.5m，差 2.5m > 2.0m
             state.distance_min_m = 0.2f;
             state.distance_max_m = 8.0f;
             state.distance_orientation = common::kDistanceOrientationDownward;
             state.distance_signal_quality = 0;
-            hit = guard.Update(state, stamp, true, gate);
+            hit = guard.Update(state, stamp, true, gate, /*allow_radar_compare=*/true);
             if (hit.degraded) {
                 break;
             }
@@ -204,17 +204,17 @@ TEST(EstimatorGuardTest, 低空雷达有效时优先使用1_5m门限不可用时
         EXPECT_EQ(hit.severity, EstimatorSeverity::kHeightWarning);
         EXPECT_EQ(hit.issue, EstimatorIssue::kHeightMismatch);
         EXPECT_EQ(hit.height_compare_source, HeightCompareSource::kRadarVsEkf);
-        EXPECT_NEAR(hit.magnitude, 2.0, 0.01);
+        EXPECT_NEAR(hit.magnitude, 2.5, 0.01);
     }
 
-    // 2) 雷达超量程/过期（不可用）：回退真气压 2.5m 门限（差 2.0m 不触发，差 3.0m 触发 kBaroVsEkf）。
+    // 2) 雷达超量程/过期（不可用）：回退真气压 3.0m 门限（差 2.8m 不触发，差 3.5m 触发 kBaroVsEkf）。
     {
         EstimatorGuard guard;
         uint64_t stamp = 1000;
         for (int i = 0; i < 40; ++i) {
             auto state = NormalState(stamp);
             state.local_z_m = -10.0f;          // EKF 10.0m
-            state.baro_monotonic_m = 498.0f;   // 真气压 8.0m（差 2.0m <= 2.5m）
+            state.baro_monotonic_m = 497.2f;   // 真气压 7.2m（差 2.8m <= 3.0m）
             state.distance_valid = false;      // 高空超量程无测量
             state.distance_time_valid = true;
             state.distance_time_ms = stamp;
@@ -225,7 +225,7 @@ TEST(EstimatorGuardTest, 低空雷达有效时优先使用1_5m门限不可用时
         for (int i = 0; i < 40; ++i) {
             auto state = NormalState(stamp);
             state.local_z_m = -10.0f;          // EKF 10.0m
-            state.baro_monotonic_m = 497.0f;   // 真气压 7.0m（差 3.0m > 2.5m）
+            state.baro_monotonic_m = 496.5f;   // 真气压 6.5m（差 3.5m > 3.0m）
             state.distance_valid = false;
             state.distance_time_valid = true;
             state.distance_time_ms = stamp;
@@ -238,8 +238,41 @@ TEST(EstimatorGuardTest, 低空雷达有效时优先使用1_5m门限不可用时
         ASSERT_TRUE(hit.degraded);
         EXPECT_EQ(hit.severity, EstimatorSeverity::kHeightWarning);
         EXPECT_EQ(hit.height_compare_source, HeightCompareSource::kBaroVsEkf);
-        EXPECT_NEAR(hit.magnitude, 3.0, 0.01);
+        EXPECT_NEAR(hit.magnitude, 3.5, 0.01);
     }
+}
+
+TEST(EstimatorGuardTest, 远离Home巡航禁用雷达交叉比回退真气压且小跳变不误报) {
+    common::RadarGateParams gate;
+    gate.enabled = true;
+    gate.min_signal_quality = 30;
+    gate.stale_ms = 200;
+
+    EstimatorGuard guard;
+    uint64_t stamp = 1000;
+    // 1) 飞掠 2.5m 非平坦坡地（radar=1.5m vs EKF=4.0m），真气压与 EKF 一致（4.0m）：
+    //    allow_radar_compare=false（远离 Home 巡航）不得误触 L1。
+    for (int i = 0; i < 40; ++i) {
+        auto state = NormalState(stamp);
+        state.local_z_m = -4.0f;
+        state.baro_monotonic_m = 494.0f;
+        state.distance_valid = true;
+        state.distance_time_valid = true;
+        state.distance_time_ms = stamp;
+        state.distance_m = 1.5f;
+        state.distance_min_m = 0.2f;
+        state.distance_max_m = 8.0f;
+        state.distance_orientation = common::kDistanceOrientationDownward;
+        ASSERT_FALSE(guard.Update(state, stamp, true, gate,
+                                  /*allow_radar_compare=*/false).degraded);
+        stamp += 100;
+    }
+    // 2) 低空切入雷达条件融合产生 1.2m 良性高度对齐（<= 默认 2.0m 门限）不得误杀 L2。
+    auto aligned = NormalState(stamp);
+    aligned.local_z_m = -2.8f;  // 从 -4.0 修正到 -2.8（1.2m <= 2.0m）
+    aligned.baro_monotonic_m = 492.8f;
+    EXPECT_FALSE(guard.Update(aligned, stamp, true, gate,
+                              /*allow_radar_compare=*/false).degraded);
 }
 
 TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级为L2故障) {

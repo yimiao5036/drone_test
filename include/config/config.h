@@ -287,16 +287,24 @@ struct EstimatorGuardConfig {
     bool enabled = true;
 
     // ---- L2 单拍跳变判据 ----
-    double z_jump_m = 0.5;
+    /// 单拍 z 跳变门限（m）。2026-12-10 放宽至 2.0 m：避免普通 GNSS（2m CEP）低空切入
+    /// 雷达条件融合（EKF2_RNG_CTRL=1）对齐高度时的正常修正被误杀为 L2 悬停。
+    double z_jump_m = 2.0;
     double z_jump_speed_margin_m = 0.1;
-    double xy_jump_m = 1.0;
+    /// 单拍水平跳变门限（m）。2026-12-10 放宽至 2.0 m，避开急机动与偶发串口抖动误触。
+    double xy_jump_m = 2.0;
     double xy_jump_speed_margin_m = 0.3;
 
     // ---- L1 持续型高度不一致判据（允许被 L2 升级）----
-    /// 高空/无雷达回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
-    double height_mismatch_m = 2.5;
-    /// 低空雷达优先高度不一致门限（m）：雷达有效时比较 |雷达 AGL − EKF 相对高度|。
-    double radar_height_mismatch_m = 1.5;
+    /// 高空/远离 Home 回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
+    /// 2026-12-10 放宽到 3.0 m，兼容普通 GNSS 垂直波动且不受外场非平坦地形影响。
+    double height_mismatch_m = 3.0;
+    /// Home 附近 / 降落段雷达优先高度不一致门限（m）：仅在起降区平坦范围启用。
+    double radar_height_mismatch_m = 2.0;
+    /// 允许使用雷达 AGL 与 EKF 相对起飞高度交叉校验的距 Home 水平半径（m）。
+    /// 超出该半径的巡航/追击段（且非起飞/降落态）一律回退真气压对比，防止非平坦地形起伏误触发。
+    /// 0 = 仅起飞/降落态允许雷达交叉校验。
+    double radar_compare_near_home_m = 10.0;
     /// 高度源不一致需要持续的时长。
     std::chrono::milliseconds height_mismatch_hold{3000};
     /// `LOCAL_POSITION_NED` 新鲜度门限（L2 瞬时判据，默认 1000 ms，抗串口偶发抖动）。
@@ -310,6 +318,26 @@ struct EstimatorGuardConfig {
     /// 空中解锁态下必选位掉 0 视为飞控自己宣布解算失效。
     /// 默认 `0x13` = bit0 ATTITUDE | bit1 VELOCITY_HORIZ | bit4 POS_HORIZ_ABS；0 = 关闭。
     uint16_t required_estimator_flag_mask = 0x13;
+
+    // ---- 悬停自愈复核与返航（2026-12-10，多机无遥控器场景）----
+    /// 复核通过后是否自动切回 Offboard 执行 S12 返航（true=全自动；false=解除 65020 拒绝等待地面站返航指令）。
+    bool auto_recover_return = true;
+    /// 单次飞行最多允许自愈返航次数（维护者定 2；0=关闭悬停复核，触发即永久锁死 HOLD）。
+    uint32_t max_recover_attempts = 2;
+    /// 悬停复核需连续满足 5 项健康条件的最短时长（ms）。
+    std::chrono::milliseconds recover_verify_hold{6000};
+    /// 悬停复核总观察窗口上限（ms），超时仍未连续稳满即判为真故障永久锁死 HOLD。
+    std::chrono::milliseconds recover_verify_timeout{20000};
+    /// 复核窗口内独立高度源（真气压 / Home 附近雷达）与 EKF 允许的最大高度差（m）。
+    double recover_max_height_diff_m = 2.5;
+    /// 复核窗口内悬停水平速度上限（m/s）。
+    double recover_max_horiz_speed_mps = 0.8;
+    /// 复核窗口内悬停垂直速度上限（m/s）。
+    double recover_max_vert_speed_mps = 0.5;
+    /// 复核窗口内机身横滚/俯仰倾角上限（deg）。
+    double recover_max_tilt_deg = 15.0;
+    /// 复核通过后空中重进 Offboard(6/0) 的等待超时（ms），超时放弃恢复并锁死 HOLD。
+    std::chrono::milliseconds recover_offboard_timeout{4000};
 
     void Validate() const;
 };

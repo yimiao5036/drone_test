@@ -107,8 +107,8 @@
         "enabled": true
     },
     "radar": {
-        "enabled": false,
-        "preflight_required": false
+        "enabled": true,
+        "preflight_required": true
     },
     "fence": {
         "enabled": true,

@@ -93,17 +93,18 @@ constexpr uint16_t kEstimatorFlagAccelError = 1u << 11;      ///< 2048：bad_acc
 /// 构造期换算注入（`config::EstimatorGuardConfig` → 本结构，唯一转换点）；
 /// 这里的默认值与配置默认值同源，字段语义见 `include/config/配置管理.md`。
 struct EstimatorGuardThresholds {
-    /// 单拍 z 跳变门限。本次现场是约 9m；0.5m 对 EKF 重置足够灵敏。
-    double z_jump_m = 0.5;
+    /// 单拍 z 跳变门限（m）。2026-12-10 放宽至 2.0 m：避免普通 GNSS（2m CEP）低空切入
+    /// 雷达融合对齐高度时的良性修正被误判为 L2 故障；真崩溃（如 11-17）为 9 m 级。
+    double z_jump_m = 2.0;
     /// |vz|·dt 之外的余量：高速下降/爬升本身就有单拍位移，不能当跳变。
     double z_jump_speed_margin_m = 0.1;
-    double xy_jump_m = 1.0;
+    double xy_jump_m = 2.0;
     double xy_jump_speed_margin_m = 0.3;
-    /// 高空/无雷达回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
-    /// 2026-11-25 放宽到 2.5 m，留足室外气压自然漂移与 GPS 正常波动余量。
-    double height_mismatch_m = 2.5;
-    /// 低空雷达优先高度不一致门限（m）：雷达有效时比较 |雷达 AGL − EKF 相对高度|。
-    double radar_height_mismatch_m = 1.5;
+    /// 高空/远离 Home 回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
+    /// 2026-12-10 放宽到 3.0 m，兼容普通 GNSS 正常波动。
+    double height_mismatch_m = 3.0;
+    /// Home 附近 / 降落段雷达优先高度不一致门限（m）：仅在起降区平坦范围启用。
+    double radar_height_mismatch_m = 2.0;
     uint64_t height_mismatch_hold_ms = 3000;
     /// LOCAL_POSITION_NED 新鲜度门限（默认 1000 ms，抗串口偶发抖动，仍远小于 2000 ms telemetry_timeout）。
     uint64_t local_position_stale_ms = 1000;
@@ -142,9 +143,12 @@ public:
     /// - 命中 L2（`kFault`）后彻底锁存，仅经 `Reset()`（65020 type=2 或重启）清除。
     ///
     /// @param radar_gate 低空雷达可用性门禁；enabled=true 且雷达有效时 L1 优先对比雷达 vs EKF。
+    /// @param allow_radar_compare 是否允许本次比较使用雷达 AGL vs EKF（远离 Home 巡航/追击
+    ///        经过非平坦地形时传 false，强制回退不受地形起伏影响的真气压对比）。
     EstimatorGuardResult Update(const common::FlightStateSnapshot& state,
                                 uint64_t now_ms, bool armed,
-                                const common::RadarGateParams& radar_gate = {});
+                                const common::RadarGateParams& radar_gate = {},
+                                bool allow_radar_compare = true);
 
     bool degraded() const { return result_.degraded; }
     EstimatorSeverity severity() const { return result_.severity; }

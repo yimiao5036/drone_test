@@ -44,8 +44,10 @@ using Clock = std::chrono::steady_clock;
 /// 0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护）；超出按安全语义降级。
 constexpr uint8_t kMaxDefinedControlSource = 4;
 
-/// PX4 1.17.0 模式编码：Offboard = custom main mode 6 / sub mode 0。
-/// 与 px4_link.cpp 心跳解码侧编码一致，控制权门禁每拍核验。
+/// PX4 1.17.0 模式编码：Offboard = custom main mode 6 / sub mode 0；
+/// AUTO.LOITER(HOLD) = custom main mode 4 / sub mode 3（空中 Offboard 恢复唯一准入态）。
+constexpr uint8_t kPx4MainModeAuto = 4;
+constexpr uint8_t kPx4SubModeAutoLoiter = 3;
 constexpr uint8_t kPx4MainModeOffboard = 6;
 constexpr uint8_t kPx4SubModeOffboard = 0;
 
@@ -368,10 +370,18 @@ private:
 
     // ---- 自动起飞预授权（Task 6，spec §8） ----
 
-    /// 起飞请求窗口复位：IDLE 下最新意图已不是新鲜的 kTakeoff（状态机中止
-    /// 或转入其他任务）→ 清零窗口起点，下一轮起飞请求重新计时。
-    /// 注意：超时后若状态机仍每拍重发 kTakeoff，窗口保持，避免"超时→立刻
-    /// 重新进入"的无限重试。
+    /// 判断是否为"空中 Offboard 恢复预授权"意图：
+    /// 仅 kPositionGuide 且同时置位 bit31(RequestControl) + bit30(OffboardReentry)。
+    static bool IsOffboardReentryIntent(const common::ControlIntent& intent) {
+        return intent.type == common::ControlIntentType::kPositionGuide &&
+               (intent.reason_code &
+                common::kControlIntentReasonRequestControl) != 0 &&
+               (intent.reason_code &
+                common::kControlIntentReasonOffboardReentry) != 0;
+    }
+
+    /// 起飞/恢复请求窗口复位：IDLE 下最新意图已不是新鲜的 kTakeoff 或空中恢复意图
+    /// → 清零窗口起点，下一轮请求重新计时。
     void ResetBootstrapAttempt(uint64_t now_ms) {
         if (authority_.load(std::memory_order_acquire) !=
             ControlAuthority::kIdle) {
@@ -379,9 +389,11 @@ private:
         }
         if (bootstrap_started_ms_ != 0 &&
             (!latest_intent_.has_value() ||
-             latest_intent_->type != common::ControlIntentType::kTakeoff ||
+             (latest_intent_->type != common::ControlIntentType::kTakeoff &&
+              !IsOffboardReentryIntent(*latest_intent_)) ||
              IntentStale(*latest_intent_, now_ms))) {
             bootstrap_started_ms_ = 0;
+            bootstrap_airborne_ = false;
         }
     }
 
@@ -394,14 +406,10 @@ private:
                    config_.bootstrap_timeout.count();
     }
 
-    /// bootstrap 进入门禁（spec §8.2），全部条件同时满足：
-    /// 最新意图 kTakeoff + reason_code bit31 + 未超龄；快照源已注入、
-    /// connected、landed_state_valid && landed、!armed、local_position_valid、
-    /// attitude_valid、home_valid；本轮请求未超 bootstrap_timeout。
-    ///
-    /// **不读取任何 RC 字段**（rc_state_valid/rc_connected/
-    /// manual_override_active）：RC 在线/接管由 PX4 自己管理，机载不做 RC
-    /// 门禁——无 RC 也必须能自动起飞。
+    /// bootstrap 进入门禁（spec §8.2 + 2026-12-10 空中 HOLD→Offboard 自愈返航）：
+    /// - 地面起飞路径：kTakeoff + bit31 + !armed + landed + 本地位置/姿态/Home 有效；
+    /// - 空中恢复路径：kPositionGuide + bit31|bit30 + armed + 飞控正处于 AUTO.LOITER(4/3)
+    ///   + 本地位置/姿态有效（绝不从任何手动接管模式抢控）。
     bool BootstrapEntryGateOpen(uint64_t now_ms) const {
         if (px4_link_ == nullptr) {
             return false;  // 影子运行/未装配：永无 bootstrap 流
@@ -410,9 +418,6 @@ private:
             return false;
         }
         const auto& intent = *latest_intent_;
-        if (intent.type != common::ControlIntentType::kTakeoff) {
-            return false;
-        }
         if ((intent.reason_code & common::kControlIntentReasonRequestControl) ==
             0) {
             return false;
@@ -421,18 +426,29 @@ private:
             return false;
         }
         if (BootstrapTimedOut(now_ms)) {
-            return false;  // 同一轮起飞请求只给一个兜底窗口
+            return false;  // 同一轮请求只给一个兜底窗口
         }
         const auto state = px4_link_->LatestState();
+        if (IsOffboardReentryIntent(intent)) {
+            const bool in_hold =
+                state.flight_mode == kPx4MainModeAuto &&
+                state.flight_sub_mode == kPx4SubModeAutoLoiter;
+            return state.connected && state.armed && in_hold &&
+                   state.local_position_valid && state.attitude_valid;
+        }
+        if (intent.type != common::ControlIntentType::kTakeoff) {
+            return false;
+        }
         return state.connected && state.landed_state_valid && state.landed &&
                !state.armed && state.local_position_valid &&
                state.attitude_valid && state.home_valid;
     }
 
-    /// 进入 kBootstrap：记录起飞原点（最新 kTakeoff 意图 target，局部 NED）
-    /// 与航向；窗口起点只在首次进入时记录（失败重试不续期）。
+    /// 进入 kBootstrap：记录保持点（最新意图 target，局部 NED）与航向；
+    /// 窗口起点只在首次进入时记录（失败重试不续期）。
     void EnterBootstrap(uint64_t now_ms) {
         const auto& intent = *latest_intent_;
+        bootstrap_airborne_ = IsOffboardReentryIntent(intent);
         bootstrap_origin_x_ = intent.target_x;
         bootstrap_origin_y_ = intent.target_y;
         bootstrap_origin_z_ = intent.target_z;
@@ -440,13 +456,16 @@ private:
         if (bootstrap_started_ms_ == 0) {
             bootstrap_started_ms_ = now_ms;
         }
-        TransitionTo(ControlAuthority::kBootstrap, "起飞预授权门禁全通");
+        TransitionTo(ControlAuthority::kBootstrap,
+                     bootstrap_airborne_ ? "空中恢复 Offboard 预授权门禁全通"
+                                         : "起飞预授权门禁全通");
     }
 
     /// kBootstrap 每拍处理：失败收口优先（只回 IDLE，不进入 COAST）；
     /// armed+Offboard(6/0) 转 ACTIVE，但本拍仍发布原点保持，避免空档。
     void HandleBootstrapTick(uint64_t now_ms) {
         if (const char* reason = BootstrapFailureReason(now_ms)) {
+            bootstrap_airborne_ = false;
             TransitionTo(ControlAuthority::kIdle, reason);
             PublishInvalidStop(now_ms);
             return;
@@ -459,6 +478,7 @@ private:
         if (armed_offboard) {
             // 移交 ACTIVE：本拍继续发布原点保持（valid=true），下一拍起走
             // ACTIVE 门禁与正常发布路径。
+            bootstrap_airborne_ = false;
             TransitionTo(ControlAuthority::kActive,
                          "armed+Offboard，bootstrap 完成");
         }
@@ -466,25 +486,20 @@ private:
     }
 
     /// kBootstrap 保持条件核验：返回失效原因串，全部满足返回 nullptr。
-    /// armed 是例外——armed+Offboard 是成功移交条件（由调用方处理），
-    /// armed 但未进入 Offboard 视为外部打断（条件失效）。
     const char* BootstrapFailureReason(uint64_t now_ms) const {
         if (px4_link_ == nullptr) {
             return "PX4 快照源缺失";
         }
         if (!latest_intent_.has_value()) {
-            return "起飞意图缺失";
+            return bootstrap_airborne_ ? "空中恢复意图缺失" : "起飞意图缺失";
         }
         const auto& intent = *latest_intent_;
-        if (intent.type != common::ControlIntentType::kTakeoff) {
-            return "意图类型不再是 kTakeoff";
-        }
         if ((intent.reason_code & common::kControlIntentReasonRequestControl) ==
             0) {
             return "状态机撤销控制权请求";
         }
         if (IntentStale(intent, now_ms)) {
-            return "起飞意图超龄";
+            return bootstrap_airborne_ ? "空中恢复意图超龄" : "起飞意图超龄";
         }
         if (BootstrapTimedOut(now_ms)) {
             return "bootstrap 超时";
@@ -492,6 +507,33 @@ private:
         const auto state = px4_link_->LatestState();
         if (!state.connected) {
             return "PX4 链路断开";
+        }
+        if (bootstrap_airborne_) {
+            if (!IsOffboardReentryIntent(intent)) {
+                return "意图不再是空中 Offboard 恢复请求";
+            }
+            if (!state.armed) {
+                return "空中恢复期间已上锁";
+            }
+            const bool in_hold =
+                state.flight_mode == kPx4MainModeAuto &&
+                state.flight_sub_mode == kPx4SubModeAutoLoiter;
+            const bool in_offboard =
+                state.flight_mode == kPx4MainModeOffboard &&
+                state.flight_sub_mode == kPx4SubModeOffboard;
+            if (!in_hold && !in_offboard) {
+                return "空中恢复期间飞控离开 HOLD/Offboard（可能人工接管）";
+            }
+            if (!state.local_position_valid) {
+                return "本地位置无效";
+            }
+            if (!state.attitude_valid) {
+                return "姿态无效";
+            }
+            return nullptr;
+        }
+        if (intent.type != common::ControlIntentType::kTakeoff) {
+            return "意图类型不再是 kTakeoff";
         }
         if (state.armed) {
             const bool offboard =
@@ -526,8 +568,10 @@ private:
         setpoint.use_yaw = bootstrap_origin_yaw_deg_ != 0.f;
         setpoint.yaw_deg = bootstrap_origin_yaw_deg_;
         setpoint.valid = true;
-        last_source_ = 0;  // 位置链（自动起飞），与状态机 S3 意图一致
-        last_type_ = common::ControlIntentType::kTakeoff;
+        last_source_ = 0;  // 位置链，与状态机起飞/空中恢复保持一致
+        last_type_ = bootstrap_airborne_
+                         ? common::ControlIntentType::kPositionGuide
+                         : common::ControlIntentType::kTakeoff;
         last_output_ = setpoint;
         Publish(std::move(setpoint), now_ms);
     }
@@ -1199,9 +1243,9 @@ private:
     uint64_t setpoint_sequence_ = 0;
     bool state_machine_requested_ = false;  ///< 状态机显式请求锁存（reason_code bit31）
     uint64_t coast_since_ms_ = 0;           ///< 本次 COAST 进入时刻
-    // bootstrap（Task 6）：窗口起点 0=当前无起飞请求；原点为局部 NED，
-    // 取本轮首次进入 kBootstrap 时最新 kTakeoff 意图的 target。
+    // bootstrap（Task 6 + 2026-12-10 空中 HOLD→Offboard 恢复）：窗口起点 0=当前无请求。
     uint64_t bootstrap_started_ms_ = 0;
+    bool bootstrap_airborne_ = false;
     float bootstrap_origin_x_ = 0.f;
     float bootstrap_origin_y_ = 0.f;
     float bootstrap_origin_z_ = 0.f;

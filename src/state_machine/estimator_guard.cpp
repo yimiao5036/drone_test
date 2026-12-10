@@ -136,7 +136,7 @@ EstimatorGuardResult EstimatorGuard::HitFault(EstimatorIssue issue,
 
 EstimatorGuardResult EstimatorGuard::Update(
     const common::FlightStateSnapshot& state, uint64_t now_ms, bool armed,
-    const common::RadarGateParams& radar_gate) {
+    const common::RadarGateParams& radar_gate, bool allow_radar_compare) {
     // 已锁存 L2（最高级）：一律返回缓存结果，不因后续帧好转而自动恢复。
     if (result_.severity == EstimatorSeverity::kFault) {
         return result_;
@@ -249,7 +249,7 @@ EstimatorGuardResult EstimatorGuard::Update(
     double divergence = 0.0;
     HeightCompareSource compare_source = HeightCompareSource::kNone;
     if (ekf_alt.has_value()) {
-        if (radar_gate.enabled) {
+        if (allow_radar_compare && radar_gate.enabled) {
             if (const auto radar_agl = common::RadarAglM(state, now_ms, radar_gate);
                 radar_agl.has_value()) {
                 compare_source = HeightCompareSource::kRadarVsEkf;

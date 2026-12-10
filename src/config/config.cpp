@@ -941,6 +941,11 @@ void EstimatorGuardConfig::Validate() const {
         throw std::invalid_argument(
             "estimator_guard.radar_height_mismatch_m 必须在 [0.5, 10.0]");
     }
+    if (!std::isfinite(radar_compare_near_home_m) ||
+        radar_compare_near_home_m < 0.0 || radar_compare_near_home_m > 500.0) {
+        throw std::invalid_argument(
+            "estimator_guard.radar_compare_near_home_m 必须在 [0.0, 500.0]");
+    }
     // 持续型判据的 hold：下限挡"单帧尖峰即切模式"，上限挡"迟迟不判"。
     if (height_mismatch_hold.count() < 200 ||
         height_mismatch_hold.count() > 15000) {
@@ -956,6 +961,45 @@ void EstimatorGuardConfig::Validate() const {
     }
     // 掩码刻意不做范围校验：0 是合法语义（bad_estimator_flag_mask=0 关闭该判据），
     // 位值由调用方按 ESTIMATOR_STATUS_FLAGS 定义填写（bit10/bit11 已由 PX4 源码确认）。
+    if (max_recover_attempts > 10U) {
+        throw std::invalid_argument(
+            "estimator_guard.max_recover_attempts 必须在 [0, 10]");
+    }
+    if (recover_verify_hold.count() < 100 ||
+        recover_verify_hold.count() > 30000) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_verify_hold_ms 必须在 [100, 30000]");
+    }
+    if (recover_verify_timeout.count() < recover_verify_hold.count() ||
+        recover_verify_timeout.count() > 120000) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_verify_timeout_ms 必须在 [recover_verify_hold_ms, 120000]");
+    }
+    if (!std::isfinite(recover_max_height_diff_m) ||
+        recover_max_height_diff_m < 0.5 || recover_max_height_diff_m > 10.0) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_max_height_diff_m 必须在 [0.5, 10.0]");
+    }
+    if (!std::isfinite(recover_max_horiz_speed_mps) ||
+        recover_max_horiz_speed_mps < 0.1 || recover_max_horiz_speed_mps > 5.0) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_max_horiz_speed_mps 必须在 [0.1, 5.0]");
+    }
+    if (!std::isfinite(recover_max_vert_speed_mps) ||
+        recover_max_vert_speed_mps < 0.1 || recover_max_vert_speed_mps > 3.0) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_max_vert_speed_mps 必须在 [0.1, 3.0]");
+    }
+    if (!std::isfinite(recover_max_tilt_deg) || recover_max_tilt_deg < 3.0 ||
+        recover_max_tilt_deg > 45.0) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_max_tilt_deg 必须在 [3.0, 45.0]");
+    }
+    if (recover_offboard_timeout.count() < 500 ||
+        recover_offboard_timeout.count() > 15000) {
+        throw std::invalid_argument(
+            "estimator_guard.recover_offboard_timeout_ms 必须在 [500, 15000]");
+    }
 }
 
 void MissionConfig::Validate() const {
@@ -1607,6 +1651,9 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.radar_height_mismatch_m = ReadOptionalPositiveDouble(
         estimator_guard, "radar_height_mismatch_m",
         config.estimator_guard.radar_height_mismatch_m);
+    config.estimator_guard.radar_compare_near_home_m = ReadOptionalNonNegativeDouble(
+        estimator_guard, "radar_compare_near_home_m",
+        config.estimator_guard.radar_compare_near_home_m);
     config.estimator_guard.height_mismatch_hold =
         ReadOptionalPositiveMilliseconds(
             estimator_guard, "height_mismatch_hold_ms",
@@ -1622,6 +1669,41 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.required_estimator_flag_mask = ReadOptionalUint16(
         estimator_guard, "required_estimator_flag_mask",
         config.estimator_guard.required_estimator_flag_mask);
+    // 悬停自愈复核与返航（2026-12-10）：全部可选，缺席回退生产默认值。
+    config.estimator_guard.auto_recover_return = estimator_guard.value(
+        "auto_recover_return", config.estimator_guard.auto_recover_return);
+    if (estimator_guard.contains("max_recover_attempts")) {
+        const int attempts = estimator_guard.at("max_recover_attempts").get<int>();
+        if (attempts < 0 || attempts > 10) {
+            throw std::invalid_argument(
+                "estimator_guard.max_recover_attempts 必须在 [0, 10]");
+        }
+        config.estimator_guard.max_recover_attempts =
+            static_cast<uint32_t>(attempts);
+    }
+    config.estimator_guard.recover_verify_hold = ReadOptionalPositiveMilliseconds(
+        estimator_guard, "recover_verify_hold_ms",
+        config.estimator_guard.recover_verify_hold);
+    config.estimator_guard.recover_verify_timeout =
+        ReadOptionalPositiveMilliseconds(
+            estimator_guard, "recover_verify_timeout_ms",
+            config.estimator_guard.recover_verify_timeout);
+    config.estimator_guard.recover_max_height_diff_m = ReadOptionalPositiveDouble(
+        estimator_guard, "recover_max_height_diff_m",
+        config.estimator_guard.recover_max_height_diff_m);
+    config.estimator_guard.recover_max_horiz_speed_mps = ReadOptionalPositiveDouble(
+        estimator_guard, "recover_max_horiz_speed_mps",
+        config.estimator_guard.recover_max_horiz_speed_mps);
+    config.estimator_guard.recover_max_vert_speed_mps = ReadOptionalPositiveDouble(
+        estimator_guard, "recover_max_vert_speed_mps",
+        config.estimator_guard.recover_max_vert_speed_mps);
+    config.estimator_guard.recover_max_tilt_deg = ReadOptionalPositiveDouble(
+        estimator_guard, "recover_max_tilt_deg",
+        config.estimator_guard.recover_max_tilt_deg);
+    config.estimator_guard.recover_offboard_timeout =
+        ReadOptionalPositiveMilliseconds(
+            estimator_guard, "recover_offboard_timeout_ms",
+            config.estimator_guard.recover_offboard_timeout);
     config.estimator_guard.Validate();
 
     // 任务级重置动作（mission 节，2026-11-17 P4b）：全部可选，缺席回退默认值。
