@@ -1509,6 +1509,94 @@ TEST(FlightControllerPositionGuideP0Test,
         << "同控制源同类型但原因码变化时，位置引导必须重新锚定当前实际位置";
 }
 
+// 回归（2026-12-10）：引导点是前置点，沿航迹方向**永远不得落在机身背后**。
+//
+// 实飞 0022：返航末端 cap 被速度剖面快速压低（4.0 → 2.40 → 1.00 m/s），机身靠惯性
+// 超过引导点（机身 2.7m、引导点仍停在 4.1m 后方），PX4 位置环为追回身后的设定值
+// 倒飞 1.4m 并停顿 3 秒。修复后引导点沿 guide→target 前移到机身投影再按 cap 推进：
+// 设定值恒为「机身 + cap×dt」，既不倒飞，也不突破相位限速。
+TEST(FlightControllerPositionGuideCatchUpTest,
+     GuideMovesAheadWhenAircraftOvertakesIt) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.coast_timeout = 1000ms;
+    config.max_accel_mps2 = 1.5;
+    config.position_guide_speed_mps = 6.0;
+    config.enable_position_velocity_feedforward = false;
+
+    common::Topic<common::ControlIntent> intents;
+    MockPx4Link px4_link;
+    px4_link.SetState(MakeOffboardSnapshot());  // local=(0,0,-5)
+
+    FlightController controller(config);
+    controller.SetInput(intents);
+    controller.SetPx4LinkSource(&px4_link);
+    auto output = controller.SetpointOutput().Subscribe(64);
+
+    uint64_t now_ms = 1000;
+    const auto make_intent = [](float target_x, float cap, uint64_t expiry) {
+        common::ControlIntent intent;
+        intent.type = common::ControlIntentType::kPositionGuide;
+        intent.control_source = 0;
+        intent.reason_code = common::kControlIntentReasonRequestControl | 8U;  // S12 返航
+        intent.target_x = target_x;
+        intent.target_y = 0.0f;
+        intent.target_z = -5.0f;
+        intent.max_speed_mps = cap;
+        intent.valid_until_ms = expiry;
+        return intent;
+    };
+
+    // 1) 机身 x=10、目标 x=0、cap=0.15：首拍锚定机身，只推进 cap×dt=7.5mm。
+    common::FlightStateSnapshot snapshot = MakeOffboardSnapshot();
+    snapshot.local_x_m = 10.0f;
+    snapshot.local_y_m = 0.0f;
+    px4_link.SetState(snapshot);
+    auto first = make_intent(0.0f, 0.15f, now_ms + 300);
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(first)).accepted);
+    controller.TestTick(now_ms);
+    auto first_msg = output.TryTake();
+    ASSERT_TRUE(first_msg.has_value());
+    EXPECT_NEAR((*first_msg)->x, 10.0f - 0.0075f, 1e-3f)
+        << "首拍应锚定机身实际位置再按相位限速推进";
+
+    // 2) 机身越过引导点冲到了 x=5（引导点仍在 9.99）：
+    //    修复前设定值留在 x≈9.99（机身背后 5m，PX4 会倒飞）；
+    //    修复后引导点前移到机身投影，设定值 = 5 − 7.5mm。
+    now_ms += 50;
+    snapshot.local_x_m = 5.0f;
+    px4_link.SetState(snapshot);
+    auto second = make_intent(0.0f, 0.15f, now_ms + 300);
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(second)).accepted);
+    controller.TestTick(now_ms);
+    auto second_msg = output.TryTake();
+    ASSERT_TRUE(second_msg.has_value());
+    EXPECT_NEAR((*second_msg)->x, 5.0f - 0.0075f, 1e-3f)
+        << "机身越过引导点后，引导点必须前移到机身投影，不得留在机身背后倒拽";
+    EXPECT_NEAR(5.0f - (*second_msg)->x, 0.15f * 0.05f, 1e-4f)
+        << "前移后设定值仍只超前机身 cap×dt，限速语义不变";
+    EXPECT_LT((*second_msg)->x, 5.0f)
+        << "设定值必须朝目标方向略超前于机身";
+
+    // 3) 追到目标附近（机身 x=0.2）仍保持同一不变量：前移到机身投影后再推进，
+    //    且绝不越过目标点（不允许出现负坐标）。
+    now_ms += 50;
+    snapshot.local_x_m = 0.2f;
+    px4_link.SetState(snapshot);
+    auto third = make_intent(0.0f, 0.15f, now_ms + 300);
+    ASSERT_TRUE(
+        intents.Publish(std::make_shared<const common::ControlIntent>(third)).accepted);
+    controller.TestTick(now_ms);
+    auto third_msg = output.TryTake();
+    ASSERT_TRUE(third_msg.has_value());
+    EXPECT_NEAR((*third_msg)->x, 0.2f - 0.0075f, 1e-3f);
+    EXPECT_GE((*third_msg)->x, 0.0f)
+        << "引导点前移不得越过目标点（剩余段不足时贴目标，不产生负坐标）";
+}
+
 // 回归（P1-12）：
 // 1) 垂直前馈受 min(max_feedforward_mps, position_guide_vz_mps) 约束（不误用 10m/s 水平上限）；
 // 2) yaw 与 yaw_rate 同置时显式裁决互斥，不导致 Px4Link 整帧拒发；

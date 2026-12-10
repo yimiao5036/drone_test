@@ -79,6 +79,12 @@ bool ShouldLogThrottled(uint64_t count) {
     return count == 1 || count % 100 == 0;
 }
 
+/// 位置引导点"机身超前后前移"的死区（m，冻结值不进配置）：
+/// 只吸收 PX4 惯性滞后造成的真实领先，避免位置噪声让引导点逐拍抖动。
+constexpr double kGuideCatchUpDeadbandM = 0.05;
+/// 引导点剩余段最短长度（m）：段太短时几乎已贴目标，前移无意义且会放大除法误差。
+constexpr double kGuideCatchUpMinSpanM = 0.10;
+
 /// 意图字段有限性检查：数值通道全部 std::isfinite，NaN/Inf 直接拒绝。
 /// 注意：位置前馈字段刻意不在此检查——前馈是可选增强项，坏值应在
 /// PublishPosition 中逐轴丢弃并继续发布位置，不能让整条位置意图被拒。
@@ -981,6 +987,11 @@ private:
         // 2026-12-03 P0-11：若意图携带有效速度前馈（如 S5 动态前瞻点 / S4 爬升斜坡），
         // 上游已按速度律生成前瞻目标，仅保留硬速限 cap 防止目标跳变，不再叠加静态
         // √(2·a·d) 减速曲线以免引导点滞后于速度前馈引发位置环与前馈对抗。
+        // **不变量（2026-12-10 追加）**：引导点是**前置点**，沿航迹方向永远不得落在
+        // 机身背后。P0-11 把终端减速交给上游后，cap 可能比机身实际速度掉得更快，
+        // 机身靠惯性超到引导点前方；此时设定值落在机头后方，PX4 位置环会为"追回身后
+        // 的点"倒飞（实飞 0022：在距 Home 2.7m 处以 0.25m/s 刹停后，被倒拉 1.4m 并
+        // 停顿 3 秒）。因此下方先做一次沿航线的"追赶"，再按本拍速率推进。
         if (std::isfinite(intent.max_speed_mps) && intent.max_speed_mps > 0.f) {
             const double cap =
                 IntentSpeedCap(intent, config_.position_guide_speed_mps);
@@ -1026,6 +1037,37 @@ private:
                     guide_y_ = target_y;
                     guide_z_ = target_z;
                     guide_valid_ = false;
+                }
+            }
+            // 引导点追赶（2026-12-10）：机身已越过引导点时，把引导点沿
+            // guide→target 方向前移到机身在该线段上的投影，随后再按本拍速率推进。
+            // 三条约束保证不改变限速语义：
+            //   1) 只沿原航线前移，不做横向平移（引导点仍落在 guide→target 线上）；
+            //   2) 只在机身落在**线段内部**时生效（机身已越过目标交给下方贴目标分支）；
+            //   3) 前移量永远等于机身自身沿航线的超前后，因此本拍输出仍只比机身
+            //      多 cap×dt，指令速度仍被 cap 严格限制。
+            if (state.local_position_valid) {
+                const double catch_x = target_x - guide_x_;
+                const double catch_y = target_y - guide_y_;
+                const double catch_span = std::hypot(catch_x, catch_y);
+                if (catch_span > kGuideCatchUpMinSpanM) {
+                    const double ux = catch_x / catch_span;
+                    const double uy = catch_y / catch_span;
+                    const double ahead =
+                        (static_cast<double>(state.local_x_m) - guide_x_) * ux +
+                        (static_cast<double>(state.local_y_m) - guide_y_) * uy;
+                    if (ahead > kGuideCatchUpDeadbandM &&
+                        ahead < catch_span - kGuideCatchUpMinSpanM) {
+                        guide_x_ += ux * ahead;
+                        guide_y_ += uy * ahead;
+                        const uint64_t count = ++guide_catch_up_count_;
+                        if (ShouldLogThrottled(count)) {
+                            SPDLOG_WARN(
+                                "位置引导点前移(机身已超过引导点): reason={} "
+                                "前移={:.2f}m 剩余={:.2f}m 累计={}",
+                                guide_reason, ahead, catch_span - ahead, count);
+                        }
+                    }
                 }
             }
             const double dx = target_x - guide_x_;
@@ -1240,6 +1282,8 @@ private:
     common::ControlIntentType last_guide_type_ = common::ControlIntentType::kNone;
     uint32_t last_guide_reason_ = 0;
     uint64_t last_guide_ms_ = 0;
+    /// 引导点"机身超前后前移"累计次数（仅周期线程写，节流日志用）。
+    uint64_t guide_catch_up_count_ = 0;
     uint64_t setpoint_sequence_ = 0;
     bool state_machine_requested_ = false;  ///< 状态机显式请求锁存（reason_code bit31）
     uint64_t coast_since_ms_ = 0;           ///< 本次 COAST 进入时刻
