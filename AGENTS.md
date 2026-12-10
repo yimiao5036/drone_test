@@ -1,172 +1,88 @@
 # AGENTS.md
 
-本项目是一个运行在香橙派算力板上的**反无人机 C++ 控制系统**。
+本文件只规定在本仓库开发与 AI 协作时**必须遵守的规则、红线与工作流**。
+项目概述、硬件配置、系统架构、目录结构与构建命令统一见 [`README.md`](README.md)；文档导航与更新矩阵见 [`docs/README.md`](docs/README.md)。
 
-## 项目概述
+## 1. 开发与验证环境规则（强制）
 
-- **运行平台**：香橙派（Orange Pi），RK3588 芯片，Ubuntu 系统
-- **语言与标准**：C++17
-- **构建系统**：CMake
-- **日志库**：spdlog
-- **主要功能**：接收地面站目标位置 → YOLOv26 目标识别 → 轨迹预测 → 控制 PX4 无人机跟踪/反制
-- **通信协议**：MAVLink（与 PX4 飞控和地面站通信）
+- **唯一本地构建环境**：Windows 主机上的 WSL2 **Ubuntu 24.04**。所有本地编译、单元测试和提交前检查一律在 Ubuntu 24.04 中执行。
+- **禁止使用 Ubuntu 20.04**：WSL2 中的 Ubuntu 20.04 不用于本项目构建，避免工具链与依赖不一致。
+- **提交前必检**：代码改动提交前必须在 WSL2 Ubuntu 24.04 中编译通过、全量 `ctest --test-dir build --output-on-failure` 通过，并运行 `python3 tools/check_docs.py`（当前基线见 `docs/README.md`）。
+- **板端验证**：最终部署与硬件相关验证在香橙派 RK3588（ARM64 / Ubuntu）上执行。
 
-## 开发与构建环境（强制规则）
+## 2. 架构与安全红线（强制）
 
-- **运行目标**：代码最终在香橙派（RK3588，ARM64，Ubuntu）上编译、部署和运行。
-- **开发机唯一构建环境**：Windows 主机上的 WSL2 中的 **Ubuntu 24.04**（工具链与依赖已配置好）。
-  所有本地编译验证、单元测试和提交前检查一律在 Ubuntu 24.04 中进行。
-- WSL2 中的 Ubuntu 20.04 **不用于**本项目构建，避免环境不一致导致问题。
-- 在 WSL2 Ubuntu 24.04 中的标准构建流程：
+- **装配与业务隔离**：`main.cpp` 与 `DroneApplication` 只做配置解析、组件创建、Topic 绑定与生命周期管理；**禁止把业务算法写进 `main.cpp` 或 `DroneApplication`**。
+- **禁止按 `enable_control` 分支**：功能代码不得直接读取或按 `enable_control` 分支，只按可观测能力判断（如命令接口是否注入、快照是否有效）。运行模式与模块状态定义以 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md) 为唯一事实来源。
+- **尊重模块状态边界**：改动前必须确认目标模块当前状态（正式 / 观测 / 预留 / Stub / 独立 / 阻塞），不得把规划能力当成已实现；`TargetEstimator`、`VisualTargetMonitor`、`StereoRanger` 属于观测模块，不直接输出控制；`VisualTrackingShadow` 永不接真实控制器。
+- **飞行与发射安全红线**：
+  - 未经维护者明确确认，不得在仓库默认配置中开启 `interception.enabled` 或 `actuator.gcs_fire_enabled`；
+  - 严禁破坏估计器降级切 `AUTO.LOITER(HOLD)` 冻结任务的保护逻辑，严禁在 S13b 机载侧主动发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)` 上锁；
+  - 硬件/拆桨台架命令（如 `px4_link_smoke --bench-stage4-controller`）严禁在装桨状态下执行。
+- **目录与子工程边界**：`target_tracker/`、`visual_track_control/`、`stereo_depth/`、`videoPart/`、`yolo_pt/` 均不接入主应用 `DroneApplication`，保持各自独立边界。
 
-  ```bash
-  cmake -S . -B build
-  cmake --build build -j$(nproc)
-  ./build/drone_control        # 生成 logs/0001_xxx.log 日志
-  ```
+## 3. 语言、命名与信息核实规则
 
-- 提交代码前必须保证在 WSL2 Ubuntu 24.04 中编译通过；香橙派上执行最终部署验证。
+- **统一中文**：项目沟通、代码注释、提交说明及文档正文统一使用中文；代码标识符（类名、函数名、变量名）、命令行、第三方库名保留原文（如 `Topic`、`cmake`、`spdlog`）。
+- **文件命名**：`README.md`、`AGENTS.md`、`CMakeLists.txt` 等工具约定或配置文件保留规定名称；其余新建文档使用中文文件名。
+- **不得猜测未确认的信息**：先核查源码、配置和 git 历史；仓库无依据时查阅官方文档或可靠来源并记录链接。无法联网、来源冲突或涉及产品/安全取舍时，先询问维护者确认后再执行。
 
-## 架构设计
-
-采用**线程 + 消息队列**的解耦架构（借鉴 PX4/ROS2 设计思想）：
-
-- 每条物理链路一个独立线程，互不阻塞
-- 图像数据通过内存池零拷贝传递
-- 线程间通过消息队列或通知机制通信
-- 各模块可独立编译、独立测试
-
-### 7 个线程
-
-| 线程 | 职责 |
-|------|------|
-| 摄像头采集线程 | 网口采集原始画面 → 内存池 A |
-| YOLO 识别线程 | 从内存池 A 取画面识别目标 → 内存池 B |
-| 图传发送线程 | 从内存池 B 取图像 → 网口发送给图传 |
-| PX4 串口通信线程 | 与 PX4 飞控 MAVLink 双向通信 |
-| 电台数传线程 | 与地面站 MAVLink 双向通信 |
-| 激光测距雷达线程 | 串口读取距离数据 |
-| 状态机与控制线程 | 消费各线程数据，轨迹预测、状态机决策、生成控制指令 |
-
-## 目录结构
-
-```
-drone_test/
-├── CMakeLists.txt
-├── README.md
-├── docs/                    # 全部设计文档（含 开发思路.md、状态机设计.md）
-├── include/
-│   ├── communication/       # serial_port.h, px4_link.h, ground_station_link.h
-│   ├── perception/          # yolo_detector.h, optical_flow_estimator.h, laser_range_finder.h,
-│   │                        #   perception_fusion.h, target_estimator.h
-│   ├── control/             # flight_controller.h
-│   ├── state_machine/       # mission_state_machine.h
-│   ├── video/               # video_frame.h, video_frame_pool.h, camera_receiver.h, video_decoder.h
-│   ├── video_transmission/  # video_sender.h
-│   ├── health/              # health_manager.h
-│   ├── common/              # logger.h, topic.h, types.h
-│   └── config/              # config.h（配置文件解析与参数管理）
-├── src/                     # 对应的 .cpp 实现文件 + main.cpp
-├── tests/                   # 单元测试（含 tests/skeleton/ 骨架冒烟测试），与 src/ 结构对应
-├── config/                  # 配置文件（JSON/YAML）
-└── third_party/
-    ├── mavlink/             # MAVLink 库
-    ├── spdlog/              # spdlog 日志库
-    └── nlohmann/            # JSON 库
-```
-
-## 语言、命名与信息核实规则
-
-- **统一中文**：项目沟通、代码注释、提交说明及文档正文统一使用中文；
-  代码标识符（类名、函数名、变量名）、命令行、第三方库名等保留原文，
-  如 `Topic`、`cmake`、`spdlog`。
-- **文件命名**：`README.md`、`AGENTS.md`、`CMakeLists.txt` 等工具约定或
-  配置文件保留规定名称；其他文档使用中文文件名，如 `设计文档.md`、
-  `连接协议.md`。
-- **不得猜测未确认的信息**：先检查源码、配置和 git 历史；仓库没有依据时，
-  查阅官方文档或可靠来源并记录链接。无法联网、来源冲突或涉及产品取舍时，
-  先询问维护者确认后再执行。
-
-## 开发规范
+## 4. 代码与工程规范
 
 ### 代码组织
-- 头文件放在 `include/` 对应子目录，源文件放在 `src/` 对应子目录
-- 新增模块时，公共类型定义放在 `include/common/types.h`
-- 线程安全的数据结构放在 `common/message_queue.h` 和 `common/memory_pool.h`
-- 所有串口通信使用 `communication/serial_port.h` 统一封装
-- MAVLink 消息处理统一使用 `communication/mavlink_handler.h`
-- **头文件保护统一使用 `#pragma once`**；已有头文件（如 `topic.h`、
-  `logger.h`、`video_frame.h`）沿用原 include guard，不再改动，新头文件
-  一律使用 `#pragma once`
+- 头文件放在 `include/` 对应子目录，源文件放在 `src/` 对应子目录，保持镜像结构；
+- 跨模块公共消息类型与 Topic 名称常量统一放在 `include/common/types.h`；
+- 跨线程传递的数据必须带时间戳、序号、有效期和来源健康状态；图像经内存池零拷贝传递，队列有界、优先最新帧；
+- 串口通信统一使用 `communication/serial_port.h`；MAVLink 编解码统一使用 `communication/mavlink_handler.h`；FFmpeg 通过 PIMPL 隔离，不泄漏到公开头文件；
+- **头文件保护**：新头文件一律使用 `#pragma once`；已有沿用 include guard 的头文件（如 `topic.h`、`logger.h`、`video_frame.h`）保持原样不改动；
+- **行尾统一为 LF**（由根 `.gitattributes` 强制 `text=auto eol=lf`）：禁止用 Windows 编辑器批量改写为 CRLF；`third_party/` 必须保持上游原始行尾不变。判断文件是否有真实改动以 `git diff` 为准。
 
 ### 命名规范
-- 类名：大驼峰，如 `SerialPort`、`YoloDetector`
-- 函数名：大驼峰，如 `SendCommand()`、`GetStatus()`
-- 变量名：小写下划线，如 `target_position`、`is_armed`
-- 成员变量：尾部加下划线，如 `port_`、`running_`
-- 常量：k 前缀 + 大驼峰，如 `kMaxRetryCount`、`kDefaultBaudRate`
-- 文件名：小写下划线，如 `serial_port.h`、`yolo_detector.cpp`
-- 宏：全大写下划线，如 `MAVLINK_COMM_NUM_BUFFERS`
+- 类名：大驼峰（`SerialPort`、`YoloDetector`）
+- 函数名：大驼峰（`SendCommand()`、`GetStatus()`）
+- 局部变量/字段：小写下划线（`target_position`、`is_armed`）
+- 成员变量：尾部加下划线（`port_`、`running_`）
+- 常量：`k` 前缀 + 大驼峰（`kMaxRetryCount`、`kDefaultBaudRate`）
+- 文件名：小写下划线（`serial_port.h`、`yolo_detector.cpp`）
+- 宏：全大写下划线（`MAVLINK_COMM_NUM_BUFFERS`）
 
-### 错误处理
-- 构造函数和初始化：抛异常，让上层决定如何处理
-- 运行时错误：使用 `std::optional` 或错误码，避免异常影响实时性
-- 线程内错误：通过日志记录，关键错误通过消息队列通知控制线程统一决策
-- 资源申请：一律使用 RAII，杜绝裸指针管理资源
+### C++17 设计与错误处理
+- 遵循 SOLID 原则，模块间通过抽象接口解耦，减少直接依赖；
+- 一律使用 RAII 管理资源，杜绝裸指针所有权；
+- 构造函数和初始化错误抛异常交由上层处置；运行时错误使用 `std::optional` 或错误码，避免异常影响实时性；线程内错误记日志并通过消息队列交控制线程统一决策；
+- 关键逻辑必须有清晰的中文注释；
+- 编写新能力前先调研成熟库（考量 license、ARM64 交叉编译、依赖复杂度、社区活跃度），自研模块需独立封装并暴露抽象接口。
 
-### 日志规范
-- **只打关键路径日志**：模块生命周期（创建/销毁）、错误、状态变化；
-  高频热路径（每帧/每条消息调用的代码）不打日志
-- **异常日志必须节流**：第 1 次与每满 100 次才打印（`ShouldLogThrottled`
-  模式），防止高频异常刷屏；节流消息中带累计计数便于监控趋势
-- **等级分层**：INFO = 生命周期与状态变化；WARN = 异常降级（丢帧、队列满）；
-  ERROR = 逻辑缺陷与参数错误
-- 同一异常只在最合适的一层记录一次，调用链上不重复打印
-- 日志消息携带关键上下文（计数、容量、对象标识），便于事后定位
-- 日志纪律是硬约束：宁可少打，不可刷屏
+### 日志纪律（硬约束）
+- **宁可少打，不可刷屏**：只打关键路径日志（模块生命周期、状态变化、错误），高频热路径（每帧/每条消息）禁止打日志；
+- **异常日志必须节流**：采用第 1 次与每满 100 次打印（`ShouldLogThrottled` 模式），日志携带累计计数与关键上下文（容量、对象标识等）；
+- **等级分层**：`INFO` = 生命周期与状态变化；`WARN` = 可恢复异常降级（丢帧、队列满）；`ERROR` = 逻辑缺陷与参数错误；
+- 同一异常只在最合适的一层记录一次，调用链上不重复打印。
 
 ### 线程安全约定
-- 每个线程的数据默认是线程独占的，不共享
-- 跨线程数据传递使用消息队列，队列为线程安全实现
-- 内存池为多生产者单消费者模型，通过原子变量和无锁队列同步
-- 需要共享的状态（如系统当前状态）使用 `std::atomic` 或读写锁保护
-- 锁的粒度尽量小，避免在持有锁时做耗时操作
+- 线程内部状态默认线程独占、不共享；
+- 跨线程通信统一走线程安全队列/`Topic<T>`；内存池为多生产者单消费者无锁同步模型；
+- 共享状态使用 `std::atomic` 或读写锁保护，锁粒度尽量小，持锁期间不做耗时操作。
 
 ### 测试规范
-- 各模块独立可测，依赖通过接口注入
-- 单元测试使用 Google Test 框架
-- 测试文件放在 `tests/` 目录，与 `src/` 结构对应
-- 硬件相关的模块测试使用 mock 替代真实设备
+- 各模块独立可测，硬件与外部依赖通过抽象接口注入并用 mock 替代；
+- 使用 Google Test，测试文件放 `tests/` 下并与 `src/` 目录结构对应。
 
-### 实现文档规范（强制规则）
-- **每个功能模块实现完成后，必须编写对应的实现文档**，供查看、后期排查与修改参考。
-- **文档写在对应功能实现的文件夹内**，与头文件同级（如 `include/video/video_decoder.md`、
-  `include/common/logger.md`），文件名与功能对应、使用中文名；沿用 `include/common/topic.md` 先例。
-- 文档必须包含以下内容：
-  - **功能职责**：该模块做什么、不做什么（边界）。
-  - **接口与数据流**：类/接口签名、输入输出 Topic、消息类型。
-  - **关键实现点**：算法/协议要点、时序与线程模型、资源管理、与设计的取舍（如为何用软解回退）。
-  - **日志行为**：哪些关键路径打什么等级日志、节流规则，便于事后排查。
-  - **测试方式**：如何构建、运行相关测试、期望结果；硬件相关部分说明在何处验证。
-  - **排查/修改要点**：常见问题现象与定位方法、修改时需要注意的关联点。
-- 修改代码时必须同步更新对应实现文档；新增功能同样在实现时补文档，不得只写代码不留文档。
-- 基础设施已有文档的（如 `include/common/topic.md`），实现文档中引用即可，不重复抄录。
+## 5. 文档维护规范
 
-### C++ 设计规范
-- 遵守 C++17 标准，优先使用现代 C++ 特性
-- 遵循 SOLID 原则，注意解耦设计
-- 模块间通过接口（抽象类）交互，减少直接依赖
-- 使用 RAII 管理资源，避免裸指针
-- 日志输出统一使用 spdlog
-- 代码编写需要添加注释，关键逻辑必须注释说明
-- 编写代码前先调研是否有现成的库或框架可用，优先复用而非自行实现；仅在库过于复杂或对项目帮助不大时才自己实现。选择库时考量：license 兼容性、ARM64 交叉编译支持、依赖链复杂度、社区活跃度。若决定自研，封装为独立模块并对外暴露接口，方便后续替换为成熟库。
+- **唯一文档入口**：项目文档统一放在 `docs/` 下维护，[`docs/README.md`](docs/README.md) 是唯一入口；**不在 `include/` 或 `src/` 下为每个源码文件维护同级 `.md`**，代码级契约直接写在头文件注释与 `docs/数据接口文档.md` 中。
+- **单一事实来源**：同一状态/基线只在一处维护，其他文档引用而不重复抄写（当前状态看 `docs/开发进度.md`，历史时间线看 `docs/开发历史.md`）。
+- **同步与校验**：改动代码前查 `docs/README.md` §4 更新矩阵，改动后按性质同步受影响文档；测试数量变化时只需更新 `docs/README.md` 的「当前基线」并同步 `docs/开发进度.md`「当前验证基线」。
+- **提交前运行**：
+  ```bash
+  python3 tools/check_docs.py
+  python3 tools/check_docs.py --changed
+  ```
+- **归档规则**：历史/过时文档移入 `docs/archive/` 并在 `docs/archive/README.md` 登记；当前文档不得保留指向不存在路径的断链。
 
-### Git 管理
-- 使用 git 管理工程，提交前确保代码可编译
-- 提交信息简洁明了，描述本次改动内容
-- 功能开发在分支上进行，完成后合并到 main
+## 6. Git 与 AI 协作规则
 
-### AI 协作规则
-- 遇到不确定的问题时，不要猜测，必须询问用户确认后再执行
-- 回答应详细且逻辑清楚，不能为了简短而省略关键信息
-- 修改代码或文档时，先全局搜索相关引用，确保所有关联文件同步更新，避免遗漏
+- 提交前确保 WSL2 编译通过、测试全绿、文档检查通过；
+- 提交信息使用简明中文，准确描述本次改动内容；功能开发在分支上进行，完成后合并到 `main`；
+- 修改代码或文档前先全局搜索相关引用，确保所有关联文件同步更新、无遗漏；
+- 遇到不确定的问题时不得猜测，必须先向用户确认再执行；回答应逻辑清晰、给出完整关键信息，不因简短省略重要细节。

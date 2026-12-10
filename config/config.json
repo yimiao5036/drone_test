@@ -1,23 +1,147 @@
 {
+    "_comment": "正式主程序配置（2026-12-07 瘦身）：仅显式列出外场装机、安全开关与核心调参项；其余协议流表、队列容量、防抖/容差与算法定型默认值收口在 C++ 结构体与 config.cpp（仍支持在此文件按需覆写）。",
     "log": {
         "dir": "logs/",
-        "level": "info"
+        "level": "info",
+        "visual_csv_enabled": true
     },
-    "yolo": {
-        "model_path": "models/yolo26n-int8.rknn",
-        "conf_threshold": 0.60,
-        "nms_threshold": 0.45,
-        "max_detection_frame_lag": 10,
-        "class_names": [
-            "BALLOON"
-        ]
+    "runtime": {
+        "enable_video": true,
+        "enable_px4": true,
+        "enable_ground_station": true,
+        "enable_target_estimator": true,
+        "enable_visual_monitor": true,
+        "enable_control": true,
+        "enable_visual_tracking": true,
+        "enable_stereo_ranging": true,
+        "enable_visual_position_fusion": true
+    },
+    "px4": {
+        "_comment": "PX4 1.17.0 协议流表、1/191→1/1 身份、40ms setpoint、串口 8N1 与 SITL UDP 端口均走 config.cpp 生产默认值，此处只配传输方式与物理串口。",
+        "transport": "serial",
+        "serial": {
+            "device": "/dev/ttyS1",
+            "baud_rate": 921600
+        }
+    },
+    "ground_station": {
+        "_comment": "多机换机只需改下方身份字段与串口；地面站 255/190、TIMESYNC、target_input 与遥测回传周期均走生产默认值。",
+        "aircraft_system_id": 1,
+        "aircraft_component_id": 25,
+        "aircraft_type": "net_capture",
+        "aircraft_number": 1,
+        "callsign": "捕网-01",
+        "serial": {
+            "device": "/dev/ttyS6",
+            "baud_rate": 115200
+        }
     },
     "video": {
-        "input_rtsp": "rtsp://192.168.144.25:8554/main.264",
-        "output_rtsp": "rtsp://127.0.0.1:8554/drone_out",
-        "width": 1280,
-        "height": 720,
-        "fps": 25,
-        "bitrate": 6000000
+        "_comment": "UVC+双目拆分时图传输出分辨率与帧率默认继承单目尺寸(1280x720)与 uvc_fps(30)，消除 30fps 采集/25fps 编码的 PTS 漂移。",
+        "camera_source": "uvc",
+        "stereo_split": true,
+        "uvc_device": "/dev/video0",
+        "uvc_width": 2560,
+        "uvc_height": 720,
+        "uvc_fps": 30,
+        "output_rtsp": "rtsp://127.0.0.1:8554/drone_{aircraft_component_id}_{aircraft_system_id}",
+        "bitrate": 6000000,
+        "prefer_rga_dma_transfer": true
+    },
+    "yolo": {
+        "model_path": "models/V8_best-rk3588.rknn",
+        "conf_threshold": 0.35,
+        "nms_threshold": 0.45,
+        "input_queue_capacity": 1,
+        "npu_core_mode": "all",
+        "class_names": [
+            "drone"
+        ]
+    },
+    "stereo_ranger": {
+        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。",
+        "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
+        "max_roi_width": 240,
+        "max_roi_height": 240,
+        "min_roi_size": 16
+    },
+    "target_estimator": {
+        "visual": {
+            "min_confidence": 0.4,
+            "max_innovation_m": 6.0
+        }
+    },
+    "controller": {
+        "_comment": "max_feedforward_mps 与 position_guide_speed_mps 省略时自动继承 max_speed_mps（单一真源）。",
+        "max_speed_mps": 10.0,
+        "max_accel_mps2": 3.0,
+        "enable_position_velocity_feedforward": true
+    },
+    "actuator": {
+        "net_channel": 1,
+        "net_fire_norm": -0.7,
+        "net_idle_norm": 0.0,
+        "reset_delay_ms": 1500,
+        "gcs_fire_enabled": false
+    },
+    "interception": {
+        "enabled": false,
+        "min_range_m": 2.0,
+        "max_range_m": 8.0
+    },
+    "takeoff": {
+        "height_m": 2.0,
+        "climb_rate_mps": 0.5
+    },
+    "return_home": {
+        "enabled": true,
+        "altitude_m": 5.0,
+        "climb_rate_mps": 0.5,
+        "cruise_speed_mps": 4.0
+    },
+    "landing": {
+        "enabled": true,
+        "descend_target_ag_m": 1.2
+    },
+    "estimator_guard": {
+        "enabled": true
+    },
+    "radar": {
+        "enabled": true,
+        "preflight_required": true
+    },
+    "fence": {
+        "enabled": true,
+        "zone_cache_path": "config/zone.json",
+        "default_half_side_m": 100.0,
+        "default_alt_max_m": 30.0
+    },
+    "visual_tracking": {
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。",
+        "heading": {
+            "gain": 0.9,
+            "integral_gain": 0.0,
+            "integral_limit": 120.0,
+            "integral_separation_deg": 3.0
+        },
+        "vertical": {
+            "vz_gain_mps_per_deg": 0.1,
+            "integral_gain": 0.0,
+            "integral_limit": 40.0,
+            "integral_separation_deg": 3.0
+        },
+        "distance": {
+            "d_exp_m": 4.0,
+            "kp": 1.0,
+            "ki": 0.25,
+            "kd": 0.1,
+            "integral_limit": 4.0,
+            "derivative_filter_coef": 0.6,
+            "integral_separation_m": 1.0,
+            "approach_velocity_limit_mps": 10.0
+        },
+        "accel_limit": {
+            "ax_mps2": 3.0
+        }
     }
 }

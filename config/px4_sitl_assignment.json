@@ -1,0 +1,21 @@
+{
+    "extends": "config.json",
+    "runtime": {
+        "enable_visual_position_fusion": false
+    },
+    "px4": {
+        "transport": "udp",
+        "serial": {
+            "baud_rate": 115200
+        }
+    },
+    "radar": {
+        "enabled": false,
+        "preflight_required": false
+    },
+    "ground_station": {
+        "serial": {
+            "device": "/tmp/gcs_app"
+        }
+    }
+}

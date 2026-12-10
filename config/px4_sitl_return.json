@@ -1,0 +1,17 @@
+{
+    "extends": "config.json",
+    "px4": {
+        "transport": "udp",
+        "serial": {
+            "baud_rate": 115200
+        }
+    },
+    "radar": {
+        "enabled": false,
+        "preflight_required": false
+    },
+    "interception": {
+        "_comment": "S9~S14 拦截后返航专项（仅在 SITL 开启自动拦截；射程 2~8m、d_exp_m=4.0、控制律与两段降落全部继承生产 config.json）",
+        "enabled": true
+    }
+}

@@ -1,123 +1,174 @@
 # drone_test
 
-运行在香橙派 RK3588 算力板上的反无人机控制系统，使用 C++17 和 CMake 实现。当前已完成视频与 YOLO 实机链路，正在进入 PX4、地面站通信和状态控制阶段。
+运行在香橙派 RK3588（ARM64 / Ubuntu）上的**反无人机机载 C++17 控制系统**：
+接收地面站目标位置 → YOLOv26/RKNN 目标识别 → 轨迹估计与预测 → 控制 PX4 无人机接近/视觉跟踪/反制 → 返航降落。
 
-## 系统目标
+- **运行平台**：香橙派（Orange Pi），RK3588 芯片，Ubuntu（ARM64）
+- **语言与工具链**：C++17、CMake、spdlog、Google Test、MAVLink、FFmpeg
+- **当前状态与门禁**：见 [`docs/开发进度.md`](docs/开发进度.md)
+- **文档入口与更新矩阵**：见 [`docs/README.md`](docs/README.md)
+- **开发与 AI 协作规则**：见 [`AGENTS.md`](AGENTS.md)
 
-系统接收自研地面站持续下发的目标无人机位置，通过 PX4 控制拦截无人机接近目标；摄像头稳定捕获目标后切换为视觉速度跟踪。拦截执行机构采用抽象接口，V1 不限定捕网或其他具体手段。
+## 安全基线
 
-主流程如下：
+- **运行模式**：`config/config.json` 的 `runtime.enable_control=true`（2026-10-30 起为仓库默认，现场实测期）= **控制运行**（装配层绑定 `Px4Setpoint` 并注入 PX4 快照源与命令接口）；改成 `false` 重启即 **只读运行**（只采日志、不下发控制，用于地面排查）。唯一权威定义见 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md)。
+- **估计器降级处置**（2026-11-25 重构已落地，方案见 [`docs/降落与估计器保护重构方案-2026-11-25.md`](docs/降落与估计器保护重构方案-2026-11-25.md)）：`Px4Link` 读真气压 `ALTITUDE.altitude_monotonic`、拆出 `warn_statustext_*` 并将 `ESTIMATOR_STATUS(230)` 提频至 5 Hz；`EstimatorGuard` 采用 L1 预警（雷达优先 1.5 m / 真气压回退 2.5 m）/ L2 严重故障可升级两级模型，命中任一级别即置 65013 bit14 + 切 `AUTO.LOITER(4/3)`（HOLD 悬停，校验 ACK/模式）+ 停发控制意图 + 冻结任务推进；S13b 绝不主动发 `DISARM`（上锁由 PX4 `COM_DISARM_LAND=2.0 s` 完成）；`estimator_guard.enabled=false` 为回滚开关。历史设计归档于 [`docs/archive/降落与估计器保护设计-2026-11-17.md`](docs/archive/降落与估计器保护设计-2026-11-17.md)。
+- **重置任务状态会重启飞控**（2026-11-17 P4b）：65020 `type=2` 重置 = 清任务状态 + 重启 PX4（发 `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN(246)`，飞控约 20~30 s 不可用，S1 SELF_CHECK 等飞控回来，超时置 65013 bit10）；`mission.reset_reboot_px4=false` 回滚为“只清状态回 S2”。
+- **发射闸门默认关闭**：`interception.enabled=false`（S9/S10 自动拦截不可达）、`actuator.gcs_fire_enabled=false`（65016 直控不装配）。
+- **观测模块边界**：`TargetEstimator`、`VisualTargetMonitor`、`StereoRanger` 是**观测**模块（跑真实算法、无控制输出）；`VisualTrackingShadow` 的输出 Topic 无消费者、永不接控制器。
+- **实机验证进度**：门禁 G1~G4 已完成，实机已飞多个场次（G5 首飞已完成）；当前按新保护方案进行 G5-1 复飞验收（判定线见 [`docs/PX4实链验证清单.md`](docs/PX4实链验证清单.md) §7.5）。
+
+## 系统目标与主流程
+
+系统接收地面站持续下发的目标无人机位置，先按 GPS 位置引导接近；视觉稳定锁定后切换为速度/方向跟踪；满足拦截条件后触发执行机构（V1 单发、不判命中），随后返回 Home、降落并上锁。
 
 ```text
-地面站目标位置
-  -> GPS 位置引导
-  -> 视觉稳定锁定
-  -> 速度与方向跟踪
-  -> 拦截
-  -> 算力板控制返回 Home
+地面站目标位置 → GPS 位置引导 → 视觉稳定锁定
+  → 速度/方向跟踪 → 拦截 → 算力板控制返回 Home → AUTO.LAND → DISARM
+```
+
+## 架构设计与数据流
+
+采用**线程 + 消息队列**的解耦架构：每条物理链路独立线程互不阻塞，图像数据经内存池零拷贝传递，模块间经类型安全的发布订阅 `Topic<T>`（`include/common/topic.h`）通信，公共消息定义集中在 `include/common/types.h`。
+
+### 主要线程
+
+| 线程 | 职责 |
+|---|---|
+| 摄像头采集线程 | RTSP/UVC 采集原始画面 → 解码 → 内存池 |
+| YOLO 识别线程 | 取解码帧识别目标 → 检测结果与帧级观测 |
+| 图传发送线程 | 叠加平滑主目标框/检测框 → 编码 → RTSP 推送 |
+| PX4 串口通信线程 | 与 PX4 飞控 MAVLink 双向通信 |
+| 电台数传线程 | 与地面站 MAVLink 双向通信 |
+| 双目深度线程 | 消费左右目帧与检测框，输出稀疏 Census 距离（观测，无控制输出） |
+| 状态机与控制线程 | 消费各线程数据，状态机决策并生成控制意图（估计器降级时停发）；装配层按运行模式决定是否绑定 `Px4Setpoint` 下发 |
+
+### 装配模型与主数据流
+
+- **装配根**：`main.cpp` → 解析配置 → `DroneApplication`（`src/application/drone_application.cpp`）负责 `BuildComponents()`、`BindTopics()`、`Start()/Stop()` 生命周期管理。
+- **模块库**：`drone_video`（拉流/解码/拆分/RGA/叠加）、`drone_video_transmission`（编码+图传）、`drone_perception`（YOLO/双目测距/坐标换算/卡尔曼/目标估计/视觉稳定性）、`drone_communication`（串口/MAVLink/PX4/地面站）、`drone_state_machine`、`drone_control_core`、`drone_health`、`drone_config`、`drone_application`。FFmpeg 经 PIMPL 隔离；MAVLink 头以 SYSTEM include 传播压警告。
+- **绿色目录路径**：所有运行时路径经 `/proc/self/exe` 相对可执行文件解析（`config/`、`models/`、`logs/`）；CMake 构建自动同步 `models/` 和 `config/` 到 `build/`。配置查找顺序：`--config` 参数 → 可执行文件旁 `config/config.json` → `./config/config.json`。
+
+```text
+摄像头 UVC/RTSP → CameraReceiver/UvcCameraReceiver → kCameraStream → VideoDecoder → kDecodedFrame
+  → YoloDetector → kDetection（每目标一条）+ kVisualTarget（每帧一条）
+  → VisualTargetMonitor（内置 TargetTracker，观测）→ kVisualTargetStatus
+  → FrameCompositor → kAnnotatedFrame → VideoSender → H.264 → MediaMTX/HM30
+PX4 /dev/ttyS1 → Px4Link → kFlightState → GroundStationLink → /dev/ttyS6 → 地面站
+地面站目标 UPDATE/ACK：MAVLink2 V2_EXTENSION message_type 65010/65011，
+  健康 65012、任务状态 65013、分配 65014/65015、围栏 65018/65019/65022、人工指令 65020/65021
 ```
 
 ## 已确认硬件与软件
 
 | 项目 | 当前方案 |
-|------|----------|
+|---|---|
 | 算力板 | Orange Pi，RK3588，Ubuntu |
-| 飞控 | Pixhawk 2.4.8，PX4 1.11.3 |
-| 算力板与飞控 | 串口 MAVLink |
-| 地面站 | 自研，通过电台与算力板使用 MAVLink 通信 |
-| 摄像头 | 机头正前方固定安装，RJ45/TCP，H.265，实机流 1280×720、25 FPS |
-| 视觉算法 | YOLOv26 RKNN；正式模型输出 `[1,5,8400]` 归一化框与置信度，类别名称由 JSON 配置 |
-| 测距雷达 | 机头正前方单点激光雷达，更新频率可配置 |
-| 导航信息 | PX4 融合 GPS、IMU、磁力计和气压计；算力板自身没有 GPS |
-| Home 点 | 使用 PX4 上报的 Home 点 |
-| 遥控器 | 用于测试、故障处理和人工接管 |
-| 供电 | 动力电池与算力板独立电池分开供电 |
+| 飞控 | Pixhawk 2.4.8，PX4 1.17.0 |
+| 算力板与飞控 | `/dev/ttyS1` 串口 MAVLink |
+| 地面站 | 自研，HM30 电台，`/dev/ttyS6` |
+| 摄像头 | USB 双目 SBS MJPG（UVC）；左目用于 YOLO/图传，右目用于稀疏 Census 测距（观测） |
+| 视觉算法 | YOLOv26 RKNN，生产输入 384×640 |
+| 测距 | 双目稀疏 Census v2（观测）；室外目标 <8 m 可用，卷尺级精度待验收 |
+| 导航 | PX4 融合 GPS/IMU/磁力计/气压计；算力板无独立 GPS |
+| Home/锚点 | 目标估计以 EKF 锚点（`GPS_GLOBAL_ORIGIN` #49）为原点；返航使用 PX4 Home |
+| 捕网枪 | PX4 MAIN5，Output Function=`Peripheral via Actuator Set 1`；机载 `net_channel=1` |
+| 供电 | 香橙派 5V/4A 与 PX4 共用动力电池；电量统一读 PX4 电池状态 |
 
 ## V1 能力边界
 
-- 地面站持续发送目标编号、经纬度、高度、速度、航向、定位精度、时间戳和有效期。
-- 未稳定识别目标时，算力板根据目标位置向 PX4 发送位置引导指令。
-- 视觉连续稳定后，在到达上一位置控制目标且飞行状态稳定时，切换为速度和方向控制。
-- 视觉目标短暂丢失可由状态估计器预测，并结合最新地面站位置执行搜索；完整丢失策略保留为可替换策略。
-- 摄像头负责识别障碍物及其画面方位，单点激光雷达提供机头前向绝对距离，光流提供图像运动信息。
-- V1 遇到障碍物只保证减速、刹停和悬停，不承诺自主绕行；避障策略通过抽象接口提供，方便后续替换。
-- V1 拦截结束后默认返回，不自动执行第二次任务。
-- 正常返航由算力板使用 PX4 上报的 Home 点控制；算力板、程序或串口完全失效时，由 PX4 自身的失联保护执行后备 RTL。
-- 遥控器人工接管优先于算力板任务控制。
+- 地面站目标：编号、经纬度、高度、速度、航向、精度、时间戳、有效期；
+- 未稳定识别时按目标位置做 GPS 位置引导；视觉稳定后切换速度/方向控制；
+- 视觉短暂丢失可由追踪器有限 Coast 预测，完整丢失策略保留为可替换接口；
+- 双目深度无效时必须显式降级，不能伪造距离；
+- V1 遇障只减速/刹停/悬停，不承诺绕行（S8 暂缓）；
+- V1 单发拦截、不判命中，结束后默认返航；不自动执行第二次任务；
+- 正常返航不用 PX4 自动 RTL；算力板/程序/串口完全失效时由 PX4 自身失联保护兜底；
+- 遥控器人工接管优先。
 
-## 架构原则
-
-- 采用线程、消息队列和内存池解耦物理链路、感知和控制。
-- 图像队列有界，优先处理最新帧，不假设推理永远快于采集。
-- 所有跨线程数据携带时间戳、序号、有效期和来源健康状态。
-- PX4 通信线程是向飞控发送 MAVLink 指令的唯一出口。
-- 状态机与控制线程集中管理任务状态和控制权。
-- 避障、目标丢失、返航、拦截授权、拦截后决策和执行机构均通过接口隔离。
-- V1 实现保持简单，但不得把具体硬件、阈值或算法固化到状态机中。
-
-初始逻辑执行单元包括摄像头采集与解码、YOLO/光流感知、图传发送、PX4 通信、地面站电台通信、激光雷达读取以及状态机与控制。最终操作系统线程数量允许根据解码器和推理后端调整。
-
-## 文档
-
-- [需求分析](docs/需求分析.md)
-- [系统架构设计](docs/系统架构设计.md)
-- [状态机设计](docs/状态机设计.md)
-- [开发思路](docs/开发思路.md)
-- [通信与数据定义](docs/通信与数据定义.md)
-- [数据接口文档](docs/数据接口文档.md)
-- [感知与避障设计](docs/感知与避障设计.md)
-- [电源与失效保护设计](docs/电源与失效保护设计.md)
-- [RK3588 RTSP + YOLO 视频链路修复与优化方案](videoPart/rtsp_yolo_stream/OPTIMIZATION_PLAN.md)
-- [项目文件结构与命名规划](docs/项目文件结构.md)
-- [部署与打包](docs/部署与打包.md)
-- [开发进度](docs/开发进度.md)
-- [Topic 发布订阅使用文档](include/common/topic.md)
-
-### 模块实现文档（与代码同目录，随实现更新）
-
-- [异步文件日志](include/common/logger.md)
-- [视频帧句柄](include/video/video_frame.md)
-- [视频帧内存池](include/video/video_frame_pool.md)
-- [RTSP 接收](include/video/camera_receiver.md)
-- [视频解码](include/video/video_decoder.md)
-- [视频叠加](include/video/frame_compositor.md)
-- [图传发送与编码后端](include/video_transmission/video_sender.md)
-- [串口封装](include/communication/serial_port.md)
-
-## 当前正式工程目录
+## 目录结构与边界
 
 ```text
 drone_test/
 ├── CMakeLists.txt
-├── main.cpp
-├── README.md
-├── docs/                     # 全部设计文档
-├── include/
-│   ├── common/               # logger.h, topic.h, types.h（公共消息类型与 Topic 名称常量）
-│   ├── video/                # video_frame.h, video_frame_pool.h, camera_receiver.h, video_decoder.h,
-│   │                         #   frame_compositor.h（叠加）
-│   ├── video_transmission/   # video_sender.h, video_encoder.h（编码+图传协议可替换边界）
-│   ├── perception/           # yolo_detector.h, detection_backend.h, yolo_postprocess.h,
-│   │                         #   optical_flow_estimator.h, laser_range_finder.h,
-│   │                         #   perception_fusion.h, target_estimator.h
-│   ├── communication/        # serial_port.h, px4_link.h, ground_station_link.h
-│   ├── control/              # flight_controller.h
-│   ├── state_machine/        # mission_state_machine.h
-│   ├── health/               # health_manager.h
-│   └── config/
-├── src/                      # 各模块实现（含真实实现与 Stub）
-├── tests/                    # 单元测试 + tests/skeleton/ 骨架冒烟测试
-├── config/
-├── models/                   # yolo26n-int8.rknn
-├── third_party/
-└── videoPart/                # 现有视频/RKNN验证原型，后续按模块迁移
+├── main.cpp                 # 唯一正式入口：配置/日志/信号 + DroneApplication
+├── README.md                # 项目说明（本文件）
+├── AGENTS.md                # 开发与 AI 协作规则
+├── docs/                    # 当前维护文档 + archive/ 历史材料
+├── include/                 # 正式头文件（与 src/ 镜像）
+│   ├── application/         # drone_application.h（组件装配根）
+│   ├── common/              # topic.h, types.h, logger.h, latency_statistics.h
+│   ├── video/               # RTSP/UVC 接收、解码、帧池、SBS 拆分、RGA 转存、叠加
+│   ├── video_transmission/  # 编码 + 图传
+│   ├── perception/          # YOLO/RKNN、双目测距、WGS84→NED、目标估计、视觉稳定性与追踪器
+│   ├── communication/       # serial_port.h, mavlink_handler.h, px4_link.h, ground_station_link.h
+│   ├── control/             # flight_controller.h, tracking_control_law.h, 接近/返航速度律等
+│   ├── state_machine/       # mission_state_machine.h（S0~S16）、EstimatorGuard 等
+│   ├── health/              # health_manager.h
+│   └── config/              # config.h（AppConfig 解析与校验）
+├── src/                     # 与 include/ 对应的 .cpp 实现
+├── tests/                   # Google Test，目录与 src/ 对应
+├── config/                  # JSON 配置 + 相机标定/立体校正矩阵
+├── tools/                   # SITL 验收装置、冒烟/探针、标定、Web 地面站、证据目录
+├── models/                  # RKNN 模型（生产文件名见 config.json）
+├── third_party/             # spdlog / mavlink / nlohmann / rknn 头文件
+├── target_tracker/          # 独立多目标追踪库（已冻结存档，不接入主应用）
+├── visual_track_control/    # 独立视觉控制律库（已冻结存档，核心律已移植主工程）
+├── stereo_depth/            # 独立双目深度子工程（不接入）
+├── yolo_pt/                 # 模型训练与 pt→RKNN 导出（本地工作区，不入库）
+├── videoPart/               # 视频/RKNN 历史验证原型（不进正式装配）
+└── deploy/ logs/            # 部署文件 / 运行时日志（logs 不入库）
 ```
 
-## 构建环境
+## 构建、测试与工具
 
-- 运行目标：Ubuntu / ARM64 / RK3588（香橙派）
-- 开发/构建环境：Windows + WSL2 中的 **Ubuntu 24.04**（工具链已配置好，本项目唯一构建环境；WSL2 内的 Ubuntu 20.04 不用于本项目）
-- C++17、CMake、spdlog、Google Test、FFmpeg（dev 包：libavformat/libavcodec/libavutil/libswscale；香橙派需 ffmpeg-rockchip 版）
-- 提交前在 WSL2 Ubuntu 24.04 中执行 `cmake -S . -B build && cmake --build build` 编译通过
+开发机唯一构建环境：Windows + WSL2 **Ubuntu 24.04**（不使用 Ubuntu 20.04）；运行目标为香橙派 RK3588（Ubuntu ARM64，需 `ffmpeg-rockchip`、`librknnrt`、`librga`）。
 
-正式工程骨架、根入口和发布订阅基础类已经创建；13 个部件接口抽象与 Stub 占位实现已完成（接口签名见 `docs/数据接口文档.md`）。当前视频正式链路已经在香橙派实机闭环：H.265 RTSP 拉流 → rkmpp 硬解 → RGA letterbox → YOLO RKNN `[1,5,8400]` 推理 → 红色动态检测框与 JSON 类别名称叠加 → h264_rkmpp 硬编 → MediaMTX RTSP TCP → HM30/QGC。实机已确认框随目标移动、历史位置不残留，开发机全工程 **79/79 测试通过**。`videoPart` 保留为硬件验证原型；下一阶段开发 PX4 串口、地面站电台、状态主题和全量控制装配，之后在 PX4 SITL、台架及受控飞行环境中分级验证。
+```bash
+# 主工程构建与全量验证
+cmake -S . -B build
+cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure     # 最新基线见 docs/README.md
+python3 tools/check_docs.py                    # 文档基线/链接检查
+./build/drone_control                          # 生成 logs/0001_xxx.log
+./build/drone_control --config /路径/config.json
+
+# 运行单个测试（二选一）
+ctest --test-dir build -R <测试名> --output-on-failure
+./build/<test_executable> --gtest_filter='Suite.Case'
+
+# 切换 RKNN / RGA 后端（ARM64 默认 ON，x86_64 默认 OFF；CMakeCache 需 -U 清除）
+cmake -S . -B build -U DRONE_HAVE_RKNN -DDRONE_HAVE_RKNN=ON
+cmake -S . -B build -U DRONE_HAVE_RGA_DMA -DDRONE_HAVE_RGA_DMA=ON
+
+# 独立子库（与主工程解耦，单独构建）
+cmake -S target_tracker -B target_tracker/build && cmake --build target_tracker/build
+ctest --test-dir target_tracker/build --output-on-failure
+cmake -S visual_track_control -B build_vtc -DBUILD_TESTING=OFF && cmake --build build_vtc
+
+# Web 开发版地面站（Vue3 + Node，tools/web平台/）
+cd tools/web平台 && npm run dev
+```
+
+常用验证与诊断工具：
+
+- [`tools/sitl_harness.sh`](tools/sitl_harness.md)：SITL 验收装置（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序，子命令 `stack`/`app`/`smoke`/`stop`/`status`）
+- [`px4_link_smoke`](tools/px4_link_smoke.md)：PX4 串口冒烟 / SITL 分级测试（G4 拆桨台架 `--bench-stage4-controller --bench-ack-props-off`）
+- `video_latency_probe`：视频链路延迟探针
+- `tools/visual_log_report.py`：视觉与控制律遥测 CSV（`*_visual.csv`）离线分析脚本
+- `tools/*.py`：地面站 TIMESYNC / 目标发送测试、`assignment_sitl.py` 任务分配验收
+
+## 文档入口
+
+统一入口见 [`docs/README.md`](docs/README.md)，日常维护最常用的文档：
+
+- [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md)：`enable_control` 与六种模块状态定义
+- [`docs/项目总览与数据流.md`](docs/项目总览与数据流.md)：模块状态、数据流、线程、Topic 总表
+- [`docs/模块索引.md`](docs/模块索引.md)：按类名/Topic/配置/测试定位代码
+- [`docs/数据接口文档.md`](docs/数据接口文档.md)：消息字段、Topic、接口契约
+- [`docs/故障排查手册.md`](docs/故障排查手册.md)：按现象定位故障
+- [`docs/新增设备接入指南.md`](docs/新增设备接入指南.md)：替换/新增硬件步骤
+- [`docs/部署与打包.md`](docs/部署与打包.md)：香橙派部署、依赖与自检
+- [`docs/开发进度.md`](docs/开发进度.md)：当前状态、门禁与最近变更
+- [`docs/开发历史.md`](docs/开发历史.md)：历史时间线（只读）
+- [`docs/archive/`](docs/archive/README.md)：历史设计与已废弃口径归档

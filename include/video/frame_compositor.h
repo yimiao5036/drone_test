@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "common/latency_statistics.h"
 #include "common/topic.h"
 #include "common/types.h"
 #include "video/video_frame.h"
@@ -36,14 +37,15 @@ namespace drone::video {
 struct CompositorConfig {
     std::size_t pool_capacity = 8;     ///< 输出标注帧内存池容量（槽位数）
     std::uint32_t stride_alignment = 64;  ///< 输出帧水平 stride 像素对齐
-    int box_line_thickness = 2;        ///< 检测框线宽（像素）
+    int box_line_thickness = 3;        ///< 检测框线宽（像素）
     bool draw_text = true;             ///< 是否绘制类型 + 置信度文字
-    int text_scale = 1;                ///< 文字放大倍数（每字符像素 = 5*scale x 7*scale）
+    int text_scale = 2;                ///< 文字放大倍数（每字符像素 = 5*scale x 7*scale）
     /// 类别名称表：数组下标即 class_id；越界或空名称显示 OBJ。
     /// 内置点阵支持 ASCII 字母/数字/空格/.-%，小写会自动转大写。
     std::vector<std::string> class_names{"UAV", "OBS"};
     /// 当前解码帧比最近检测帧领先超过该数量时清除旧框；25fps 下默认约 400ms。
     std::uint64_t max_detection_frame_lag = 10;
+    bool collect_detailed_latency = true;  ///< 中间阶段延迟统计；false=只留ingress→标注输出链（探针首尾模式）
 };
 
 /// 视频帧叠加器。
@@ -72,6 +74,10 @@ public:
     void SetDecodedInput(common::Topic<FrameHandle>& decoded);
     /// 绑定检测结果输入主题（IYoloDetector::DetectionOutput()）。
     void SetDetectionInput(common::Topic<common::DetectionResult>& detection);
+    /// 绑定追踪器平滑状态输入主题（VisualTargetMonitor::StatusOutput()，可选）。
+    /// 绑定且主目标处于 ACQUIRING/LOCKED（含 Coast 预测）时，优先绘制卡尔曼平滑框
+    /// 并按帧序差做轻度线性外推以消除图传异步跳步抖动；未锁定/未绑定时回退原始检测框。
+    void SetVisualStatusInput(common::Topic<common::VisualTargetStatus>& status);
 
     // ---- 输出 ----
     /// 标注帧输出主题：video::FrameHandle（NV12，叠加检测框/文字后）。
@@ -84,6 +90,9 @@ public:
     std::uint64_t DroppedFrameCount() const;
     /// 累计错误次数。
     std::uint64_t ErrorCount() const;
+    common::LatencySummary InputQueueLatency() const;
+    common::LatencySummary ComposeLatency() const;
+    common::LatencySummary IngressToAnnotatedLatency() const;
 
 private:
     struct Impl;

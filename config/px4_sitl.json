@@ -1,0 +1,28 @@
+{
+    "extends": "config.json",
+    "px4": {
+        "transport": "udp",
+        "serial": {
+            "baud_rate": 115200
+        }
+    },
+    "visual_tracking": {
+        "_comment": "SITL 整定工作值（仅覆盖与生产不同的项；左目内参 K_ref、控制器、限幅、遥测频率等均继承自 config.json）。heading/vertical 积分项在 SITL 复核中，d_exp_m=10.0 配合 stage4-tune/stage4-fence 剧本。",
+        "heading": {
+            "integral_gain": 0.25
+        },
+        "vertical": {
+            "integral_gain": 0.05
+        },
+        "distance": {
+            "d_exp_m": 10.0
+        }
+    },
+    "radar": {
+        "enabled": false,
+        "preflight_required": false
+    },
+    "handover": {
+        "distance_lost_ms": 3000
+    }
+}
