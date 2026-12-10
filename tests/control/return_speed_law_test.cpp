@@ -254,5 +254,43 @@ TEST(ReturnSpeedLawTest, NoBoostWhenStalled) {
     EXPECT_LE(speed, config.final_speed_mps + 1e-6);
 }
 
+TEST(ReturnSpeedLawTest, DecelerationStaysMonotonicDespiteInertiaLag) {
+    // 回归（2026-12-10 实飞 0021）：进入 final_zone 减速区后，若 PX4 因惯性滞后
+    // 导致实测地速暂未下降甚至微涨，指令必须沿 min(prev, measured) 单调递减，
+    // 不得因实测地速偏高把减速指令反向抬回去；进入到达半径刹停后若发生回摆，
+    // 也不得把指令重新抬高。
+    ReturnSpeedLawConfig config = MakeConfig();
+    ReturnSpeedState state;
+
+    // 1) 距目标 9.7m（已进 final_zone=10m，ceiling=1.0），首拍从 3.65 降到 3.45。
+    const auto t1 = ComputeReturnSpeed(config, MakeInput(9.7, 3.65), state);
+    ASSERT_TRUE(t1.valid);
+    EXPECT_NEAR(t1.speed_mps, 3.45, 1e-6);
+
+    // 2) 下一拍飞机惯性冲到 4.02m/s：指令必须继续从 3.45 降到 3.25，绝不跳回 3.82。
+    const auto t2 = ComputeReturnSpeed(config, MakeInput(9.3, 4.02), state);
+    ASSERT_TRUE(t2.valid);
+    EXPECT_NEAR(t2.speed_mps, 3.25, 1e-6);
+
+    // 3) 即使实测持续滞后在 3.8m/s，15 拍内指令仍单调收敛到 final_speed_mps=1.0。
+    double prev = t2.speed_mps;
+    for (int i = 0; i < 15; ++i) {
+        const auto step = ComputeReturnSpeed(config, MakeInput(7.0, 3.8), state);
+        ASSERT_TRUE(step.valid);
+        EXPECT_LE(step.speed_mps, prev + 1e-9);
+        prev = step.speed_mps;
+    }
+    EXPECT_NEAR(prev, config.final_speed_mps, 1e-6);
+
+    // 4) 进入 arrival_radius 收敛到下限 0.1 后，发生 1.36m/s 回摆也不得反弹。
+    for (int i = 0; i < 10; ++i) {
+        prev = ComputeReturnSpeed(config, MakeInput(1.5, 1.0), state).speed_mps;
+    }
+    EXPECT_NEAR(prev, kReturnSpeedMinCapMps, 1e-9);
+    const auto rebound = ComputeReturnSpeed(config, MakeInput(0.2, 1.36), state);
+    ASSERT_TRUE(rebound.valid);
+    EXPECT_NEAR(rebound.speed_mps, kReturnSpeedMinCapMps, 1e-9);
+}
+
 }  // namespace
 }  // namespace drone::control

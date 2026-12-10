@@ -77,13 +77,17 @@ ReturnSpeedOutput ComputeReturnSpeed(const ReturnSpeedLawConfig& config,
         }
     }
 
-    // ③ 分段恒定加速度斜坡，起点是**实测地速**而不是上一拍指令：
-    //    起步段机体速度会被风阻/前馈丢失吃掉，若按指令积分会"以为自己已经
-    //    在巡航"，永远给不出加速段（正是"目标静止时飞机会停住不动"的成因）。
-    //    减速段同理必须从实测出发，否则超速进入返航时指令会一直高于实况。
+    // ③ 分段恒定加速度斜坡：
+    //    - 加速段起点是**实测地速**而不是上一拍指令：起步段机体速度会被风阻/
+    //      前馈丢失吃掉，若按指令积分会"以为自己已经在巡航"，永远给不出加速段；
+    //    - 减速段起点取 `min(上一拍指令, 实测地速)`（首拍未初始化时取实测地速）：
+    //      2026-12-10 实飞 `0021` 暴露若减速段也每拍重锚到实测地速，PX4 惯性
+    //      滞后或过冲回摆会让 `measured - decel*dt` 反向抬高，配合速度前馈导致
+    //      进 10m 减速区刹不住、进 2m 圈来回震荡。取 min 既保证指令单调收敛、
+    //      又不滞后于逆风主动减速，且保留首拍超速回落的平滑斜坡。
     double speed = ceiling;
     ReturnSpeedPhase phase;
-    // dt<=0（首拍/时钟回退）不推进斜坡、也不跳变：保持实测速度；只有显式把
+    // dt<=0（首拍/时钟回退）不推进斜坡、也不跳变：保持起点速度；只有显式把
     // accel/decel 配成 0 才表示"该方向不做斜坡"（直通 ceiling）。
     const bool have_dt = dt > 0.0;
     if (ceiling > measured + kSpeedDeadbandMps) {
@@ -95,11 +99,15 @@ ReturnSpeedOutput ComputeReturnSpeed(const ReturnSpeedLawConfig& config,
         }
         phase = ReturnSpeedPhase::kAccel;
     } else if (ceiling < measured - kSpeedDeadbandMps) {
+        const double decel_anchor =
+            state.initialized ? std::min(state.prev_speed_mps, measured)
+                              : measured;
         const double step = config.decel_mps2 * dt;
         if (config.decel_mps2 <= 0.0) {
             speed = ceiling;  // 显式关闭减速斜坡：直通
         } else {
-            speed = have_dt ? std::max(ceiling, measured - step) : measured;
+            speed = have_dt ? std::max(ceiling, decel_anchor - step)
+                            : decel_anchor;
         }
         phase = brake_limited ? ReturnSpeedPhase::kBrake
                               : ReturnSpeedPhase::kDecel;

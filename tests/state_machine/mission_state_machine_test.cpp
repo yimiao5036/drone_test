@@ -9991,6 +9991,66 @@ TEST(MissionStateMachineTest, ReturnHome_AwayFromHomeVelocityDoesNotBootstrapRet
     machine.Stop();
 }
 
+// 回归（2026-12-10 实飞 0021）：进入 S12 到达半径（arrival_radius_m）内后，
+// 必须关闭水平速度前馈（ff_mask=0），由位置环与静态终端减速曲线无超调刹停，
+// 避免贴近 Home 回摆时出现 180° 前馈反向拉扯震荡。
+TEST(MissionStateMachineTest, ReturnHome_DisablesFeedforwardInsideArrivalRadius) {
+    auto config = MakeReturnHomeTestConfig();
+    config.return_home.cruise_speed_mps = 4.0;
+    config.return_home.arrival_radius_m = 2.0;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(32);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 飞机已在 Home 北侧 1.2m（<= arrival_radius_m=2.0m），高度 6m，带 1.2m/s 残速。
+    auto near_home = MakeOffboardFlight(/*armed=*/true, /*landed=*/false);
+    near_home.home_valid = true;
+    near_home.home_local_z_valid = true;
+    near_home.home_local_z_m = 0.0f;
+    near_home.takeoff_ref_valid = true;
+    near_home.takeoff_ref_local_z_m = 0.0f;
+    near_home.ned_ref_valid = true;
+    near_home.ned_ref_lat_1e7 = near_home.home_lat_1e7;
+    near_home.ned_ref_lon_1e7 = near_home.home_lon_1e7;
+    near_home.ned_ref_alt_mm = near_home.home_altitude_mm;
+    near_home.local_x_m = 1.2f;
+    near_home.local_y_m = 0.0f;
+    near_home.local_z_m = -6.0f;
+    near_home.vx_mps = -1.2f;
+    near_home.vy_mps = 0.0f;
+    near_home.vz_mps = 0.0f;
+    ASSERT_TRUE(PublishFlight(flight_topic, near_home));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kReturnHome);
+
+    bool saw_return_intent = false;
+    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto msg = intent_sub.WaitTakeFor(50ms);
+        if (!msg) {
+            continue;
+        }
+        const auto& intent = **msg;
+        if ((intent.reason_code & 0xFFU) == 8U) {  // kReasonReturnHome
+            EXPECT_EQ(intent.feedforward_valid_mask, 0U)
+                << "进入到达半径内不得再下发水平速度前馈";
+            EXPECT_FLOAT_EQ(intent.feedforward_vx_mps, 0.0f);
+            EXPECT_FLOAT_EQ(intent.feedforward_vy_mps, 0.0f);
+            saw_return_intent = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_return_intent) << "应观测到 S12 到达半径内返航意图";
+    machine.Stop();
+}
+
 // 回归（2026-12-10 悬停复核自愈 + 起飞点 WGS84 重投影返航）：
 // 1) 起飞时锁定物理起飞点 WGS84；S5 触发单拍 9m 跳变 → 切 AUTO.LOITER(HOLD 4/3)；
 // 2) 悬停期间模拟 GPS_GLOBAL_ORIGIN 南移约 11.1m 且 PX4 HOME_POSITION 被改偏；

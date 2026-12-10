@@ -1869,6 +1869,9 @@ private:
         return_progress_ms_ = 0;
         return_stall_warned_ms_ = 0;
         arrival_stable_since_ms_ = 0;
+        control::ResetReturnSpeedState(return_speed_state_);
+        return_speed_last_ms_ = 0;
+        return_speed_phase_ = control::ReturnSpeedPhase::kIdle;
 
         const auto prev_state = CurrentState();
         const auto abort_reason =
@@ -7043,6 +7046,7 @@ private:
         // 指向 Home 的水平单位向量与剩余距离（水平返航段用于速度前馈）。
         double home_dir_n = 0.0;
         double home_dir_e = 0.0;
+        bool use_return_ff = false;
         if (!return_climb_phase_) {
             const double dx_home = static_cast<double>(home_xy->north_m) -
                                    static_cast<double>(flight.local_x_m);
@@ -7068,13 +7072,19 @@ private:
             return_speed_mps = UpdateReturnSpeed(
                 static_cast<float>(remaining_m),
                 static_cast<float>(closing_speed_mps), now_ms);
+            // 2026-12-10（实飞 0021 过冲修复）：仅在到达半径之外下发朝 Home 速度前馈；
+            // 进入 arrival_radius_m 后撤掉水平前馈，交由控制器静态终端减速曲线与
+            // PX4 位置环无超调刹停，避免 kReturnSpeedMinCapMps/过冲回摆引发 180° 前馈震荡。
+            use_return_ff = remaining_m > return_home_.arrival_radius_m;
         }
-        // P1-05①：水平返航段把剖面速率作为沿指 Home 方向的速度前馈下发；
-        // 爬升段/无方向时保持 0（不带前馈）。
+        // P1-05①：到达半径外的水平返航段把剖面速率作为沿指 Home 方向的速度前馈下发；
+        // 爬升段/到达半径内/无方向时保持 0（不带前馈）。
         const float ff_vn_mps =
-            static_cast<float>(return_speed_mps * home_dir_n);
+            use_return_ff ? static_cast<float>(return_speed_mps * home_dir_n)
+                          : 0.f;
         const float ff_ve_mps =
-            static_cast<float>(return_speed_mps * home_dir_e);
+            use_return_ff ? static_cast<float>(return_speed_mps * home_dir_e)
+                          : 0.f;
         PublishReturnHomeIntent(static_cast<float>(target_x),
                                 static_cast<float>(target_y),
                                 static_cast<float>(target_z), now_ms,
