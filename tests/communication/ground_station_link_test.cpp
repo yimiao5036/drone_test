@@ -2050,5 +2050,120 @@ TEST(GroundStationLinkTest, EncodesControlSourceAndAuthorityBytes) {
     link.Stop();
 }
 
+// 2026-12-10（65013）：估计器保护冻结复核子阶段（offset 52）与已用自愈次数（offset 53）
+// 占用原保留区，payload_len 仍固定 60；两者变化时必须立即下行（不等周期）。
+TEST(GroundStationLinkTest, EncodesEstimatorFreezeStageAndRecoverCountBytes) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.mission_status_send_interval = 5000ms;  // 设长周期以验证事件驱动立即下行
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    common::Topic<common::MissionStatus> mission_status;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    link.SetMissionStatusInput(mission_status);
+    ASSERT_TRUE(link.Start());
+
+    common::MissionStatus mission;
+    mission.header.sequence = 41;
+    mission.active_warning_bits = 1U << 14U;
+    mission.estimator_freeze_stage = 1;   // kVerifying（悬停复核中）
+    mission.estimator_recover_count = 0;
+    ASSERT_TRUE(mission_status.Publish(
+        std::make_shared<const common::MissionStatus>(mission)).accepted);
+
+    mavlink_message_t verifying_msg{};
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            if (message.msgid != MAVLINK_MSG_ID_V2_EXTENSION) {
+                return false;
+            }
+            mavlink_v2_extension_t extension{};
+            mavlink_msg_v2_extension_decode(&message, &extension);
+            return extension.message_type == kMissionStatusMessageType &&
+                   ReadLe<uint32_t>(extension.payload, 1) == 41U;
+        }, 800ms, &verifying_msg));
+    mavlink_v2_extension_t verifying_ext{};
+    mavlink_msg_v2_extension_decode(&verifying_msg, &verifying_ext);
+    EXPECT_EQ(verifying_msg.len, 60);
+    EXPECT_EQ(ReadLe<uint8_t>(verifying_ext.payload, 52), 1U);
+    EXPECT_EQ(ReadLe<uint8_t>(verifying_ext.payload, 53), 0U);
+    EXPECT_EQ(ReadLe<uint8_t>(verifying_ext.payload, 54), 1U);
+
+    // 仅变化 freeze_stage 与 recover_count（active_warning_bits 仍为 bit14），
+    // 在 5s 周期内必须立即触发事件下行。
+    mission.header.sequence = 42;
+    mission.estimator_freeze_stage = 4;   // kPermanentLock（永久锁死）
+    mission.estimator_recover_count = 2;  // 已用 2 次自愈额度
+    ASSERT_TRUE(mission_status.Publish(
+        std::make_shared<const common::MissionStatus>(mission)).accepted);
+
+    mavlink_message_t locked_msg{};
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            if (message.msgid != MAVLINK_MSG_ID_V2_EXTENSION) {
+                return false;
+            }
+            mavlink_v2_extension_t extension{};
+            mavlink_msg_v2_extension_decode(&message, &extension);
+            return extension.message_type == kMissionStatusMessageType &&
+                   ReadLe<uint32_t>(extension.payload, 1) == 42U;
+        }, 800ms, &locked_msg));
+    mavlink_v2_extension_t locked_ext{};
+    mavlink_msg_v2_extension_decode(&locked_msg, &locked_ext);
+    EXPECT_EQ(ReadLe<uint8_t>(locked_ext.payload, 52), 4U);
+    EXPECT_EQ(ReadLe<uint8_t>(locked_ext.payload, 53), 2U);
+    link.Stop();
+}
+
+// 2026-12-10：限频转发 PX4 下视测距雷达 DISTANCE_SENSOR(132)，米→厘米准确转换；
+// distance_valid=false 时不伪造 0 m 帧。
+TEST(GroundStationLinkTest, ForwardsDistanceSensorReadingToGroundStation) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.distance_sensor_send_interval = 100ms;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    ASSERT_TRUE(link.Start());
+
+    common::FlightStateSnapshot no_radar;
+    no_radar.connected = true;
+    no_radar.distance_valid = false;
+    ASSERT_TRUE(flight_state.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(no_radar)).accepted);
+    EXPECT_FALSE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            return message.msgid == MAVLINK_MSG_ID_DISTANCE_SENSOR;
+        }, 250ms))
+        << "未收到有效雷达读数（distance_valid=false）时不得伪造 132 报文";
+
+    common::FlightStateSnapshot with_radar;
+    with_radar.connected = true;
+    with_radar.distance_valid = true;
+    with_radar.distance_m = 0.11f;
+    with_radar.distance_min_m = 0.10f;
+    with_radar.distance_max_m = 30.0f;
+    with_radar.distance_type = MAV_DISTANCE_SENSOR_RADAR;
+    with_radar.distance_orientation = MAV_SENSOR_ROTATION_PITCH_270;
+    with_radar.distance_signal_quality = 92;
+    ASSERT_TRUE(flight_state.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(with_radar)).accepted);
+
+    mavlink_message_t radar_msg{};
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& message) {
+            return message.msgid == MAVLINK_MSG_ID_DISTANCE_SENSOR;
+        }, 800ms, &radar_msg));
+    mavlink_distance_sensor_t decoded{};
+    mavlink_msg_distance_sensor_decode(&radar_msg, &decoded);
+    EXPECT_EQ(decoded.current_distance, 11U);
+    EXPECT_EQ(decoded.min_distance, 10U);
+    EXPECT_EQ(decoded.max_distance, 3000U);
+    EXPECT_EQ(decoded.type, MAV_DISTANCE_SENSOR_RADAR);
+    EXPECT_EQ(decoded.orientation, MAV_SENSOR_ROTATION_PITCH_270);
+    EXPECT_EQ(decoded.signal_quality, 92U);
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

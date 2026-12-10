@@ -1253,7 +1253,15 @@ private:
                 warnings |= kWarningNavigationUnavailable;
             }
             SetWarnings(warnings);
-            if (now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+            const uint8_t cur_freeze_stage =
+                static_cast<uint8_t>(estimator_freeze_stage_);
+            const uint8_t cur_recover_count = static_cast<uint8_t>(
+                std::min<uint32_t>(estimator_recover_count_, 255U));
+            const bool freeze_meta_changed =
+                cur_freeze_stage != last_published_freeze_stage_ ||
+                cur_recover_count != last_published_recover_count_;
+            if (freeze_meta_changed ||
+                now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
                 PublishStatus(now_ms);
             }
             return;
@@ -1420,7 +1428,15 @@ private:
             warnings |= kWarningTargetOutsideFence;
         }
         SetWarnings(warnings);
-        if (now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+        const uint8_t cur_freeze_stage =
+            static_cast<uint8_t>(estimator_freeze_stage_);
+        const uint8_t cur_recover_count = static_cast<uint8_t>(
+            std::min<uint32_t>(estimator_recover_count_, 255U));
+        const bool freeze_meta_changed =
+            cur_freeze_stage != last_published_freeze_stage_ ||
+            cur_recover_count != last_published_recover_count_;
+        if (freeze_meta_changed ||
+            now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
             PublishStatus(now_ms);
         }
     }
@@ -7784,9 +7800,15 @@ private:
         status.header.health = 1;
         status.control_source = last_intent_control_source_;
         status.control_authority = HasControlAuthority(now_ms) ? 1U : 0U;
+        status.estimator_freeze_stage =
+            static_cast<uint8_t>(estimator_freeze_stage_);
+        status.estimator_recover_count = static_cast<uint8_t>(
+            std::min<uint32_t>(estimator_recover_count_, 255U));
         status.interception_authorized = false;
         (void)status_output_.Publish(std::make_shared<const common::MissionStatus>(status));
         last_status_publish_ms_ = now_ms;
+        last_published_freeze_stage_ = status.estimator_freeze_stage;
+        last_published_recover_count_ = status.estimator_recover_count;
         PublishFenceStatus(now_ms);
     }
 
@@ -8113,6 +8135,8 @@ private:
     };
     EstimatorFreezeStage estimator_freeze_stage_ = EstimatorFreezeStage::kNone;
     uint32_t estimator_recover_count_ = 0;  ///< 本架次已消耗的自愈返航次数（上限默认 2）
+    uint8_t last_published_freeze_stage_ = 0;
+    uint8_t last_published_recover_count_ = 0;
     uint64_t recover_verify_started_ms_ = 0;
     uint64_t recover_stable_since_ms_ = 0;
     bool recover_prev_local_valid_ = false;

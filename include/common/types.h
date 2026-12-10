@@ -928,6 +928,12 @@ struct MissionStatus {
     uint16_t zone_id = 0;                      ///< 当前生效围栏区域编号
     uint16_t zone_version = 0;                 ///< 当前生效围栏区域版本
     uint8_t fence_state = 0;                   ///< 见 FenceState；0=正常
+    /// 65013 估计器保护自愈扩展（2026-12-10，占用原保留区 offset 52~53，帧长仍 60）：
+    /// 0=正常(kNone) 1=悬停复核中(kVerifying) 2=复核通过待65020返航(kReadyForCommand)
+    /// 3=重进Offboard中(kReenteringOffboard) 4=永久锁死HOLD(kPermanentLock)。
+    uint8_t estimator_freeze_stage = 0;
+    /// 本架次已消耗的自愈返航次数（0~255；默认上限 2）。
+    uint8_t estimator_recover_count = 0;
 };
 
 /// 围栏区域类型（65018 下发）。

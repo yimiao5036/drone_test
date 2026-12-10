@@ -285,6 +285,7 @@ void GroundStationLinkConfig::Validate() const {
         extended_state_send_interval.count() <= 0 ||
         system_status_send_interval.count() <= 0 ||
         battery_send_interval.count() <= 0 || home_send_interval.count() <= 0 ||
+        distance_sensor_send_interval.count() <= 0 ||
         health_status_send_interval.count() <= 0 ||
         mission_status_send_interval.count() <= 0) {
         throw std::invalid_argument("地面站链路发送周期和心跳超时必须为正数");
@@ -599,6 +600,7 @@ private:
         std::chrono::steady_clock::time_point system_status;
         std::chrono::steady_clock::time_point battery;
         std::chrono::steady_clock::time_point home;
+        std::chrono::steady_clock::time_point distance_sensor;
     };
 
     // 进入串口重连：关闭端口、摘掉连接状态并准备按间隔重开。
@@ -669,7 +671,7 @@ private:
     // 心跳/时间同步超时检查 → 各类遥测按各自截止时间发送。
     void WorkerLoop() {
         const auto now = std::chrono::steady_clock::now();
-        Deadlines deadlines{now, now, now, now, now, now, now, now, now, now, now, now};
+        Deadlines deadlines{now, now, now, now, now, now, now, now, now, now, now, now, now};
         std::array<uint8_t, 512> read_buffer{};
 
         while (running_.load(std::memory_order_acquire)) {
@@ -766,6 +768,9 @@ private:
                       [&] { return SendBatteryStatus(state); });
             SendIfDue(current, deadlines.home, config_.home_send_interval,
                       [&] { return SendHomePosition(state); });
+            SendIfDue(current, deadlines.distance_sensor,
+                      config_.distance_sensor_send_interval,
+                      [&] { return SendDistanceSensor(state); });
         }
     }
 
@@ -851,7 +856,13 @@ private:
                                // v3 围栏字段变化同样立即下行（地面站据此更新图层与告警）。
                                next.zone_id != latest_mission_status_->zone_id ||
                                next.zone_version != latest_mission_status_->zone_version ||
-                               next.fence_state != latest_mission_status_->fence_state;
+                               next.fence_state != latest_mission_status_->fence_state ||
+                               // 2026-12-10：估计器冻结复核子阶段与自愈次数变化立即下行，
+                               // 避免地面站在“悬停复核中”与“永久锁死 HOLD”间延迟感知。
+                               next.estimator_freeze_stage !=
+                                   latest_mission_status_->estimator_freeze_stage ||
+                               next.estimator_recover_count !=
+                                   latest_mission_status_->estimator_recover_count;
             latest_mission_status_ = next;
             if (event) {
                 (void)SendMissionStatus(next);
@@ -2173,6 +2184,10 @@ private:
         WriteLe<uint16_t>(payload, 28, mission.zone_id);
         WriteLe<uint16_t>(payload, 30, mission.zone_version);
         WriteLe<uint8_t>(payload, 50, mission.fence_state);
+        // 2026-12-10：估计器冻结复核子阶段与已用自愈次数，占用原保留区 offset 52~53，
+        // payload_len 仍固定 60，旧地面站忽略即可。
+        WriteLe<uint8_t>(payload, 52, mission.estimator_freeze_stage);
+        WriteLe<uint8_t>(payload, 53, mission.estimator_recover_count);
         // 保留尾字节非零，确保 MAVLink V2_EXTENSION 短帧 payload_len 固定为60。
         WriteLe<uint8_t>(payload, 54, kFrameLengthMarker);
         return SendStatusExtension(kMissionStatusMessageType, payload);
@@ -2876,6 +2891,31 @@ private:
                 message, state.home_lat_1e7, state.home_lon_1e7,
                 state.home_altitude_mm, 0.f, 0.f, 0.f, quaternion.data(), 0.f, 0.f,
                 0.f, 0);
+        });
+    }
+
+    // DISTANCE_SENSOR（132）：限频透传 PX4 下视测距雷达读数，单位换算为厘米；
+    // 未收到有效测距帧（distance_valid=false）时不发送，避免向地面站伪造 0 m。
+    bool SendDistanceSensor(const common::FlightStateSnapshot& state) {
+        if (!state.distance_valid || !std::isfinite(state.distance_m)) {
+            return false;
+        }
+        const uint16_t min_cm = ClampRounded<uint16_t>(
+            state.distance_min_m, 100.f, 0, UINT16_MAX);
+        const uint16_t max_cm = ClampRounded<uint16_t>(
+            state.distance_max_m, 100.f, 0, UINT16_MAX);
+        const uint16_t current_cm = ClampRounded<uint16_t>(
+            state.distance_m, 100.f, 0, UINT16_MAX);
+        const std::array<float, 4> quaternion{0.f, 0.f, 0.f, 0.f};
+        return EncodeAndWrite([this, &state, min_cm, max_cm, current_cm,
+                               &quaternion](mavlink_status_t* status,
+                                            mavlink_message_t* message) {
+            return mavlink_msg_distance_sensor_pack_status(
+                config_.aircraft_system_id, config_.aircraft_component_id, status,
+                message, static_cast<uint32_t>(MonotonicMs()), min_cm, max_cm,
+                current_cm, state.distance_type, 0, state.distance_orientation,
+                UINT8_MAX, 0.f, 0.f, quaternion.data(),
+                state.distance_signal_quality);
         });
     }
 

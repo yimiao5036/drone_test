@@ -10292,6 +10292,15 @@ TEST(MissionStateMachineTest,
     };
 
     machine.ForceStateForTest(common::MissionState::kGpsApproach);
+    auto status_sub = machine.StatusOutput().Subscribe(
+        32, common::Topic<common::MissionStatus>::OverflowPolicy::kDropOldest);
+    auto latest_status = [&]() -> std::optional<common::MissionStatus> {
+        std::optional<common::MissionStatus> last;
+        while (auto s = status_sub.TryTake()) {
+            last = **s;
+        }
+        return last;
+    };
     std::this_thread::sleep_for(120ms);
 
     // 跑满 2 次自愈返航循环（第 1 次和第 2 次都应被 65020 受理并恢复 Offboard）。
@@ -10322,6 +10331,13 @@ TEST(MissionStateMachineTest,
         }
         ASSERT_TRUE(machine.EstimatorDegraded())
             << "auto_recover_return=false 时未收到 65020 前应保持 HOLD";
+        {
+            const auto st = latest_status();
+            ASSERT_TRUE(st.has_value());
+            EXPECT_EQ(st->estimator_freeze_stage, 2U)
+                << "复核通过待 65020 阶段必须通过 65013 offset 52 上报 stage=2";
+            EXPECT_EQ(st->estimator_recover_count, round - 1U);
+        }
 
         // 下发 65020 主动返航 → 应回 kAccepted，随后 PX4 切回 6/0 解冻进 S12。
         common::MissionCommand cmd;
@@ -10358,6 +10374,26 @@ TEST(MissionStateMachineTest,
         ASSERT_FALSE(machine.EstimatorDegraded())
             << "第 " << round << " 次切回 Offboard 后应完成解冻";
         EXPECT_EQ(machine.CurrentState(), common::MissionState::kReturnHome);
+        {
+            // 等待决策线程完成本拍末尾 PublishStatus，消除线程竞态。
+            std::optional<common::MissionStatus> st;
+            const auto st_deadline = std::chrono::steady_clock::now() + 800ms;
+            while (std::chrono::steady_clock::now() < st_deadline) {
+                if (auto s = latest_status()) {
+                    st = s;
+                    if (st->estimator_freeze_stage == 0U &&
+                        st->estimator_recover_count == round) {
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(20ms);
+            }
+            ASSERT_TRUE(st.has_value());
+            EXPECT_EQ(st->estimator_freeze_stage, 0U)
+                << "自愈解冻后 stage 必须归 0";
+            EXPECT_EQ(st->estimator_recover_count, round)
+                << "已消耗的自愈次数必须通过 65013 offset 53 累加";
+        }
     }
 
     // 第 3 次触发保护：已达 max_recover_attempts=2 上限，直接永久锁死并拒绝 65020 返航。
@@ -10404,6 +10440,13 @@ TEST(MissionStateMachineTest,
     }
     EXPECT_TRUE(rejected) << "用满 2 次自愈额度后第 3 次触发必须永久锁死并拒绝 65020 返航";
     EXPECT_TRUE(machine.EstimatorDegraded());
+    {
+        const auto st = latest_status();
+        ASSERT_TRUE(st.has_value());
+        EXPECT_EQ(st->estimator_freeze_stage, 4U)
+            << "用满自愈额度后必须通过 65013 offset 52 上报 stage=4（永久锁死）";
+        EXPECT_EQ(st->estimator_recover_count, 2U);
+    }
     machine.Stop();
 }
 

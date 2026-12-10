@@ -539,6 +539,8 @@ communication::GroundStationLinkConfig ParseGroundStationConfig(
         rates, "battery", config.battery_send_interval);
     config.home_send_interval = ReadOptionalPositiveMilliseconds(
         rates, "home", config.home_send_interval);
+    config.distance_sensor_send_interval = ReadOptionalPositiveMilliseconds(
+        rates, "distance_sensor", config.distance_sensor_send_interval);
     // 2026-12-03 P2-1：健康/任务状态周期与其它遥测周期同在 `send_interval_ms` 读取。
     config.health_status_send_interval = ReadOptionalPositiveMilliseconds(
         rates, "health", config.health_status_send_interval);

@@ -167,6 +167,9 @@ struct GroundStationLinkConfig {
     std::chrono::milliseconds system_status_send_interval{1000};
     std::chrono::milliseconds battery_send_interval{1000};
     std::chrono::milliseconds home_send_interval{5000};
+    /// 下视测距雷达 DISTANCE_SENSOR(132) 下行周期（2026-12-10，默认 2 Hz）；
+    /// 仅在飞控快照 distance_valid=true 时发送，未接入雷达不发伪造 0。
+    std::chrono::milliseconds distance_sensor_send_interval{500};
     std::chrono::milliseconds health_status_send_interval{1000};
     std::chrono::milliseconds mission_status_send_interval{500};
     std::size_t flight_state_queue_capacity = 2;
