@@ -930,13 +930,15 @@ void EstimatorGuardConfig::Validate() const {
         throw std::invalid_argument(
             "estimator_guard.xy_jump_speed_margin_m 必须在 [0.0, 2.0]");
     }
-    // 两路高度不一致的允许偏差：气压受桨风 0.2~0.5 m 影响，正常飞行 GPS 垂直误差
-    // 1~2 m，低于 0.5 m 会常态误报；高于 10 m 则等于不再做两源交叉检查。
-    // （2026-11-19 修订：原 baro_divergence_m 改名，语义由"气压是基准"改为"只报不一致"）
-    if (!std::isfinite(height_mismatch_m) || height_mismatch_m < 0.5 ||
-        height_mismatch_m > 10.0) {
+    // 两路高度不一致的允许偏差：
+    // - height_mismatch_m（真气压 vs EKF）：2026-12-11 起允许 0（关闭切 HOLD，仅做节流观测告警；
+    //   适用于 EKF2_HGT_REF=0 气压主高飞控，避免高速前飞动压虚高误停任务）；非 0 时需在 [0.5, 10.0]。
+    // - radar_height_mismatch_m（低空雷达 vs EKF）：保留 [0.5, 10.0]，持续守护起降区防压地/悬空。
+    if (!std::isfinite(height_mismatch_m) ||
+        (height_mismatch_m != 0.0 &&
+         (height_mismatch_m < 0.5 || height_mismatch_m > 10.0))) {
         throw std::invalid_argument(
-            "estimator_guard.height_mismatch_m 必须在 [0.5, 10.0]");
+            "estimator_guard.height_mismatch_m 必须为 0（仅观测）或在 [0.5, 10.0]");
     }
     if (!std::isfinite(radar_height_mismatch_m) || radar_height_mismatch_m < 0.5 ||
         radar_height_mismatch_m > 10.0) {
@@ -1647,7 +1649,8 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.xy_jump_speed_margin_m = ReadOptionalNonNegativeDouble(
         estimator_guard, "xy_jump_speed_margin_m",
         config.estimator_guard.xy_jump_speed_margin_m);
-    config.estimator_guard.height_mismatch_m = ReadOptionalPositiveDouble(
+    // 2026-12-11：height_mismatch_m 允许 0（仅观测告警、不触发 L1 切 HOLD），用允许 0 的 helper。
+    config.estimator_guard.height_mismatch_m = ReadOptionalNonNegativeDouble(
         estimator_guard, "height_mismatch_m",
         config.estimator_guard.height_mismatch_m);
     config.estimator_guard.radar_height_mismatch_m = ReadOptionalPositiveDouble(

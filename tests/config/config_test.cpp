@@ -1600,7 +1600,7 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_speed_margin_m, 0.1);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 2.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_speed_margin_m, 0.3);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 3.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 0.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 2.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_compare_near_home_m, 10.0);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
@@ -1642,7 +1642,7 @@ TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaultsAndIgnoreLegacyEscape
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.8);
     // 未写的键仍是默认值。
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 2.0);
-    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 3.0);
+    EXPECT_DOUBLE_EQ(config.estimator_guard.height_mismatch_m, 0.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_compare_near_home_m, 10.0);
     EXPECT_EQ(config.estimator_guard.height_mismatch_hold.count(), 3000);
     EXPECT_EQ(config.estimator_guard.local_position_stale.count(), 1000);
@@ -1674,6 +1674,27 @@ TEST(ConfigTest, EstimatorGuardOutOfRangeRejected) {
     EXPECT_THROW((void)drone::config::LoadAppConfig(hold_path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(hold_path);
+
+    // height_mismatch_m 非 0 且低于 0.5m 拒绝；显式 0.0 与 3.0 均放行。
+    json baro_bad = ReadSourceConfig();
+    baro_bad["estimator_guard"] = json::object();
+    baro_bad["estimator_guard"]["height_mismatch_m"] = 0.2;
+    const auto baro_bad_path = WriteTemporaryConfig(
+        baro_bad, "drone_config_estimator_guard_baro_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(baro_bad_path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(baro_bad_path);
+
+    json baro_ok = ReadSourceConfig();
+    baro_ok["estimator_guard"] = json::object();
+    baro_ok["estimator_guard"]["height_mismatch_m"] = 3.0;
+    const auto baro_ok_path = WriteTemporaryConfig(
+        baro_ok, "drone_config_estimator_guard_baro_ok.json");
+    EXPECT_DOUBLE_EQ(
+        drone::config::LoadAppConfig(baro_ok_path.string(), "/opt/drone")
+            .estimator_guard.height_mismatch_m,
+        3.0);
+    std::filesystem::remove(baro_ok_path);
 
     // radar_height_mismatch_m 越界拒绝（下限 0.5m，上限 10.0m）。
     json radar_mismatch = ReadSourceConfig();

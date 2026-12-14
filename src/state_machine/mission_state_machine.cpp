@@ -162,10 +162,22 @@ constexpr uint32_t kReasonLandingDescent = 12;
 /// 仅在 PX4 处于 AUTO.LOITER(HOLD 4/3) 时预发悬停流以安全切回 Offboard(6/0) 执行 S12 返航。
 constexpr uint32_t kReasonEstimatorRecover = 13;
 /// S13a 低空水平漂移保护门限（冻结值、不进配置）：
-/// 相对高度 ≤ descend_slow_zone_m（3.5m）时，水平误差 > 1.0m 或地速 > 0.5m/s 即交 PX4。
-/// 宁可让 PX4 落，也不在低空画圈。
+/// 相对高度 ≤ descend_slow_zone_m（3.5m）时，水平误差 > 1.0m 或地速 > 0.5m/s
+/// 持续 500ms（防抖，避免瞬时速度波动或高空归中残余惯性误切）即交 PX4。
 constexpr double kLandingLowAltitudeDriftM = 1.0;
 constexpr double kLandingLowAltitudeDriftSpeedMps = 0.5;
+constexpr uint64_t kLandingLowAltitudeDriftHoldMs = 500;
+/// S13a 高空预归中参数（2026-12-11 实飞日志 0025 修复，冻结值）：
+/// S12 到达半径 2.0m 可能带着 1.5m 水平误差进入 S13a；若边降边水平拉齐，会把水平地速拉到
+/// 0.65~0.71m/s 并在刚过 3.5m 时撞上 0.5m/s 低空漂移门限。因此高空（>3.5m）进入 S13a 且
+/// 水平误差 >0.8m 时，先保持当前高度按 0.5m/s 归中到 ≤0.6m 且地速 ≤0.4m/s（上限 10s）再下降。
+constexpr double kLandingPreCenterStartM = 0.8;
+constexpr double kLandingPreCenterDoneM = 0.6;
+constexpr double kLandingPreCenterDoneSpeedMps = 0.4;
+constexpr double kLandingPreCenterSpeedMps = 0.5;
+constexpr uint64_t kLandingPreCenterTimeoutMs = 10000;
+/// `height_mismatch_m == 0` 仅观测模式下，空中解锁态真气压 AGL 与 EKF 相对高度偏差告警阈值（m）。
+constexpr double kBaroMismatchObsThresholdM = 3.0;
 /// S13a 控制权保持保护：连续 N 拍无法发布可用的下降意图
 /// （局部位置/高度基准/水平目标任一不可用，或引导点落在围栏外被控制器钳制）
 /// 即交 PX4。10 拍 × 100ms 决策周期 = 1s。
@@ -669,10 +681,21 @@ public:
             landing_.handover_alt_tolerance_m, landing_.handover_vz_mps,
             landing_.handover_horizontal_m, landing_.handover_hold.count(),
             landing_.descent_timeout.count());
-        // 估计器保护（2026-11-25 重构 + 2026-12-10 严谨判据与悬停自愈返航）：
+        // 估计器保护（2026-11-25 重构 + 2026-12-10 严谨判据与悬停自愈返航 + 2026-12-11 气压仅观测）：
+        std::string baro_guard_desc;
+        if (estimator_guard_.Thresholds().height_mismatch_m > 0.0) {
+            char buf[64] = {};
+            std::snprintf(buf, sizeof(buf), "真气压不一致>%.2fm@%llums",
+                          estimator_guard_.Thresholds().height_mismatch_m,
+                          static_cast<unsigned long long>(
+                              estimator_guard_.Thresholds().height_mismatch_hold_ms));
+            baro_guard_desc = buf;
+        } else {
+            baro_guard_desc = "真气压不一致=仅观测（0=不切HOLD）";
+        }
         SPDLOG_INFO(
             "估计器保护配置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
-            "雷达不一致>{:.2f}m@Home{:.0f}m内 真气压不一致>{:.2f}m@{}ms 局部位置超时>{}ms "
+            "雷达不一致>{:.2f}m@Home{:.0f}m内 {} 局部位置超时>{}ms "
             "故障位掩码=0x{:x} 必选可用位掩码=0x{:x} "
             "自愈返航={} 上限={}次 复核={}ms/总窗={}ms）",
             estimator_guard_enabled_
@@ -682,8 +705,7 @@ public:
             estimator_guard_.Thresholds().xy_jump_m,
             estimator_guard_.Thresholds().radar_height_mismatch_m,
             estimator_guard_cfg_.radar_compare_near_home_m,
-            estimator_guard_.Thresholds().height_mismatch_m,
-            estimator_guard_.Thresholds().height_mismatch_hold_ms,
+            baro_guard_desc,
             estimator_guard_.Thresholds().local_position_stale_ms,
             estimator_guard_.Thresholds().bad_estimator_flag_mask,
             estimator_guard_.Thresholds().required_estimator_flag_mask,
@@ -906,6 +928,8 @@ public:
         estimator_guard_.Reset();
         gps_glitch_obs_count_ = 0;
         last_gps_glitch_stamp_ms_ = 0;
+        baro_mismatch_obs_count_ = 0;
+        last_baro_mismatch_stamp_ms_ = 0;
         estimator_degraded_.store(false, std::memory_order_release);
         estimator_severity_.store(
             static_cast<uint8_t>(EstimatorSeverity::kOk),
@@ -1986,6 +2010,31 @@ private:
                     "{} state={} count={}",
                     FormatEstimatorDiag(flight),
                     MissionStateName(CurrentState()), gps_glitch_obs_count_);
+            }
+        }
+        // 裸气压 AGL vs EKF 观测日志（2026-12-11，仅在 height_mismatch_m==0 关闭切 HOLD 时打印）：
+        // 保留现场高速气流动压或气压漂移的可观测证据，但不打断任务。
+        if (flight.armed &&
+            estimator_guard_.Thresholds().height_mismatch_m <= 0.0 &&
+            (flight.local_position_time_ms == 0 ||
+             flight.local_position_time_ms != last_baro_mismatch_stamp_ms_)) {
+            const auto baro_agl = common::BaroAboveTakeoffM(flight);
+            const auto ekf_alt = common::EkfAboveTakeoffLockedM(flight);
+            if (baro_agl.has_value() && ekf_alt.has_value()) {
+                const double diff = std::fabs(*baro_agl - *ekf_alt);
+                if (diff > kBaroMismatchObsThresholdM) {
+                    last_baro_mismatch_stamp_ms_ = flight.local_position_time_ms;
+                    ++baro_mismatch_obs_count_;
+                    if (ShouldLogThrottled(baro_mismatch_obs_count_)) {
+                        SPDLOG_WARN(
+                            "真气压与 EKF 高度差异观测（仅记录，不切HOLD）: 差={:.2f}m "
+                            "{} {} state={} count={}",
+                            diff, FormatThreeHeights(flight, now_ms),
+                            FormatEstimatorDiag(flight),
+                            MissionStateName(CurrentState()),
+                            baro_mismatch_obs_count_);
+                    }
+                }
             }
         }
         const bool allow_radar_compare = IsNearTakeoffOrLanding(flight);
@@ -7345,6 +7394,9 @@ private:
         landing_descent_phase_ = false;
         landing_handover_hold_since_ms_ = 0;
         landing_intent_unusable_streak_ = 0;
+        landing_drift_since_ms_ = 0;
+        landing_pre_center_active_ = false;
+        landing_pre_center_done_ = true;
         landing_radar_locked_ = false;
         landing_radar_hold_valid_ = false;
         landing_radar_acquire_streak_ = 0;
@@ -7534,19 +7586,7 @@ private:
                     geo->relative_alt_m, reason_text);
             }
         }
-        // 3) 保护 2：低空水平漂移——宁可让 PX4 落，也不在低空画圈。
-        if (geo->relative_alt_m <= landing_.descend_slow_zone_m &&
-            (geo->horizontal_m > kLandingLowAltitudeDriftM ||
-             geo->ground_speed_mps > kLandingLowAltitudeDriftSpeedMps)) {
-            SPDLOG_WARN(
-                "S13a 低空水平漂移: 相对高度={:.2f}m 水平误差={:.2f}m "
-                "地速={:.2f}m/s（门限 {:.1f}m / {:.1f}m/s），立即交 PX4",
-                geo->relative_alt_m, geo->horizontal_m, geo->ground_speed_mps,
-                kLandingLowAltitudeDriftM, kLandingLowAltitudeDriftSpeedMps);
-            EnterLandingHandover();
-            return;
-        }
-        // 4) 超时兜底：到点即交 PX4。
+        // 3) 超时兜底：到点即交 PX4（置于预归中之前，防止强风下预归中绕过总超时）。
         if (!landing_descent_timeout_warned_ &&
             now_ms >= landing_descent_started_ms_ &&
             now_ms - landing_descent_started_ms_ >=
@@ -7557,6 +7597,87 @@ private:
                 now_ms - landing_descent_started_ms_, geo->relative_alt_m);
             EnterLandingHandover();
             return;
+        }
+        // 3.5) 高空水平预归中（2026-12-11）：S12 到达半径 2.0m 可能带着 1.5m 误差进入 S13a；
+        // 高空（>3.5m）且水平误差 >0.8m 时先保高按 0.5m/s 归中至 ≤0.6m 且地速 ≤0.4m/s 再下降，
+        // 避免边降边拉把地速推高到 0.65m/s 并在刚过 3.5m 时撞上低空漂移门限。
+        if (!landing_pre_center_done_) {
+            if (!landing_pre_center_active_) {
+                if (geo->relative_alt_m > landing_.descend_slow_zone_m &&
+                    geo->horizontal_m > kLandingPreCenterStartM) {
+                    landing_pre_center_active_ = true;
+                    landing_pre_center_started_ms_ = now_ms;
+                    landing_pre_center_hold_z_ =
+                        static_cast<double>(flight.local_z_m);
+                    SPDLOG_INFO(
+                        "S13a 先高空水平归中: 高度={:.2f}m 水平误差={:.2f}m(>{:.1f}m)，"
+                        "保持当前高度按 {:.2f}m/s 归中至 ≤{:.1f}m 再下降",
+                        geo->relative_alt_m, geo->horizontal_m,
+                        kLandingPreCenterStartM, kLandingPreCenterSpeedMps,
+                        kLandingPreCenterDoneM);
+                } else {
+                    landing_pre_center_done_ = true;
+                }
+            }
+            if (landing_pre_center_active_) {
+                const bool centered =
+                    geo->horizontal_m <= kLandingPreCenterDoneM &&
+                    geo->ground_speed_mps <= kLandingPreCenterDoneSpeedMps;
+                const bool below_slow_zone =
+                    geo->relative_alt_m <= landing_.descend_slow_zone_m;
+                const bool timed_out =
+                    now_ms >= landing_pre_center_started_ms_ &&
+                    now_ms - landing_pre_center_started_ms_ >=
+                        kLandingPreCenterTimeoutMs;
+                if (centered || below_slow_zone || timed_out) {
+                    landing_pre_center_active_ = false;
+                    landing_pre_center_done_ = true;
+                    if (timed_out) {
+                        SPDLOG_WARN(
+                            "S13a 高空水平归中超时（{}ms，水平误差={:.2f}m 地速={:.2f}m/s），"
+                            "转入受控下降",
+                            now_ms - landing_pre_center_started_ms_,
+                            geo->horizontal_m, geo->ground_speed_mps);
+                    } else {
+                        SPDLOG_INFO(
+                            "S13a 高空水平归中完成（高度={:.2f}m 水平误差={:.2f}m 地速={:.2f}m/s），"
+                            "开始受控下降",
+                            geo->relative_alt_m, geo->horizontal_m,
+                            geo->ground_speed_mps);
+                    }
+                } else {
+                    PublishLandingIntent(*geo, landing_pre_center_hold_z_,
+                                         kLandingPreCenterSpeedMps, now_ms);
+                    landing_intent_unusable_streak_ = 0;
+                    landing_drift_since_ms_ = 0;
+                    return;
+                }
+            }
+        }
+        // 4) 保护 2：低空水平漂移（带 500ms 连续防抖）——宁可让 PX4 落，也不在低空画圈。
+        const bool low_alt_drifting =
+            geo->relative_alt_m <= landing_.descend_slow_zone_m &&
+            (geo->horizontal_m > kLandingLowAltitudeDriftM ||
+             geo->ground_speed_mps > kLandingLowAltitudeDriftSpeedMps);
+        if (!low_alt_drifting) {
+            landing_drift_since_ms_ = 0;
+        } else {
+            if (landing_drift_since_ms_ == 0) {
+                landing_drift_since_ms_ = now_ms;
+            }
+            if (now_ms >= landing_drift_since_ms_ &&
+                now_ms - landing_drift_since_ms_ >=
+                    kLandingLowAltitudeDriftHoldMs) {
+                SPDLOG_WARN(
+                    "S13a 低空水平漂移（持续 {}ms）: 相对高度={:.2f}m 水平误差={:.2f}m "
+                    "地速={:.2f}m/s（门限 {:.1f}m / {:.1f}m/s），立即交 PX4",
+                    now_ms - landing_drift_since_ms_, geo->relative_alt_m,
+                    geo->horizontal_m, geo->ground_speed_mps,
+                    kLandingLowAltitudeDriftM,
+                    kLandingLowAltitudeDriftSpeedMps);
+                EnterLandingHandover();
+                return;
+            }
         }
         // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；
         // 推进速度走分段线性剖面（5.0→3.5m 线性过渡到低速档，1.8→1.2m 线性减速到 0.05m/s）。
@@ -7880,6 +8001,11 @@ private:
                 landing_handover_confirmed_ = false;
                 landing_handover_confirmed_logged_ = false;
                 landing_intent_unusable_streak_ = 0;
+                landing_drift_since_ms_ = 0;
+                landing_pre_center_active_ = false;
+                landing_pre_center_done_ = false;
+                landing_pre_center_started_ms_ = 0;
+                landing_pre_center_hold_z_ = 0.0;
                 landing_descent_timeout_warned_ = false;
                 landing_height_source_logged_ = false;
                 landing_radar_locked_ = false;
@@ -8356,6 +8482,9 @@ private:
     /// PX4 bit10 GPS_GLITCH 单帧拒收观测节流计数与去重时间戳（仅观测日志，不冻结）。
     uint64_t gps_glitch_obs_count_ = 0;
     uint64_t last_gps_glitch_stamp_ms_ = 0;
+    /// 裸气压 AGL vs EKF 差异观测节流计数与去重时间戳（height_mismatch_m==0 仅观测日志）。
+    uint64_t baro_mismatch_obs_count_ = 0;
+    uint64_t last_baro_mismatch_stamp_ms_ = 0;
     /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
     const config::MissionConfig mission_;
     /// 起飞前门禁配置（preflight_gate 节，2026-11-18 H 项；构造注入）。
@@ -8524,6 +8653,13 @@ private:
     bool landing_handover_confirmed_logged_ = false;  ///< "交段确认"日志只打一次
     /// 保护 3（控制权保持）：连续"无法发布可用下降意图"的拍数。
     uint64_t landing_intent_unusable_streak_ = 0;
+    /// 保护 2（低空水平漂移）：连续超限起点（0=当前未超限），满 500ms 才交 PX4。
+    uint64_t landing_drift_since_ms_ = 0;
+    /// S13a 高空预归中状态（进入 S13a 时复位，高空 >3.5m 且误差 >0.8m 时先保高归中）。
+    bool landing_pre_center_active_ = false;
+    bool landing_pre_center_done_ = false;
+    uint64_t landing_pre_center_started_ms_ = 0;
+    double landing_pre_center_hold_z_ = 0.0;
     bool landing_descent_timeout_warned_ = false;  ///< 超时告警只打一次
     /// 高度源首次说明：每段降落只打一条"这次用的哪个高度源"。
     bool landing_height_source_logged_ = false;

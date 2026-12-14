@@ -257,7 +257,8 @@ EstimatorGuardResult EstimatorGuard::Update(
                 mismatch = divergence > thresholds_.radar_height_mismatch_m;
             }
         }
-        if (compare_source == HeightCompareSource::kNone) {
+        if (compare_source == HeightCompareSource::kNone &&
+            thresholds_.height_mismatch_m > 0.0) {
             if (const auto baro_agl = common::BaroAboveTakeoffM(state);
                 baro_agl.has_value()) {
                 compare_source = HeightCompareSource::kBaroVsEkf;

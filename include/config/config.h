@@ -297,8 +297,10 @@ struct EstimatorGuardConfig {
 
     // ---- L1 持续型高度不一致判据（允许被 L2 升级）----
     /// 高空/远离 Home 回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
-    /// 2026-12-10 放宽到 3.0 m，兼容普通 GNSS 垂直波动且不受外场非平坦地形影响。
-    double height_mismatch_m = 3.0;
+    /// 2026-12-11（实飞日志 0025，飞控已切 EKF2_HGT_REF=0 气压主高）：默认置 0（仅节流告警观测，
+    /// 不触发 L1 切 HOLD，避免高速前飞气流动压导致裸气压虚高 4~5 m 误打断任务）；
+    /// 需要对 GNSS 主高飞控启用真气压兜底时，可显式配置为 [0.5, 10.0]。
+    double height_mismatch_m = 0.0;
     /// Home 附近 / 降落段雷达优先高度不一致门限（m）：仅在起降区平坦范围启用。
     double radar_height_mismatch_m = 2.0;
     /// 允许使用雷达 AGL 与 EKF 相对起飞高度交叉校验的距 Home 水平半径（m）。

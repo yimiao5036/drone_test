@@ -120,8 +120,57 @@ TEST(EstimatorGuardTest, 局部位置遥测超时默认1000ms判L2故障) {
     EXPECT_EQ(result.issue, EstimatorIssue::kLocalPositionStale);
 }
 
-TEST(EstimatorGuardTest, 无雷达时真气压与EKF不一致超3_0m持续三秒命中L1) {
-    EstimatorGuard guard;
+TEST(EstimatorGuardTest, 默认裸气压不一致不触发L1但起降区雷达与L2照常保护) {
+    common::RadarGateParams gate;
+    gate.enabled = true;
+    gate.min_signal_quality = 30;
+    gate.stale_ms = 200;
+
+    // 1) 默认 height_mismatch_m=0.0：高速前飞裸气压虚高 4.4m（实飞 0025 复现）持续 5s 不触发 L1。
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        for (int i = 0; i < 50; ++i) {
+            auto state = NormalState(stamp);
+            state.local_z_m = -6.9f;           // EKF 6.9m
+            state.baro_monotonic_m = 501.3f;   // 裸气压 AGL = 11.3m（差 4.4m）
+            EXPECT_FALSE(guard.Update(state, stamp, true, gate,
+                                      /*allow_radar_compare=*/false).degraded);
+            stamp += 100;
+        }
+    }
+
+    // 2) 起降区低空雷达不一致（>2.0m 持续 3s）仍正常触发 L1 kHeightWarning。
+    {
+        EstimatorGuard guard;
+        uint64_t stamp = 1000;
+        EstimatorGuardResult hit;
+        for (int i = 0; i < 40; ++i) {
+            auto state = NormalState(stamp);
+            state.local_z_m = -4.0f;
+            state.distance_valid = true;
+            state.distance_time_valid = true;
+            state.distance_time_ms = stamp;
+            state.distance_m = 1.5f;  // 差 2.5m > 2.0m
+            state.distance_min_m = 0.2f;
+            state.distance_max_m = 8.0f;
+            state.distance_orientation = common::kDistanceOrientationDownward;
+            hit = guard.Update(state, stamp, true, gate, /*allow_radar_compare=*/true);
+            if (hit.degraded) {
+                break;
+            }
+            stamp += 100;
+        }
+        ASSERT_TRUE(hit.degraded);
+        EXPECT_EQ(hit.severity, EstimatorSeverity::kHeightWarning);
+        EXPECT_EQ(hit.height_compare_source, HeightCompareSource::kRadarVsEkf);
+    }
+}
+
+TEST(EstimatorGuardTest, 无雷达时显式开启真气压3_0m持续三秒命中L1) {
+    EstimatorGuardThresholds thresholds;
+    thresholds.height_mismatch_m = 3.0;
+    EstimatorGuard guard(thresholds);
     uint64_t stamp = 1000;
     // 先验证 2.8m（<= 默认 3.0m 门限）持续 4s 不会误报（兼容普通 GNSS 2m CEP 波动）。
     for (int i = 0; i < 40; ++i) {
@@ -151,7 +200,9 @@ TEST(EstimatorGuardTest, 无雷达时真气压与EKF不一致超3_0m持续三秒
 }
 
 TEST(EstimatorGuardTest, 高度不一致只报差值不判谁坏) {
-    EstimatorGuard guard;
+    EstimatorGuardThresholds thresholds;
+    thresholds.height_mismatch_m = 3.0;
+    EstimatorGuard guard(thresholds);
     uint64_t stamp = 1000;
     EstimatorGuardResult last;
     for (int i = 0; i < 40; ++i) {
@@ -207,9 +258,11 @@ TEST(EstimatorGuardTest, 低空雷达有效时优先使用2_0m门限不可用时
         EXPECT_NEAR(hit.magnitude, 2.5, 0.01);
     }
 
-    // 2) 雷达超量程/过期（不可用）：回退真气压 3.0m 门限（差 2.8m 不触发，差 3.5m 触发 kBaroVsEkf）。
+    // 2) 雷达超量程/过期（不可用）：显式启用真气压 3.0m 门限（差 2.8m 不触发，差 3.5m 触发 kBaroVsEkf）。
     {
-        EstimatorGuard guard;
+        EstimatorGuardThresholds thresholds;
+        thresholds.height_mismatch_m = 3.0;
+        EstimatorGuard guard(thresholds);
         uint64_t stamp = 1000;
         for (int i = 0; i < 40; ++i) {
             auto state = NormalState(stamp);
@@ -293,7 +346,9 @@ TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级�
 
     // 1) L1 → L2（EKF 单拍跳变升级）
     {
-        EstimatorGuard guard;
+        EstimatorGuardThresholds thresholds;
+        thresholds.height_mismatch_m = 3.0;
+        EstimatorGuard guard(thresholds);
         uint64_t stamp = 1000;
         trigger_l1(guard, stamp);
         stamp += 40;
@@ -307,7 +362,9 @@ TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级�
 
     // 2) L1 → L2（ESTIMATOR_STATUS.flags 升级）
     {
-        EstimatorGuard guard;
+        EstimatorGuardThresholds thresholds;
+        thresholds.height_mismatch_m = 3.0;
+        EstimatorGuard guard(thresholds);
         uint64_t stamp = 1000;
         trigger_l1(guard, stamp);
         stamp += 100;
@@ -321,7 +378,9 @@ TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级�
 
     // 3) L1 → L2（warn_statustext 升级，且不会被普通 INFO statustext 干扰）
     {
-        EstimatorGuard guard;
+        EstimatorGuardThresholds thresholds;
+        thresholds.height_mismatch_m = 3.0;
+        EstimatorGuard guard(thresholds);
         uint64_t stamp = 1000;
         trigger_l1(guard, stamp);
         stamp += 100;
@@ -564,7 +623,9 @@ TEST(EstimatorGuardTest, 判据文案非空且可读) {
 // 使 home.z - local_z 表面上等于 9.6m。交叉校验必须以 takeoff_ref_local_z_m 对齐，
 // 不被 home_local_z_m 平移掩盖，持续 3s 命中 L1。
 TEST(EstimatorGuardTest, 空中Home重设平移不掩盖真气压与EKF起飞基准分歧) {
-    EstimatorGuard guard;
+    EstimatorGuardThresholds thresholds;
+    thresholds.height_mismatch_m = 3.0;
+    EstimatorGuard guard(thresholds);
     uint64_t stamp = 1000;
     EstimatorGuardResult hit;
     for (int i = 0; i < 40; ++i) {

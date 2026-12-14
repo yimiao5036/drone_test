@@ -2448,6 +2448,7 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
 TEST(MissionStateMachineTest, Landing_HeightMismatchHandledByEstimatorGuardToHold) {
     auto config = MakeLandingDescentTestConfig();
     config.estimator_guard.enabled = true;
+    config.estimator_guard.height_mismatch_m = 3.0;
     config.estimator_guard.height_mismatch_hold = 300ms;
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
@@ -9309,6 +9310,7 @@ state_machine::MissionStateMachineConfig MakeHoldGuardTestConfig(
     state_machine::MissionStateMachineConfig config;
     config.test_hooks_enabled = true;
     config.estimator_guard.enabled = true;
+    config.estimator_guard.height_mismatch_m = 3.0;
     config.estimator_guard.height_mismatch_hold = 300ms;
     config.return_home.command_retry = retry_ms;
     config.fence.zone_cache_path.clear();
@@ -10670,6 +10672,122 @@ TEST(MissionStateMachineTest,
     }
     EXPECT_TRUE(degraded_to_baro)
         << "雷达连续失效 ≥5 拍后必须退化回气压 AGL（target_z=-0.7m）";
+    machine.Stop();
+}
+
+// 回归测试（2026-12-11 实飞日志 0025）：默认配置下（height_mismatch_m=0，飞控气压主高），
+// 巡航/接近段裸气压因高速气流动压虚高 4.4m 不得触发 L1 切 HOLD 冻结任务（仅打观测告警）。
+TEST(MissionStateMachineTest, EstimatorGuard_DefaultBaroMismatchDoesNotFreezeMission) {
+    auto config = MakeHoldGuardTestConfig();
+    config.estimator_guard.height_mismatch_m = 0.0;  // 验证生产默认值：气压仅观测
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 连续 800ms（远超 300ms hold）喂入“真气压 11.3m vs EKF 6.9m（差 4.4m）”的快照。
+    for (int i = 0; i < 16; ++i) {
+        auto flight = MakeEstimatorGuardFlight(-6.9f, TestMonotonicMs());
+        flight.baro_monotonic_m = 111.3f;  // 相对 100m 基准 = 11.3m
+        ASSERT_TRUE(PublishFlight(flight_topic, flight));
+        std::this_thread::sleep_for(50ms);
+    }
+    EXPECT_FALSE(machine.EstimatorDegraded())
+        << "默认 height_mismatch_m=0 时裸气压虚高不得冻结任务或切 HOLD";
+    EXPECT_TRUE(sender.History().empty());
+    machine.Stop();
+}
+
+// 回归测试（2026-12-11 实飞日志 0025）：
+// 1) 高空（6.5m）带着 1.5m 水平误差进入 S13a 时，必须先保高按 0.5m/s 水平归中，不得边急降边拉水平；
+// 2) 归中到 ≤0.6m 且地速 ≤0.4m/s 后，立即切入正常受控下降（target_z 指向 1.2m）；
+// 3) 低空（≤3.5m）偶发 <500ms 的瞬时速度超限不误切 AUTO.LAND，持续 ≥500ms 才触发交段。
+TEST(MissionStateMachineTest,
+     Landing_S13aPreCentersAtAltitudeBeforeDescendingAndDebouncesLowAltDrift) {
+    auto config = MakeLandingDescentTestConfig();
+    config.radar.enabled = false;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_sub = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto make_snap = [](float x, float y, float z, float vx) {
+        auto flight = MakeReturnHomeFlight(x, y, z);
+        flight.vx_mps = vx;
+        flight.vy_mps = 0.f;
+        flight.vz_mps = 0.f;
+        flight.home_local_z_valid = true;
+        flight.home_local_z_m = 0.f;
+        return flight;
+    };
+
+    // 1) 高度 6.5m，水平距 Home 1.5m（>0.8m）进入 S13a：应先保高（target_z=-6.5m）按 0.5m/s 归中。
+    ASSERT_TRUE(PublishFlight(flight_topic, make_snap(1.5f, 0.f, -6.5f, -0.3f)));
+    std::this_thread::sleep_for(120ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    bool saw_pre_center = false;
+    const auto pre_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < pre_deadline && !saw_pre_center) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(1.5f, 0.f, -6.5f, -0.3f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            EXPECT_NEAR((*msg)->target_z, -6.5f, 0.05f)
+                << "高空预归中阶段必须保持当前高度，不得过早开始下降";
+            EXPECT_NEAR((*msg)->max_speed_mps, 0.5f, 0.02f)
+                << "高空预归中水平限速应为 0.5m/s";
+            saw_pre_center = true;
+        }
+    }
+    ASSERT_TRUE(saw_pre_center);
+
+    // 2) 水平收敛到 0.4m、地速 0.2m/s：退出预归中，开始正常下降（target_z=-1.2m，限速 0.8m/s）。
+    while (intent_sub.TryTake().has_value()) {
+    }
+    bool saw_descent = false;
+    const auto desc_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < desc_deadline && !saw_descent) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -6.5f, -0.2f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            if (std::fabs((*msg)->target_z - (-1.2f)) < 0.05f) {
+                EXPECT_NEAR((*msg)->max_speed_mps, 0.8f, 0.02f);
+                saw_descent = true;
+            }
+        }
+    }
+    ASSERT_TRUE(saw_descent) << "高空归中完成后必须转入受控下降";
+
+    // 3) 降到 3.0m 低空：200ms 瞬时地速 0.65m/s（<500ms 防抖）不得误切 AUTO.LAND。
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -3.0f, 0.65f)));
+        std::this_thread::sleep_for(80ms);
+    }
+    ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -3.0f, 0.2f)));
+    std::this_thread::sleep_for(200ms);
+    EXPECT_TRUE(sender.History().empty())
+        << "低空偶发短时速度波动（<500ms）不得提前交 PX4 AUTO.LAND";
+
+    // 4) 低空持续超限 ≥500ms（地速 0.65m/s > 0.5m/s）：正确触发保护 2 交 AUTO.LAND。
+    const auto drift_deadline = std::chrono::steady_clock::now() + 2000ms;
+    while (std::chrono::steady_clock::now() < drift_deadline &&
+           sender.History().empty()) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -3.0f, 0.65f)));
+        std::this_thread::sleep_for(80ms);
+    }
+    ASSERT_TRUE(WaitForCommand(sender, 176U, 500ms))
+        << "低空水平漂移持续 ≥500ms 必须交 PX4 AUTO.LAND";
     machine.Stop();
 }
 

@@ -101,8 +101,9 @@ struct EstimatorGuardThresholds {
     double xy_jump_m = 2.0;
     double xy_jump_speed_margin_m = 0.3;
     /// 高空/远离 Home 回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
-    /// 2026-12-10 放宽到 3.0 m，兼容普通 GNSS 正常波动。
-    double height_mismatch_m = 3.0;
+    /// 2026-12-11（实飞日志 0025，飞控已切 EKF2_HGT_REF=0 气压主高）：默认 0.0（关闭以裸气压触发
+    /// L1 切 HOLD，改由状态机打节流 WARN 观测日志，避免高速前飞动压误打断任务）；设为 >0 时恢复启用。
+    double height_mismatch_m = 0.0;
     /// Home 附近 / 降落段雷达优先高度不一致门限（m）：仅在起降区平坦范围启用。
     double radar_height_mismatch_m = 2.0;
     uint64_t height_mismatch_hold_ms = 3000;
