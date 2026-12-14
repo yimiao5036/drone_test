@@ -17,8 +17,9 @@ using common::RadarGateParams;
 using common::RadarRejectReason;
 
 // ---------------------------------------------------------------------------
-// P5「雷达接入」纯类型层（2026-11-18）：单一高度出口 `AboveTakeoffM()` 的退化链
-// （有效雷达 AGL → 气压 AGL → EKF 差分）与 `RadarAglM()` 的各类拒绝原因。
+// 「雷达接入」纯类型层（2026-11-18，2026-12-14 收口）：单一高度出口 `AboveTakeoffM()`
+// 的退化链为（有效雷达 AGL → EKF 差分）；裸气压只做交叉校验/诊断，不参与位置闭环。
+// 同时覆盖 `RadarAglM()` 的各类拒绝原因。
 //
 // 全部是头文件里的纯函数，不启线程、不依赖 Topic/状态机，因此可以逐条钉死语义：
 // - gate.enabled=false 时必须按 P5 之前的行为只用 EKF 差分（气压只做交叉校验）；
@@ -89,7 +90,7 @@ TEST(RadarHeightSourceTest, DisabledGateDoesNotFallBackToBaro) {
         << "回滚路径只认 EKF 差分，气压只做交叉校验，不得当选高度源";
 }
 
-// 雷达新鲜有效（orientation=25、读数在 (min,max) 内、quality=0）时优先于气压/EKF。
+// 雷达新鲜有效（orientation=25、读数在 (min,max) 内、quality=0）时优先于 EKF。
 TEST(RadarHeightSourceTest, FreshRadarWinsOverBaroAndEkf) {
     const FlightStateSnapshot state = MakeFlight();
     const auto height = AboveTakeoffM(state, 1000, MakeGate());
@@ -101,8 +102,9 @@ TEST(RadarHeightSourceTest, FreshRadarWinsOverBaroAndEkf) {
         << "雷达被用上时 reason 必须是 kNone";
 }
 
-// 过期（now - distance_time_ms > stale_ms）→ 退到气压 AGL，并如实给出 kStale。
-TEST(RadarHeightSourceTest, StaleRadarFallsBackToBaro) {
+// 过期（now - distance_time_ms > stale_ms）→ 退到 EKF 差分，并如实给出 kStale；
+// 同一快照的裸气压 AGL 虽有 7.0m，也绝不得回流成决策高度。
+TEST(RadarHeightSourceTest, StaleRadarFallsBackToEkfNotBaro) {
     FlightStateSnapshot state = MakeFlight();
     state.distance_time_ms = 1000;
 
@@ -112,8 +114,8 @@ TEST(RadarHeightSourceTest, StaleRadarFallsBackToBaro) {
 
     const auto height = AboveTakeoffM(state, 1201, MakeGate());
     ASSERT_TRUE(height.has_value());
-    EXPECT_EQ(height->source, HeightSource::kBaro);
-    EXPECT_DOUBLE_EQ(height->agl_m, 7.0);
+    EXPECT_EQ(height->source, HeightSource::kEkf);
+    EXPECT_DOUBLE_EQ(height->agl_m, 5.0);
     EXPECT_EQ(height->radar_reject, RadarRejectReason::kStale);
 }
 
@@ -136,7 +138,7 @@ TEST(RadarHeightSourceTest, RadarAgeBoundaryIsInclusive) {
 }
 
 // signal_quality==1 是 MAVLink 的 invalid 专用值（PX4 把驱动 quality==0 映射成 1），
-// 必须拒绝；随后退化到气压。
+// 必须拒绝；随后退化到 EKF（不得取气压 7.0m）。
 TEST(RadarHeightSourceTest, SignalQualityInvalidIsRejected) {
     FlightStateSnapshot state = MakeFlight();
     state.distance_signal_quality = common::kDistanceSignalQualityInvalid;
@@ -147,7 +149,8 @@ TEST(RadarHeightSourceTest, SignalQualityInvalidIsRejected) {
 
     const auto height = AboveTakeoffM(state, 1000, MakeGate());
     ASSERT_TRUE(height.has_value());
-    EXPECT_EQ(height->source, HeightSource::kBaro);
+    EXPECT_EQ(height->source, HeightSource::kEkf);
+    EXPECT_DOUBLE_EQ(height->agl_m, 5.0);
     EXPECT_EQ(height->radar_reject, RadarRejectReason::kSignalInvalid);
 }
 
@@ -198,7 +201,7 @@ TEST(RadarHeightSourceTest, WrongOrientationIsRejected) {
     EXPECT_EQ(reason, RadarRejectReason::kWrongOrientation);
 }
 
-// 从未收到过 DISTANCE_SENSOR（未装雷达/驱动没起来）→ kNoData，退到气压。
+// 从未收到过 DISTANCE_SENSOR（未装雷达/驱动没起来）→ kNoData，退到 EKF。
 TEST(RadarHeightSourceTest, NoDataIsRejectedWhenNoDistanceSensorEverSeen) {
     FlightStateSnapshot state = MakeFlight();
     state.distance_time_valid = false;
@@ -209,7 +212,8 @@ TEST(RadarHeightSourceTest, NoDataIsRejectedWhenNoDistanceSensorEverSeen) {
 
     const auto height = AboveTakeoffM(state, 1000, MakeGate());
     ASSERT_TRUE(height.has_value());
-    EXPECT_EQ(height->source, HeightSource::kBaro);
+    EXPECT_EQ(height->source, HeightSource::kEkf);
+    EXPECT_DOUBLE_EQ(height->agl_m, 5.0);
     EXPECT_EQ(height->radar_reject, RadarRejectReason::kNoData);
 }
 
@@ -257,7 +261,7 @@ TEST(RadarHeightSourceTest, QualityThresholdOnlyAppliesToMeasuredQuality) {
     EXPECT_EQ(reason, RadarRejectReason::kSignalInvalid);
 }
 
-// 三条高度源全部不可用 → nullopt。**绝不能返回 0**（0 会被上层当成"已落地"）。
+// 雷达与 EKF 都不可用 → nullopt。**绝不能返回 0**（0 会被上层当成"已落地"）。
 TEST(RadarHeightSourceTest, AllSourcesUnavailableReturnsNulloptNotZero) {
     FlightStateSnapshot state;  // 全空：无局部位置/基准/气压/测距
     const RadarGateParams gate = MakeGate();
@@ -268,7 +272,7 @@ TEST(RadarHeightSourceTest, AllSourcesUnavailableReturnsNulloptNotZero) {
 
     const auto height = AboveTakeoffM(state, 1000, gate);
     EXPECT_FALSE(height.has_value())
-        << "三条全不可用必须返回 nullopt，调用方按『高度不可用』处理";
+        << "雷达与 EKF 全不可用必须返回 nullopt，调用方按『高度不可用』处理";
 }
 
 // ekf_fallback 参数：传了就用调用方的基准，不传才用 EkfAboveTakeoffM(state)。
@@ -302,17 +306,30 @@ TEST(RadarHeightSourceTest, EkfFallbackParameterTakesPrecedence) {
     EXPECT_EQ(rollback->radar_reject, RadarRejectReason::kDisabled);
 }
 
-// 雷达不可用且气压缺失时继续退化到 EKF，并保留雷达拒绝原因（供 S13a 日志）。
-TEST(RadarHeightSourceTest, FallsThroughToEkfWhenBaroMissing) {
+// 雷达不可用且裸气压可用时仍直接选 EKF，并保留雷达拒绝原因（供 S13a 日志）。
+// 本用例刻意让气压 AGL=7.0m 与 EKF=5.0m 不同，防止旧的气压回退路径悄悄回归。
+TEST(RadarHeightSourceTest, StaleRadarUsesEkfEvenWhenBaroAvailable) {
     FlightStateSnapshot state = MakeFlight();
     state.distance_time_ms = 0;  // age = 1000ms > 200ms
-    state.baro_altitude_valid = false;
+    ASSERT_TRUE(common::BaroAboveTakeoffM(state).has_value());
 
     const auto height = AboveTakeoffM(state, 1000, MakeGate());
     ASSERT_TRUE(height.has_value());
     EXPECT_EQ(height->source, HeightSource::kEkf);
     EXPECT_DOUBLE_EQ(height->agl_m, 5.0);
     EXPECT_EQ(height->radar_reject, RadarRejectReason::kStale);
+}
+
+// 雷达不可用、EKF 也不可用但气压可用：必须返回 nullopt，绝不能把裸气压当兜底。
+TEST(RadarHeightSourceTest, UnavailableEkfDoesNotResurrectBaroAsDecisionSource) {
+    FlightStateSnapshot state = MakeFlight();
+    state.distance_time_ms = 0;       // 雷达过期
+    state.local_position_valid = false;  // EKF 差分不可用
+    ASSERT_TRUE(common::BaroAboveTakeoffM(state).has_value()) << "气压仍可作独立诊断";
+
+    const auto height = AboveTakeoffM(state, 1000, MakeGate());
+    EXPECT_FALSE(height.has_value())
+        << "2026-12-14 起 AboveTakeoffM 只允许 雷达→EKF，裸气压不得成为决策高度";
 }
 
 // ---------------------------------------------------------------------------

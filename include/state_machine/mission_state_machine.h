@@ -107,9 +107,10 @@ struct MissionStateMachineConfig {
     /// 构造期 `LandingConfig::Validate()` 兜底（程序化构造非法值 fail-fast）。
     config::LandingConfig landing;
     /// 估计器保护（estimator_guard 配置节，2026-11-25 重构）：
-    /// 每拍把最新飞行快照与雷达门禁参数喂给 `EstimatorGuard`（L1/L2 可升级两级），
-    /// 命中即锁存→ 置 65013 bit14、切 `AUTO.LOITER(4/3)`（HOLD 悬停，校验 ACK/模式）、
-    /// 停发一切控制意图并冻结任务推进（不自动返航/降落/上锁）。
+    /// 每拍把最新飞行快照与雷达门禁参数喂给 `EstimatorGuard`（L0 观测 / L1 可疑 /
+    /// L2 硬故障）：L1 仅首次记录 WARN（只告警、不抢控制，仍继续评估 L2）；
+    /// 只有 L2 命中才锁存→ 置 65013 bit14、切 `AUTO.LOITER(4/3)`（HOLD 悬停，
+    /// 校验 ACK/模式）、停发一切控制意图并冻结任务推进（不自动返航/降落/上锁）。
     /// `enabled=false` 是唯一回滚开关。
     config::EstimatorGuardConfig estimator_guard;
     /// 重置动作（mission 配置节，2026-11-17 降落与估计器保护 P4b）：
@@ -122,7 +123,7 @@ struct MissionStateMachineConfig {
     /// 才拒绝 → `kVibrationHigh`）。语义与"为什么振动不硬卡"见 `PreflightGateConfig`。
     config::PreflightGateConfig preflight_gate;
     /// 测距雷达（radar 配置节，2026-11-18 P5 软件侧）：`common::AboveTakeoffM()`
-    /// 是唯一取高度出口（雷达 AGL → 气压 AGL → EKF 差分），S13a 交段判据与
+    /// 是唯一取高度出口（雷达 AGL → EKF 差分；裸气压仅交叉校验/诊断），S13a 交段判据与
     /// S13b 落地确认都走它；`preflight_required=true` 时受理 65014 前还要求
     /// `DISTANCE_SENSOR` 有新鲜有效读数（`kRadarUnavailable`）。
     /// `enabled=false` 是回滚开关：高度出口行为与 P5 之前逐位一致（硬件未到时默认）。
@@ -270,14 +271,14 @@ public:
     uint64_t TransitionCount() const override;
     uint64_t ErrorCount() const override;
 
-    /// 估计器降级是否已锁存（测试/SITL 断言用，不参与控制决策）。
-    /// 判据命中（L1 或 L2）且**已注入命令接口**（控制运行）时为 true；只读运行只告警不冻结，
+    /// L2 严重故障冻结是否已锁存（测试/SITL 断言用，不参与控制决策）。
+    /// 仅 L2 命中且**已注入命令接口**时为 true；L1 可疑只告警、只读运行不冻结，
     /// 因此这里保持 false。锁存后只有「重置任务状态」（65020 type=2）或程序重启能清除。
     ///
     /// 非虚接口：只给具体实现与测试用，不扩张 `IMissionStateMachine` 契约。
     bool EstimatorDegraded() const;
 
-    /// 当前锁存的估计器保护级别（kOk / L1 kHeightWarning / L2 kFault；测试/SITL 断言用）。
+    /// 当前估计器预警/故障级别（kOk / L1 kHeightWarning 仅告警 / L2 kFault；测试/SITL 断言用）。
     EstimatorSeverity EstimatorGuardSeverity() const;
 
     /// PX4 重启等待是否进行中（P4b，2026-11-17；测试/SITL 断言用，不参与控制决策）。

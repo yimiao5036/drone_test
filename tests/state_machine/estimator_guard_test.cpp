@@ -376,7 +376,8 @@ TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级�
         EXPECT_EQ(upgraded.issue, EstimatorIssue::kEstimatorFlag);
     }
 
-    // 3) L1 → L2（warn_statustext 升级，且不会被普通 INFO statustext 干扰）
+    // 3) L1 期间出现自由文本告警：按信号分级仅为 L1 可疑证据，不得升级 L2，
+    //    已有 L1 判据保持不变，且不会被普通 INFO statustext 干扰。
     {
         EstimatorGuardThresholds thresholds;
         thresholds.height_mismatch_m = 3.0;
@@ -394,8 +395,8 @@ TEST(EstimatorGuardTest, L1预警后可被跳变或Flags或WarnStatustext升级�
         warn_state.warn_statustext_text = "[ekf2] primary EKF changed 0 -> 1";
         warn_state.warn_statustext_time_ms = stamp;
         const auto upgraded = guard.Update(warn_state, stamp, true);
-        EXPECT_EQ(upgraded.severity, EstimatorSeverity::kFault);
-        EXPECT_EQ(upgraded.issue, EstimatorIssue::kStatustext);
+        EXPECT_EQ(upgraded.severity, EstimatorSeverity::kHeightWarning);
+        EXPECT_EQ(upgraded.issue, EstimatorIssue::kHeightMismatch);
     }
 }
 
@@ -429,7 +430,7 @@ TEST(EstimatorGuardTest, 新息检验比不再判降级) {
     }
 }
 
-TEST(EstimatorGuardTest, PX4估计器告警文本触发但INFO不触发) {
+TEST(EstimatorGuardTest, PX4估计器告警文本仅判L1可疑且结构化硬故障仍可升级L2) {
     EstimatorGuard guard;
     auto info = NormalState(1000);
     info.statustext_valid = true;
@@ -438,8 +439,8 @@ TEST(EstimatorGuardTest, PX4估计器告警文本触发但INFO不触发) {
     info.statustext_time_ms = 1000;
     EXPECT_FALSE(guard.Update(info, 1000, true).degraded);
 
-    // 现场原文：severity=WARNING，含 "primary EKF changed ... (filter fault)"，
-    // 走独立高危缓冲 warn_statustext_*。
+    // 现场原文：severity=WARNING，含 "primary EKF changed ... (filter fault)"。
+    // 2026-12-14 信号分级：自由文本只作 L1 可疑证据，结构化状态正常时绝不切 HOLD。
     auto warning = NormalState(1100);
     warning.warn_statustext_valid = true;
     warning.warn_statustext_severity = 4;  // WARNING
@@ -447,8 +448,27 @@ TEST(EstimatorGuardTest, PX4估计器告警文本触发但INFO不触发) {
     warning.warn_statustext_time_ms = 1100;
     const auto result = guard.Update(warning, 1100, true);
     ASSERT_TRUE(result.degraded);
-    EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
+    EXPECT_EQ(result.severity, EstimatorSeverity::kHeightWarning);
     EXPECT_EQ(result.issue, EstimatorIssue::kStatustext);
+    EXPECT_NEAR(result.magnitude, 4.0, 0.01);
+
+    // 同一文本之后真正出现 ACCEL_ERROR：结构化硬故障仍必须把 L1 升级为 L2。
+    auto hard_fault = NormalState(1200);
+    hard_fault.estimator_status_valid = true;
+    hard_fault.estimator_flags = kEstimatorFlagAccelError;
+    const auto upgraded = guard.Update(hard_fault, 1200, true);
+    ASSERT_EQ(upgraded.severity, EstimatorSeverity::kFault);
+    EXPECT_EQ(upgraded.issue, EstimatorIssue::kEstimatorFlag);
+
+    // 大跳变/核心位缺失同样可直接独立判 L2，不依赖自由文本。
+    EstimatorGuard jump_guard;
+    auto base = NormalState(2000);
+    ASSERT_FALSE(jump_guard.Update(base, 2000, true).degraded);
+    auto jumped = NormalState(2040);
+    jumped.local_z_m = 9.f;
+    const auto jump = jump_guard.Update(jumped, 2040, true);
+    ASSERT_EQ(jump.severity, EstimatorSeverity::kFault);
+    EXPECT_EQ(jump.issue, EstimatorIssue::kVerticalJump);
 }
 
 TEST(EstimatorGuardTest, 判据锁存后不因恢复自动清除) {
@@ -653,38 +673,49 @@ TEST(EstimatorGuardTest, 空中Home重设平移不掩盖真气压与EKF起飞基
     EXPECT_NEAR(hit.magnitude, 4.99, 0.02);
 }
 
-// 回归（2026-12-14 审查 #1）：自愈返航解冻后重新武装必须保留 warn_statustext 水位。
-// 触发本次 L2 的旧告警文本仍留在 Px4Link 缓冲里（仅断连清空），若解冻时把水位归零，
-// 解冻后下一拍会再次命中同一条旧文本 → 自愈死循环直至额度耗尽永久锁死。
-TEST(EstimatorGuardTest, RearmAfterRecovery保留告警水位旧文本不再触发新告警仍可触发) {
+// 回归（2026-12-14）：自愈解冻重新武装必须保留 warn_statustext 水位，旧文本不得
+// 在解冻后重复产生 L1 预警。L2 由结构化 ACCEL_ERROR 触发，不由自由文本触发。
+TEST(EstimatorGuardTest, RearmAfterRecovery保留告警水位旧文本不重复预警新文本仍判L1) {
     EstimatorGuard guard;
     ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
 
     auto warning = NormalState(1100);
+    warning.estimator_status_valid = true;
+    warning.estimator_flags =
+        static_cast<uint16_t>(kEstimatorFlagRequiredCore | kEstimatorFlagAccelError);
     warning.warn_statustext_valid = true;
     warning.warn_statustext_severity = 4;  // WARNING
     warning.warn_statustext_text =
         "[ekf2] primary EKF changed 0 (filter fault) -> 1";
     warning.warn_statustext_time_ms = 1100;
-    const auto hit = guard.Update(warning, 1100, true);
-    ASSERT_EQ(hit.severity, EstimatorSeverity::kFault);
-    ASSERT_EQ(hit.issue, EstimatorIssue::kStatustext);
+    const auto l1 = guard.Update(warning, 1100, true);
+    ASSERT_EQ(l1.severity, EstimatorSeverity::kHeightWarning);
+    ASSERT_EQ(l1.issue, EstimatorIssue::kStatustext);
+    // 下一拍旧文本水位已消费，结构化 ACCEL_ERROR 仍命中并把 L1 升级为 L2。
+    auto fault_frame = warning;
+    fault_frame.local_position_time_ms = 1120;
+    const auto fault = guard.Update(fault_frame, 1120, true);
+    ASSERT_EQ(fault.severity, EstimatorSeverity::kFault);
+    ASSERT_EQ(fault.issue, EstimatorIssue::kEstimatorFlag);
 
-    // 模拟自愈返航完成：解冻重新武装；旧文本仍在缓冲（时间戳保持 1100）。
-    guard.RearmAfterRecovery(warning);
+    // 模拟自愈返航完成：解冻重新武装；结构化故障恢复健康，旧文本仍在缓冲。
+    auto healthy = warning;
+    healthy.estimator_flags = kEstimatorFlagRequiredCore;
+    guard.RearmAfterRecovery(healthy);
     auto next = warning;
+    next.estimator_flags = kEstimatorFlagRequiredCore;
     next.local_position_time_ms = 1140;
     const auto after_rearm = guard.Update(next, 1140, true);
     EXPECT_FALSE(after_rearm.degraded)
-        << "同一条已消费的旧告警文本不得在解冻后再次触发 L2";
+        << "同一条已消费的旧告警文本不得在解冻后重复触发 L1";
 
-    // 之后真正新到的告警（更新时间戳）仍必须能触发 L2。
+    // 之后新到的文本（时间戳推进）仍判 L1 可疑，而不是静默丢失或升级 L2。
     auto new_warning = next;
     new_warning.local_position_time_ms = 1180;
     new_warning.warn_statustext_time_ms = 1180;
     new_warning.warn_statustext_text = "[ekf2] emergency yaw reset";
     const auto again = guard.Update(new_warning, 1180, true);
-    ASSERT_EQ(again.severity, EstimatorSeverity::kFault);
+    ASSERT_EQ(again.severity, EstimatorSeverity::kHeightWarning);
     EXPECT_EQ(again.issue, EstimatorIssue::kStatustext);
 }
 

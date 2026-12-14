@@ -17,7 +17,7 @@ constexpr uint8_t kSeverityWarning = 4;
 
 /// 文本里是否出现估计器相关关键字（大小写不敏感）。
 /// 只匹配 EKF/estimator：`Arming denied: ...` 这类解锁拒绝属于另一条链路，
-/// 交给 STATUSTEXT 日志与起飞前门禁，不在飞行中触发"估计器降级"。
+/// 交给 STATUSTEXT 日志与起飞前门禁，不在飞行中触发估计器预警。
 bool HasEstimatorKeyword(const std::string& text) {
     std::string lower;
     lower.reserve(text.size());
@@ -36,7 +36,7 @@ const char* EstimatorSeverityLabel(EstimatorSeverity severity) {
         case EstimatorSeverity::kOk:
             return "正常";
         case EstimatorSeverity::kHeightWarning:
-            return "L1高度预警";
+            return "L1可疑预警";
         case EstimatorSeverity::kFault:
             return "L2严重故障";
     }
@@ -89,8 +89,8 @@ void EstimatorGuard::RearmAfterRecovery(
     const common::FlightStateSnapshot& state) {
     const EstimatorGuardThresholds thresholds = thresholds_;
     *this = EstimatorGuard(thresholds);
-    // 保留当前告警文本水位：已触发过处置的旧 EKF 告警文本仍留在 Px4Link 缓冲里，
-    // 解冻后的首拍不得因 watermark 归零而立刻再次命中 L2（否则自愈必死循环）。
+    // 保留当前告警文本水位：旧 EKF 告警文本仍留在 Px4Link 缓冲里，
+    // 解冻后的首拍不得因 watermark 归零而重复命中 L1 并刷告警。
     statustext_checked_ms_ = state.warn_statustext_time_ms;
     mismatch_since_ms_ = 0;
     RememberLocalPosition(state);
@@ -226,14 +226,18 @@ EstimatorGuardResult EstimatorGuard::Update(
     }
     RememberLocalPosition(state);
 
-    // 3) PX4 高危文本告警（消费独立缓冲 warn_statustext_*，绝不被 INFO/NOTICE 覆盖）。
+    // 3) PX4 文本告警（消费独立缓冲 warn_statustext_*，绝不被 INFO/NOTICE 覆盖）。
+    //    2026-12-14 信号分级：自由文本只作为 L1 可疑证据（只记录+告警，不抢控制）。
+    //    真正硬故障由下面的 ESTIMATOR_STATUS 故障位/核心可用位、局部位置超时与
+    //    单拍跳变等结构化输入判 L2；同一拍若结构化硬故障命中，后者会直接升级 L2。
     if (state.warn_statustext_valid &&
         state.warn_statustext_time_ms > statustext_checked_ms_) {
         statustext_checked_ms_ = state.warn_statustext_time_ms;
         if (state.warn_statustext_severity <= kSeverityWarning &&
             HasEstimatorKeyword(state.warn_statustext_text)) {
-            return HitFault(EstimatorIssue::kStatustext, now_ms,
-                            static_cast<double>(state.warn_statustext_severity));
+            return HitWarning(EstimatorIssue::kStatustext, now_ms,
+                              static_cast<double>(state.warn_statustext_severity),
+                              HeightCompareSource::kNone);
         }
     }
 

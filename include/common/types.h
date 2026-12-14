@@ -459,7 +459,7 @@ inline std::optional<double> BaroAboveTakeoffM(const FlightStateSnapshot& state)
 enum class HeightSource : uint8_t {
     kNone = 0,
     kRadar = 1,  ///< 测距雷达 AGL（低空唯一不经 EKF 的量，最可信）
-    kBaro = 2,   ///< 气压 AGL（不被 EKF 坐标重置平移）
+    kBaro = 2,   ///< 保留编号：2026-12-14 起不再由 AboveTakeoffM() 产出；气压仅交叉校验/诊断
     kEkf = 3,    ///< EKF 局部高度差分（基准 − local_z）
 };
 
@@ -635,15 +635,18 @@ struct AboveTakeoffHeight {
     RadarRejectReason radar_reject = RadarRejectReason::kNone;  ///< 雷达为何没被用上
 };
 
-/// **单一高度出口**：有效雷达 AGL → 气压 AGL → EKF 差分逐级退化。
-/// 三条都不成立返回 nullopt，调用方按"高度不可用"处理（**不得退化成 0**）。
+/// **单一高度出口**：有效雷达 AGL → EKF 差分退级。
+/// 裸气压 AGL（BaroAboveTakeoffM）只作独立交叉校验/诊断，不再进入位置闭环决策：
+/// 气压计与乘机气流耦合、剧烈机动时动压误差大；即使加海绵，经 IMU 融合的 EKF
+/// 也更平滑，更适合作为雷达失效时的高度来源。两路都不成立返回 nullopt，调用方按
+/// "高度不可用"处理（**不得退化成 0**）。
 ///
 /// 两条必须说清的口径：
 /// 1. **`gate.enabled=false` 时只用 EKF 差分**（气压只做交叉校验，不当决策源）——
 ///    这是 P5 之前的行为，回滚开关必须保证它与装雷达前逐位一致，所以这里
 ///    **先于**气压返回，不能偷偷改成"baro 优先"。
-/// 2. 口径差异：雷达是"离地"，气压/EKF 是"离起飞点"。地形起伏处两者本来就有差，
-///    交叉校验门限要给地形差留余量（默认 1.5 m 的来历见 `landing.baro_mismatch_m`）。
+/// 2. 口径差异：雷达是"离地"，EKF 是"离起飞点"。地形起伏处两者本来就有差，
+///    交叉校验门限要给地形差留余量（默认 2.0 m 的来历见 `landing.radar_height_mismatch_m`）。
 ///
 /// `ekf_fallback`：调用方若已有自己的 EKF 差分（例如降落段用 `HomeLocalNed()`
 /// 兜底算出的 base_z），传进来即可，避免两处基准不一致。
@@ -671,11 +674,7 @@ inline std::optional<AboveTakeoffHeight> AboveTakeoffM(
         return height;
     }
     height.radar_reject = radar_reject;
-    if (const auto baro = BaroAboveTakeoffM(state); baro.has_value()) {
-        height.agl_m = *baro;
-        height.source = HeightSource::kBaro;
-        return height;
-    }
+    // 2026-12-14 退化链收口：雷达不可用直接回 EKF，裸气压不得进入位置闭环。
     if (ekf_alt.has_value()) {
         height.agl_m = *ekf_alt;
         height.source = HeightSource::kEkf;

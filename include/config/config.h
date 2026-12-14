@@ -271,15 +271,16 @@ struct LandingConfig {
     void Validate() const;
 };
 
-/// 估计器保护配置（estimator_guard 节，2026-11-25 重构为 L1/L2 可升级两级模型）。
+/// 估计器保护配置（estimator_guard 节，2026-12-14 信号分级：L0 观测 / L1 可疑 / L2 硬故障）。
 ///
 /// 由 `MissionStateMachine` 每拍把飞行快照和雷达门禁参数喂给 `EstimatorGuard`：
 /// - L1（`kHeightWarning`）：低空雷达优先（|雷达 AGL − EKF| > `radar_height_mismatch_m`），
 ///   无雷达回退真气压（`ALTITUDE.altitude_monotonic`，|真气压 AGL − EKF| > `height_mismatch_m`）
-///   持续 `height_mismatch_hold`；L1 期间继续评估 L2 判据、命中则升级；
-/// - L2（`kFault`）：`warn_statustext`、`ESTIMATOR_STATUS.flags`、`local_position_stale`、
-///   单拍跳变。
-/// 触发后统一置 65013 bit14、发 `DO_SET_MODE(AUTO.LOITER 4/3)`（HOLD 悬停，与飞控
+///   持续 `height_mismatch_hold`；另含带 EKF/estimator 关键字的 WARN 自由文本。
+///   L1 **只记录+告警，不抢控制**，期间继续评估 L2 判据、命中则升级；
+/// - L2（`kFault`）：`ESTIMATOR_STATUS.flags`（ACCEL_ERROR / 核心可用位丢失）、
+///   `local_position_stale`、单拍跳变。
+/// 仅 L2 触发后置 65013 bit14、发 `DO_SET_MODE(AUTO.LOITER 4/3)`（HOLD 悬停，与飞控
 /// `COM_OBL_RC_ACT=5` 同向对齐，核对 ACK/模式）、停发一切控制意图并冻结任务。
 /// **`enabled=false` 是唯一回滚开关**。
 struct EstimatorGuardConfig {
@@ -298,8 +299,8 @@ struct EstimatorGuardConfig {
     // ---- L1 持续型高度不一致判据（允许被 L2 升级）----
     /// 高空/远离 Home 回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
     /// 2026-12-11（实飞日志 0025，飞控已切 EKF2_HGT_REF=0 气压主高）：默认置 0（仅节流告警观测，
-    /// 不触发 L1 切 HOLD，避免高速前飞气流动压导致裸气压虚高 4~5 m 误打断任务）；
-    /// 需要对 GNSS 主高飞控启用真气压兜底时，可显式配置为 [0.5, 10.0]。
+    /// 不触发 L1 预警，避免高速前飞气流动压导致裸气压虚高产生告警噪声）；
+    /// 需要对 GNSS 主高飞控启用真气压交叉预警时，可显式配置为 [0.5, 10.0]（仍只告警）。
     double height_mismatch_m = 0.0;
     /// Home 附近 / 降落段雷达优先高度不一致门限（m）：仅在起降区平坦范围启用。
     double radar_height_mismatch_m = 2.0;
@@ -415,7 +416,8 @@ struct PreflightGateConfig {
 /// 背景：本次事故的决定性因素是"高度量混淆"——EKF z 被重置约 9 m，而气压平滑。
 /// 装下视雷达后，低空多了一个**完全不经 EKF** 的物理量（离地距离），S13a 交段
 /// 判据与落地确认都改用它；`common::AboveTakeoffM()` 是唯一取高度出口，
-/// 退化链为 雷达 AGL → 气压 AGL → EKF 差分（见 `include/common/types.h`）。
+/// 退化链为 雷达 AGL → EKF 差分（裸气压仅交叉校验/诊断，不进入位置闭环；
+/// 见 `include/common/types.h`）。
 ///
 /// **软件侧先落地、硬件后到**：`enabled=false` 时高度出口行为与 P5 之前逐位一致，
 /// 所以本配置节可以先随固件发出去，等雷达到位只改配置 + 接线上电。

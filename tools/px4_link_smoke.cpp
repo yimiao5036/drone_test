@@ -104,6 +104,10 @@ struct Options {
     bool bench_ack_props_off = false;
     bool duration_explicit = false;
     bool feedforward = false;              // 打开 controller 前馈开关（A/B 用）
+    /// SITL 信号分级故障注入（仅 --sitl-stage4-command）：在收到快照后向状态机
+    /// 转发一份带 EKF 自由文本告警的副本。验证该文本只锁存 L1 告警、不切 HOLD，
+    /// 任务继续走到 S12/S13(无雷达，EKF 差分退化链)/S14。
+    bool sitl_inject_ekf_statustext = false;
     std::string tune_csv_path;                       // 空 = logs/stage4_tune_<时间戳>.csv
     std::string tune_script = "full";                // static|heading|distance|vertical|full
     uint64_t tune_static_dwell_s = 25;               // 初始捕获段驻留
@@ -124,6 +128,7 @@ void PrintUsage(const char* program) {
               << "        | --sitl-stage4-feedforward [--feedforward]\n"
               << "        | --sitl-stage4-return]\n"
               << "        | --sitl-stage4-command | --sitl-stage4-fence]\n"
+              << "        [--sitl-inject-ekf-statustext 仅配合 --sitl-stage4-command]\n"
               << "        | --sitl-stage4-fence-hold | --sitl-stage4-fence-land\n"
               << "        | --sitl-stage4-fence-altitude | --sitl-stage4-reset]\n"
               << "       | --bench-stage4-controller --bench-ack-props-off\n"
@@ -145,6 +150,9 @@ void PrintUsage(const char* program) {
               << "stage4-command 人工返航专项（非门禁）：S7 锁定后注入 65020，验收\n"
               << "  65021 回执（result=0）、65015 reason=cancelled_by_gcs、S12 接管返航、\n"
               << "  返航段 setpoint 带 USE_YAW 且偏航朝速度方向、187 全程未触发。\n"
+              << "  加 --sitl-inject-ekf-statustext：S5 巡航阶段注入带 EKF 字样的 WARN\n"
+              << "  文本快照，验收只锁存 L1 告警、不切 HOLD/不置 bit14，仍完成无雷达\n"
+              << "  S13a(EKF差分) → S13b AUTO.LAND → S14；未加此开关时行为不变。\n"
               << "stage4-fence 围栏专项（非门禁）：S7 锁定后注入 65018 小区域，验收\n"
               << "  65019 报 VIOLATED、控制器 setpoint 被钳在边界内、S12 中止返航。\n"
               << "stage4-fence-land 围栏降落专项（非门禁）：65018 动作=land，验收越界后\n"
@@ -278,6 +286,10 @@ Options ParseOptions(int argc, char** argv) {
         }
         if (argument == "--feedforward") {
             options.feedforward = true;
+            continue;
+        }
+        if (argument == "--sitl-inject-ekf-statustext") {
+            options.sitl_inject_ekf_statustext = true;
             continue;
         }
         if (argument == "--tune-csv") {
@@ -451,6 +463,10 @@ Options ParseOptions(int argc, char** argv) {
         !options.sitl_stage4_tune) {
         throw std::invalid_argument(
             "--feedforward 仅用于 --sitl-stage4-feedforward / --sitl-stage4-tune");
+    }
+    if (options.sitl_inject_ekf_statustext && !options.sitl_stage4_command) {
+        throw std::invalid_argument(
+            "--sitl-inject-ekf-statustext 仅用于 --sitl-stage4-command");
     }
     return options;
 }
@@ -4946,7 +4962,10 @@ public:
                   Stage4InjectionRig rig,
                   drone::common::Topic<drone::common::MissionCommand>&
                       mission_command_topic,
-                  drone::common::Topic<drone::common::FenceZone>& fence_zone_topic)
+                  drone::common::Topic<drone::common::FenceZone>& fence_zone_topic,
+                  drone::common::Topic<drone::common::FlightStateSnapshot>*
+                      machine_flight_topic,
+                  bool inject_ekf_statustext)
         : link_(link),
           controller_(controller),
           machine_(machine),
@@ -4963,6 +4982,9 @@ public:
           rig_(std::move(rig)),
           mission_command_topic_(mission_command_topic),
           fence_zone_topic_(fence_zone_topic),
+          machine_flight_topic_(machine_flight_topic),
+          inject_ekf_statustext_(inject_ekf_statustext),
+          radar_enabled_(app_config.radar.enabled),
           csv_(csv_path),
           feedforward_enabled_(app_config.controller.enable_position_velocity_feedforward) {
         status_subscription_ = machine_.StatusOutput().Subscribe(64);
@@ -4994,6 +5016,12 @@ public:
             if (auto message =
                     subscription_.WaitTakeFor(std::chrono::milliseconds(kTunePollMs))) {
                 latest_ = **message;
+                // 本工具额外承担转发时循环耗时会高于直连订阅；必须一次排空到最新帧，
+                // 否则 128 深队列会积累旧快照，转发给状态机后触发假的 LOCAL_POSITION
+                // 超时（实测约 1 min 后队列滞后 >1s）。只保留最新一帧给控制/记录/转发。
+                while (auto newer = subscription_.TryTake()) {
+                    latest_ = **newer;
+                }
                 have_snapshot_ = true;
                 if (latest_.armed && !takeoff_target_ready_ &&
                     latest_.local_position_valid) {
@@ -5006,9 +5034,62 @@ public:
                               << " E=" << start_y_ << " D=" << takeoff_target_z_
                               << std::endl;
                 }
+                if (machine_flight_topic_ != nullptr) {
+                    // SITL 仿真故障注入：只在机载收到真实 PX4 快照后改一份副本，
+                    // 不改真实飞控、不改 rig 使用的 latest_。巡航 S5 开始后注入一次。
+                    // 仅在尚未观测到机载 L1 前持续注入：转发 Topic 是最新帧语义，
+                    // 单发副本可能在决策线程消费前被后续真实快照覆盖（实测偶发漏收），
+                    // 收到 L1 证据后立刻停注并恢复转发原始健康快照。
+                    if (inject_ekf_statustext_ &&
+                        (!ekf_warning_injected_ ||
+                         !saw_l1_warning_after_injection_) &&
+                        phase_ != TunePhase::kBootstrap &&
+                        phase_ != TunePhase::kTakeoff &&
+                        phase_ != TunePhase::kDone && latest_.armed &&
+                        latest_.local_position_valid) {
+                        auto injected = latest_;
+                        injected.warn_statustext_valid = true;
+                        injected.warn_statustext_severity = 4;  // MAV_SEVERITY_WARNING
+                        injected.warn_statustext_text =
+                            "[ekf2] synthetic estimator warning (non-fault)";
+                        injected.warn_statustext_time_ms = MonotonicMs();
+                        if (machine_flight_topic_->Publish(
+                                std::make_shared<
+                                    const drone::common::FlightStateSnapshot>(
+                                    injected))
+                                .accepted) {
+                            if (!ekf_warning_injected_) {
+                                ekf_warning_injected_ = true;
+                                std::cout << "[SITL] 信号分级注入: 已向状态机转发"
+                                             " warn_statustext(EKF/estimator) 副本"
+                                          << std::endl;
+                            }
+                        }
+                    } else {
+                        (void)machine_flight_topic_->Publish(
+                            std::make_shared<
+                                const drone::common::FlightStateSnapshot>(
+                                latest_));
+                    }
+                }
             }
             const uint64_t now_ms = MonotonicMs();
             DrainOutputs();
+            if (ekf_warning_injected_) {
+                const auto severity = machine_.EstimatorGuardSeverity();
+                if (severity ==
+                    drone::state_machine::EstimatorSeverity::kHeightWarning) {
+                    saw_l1_warning_after_injection_ = true;
+                }
+                if (severity ==
+                        drone::state_machine::EstimatorSeverity::kFault ||
+                    machine_.EstimatorDegraded()) {
+                    saw_fault_after_warning_ = true;
+                }
+                if (latest_.flight_mode == 4 && latest_.flight_sub_mode == 3) {
+                    saw_hold_mode_after_warning_ = true;
+                }
+            }
             ObserveActuatorAcks();
             PublishBootstrapIntent(now_ms);
             AdvancePhase(now_ms, now_ms - started_ms);
@@ -5170,12 +5251,20 @@ public:
              saw_return_home_ && saw_landing_ && saw_disarmed_ &&
              state_machine_managed_return_ && landed_after_flight_ &&
              disarmed_confirmed_ && actuator_ack_timing.ok());
+        // 信号分级仿真：合成 EKF 自由文本告警必须被机载接收并锁存为 L1（仅告警）；
+        // 之后结构化状态始终健康，故不得升级 L2/切 HOLD/置 bit14，任务继续完成
+        // 无雷达 S13a（雷达→EKF 退化）→ S13b→S14。真实 PX4 的 ACK 时序仍正常。
+        const bool warning_injection_ok =
+            !inject_ekf_statustext_ ||
+            (ekf_warning_injected_ && saw_l1_warning_after_injection_ &&
+             !saw_fault_after_warning_ && !saw_bit14_after_warning_ &&
+             !saw_hold_mode_after_warning_ && !radar_enabled_ && command_ok);
         const bool passed = phase_ == TunePhase::kDone && csv_.ok() && !aborted_ &&
                             !safety_violation_ && controller_.ErrorCount() == 0 &&
                             landed_after_flight_ && disarmed_confirmed_ &&
                             ff_ok && return_ok && command_ok && fence_ok &&
                             fence_hold_ok && assigned_ok && fence_land_ok &&
-                            fence_altitude_ok && reset_ok;
+                            fence_altitude_ok && reset_ok && warning_injection_ok;
         const char* report_title = "\n========== stage4-tune 整定场景报告 ==========";
         if (feedforward_scenario) {
             report_title =
@@ -5187,6 +5276,10 @@ public:
         } else if (command_scenario) {
             report_title =
                 "\n========== stage4-command 65020 主动返航专项报告（非门禁）==========";
+            if (inject_ekf_statustext_) {
+                report_title =
+                    "\n========== stage4-command + EKF告警分级注入 SITL 报告（非门禁）==========";
+            }
         } else if (reset_scenario) {
             report_title =
                 "\n========== stage4-reset 65020 重置并重启飞控专项报告"
@@ -5235,6 +5328,30 @@ public:
                       << yaw_setpoint_samples_ << " 个（指向 Home="
                       << YesNo(return_yaw_toward_home_) << "）；迁移 "
                       << machine_.TransitionCount() << " 次" << std::endl;
+            if (inject_ekf_statustext_) {
+                PrintCheck("合成 EKF STATUSTEXT 已注入", ekf_warning_injected_,
+                           true);
+                PrintCheck("机载锁存 L1 可疑预警（仅告警）",
+                           saw_l1_warning_after_injection_, true);
+                PrintCheck("L1 未升级 L2/未触发 EstimatorDegraded",
+                           !saw_fault_after_warning_, true);
+                PrintCheck("L1 未置 65013 bit14 冻结位",
+                           !saw_bit14_after_warning_, true);
+                PrintCheck("L1 未切 AUTO.LOITER(HOLD 4/3)",
+                           !saw_hold_mode_after_warning_, true);
+                PrintCheck("无雷达配置下 S13 受控下降→AUTO.LAND→DISARM 完成",
+                           !radar_enabled_ && saw_landing_ && saw_disarmed_ &&
+                               landed_after_flight_ && disarmed_confirmed_,
+                           true);
+                std::cout << "信号分级实测: 注入=" << YesNo(ekf_warning_injected_)
+                          << "，L1观测=" << YesNo(saw_l1_warning_after_injection_)
+                          << "，L2误升级=" << YesNo(saw_fault_after_warning_)
+                          << "，bit14误置=" << YesNo(saw_bit14_after_warning_)
+                          << "，HOLD误切=" << YesNo(saw_hold_mode_after_warning_)
+                          << "，radar.enabled=" << YesNo(radar_enabled_)
+                          << "，S13→S14="
+                          << YesNo(saw_landing_ && saw_disarmed_) << std::endl;
+            }
         }
         if (reset_scenario) {
             PrintCheck("65020 type=2 第 1 条已下发", reset_first_sent_, true);
@@ -5492,6 +5609,10 @@ private:
     void DrainOutputs() {
         while (auto message = status_subscription_.TryTake()) {
             mission_state_ = (*message)->state;
+            if (ekf_warning_injected_ &&
+                (((*message)->active_warning_bits) & (1U << 14U)) != 0U) {
+                saw_bit14_after_warning_ = true;
+            }
             if (mission_script()) {
                 switch (mission_state_) {
                     case common::MissionState::kInterceptReady:
@@ -6862,6 +6983,12 @@ private:
     Stage4InjectionRig rig_;
     drone::common::Topic<drone::common::MissionCommand>& mission_command_topic_;
     drone::common::Topic<drone::common::FenceZone>& fence_zone_topic_;
+    /// 非空时由 Execute 把（必要时带合成告警的）飞行快照转发给状态机，
+    /// 仅信号分级专项启用；其余剧本状态机仍直连 Px4Link，行为不变。
+    drone::common::Topic<drone::common::FlightStateSnapshot>*
+        machine_flight_topic_ = nullptr;
+    const bool inject_ekf_statustext_ = false;
+    const bool radar_enabled_ = true;
     TuneCsvLogger csv_;
     const bool feedforward_enabled_ = false;  // P3 专项：controller 前馈开关快照
 
@@ -6910,6 +7037,12 @@ private:
     bool command_ack_seen_ = false;
     bool command_ack_accepted_ = false;
     bool command_ack_rejected_ = false;
+    // ---- 信号分级专项观测（--sitl-inject-ekf-statustext）----
+    bool ekf_warning_injected_ = false;
+    bool saw_l1_warning_after_injection_ = false;
+    bool saw_fault_after_warning_ = false;
+    bool saw_bit14_after_warning_ = false;
+    bool saw_hold_mode_after_warning_ = false;
     bool cancelled_ack_seen_ = false;
     bool fence_zone_sent_ = false;
     bool fence_violated_seen_ = false;
@@ -7132,8 +7265,17 @@ int RunStage4Tune(drone::communication::Px4Link& link, const std::string& config
     // 65020/65018 注入通道（仅本工具进程内，冒充地面站 255/190）。
     drone::common::Topic<drone::common::MissionCommand> mission_command_topic;
     drone::common::Topic<drone::common::FenceZone> fence_zone_topic;
+    drone::common::Topic<drone::common::FlightStateSnapshot>
+        injected_flight_topic;
 
-    machine.SetInputs(ground_target_topic, link.StateOutput(), health_topic);
+    if (options.sitl_inject_ekf_statustext) {
+        // 信号分级专项：状态机改吃工具转发副本（可附加合成 STATUSTEXT），
+        // 目标估计器仍直接读真实 Px4Link；--sitl-stage4-command 其余剧本不变。
+        machine.SetInputs(ground_target_topic, injected_flight_topic,
+                          health_topic);
+    } else {
+        machine.SetInputs(ground_target_topic, link.StateOutput(), health_topic);
+    }
     machine.SetEstimationInputs(estimator.EstimatedOutput(), visual_topic, distance_topic);
     machine.SetEstimationDiagnostics(&estimator);
     // 工具验收装配：注入命令窄接口（S10 捕网/S13 AUTO.LAND/S14 DISARM）。
@@ -7167,7 +7309,11 @@ int RunStage4Tune(drone::communication::Px4Link& link, const std::string& config
                       options.tune_static_dwell_s, options.tune_dwell_s,
                       options.tune_approach_until_m, csv_path,
                       options.duration, std::move(subscription), std::move(rig),
-                      mission_command_topic, fence_zone_topic);
+                      mission_command_topic, fence_zone_topic,
+                      options.sitl_inject_ekf_statustext
+                          ? &injected_flight_topic
+                          : nullptr,
+                      options.sitl_inject_ekf_statustext);
     std::cout << "  整定 CSV: " << csv_path << std::endl;
     if (!run.csv_ok()) {
         std::cerr << "[FAIL] 无法打开整定 CSV 输出文件: " << csv_path << std::endl;

@@ -22,7 +22,6 @@
 #include "state_machine/mission_state_machine.h"
 
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -201,7 +200,7 @@ constexpr double kLandingMinSpeedMps = 0.05;
 /// - 5.0 m < 雷达 ≤ 7.5 m 时需连续稳定有效 5 拍（500 ms）才单向切入雷达 AGL；
 /// - 雷达 ≤ 5.0 m（已完全进入可靠量程与 EKF2_RNG_A_HMAX）时立即锁定，不延迟低空切入；
 /// - 锁定后偶发 1~4 拍脱锁按最后雷达基准 + EKF 垂向增量平滑续算，连续无效 5 拍（500 ms）
-///   才退化回气压 AGL / EKF 差分，彻底杜绝 8 m 边缘“气压↔雷达”来回闪切。
+///   才退化回 EKF 差分，彻底杜绝 8 m 边缘“EKF↔雷达”来回闪切。
 constexpr double kLandingRadarAcquireMaxM = 7.5;
 constexpr double kLandingRadarImmediateLockM = 5.0;
 constexpr uint32_t kLandingRadarAcquireFrames = 5;
@@ -263,7 +262,7 @@ constexpr float kPx4SubModeAutoLoiter = 3.0F;
 constexpr float kPx4SubModeAutoLand = 6.0F;
 /// 估计器降级时切 AUTO.LOITER(HOLD) 的基础重试上限：仅在入队失败或未确认切入 HOLD
 /// （COMMAND_ACK accepted 或模式快照 4/3）时按 `return_home.command_retry` 有限重试；
-/// 确认后立即停止发送。L1 升级 L2 且尚未确认处于 HOLD/人工接管模式时允许再试 1 次。
+/// 确认后立即停止发送。仅 L2 硬故障进入此处置；L1 可疑只记录告警，不发切模式命令。
 constexpr uint64_t kEstimatorModeMaxAttempts = 3;
 /// 降级冻结期间的存活摘要周期：冻结后日志会安静下来，现场需要能确认
 /// "机载还活着、仍在等飞手接管"，又不至于刷屏。
@@ -291,7 +290,7 @@ constexpr uint32_t kWarningPreflightSensorUnhealthy = 1U << 11U;
 constexpr uint32_t kWarningVibrationHigh = 1U << 12U;
 /// 65013 告警位 bit13（2026-11-18 P5）：雷达不可用——仅在
 /// `radar.preflight_required=true`（地面待命期间）置位。飞行中雷达掉数据
-/// **不置该位**：那时高度出口已经退化到气压/EKF，属设计内的降级，不是故障。
+/// **不置该位**：那时高度出口已经退化到 EKF，属设计内的降级，不是故障。
 constexpr uint32_t kWarningRadarUnavailable = 1U << 13U;
 /// 65013 告警位 bit14（2026-11-19 P7'）：估计器降级已锁存。
 ///
@@ -327,21 +326,10 @@ constexpr uint8_t kPx4FlightMainModeAuto = 4;
 constexpr uint8_t kPx4FlightSubModeAutoLoiter = 3;
 constexpr uint8_t kPx4FlightSubModeAutoLand = 6;
 /// PX4 手动接管主模式（MANUAL=1 / ALTCTL=2 / POSCTL=3 / ACRO=5 / STABILIZED=7）：
-/// 飞手已切入手动模式时，L1→L2 升级不得再发切 HOLD 与飞手争控。
+/// 飞手已切入手动模式时，L2 硬故障也不得再发切 HOLD 与飞手争控。
 bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
     return main_mode == 1U || main_mode == 2U || main_mode == 3U ||
            main_mode == 5U || main_mode == 7U;
-}
-
-bool HasEstimatorTextKeyword(const std::string& text) {
-    std::string lower;
-    lower.reserve(text.size());
-    for (char ch : text) {
-        lower.push_back(static_cast<char>(
-            std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return lower.find("ekf") != std::string::npos ||
-           lower.find("estimator") != std::string::npos;
 }
 
 bool IsValidGeodetic1e7(int32_t lat_1e7, int32_t lon_1e7) {
@@ -699,7 +687,7 @@ public:
             "故障位掩码=0x{:x} 必选可用位掩码=0x{:x} "
             "自愈返航={} 上限={}次 复核={}ms/总窗={}ms）",
             estimator_guard_enabled_
-                ? "启用（L1/L2 统一置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK，悬停复核通过后按起飞WGS84重投影返航）"
+                ? "启用（L1可疑只记录告警不抢控制；仅 L2硬故障置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK，悬停复核通过后按起飞WGS84重投影返航）"
                 : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
             estimator_guard_.Thresholds().z_jump_m,
             estimator_guard_.Thresholds().xy_jump_m,
@@ -738,8 +726,8 @@ public:
             "测距雷达: {}（高度源={} signal_quality门槛={}（0=不判） 时效>{}ms "
             "预检门禁={}）",
             radar_.enabled ? "启用（高度出口优先用雷达 AGL）"
-                           : "关闭（回滚开关 radar.enabled=false：只剩气压/EKF）",
-            radar_.enabled ? "雷达AGL → 气压AGL → EKF差分"
+                           : "关闭（回滚开关 radar.enabled=false：只剩 EKF）",
+            radar_.enabled ? "雷达AGL → EKF差分（裸气压仅交叉校验/诊断）"
                            : "只用 EKF差分（气压只做交叉校验）",
             static_cast<int>(radar_.min_signal_quality), radar_.stale.count(),
             radar_.preflight_required ? "硬判（受理 65014 前要求雷达在报数）"
@@ -957,7 +945,6 @@ public:
         recover_prev_local_vx_ = 0.0;
         recover_prev_local_vy_ = 0.0;
         recover_prev_local_vz_ = 0.0;
-        recover_statustext_watermark_ms_ = 0;
         recover_last_fail_reason_.clear();
         recover_offboard_started_ms_ = 0;
         recover_offboard_cmd_ms_ = 0;
@@ -1640,7 +1627,7 @@ private:
     /// 估计器悬停复核单拍 5 项严谨健康核验：返回不通过原因串，全部通过返回 nullptr。
     /// @param require_motion_convergence true=悬停复核/待命确认阶段，额外要求倾角与
     ///        速度收敛；false=已通过复核、正在切回 Offboard 的重进阶段——只查链路、
-    ///        新鲜度、飞控故障位/核心位、二次跳变、新 EKF 告警文本与高度一致，
+    ///        新鲜度、飞控故障位/核心位、二次跳变与高度一致，
     ///        不再用悬停速度/倾角门限把切模式瞬态的阵风抖动判成永久锁死。
     const char* CheckRecoveryHealthTick(
         const common::FlightStateSnapshot& flight, uint64_t now_ms,
@@ -1669,15 +1656,8 @@ private:
                 th.required_estimator_flag_mask) {
             return "核心解算位缺失";
         }
-        // 3) 复核期间无新增单拍跳变、无新增 EKF 告警文本
-        if (flight.warn_statustext_valid &&
-            flight.warn_statustext_time_ms > recover_statustext_watermark_ms_) {
-            recover_statustext_watermark_ms_ = flight.warn_statustext_time_ms;
-            if (flight.warn_statustext_severity <= 4 &&
-                HasEstimatorTextKeyword(flight.warn_statustext_text)) {
-                return "复核期间出现新EKF告警文本";
-            }
-        }
+        // 3) 复核期间无新增单拍跳变。自由文本告警按信号分级归 L1（只记录不抢控制），
+        //    不参与复核否决；若文本背后确为硬故障，由上面的结构化状态位与跳变判据兜底。
         if (recover_prev_local_valid_ &&
             flight.local_position_time_ms != recover_prev_local_stamp_ms_) {
             const double dt_s =
@@ -1976,9 +1956,9 @@ private:
     void CompleteEstimatorRecoveryToReturnHome(
         uint64_t now_ms, const common::FlightStateSnapshot& flight) {
         (void)now_ms;
-        // 2026-12-14 修复：不得用 Reset() 把 warn_statustext 水位归零，否则触发本次
-        // 处置的旧 PX4 告警文本还留在 Px4Link 缓冲里，解冻后下一拍会立刻再次命中 L2，
-        // 反复消耗自愈额度直至永久锁死。Rearm 只清锁存并对齐当前基线与水位。
+        // 不得用 Reset() 把 warn_statustext 水位归零：旧 PX4 告警文本还留在 Px4Link
+        // 缓冲里，解冻后下一拍会重复命中 L1 并重复告警。Rearm 只清锁存并对齐当前
+        // 基线与水位；L1 本身只告警不抢控制，L2 的恢复仍由硬故障判据把关。
         estimator_guard_.RearmAfterRecovery(flight);
         estimator_degraded_.store(false, std::memory_order_release);
         estimator_severity_.store(
@@ -2095,10 +2075,34 @@ private:
         const EstimatorGuardResult result = estimator_guard_.Update(
             flight, now_ms, flight.armed, radar_.ToGateParams(),
             allow_radar_compare);
-        if (!result.degraded) {
+        if (result.severity == EstimatorSeverity::kOk) {
             return;
         }
+        const auto prev_severity = EstimatorGuardSeverity();
+        // 信号分级（2026-12-14）：L1 可疑信号（自由文本 EKF 告警、持续高度源分歧）
+        // 只记录与告警，不切模式、不冻结任务、不停发控制意图。首次进入 L1 打一条
+        // WARN；之后保持锁存且不重复刷图；每拍仍由 guard 继续评估 L2 硬故障。
+        if (result.severity == EstimatorSeverity::kHeightWarning) {
+            if (prev_severity != EstimatorSeverity::kHeightWarning) {
+                estimator_severity_.store(
+                    static_cast<uint8_t>(EstimatorSeverity::kHeightWarning),
+                    std::memory_order_release);
+                SPDLOG_WARN(
+                    "估计器保护预警 [L1可疑预警]（仅记录+告警，不切模式、不冻结任务）: "
+                    "判据={}({}) 数值={:.2f} {} {} state={}",
+                    EstimatorIssueLabel(result.issue),
+                    HeightCompareSourceLabel(result.height_compare_source),
+                    result.magnitude, FormatThreeHeights(flight, now_ms),
+                    FormatEstimatorDiag(flight),
+                    MissionStateName(CurrentState()));
+            }
+            return;
+        }
+        // 仅有 L2 硬故障继续进入控制权处置。
         if (command_sender_ == nullptr) {
+            estimator_severity_.store(
+                static_cast<uint8_t>(EstimatorSeverity::kFault),
+                std::memory_order_release);
             if (!estimator_mode_unavailable_logged_) {
                 estimator_mode_unavailable_logged_ = true;
                 SPDLOG_WARN(
@@ -2112,7 +2116,6 @@ private:
             return;
         }
 
-        const auto prev_severity = EstimatorGuardSeverity();
         if (!EstimatorDegraded()) {
             estimator_degraded_.store(true, std::memory_order_release);
             estimator_severity_.store(static_cast<uint8_t>(result.severity),
@@ -2143,7 +2146,6 @@ private:
                 recover_prev_local_vx_ = static_cast<double>(flight.vx_mps);
                 recover_prev_local_vy_ = static_cast<double>(flight.vy_mps);
                 recover_prev_local_vz_ = static_cast<double>(flight.vz_mps);
-                recover_statustext_watermark_ms_ = flight.warn_statustext_time_ms;
                 recover_last_fail_reason_.clear();
             } else {
                 estimator_freeze_stage_ = EstimatorFreezeStage::kPermanentLock;
@@ -2156,7 +2158,17 @@ private:
                     ? "已确认（HOLD 4/3）"
                     : (estimator_mode_queued_ ? "已入队（HOLD 4/3，待确认）"
                                               : "入队失败（将重试）");
-            if (result.severity == EstimatorSeverity::kFault) {
+            if (prev_severity == EstimatorSeverity::kHeightWarning) {
+                SPDLOG_ERROR(
+                    "估计器保护升级 [L1可疑预警 -> L2严重故障]: 切 AUTO.LOITER(HOLD 4/3) "
+                    "悬停并冻结任务: 判据={} 数值={:.2f} {} {} 模式命令={} 阶段={}({}/{}) state={}",
+                    EstimatorIssueLabel(result.issue), result.magnitude, heights,
+                    est_diag, mode_state,
+                    can_verify ? "悬停复核" : "永久锁死",
+                    estimator_recover_count_,
+                    estimator_guard_cfg_.max_recover_attempts,
+                    MissionStateName(CurrentState()));
+            } else {
                 SPDLOG_ERROR(
                     "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
                     "判据={} 数值={:.2f} {} {} 模式命令={} 阶段={}({}/{}) state={}",
@@ -2167,62 +2179,7 @@ private:
                     estimator_recover_count_,
                     estimator_guard_cfg_.max_recover_attempts,
                     MissionStateName(CurrentState()));
-            } else {
-                SPDLOG_WARN(
-                    "估计器保护触发 [{}]: 切 AUTO.LOITER(HOLD 4/3) 悬停并冻结任务: "
-                    "判据={}({}) 数值={:.2f} {} {} 模式命令={} 阶段={}({}/{}) state={}",
-                    EstimatorSeverityLabel(result.severity),
-                    EstimatorIssueLabel(result.issue),
-                    HeightCompareSourceLabel(result.height_compare_source),
-                    result.magnitude, heights, est_diag, mode_state,
-                    can_verify ? "悬停复核" : "永久锁死",
-                    estimator_recover_count_,
-                    estimator_guard_cfg_.max_recover_attempts,
-                    MissionStateName(CurrentState()));
             }
-        } else if (result.severity == EstimatorSeverity::kFault &&
-                   prev_severity == EstimatorSeverity::kHeightWarning) {
-            estimator_severity_.store(
-                static_cast<uint8_t>(EstimatorSeverity::kFault),
-                std::memory_order_release);
-            estimator_degraded_since_ms_ = result.since_ms;
-            if (estimator_freeze_stage_ ==
-                EstimatorFreezeStage::kReenteringOffboard) {
-                AbortOffboardReentryToLock(now_ms, flight, "重进期间L1升级L2故障");
-            } else {
-                if (estimator_freeze_stage_ ==
-                    EstimatorFreezeStage::kReadyForCommand) {
-                    estimator_freeze_stage_ = EstimatorFreezeStage::kVerifying;
-                    recover_verify_started_ms_ = now_ms;
-                }
-                recover_stable_since_ms_ = 0;
-                const bool in_hold =
-                    flight.flight_mode == kPx4FlightMainModeAuto &&
-                    flight.flight_sub_mode == kPx4FlightSubModeAutoLoiter;
-                const bool manual_takeover =
-                    IsPx4ManualTakeoverMode(flight.flight_mode);
-                if (!estimator_mode_confirmed_ && !in_hold && !manual_takeover) {
-                    if (estimator_mode_attempts_ >=
-                        estimator_mode_max_attempts_) {
-                        estimator_mode_max_attempts_ =
-                            estimator_mode_attempts_ + 1;
-                        estimator_mode_exhausted_logged_ = false;
-                    }
-                    UpdateEstimatorHoldModeCommand(now_ms, flight,
-                                                   /*force_now=*/true);
-                } else {
-                    UpdateEstimatorHoldModeCommand(now_ms, flight,
-                                                   /*force_now=*/false);
-                }
-            }
-            SPDLOG_ERROR(
-                "估计器保护升级 [L1高度预警 -> L2严重故障]: 判据={} 数值={:.2f} "
-                "{} {} 飞控模式={}/{} HOLD确认={} state={}",
-                EstimatorIssueLabel(result.issue), result.magnitude,
-                FormatThreeHeights(flight, now_ms), FormatEstimatorDiag(flight),
-                flight.flight_mode, flight.flight_sub_mode,
-                estimator_mode_confirmed_ ? "是" : "否",
-                MissionStateName(CurrentState()));
         } else {
             switch (estimator_freeze_stage_) {
                 case EstimatorFreezeStage::kVerifying:
@@ -2340,6 +2297,7 @@ private:
                 flight.flight_mode, flight.flight_sub_mode);
             return;
         }
+        bool retry_window_elapsed = false;
         if (estimator_mode_attempts_ > 0) {
             const common::CommandAckStatus ack = command_sender_->AckStatus();
             // 2026-12-03 P1-09：同时核对 matched_count > baseline，避免同毫秒或旧模式 176 ACK 跨模式错配。
@@ -2352,11 +2310,22 @@ private:
                     "估计器保护: DO_SET_MODE(AUTO.LOITER 4/3) 已收到 ACCEPTED ACK，停止重试");
                 return;
             }
+            // 末次命令发出后必须等满完整 command_retry 窗口再判耗尽：ACK 或 1 Hz
+            // HEARTBEAT 可能晚于下一决策拍（100 ms）才到，旧实现会在第 3 次入队后的
+            // 下一拍就误打 ERROR。这里对“入队成功但未确认”和“入队失败”统一等待，
+            // 保证耗尽告警只在真正无确认的超时时刻产生；窗口内迟到 ACK 仍可正常停止。
+            retry_window_elapsed =
+                now_ms >= estimator_mode_ms_ &&
+                now_ms - estimator_mode_ms_ >=
+                    static_cast<uint64_t>(return_home_.command_retry.count());
         }
         if (estimator_mode_attempts_ >= estimator_mode_max_attempts_) {
             // 2026-12-14 修复：无论末次是“入队失败”还是“已入队但飞控一直未确认”，
-            // 耗尽重试都必须记录一次 ERROR；旧实现 queued=true 时提前 return，
-            // 耗尽告警几乎不可达。每个冻结阶段只打一次，避免每拍刷屏。
+            // 耗尽重试都必须等满 command_retry 窗口后记录一次 ERROR；每个冻结阶段
+            // 只打一次，避免每拍刷屏。迟到 ACK 在上面的确认分支已提前返回，不会误报。
+            if (!retry_window_elapsed) {
+                return;
+            }
             if (!estimator_mode_exhausted_logged_) {
                 estimator_mode_exhausted_logged_ = true;
                 SPDLOG_ERROR(
@@ -2368,8 +2337,7 @@ private:
             return;
         }
         if (!force_now && estimator_mode_attempts_ > 0 &&
-            now_ms - estimator_mode_ms_ <
-                static_cast<uint64_t>(return_home_.command_retry.count())) {
+            !retry_window_elapsed) {
             return;
         }
         ++estimator_mode_attempts_;
@@ -3701,7 +3669,7 @@ private:
                                      common::MissionCommandReason::kMissionFault);
             return;
         }
-        // 估计器保护冻结（2026-12-02 实飞日志 0006 暴露）：L1/L2 已切 HOLD 并停发一切控制意图，
+        // 估计器保护冻结（2026-12-02 实飞日志 0006 暴露）：L2 已切 HOLD 并停发一切控制意图，
         // 机载不再执行自动返航；必须显式拒绝 65020 type=1，避免假受理并切 S12 误导地面站。
         // 恢复只能人工接管落地后走 65020 type=2（kResetState，前面已独立分派）。
         if (EstimatorFreezeActive()) {
@@ -5252,7 +5220,7 @@ private:
         // 此前这里只看连接/电池，于是：
         //   ① 还停在 S1（导航前置条件未满足）也报 ready —— 地面站按 ready 反复
         //      重试 65014，每次都被 kAlreadyAssigned/其它理由拒绝；
-        //   ② 估计器保护冻结（L1/L2 命中）期间任务已经冻结，仍报 ready；
+        //   ② 估计器保护冻结（L2 命中）期间任务已经冻结，仍报 ready；
         //   ③ 起飞前门禁已判定关键传感器持续掉线（锁存），仍报 ready。
         // 三者都会让地面站误判"本机空闲可以派单"。
         // 注意：本函数已持有 state_mutex_，只能用 `state_`，不能再调 CurrentState()（会自锁）。
@@ -7444,8 +7412,8 @@ private:
         common::Vec2Ned home_xy;    ///< 水平目标（起飞原点优先，Home 经纬度兜底）
         double base_z = 0.0;        ///< 相对高度基准（NED z，向下为正）
         /// **决策用高度**（向上为正）= 单一高度出口 `common::AboveTakeoffM()`：
-        /// 雷达 AGL → 气压 AGL → EKF 差分。P5 之前它与 EKF 差分逐位相同。
-        /// 注意口径：雷达是"离地"，气压/EKF 是"离起飞点"（地形起伏处有差异）。
+        /// 雷达 AGL → EKF 差分（2026-12-14 起裸气压不再参与决策）。P5 之前它与 EKF 差分逐位相同。
+        /// 注意口径：雷达是"离地"，EKF 是"离起飞点"（地形起伏处有差异）。
         double relative_alt_m = 0.0;
         common::HeightSource height_source = common::HeightSource::kNone;
         /// EKF 差分单独留一份：交叉校验要知道"若按 EKF 算，高度是多少"。
@@ -7458,7 +7426,7 @@ private:
 
     /// 计算降落几何量。任一前置不可用时返回 nullopt：无局部位置（算不出相对
     /// 高度）、无高度基准（发布 NED 目标需要）、无水平目标、或单一高度出口
-    /// 三条高度源全都不可用。调用方按"下降意图不可用"计数（§4.5 保护 3），
+    /// 两路高度源都不可用。调用方按"下降意图不可用"计数（§4.5 保护 3），
     /// 不得用 0 或猜值代替。
     std::optional<LandingGeometry> ComputeLandingGeometry(
         const common::FlightStateSnapshot& flight, uint64_t now_ms) const {
@@ -7480,8 +7448,8 @@ private:
         }
         // 决策高度走单一出口（2026-11-18 P5）：radar.enabled=false 时等价于旧的
         // EKF 差分（`ekf_relative_alt` 用本函数算出的 base_z，含 HomeLocalNed 兜底，
-        // 与旧实现逐位一致）；enabled=true 时退化为 雷达 AGL → 气压 AGL → EKF 差分。
-        // 三条都不可用时返回 nullopt（保护 3 会计数），**绝不用 0 代替**。
+        // 与旧实现逐位一致）；enabled=true 时退化为 雷达 AGL → EKF 差分。
+        // 两路都不可用时返回 nullopt（保护 3 会计数），**绝不用 0 代替**。
         const double ekf_relative_alt =
             base_z - static_cast<double>(flight.local_z_m);
         const auto height = common::AboveTakeoffM(
@@ -7561,7 +7529,7 @@ private:
 
     /// S13a 8m 雷达量程边界迟滞（2026-12-10）：
     /// 仅作用于 S13a 下降决策高度，不改动 `common::AboveTakeoffM()` 纯函数与
-    /// `EstimatorGuard` 原始雷达观测。避免 8m 边界附近在气压 AGL 与雷达 AGL 之间反复闪切。
+    /// `EstimatorGuard` 原始雷达观测。避免 8m 边界附近在 EKF 差分与雷达 AGL 之间反复闪切。
     void ApplyS13aRadarHysteresis(const common::FlightStateSnapshot& flight,
                                   uint64_t now_ms,
                                   LandingGeometry& geo) {
@@ -7588,7 +7556,7 @@ private:
             if (landing_radar_lost_streak_ < kLandingRadarReleaseFrames &&
                 landing_radar_hold_valid_) {
                 // 偶发 1~4 拍脱锁：按最近锁定雷达高度 + EKF 期间垂向增量平滑续算，
-                // 避免瞬间跳回气压引发 0.5~0.8 m 目标高度阶跃。
+                // 避免瞬间跳回 EKF 引发 0.5~0.8 m 目标高度阶跃。
                 const double held_agl = std::max(
                     0.0, landing_last_radar_agl_m_ +
                              (landing_last_radar_local_z_m_ -
@@ -7598,7 +7566,7 @@ private:
                 geo.radar_reject = radar_reject;
                 return;
             }
-            // 连续失效达 5 拍（500 ms）：退出雷达锁定，退化为气压 AGL / EKF 差分。
+            // 连续失效达 5 拍（500 ms）：退出雷达锁定，退化为 EKF 差分。
             landing_radar_locked_ = false;
             landing_radar_hold_valid_ = false;
             landing_radar_acquire_streak_ = 0;
@@ -7610,7 +7578,7 @@ private:
             return;
         }
 
-        // 未锁定雷达状态：≤5.0m 立即锁；5.0~7.5m 需连续 5 拍有效才锁；>7.5m 保持气压/EKF。
+        // 未锁定雷达状态：≤5.0m 立即锁；5.0~7.5m 需连续 5 拍有效才锁；>7.5m 保持 EKF。
         if (radar_raw.has_value()) {
             if (*radar_raw <= kLandingRadarImmediateLockM) {
                 landing_radar_locked_ = true;
@@ -7645,13 +7613,9 @@ private:
         }
 
         // 雷达未达锁定门槛但原始读数有效（如 7.5~8.0 m 边缘或稳定拍数不足）：
-        // 压回气压 AGL（次选 EKF 差分），避免边缘来回闪切。
+        // 压回 EKF 差分（2026-12-14 起不再回裸气压），避免边缘来回闪切。
         if (geo.height_source == common::HeightSource::kRadar) {
-            if (const auto baro = common::BaroAboveTakeoffM(flight);
-                baro.has_value()) {
-                geo.relative_alt_m = *baro;
-                geo.height_source = common::HeightSource::kBaro;
-            } else if (geo.ekf_relative_alt_m.has_value()) {
+            if (geo.ekf_relative_alt_m.has_value()) {
                 geo.relative_alt_m = *geo.ekf_relative_alt_m;
                 geo.height_source = common::HeightSource::kEkf;
             }
@@ -7723,7 +7687,7 @@ private:
             }
             return;
         }
-        // 2.2) S13a 雷达量程边界迟滞：避免 8 m 边缘在气压 AGL 与雷达 AGL 间闪切。
+        // 2.2) S13a 雷达量程边界迟滞：避免 8 m 边缘在 EKF 差分与雷达 AGL 间闪切。
         ApplyS13aRadarHysteresis(flight, now_ms, *geo);
         // 2.5) 高度源退化可见性：装雷达后如果某一段没用上雷达，如实说明原因（只 INFO）。
         if (radar_.enabled && !landing_height_source_logged_) {
@@ -7737,7 +7701,7 @@ private:
                         : common::RadarRejectReasonText(geo->radar_reject);
                 SPDLOG_INFO(
                     "S13a 高度源: {}（{:.2f}m）——雷达未用上，原因={}；"
-                    "这是设计内的逐级退化，不是故障",
+                    "这是设计内的雷达→EKF退化，不是故障",
                     common::HeightSourceText(geo->height_source),
                     geo->relative_alt_m, reason_text);
             }
@@ -7837,7 +7801,7 @@ private:
         }
         // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；
         // 推进速度走分段线性剖面（5.0→3.5m 线性过渡到低速档，1.8→1.2m 线性减速到 0.05m/s）。
-        // 2026-12-03 P1-04：当高度源非纯 EKF（如测距雷达/真气压 AGL）时，
+        // 2026-12-03 P1-04：当高度源为测距雷达 AGL 时，
         // 以实测 AGL 与目标 AGL 的差值换算至 PX4 local_z 坐标系，
         // 避免地形起伏或高度基准偏置导致“空中干悬 120s”或“Offboard 压地”。
         const bool low_zone = geo->relative_alt_m <= landing_.descend_slow_zone_m;
@@ -8619,7 +8583,6 @@ private:
     double recover_prev_local_vx_ = 0.0;
     double recover_prev_local_vy_ = 0.0;
     double recover_prev_local_vz_ = 0.0;
-    uint64_t recover_statustext_watermark_ms_ = 0;
     std::string recover_last_fail_reason_;
     uint64_t recover_offboard_started_ms_ = 0;
     uint64_t recover_offboard_cmd_ms_ = 0;

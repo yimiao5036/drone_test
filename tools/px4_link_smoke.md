@@ -373,6 +373,14 @@ bootstrap/Offboard/ARM/起飞 1m → 目标 40m（S5 位置引导）→ LOCKED �
   控制权 ACTIVE→COAST→IDLE）→ 14:56:09.693 S14 DISARMED。S13a 全程
   `PX4 设定值下发统计` 保持 **22.0~22.4 Hz、拒绝=0**（intent 不断流）。
   日志 `build/logs/0010_20261117_145448.log`（harness 侧 `/tmp/sitl_harness/smoke_20261117_145448.log`）。
+- **2026-12-14 信号分级 + 无雷达 S13a 退化链仿真（新增开关）**：在 `--sitl-stage4-command` 基础上加 `--sitl-inject-ekf-statustext`。工具把 Px4Link 真实快照转发给状态机，并在起飞后的 S5 巡航开始后对副本注入 `warn_statustext_valid=true`、`severity=WARNING(4)`、`text="[ekf2] synthetic estimator warning (non-fault)"`。由于转发 Topic 是最新帧语义，工具在**尚未观测到机载 L1 前逐帧重注**（单发副本可能被下一真实快照覆盖，首次试跑曾偶发未消费）；观测到 L1 后立即停注并恢复转发原始健康快照。该开关要求配置 `radar.enabled=false`（`config/px4_sitl.json` 默认满足），因而后续 S13a 必须走 **雷达→EKF 差分** 的退化链。报告新增断言：合成 EKF 文本已注入；机载 `EstimatorGuardSeverity` 锁存 `L1`；未升级 L2/未 `EstimatorDegraded`；65013 bit14 未置位；未切 `AUTO.LOITER(4/3)`；最终 S13→AUTO.LAND→S14 完成。未加开关时 `--sitl-stage4-command` 的状态机仍直连 Px4Link，行为不变。
+
+  ```bash
+  bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 \
+    --sitl-stage4-command --sitl-inject-ekf-statustext
+  ```
+
+  2026-12-14 WSL2 Ubuntu 24.04 实跑 PASS（退出码 0）：注入=是、L1 观测=是、L2 误升级=否、bit14 误置=否、HOLD 误切=否、`radar.enabled=false`、S13→S14=是；状态机迁移 8 次、错误 0。证据 [`sitl_evidence/estimator_guard_20261214/`](sitl_evidence/estimator_guard_20261214/README.md)。HOLD 命令 ACK 迟到/耗尽日志时机由 `mission_state_machine_test` 的 3 个 `EstimatorGuard_HoldExhaustion*` 用例覆盖（真实 SITL 的 PX4 正常立即 ACK，无法自然制造该超时窗口）。
 
 ### 2.3.4 stage4-fence 围栏越界专项（`--sitl-stage4-fence`，非门禁）
 

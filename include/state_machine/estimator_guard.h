@@ -1,33 +1,37 @@
 /**
  * @file estimator_guard.h
- * @brief 估计器健康判据（2026-11-25 重构：L1 预警 / L2 严重两级可升级模型）
+ * @brief 估计器健康判据（2026-12-14 信号分级：L0 观测 / L1 可疑仅告警 / L2 硬故障）
  *
  * 背景：2026-11-17 10:24 现场 GNSS 垂直解算持续拉偏 17~20 m，EKF 踢掉气压计后
  * 报 `fs_bad_acc_vertical` 并将高度重置（delta_z≈9 m），当时已交 `AUTO.LAND`
  * 放手导致翻滚。2026-11-25 重构方案（见 `docs/降落与估计器保护重构方案-2026-11-25.md`）：
  *
- * 本模块只做**判据**：输入一帧 PX4 快照与雷达门禁参数，输出两级严重度与判据原因。
- * 不切模式、不发指令、不持有 Topic —— 处置（统一切 `AUTO.LOITER(4/3)` HOLD 悬停、
- * 置 65013 bit14、停发意图并冻结任务）由状态机决定。
+ * 本模块只做**判据**：输入一帧 PX4 快照与雷达门禁参数，输出严重度与判据原因。
+ * 不切模式、不发指令、不持有 Topic —— 只有 L2 硬故障才由状态机处置（切
+ * `AUTO.LOITER(4/3)` HOLD 悬停、置 65013 bit14、停发意图并冻结任务）。
  *
- * 两级模型（取代旧版单一 degraded 死锁）：
- * - **L1 高度不一致预警（`kHeightWarning`）**：
+ * 信号分级（2026-12-14 收口；模糊信号不得触发不可逆的控制权切换）：
+ * - **L0 观测**：正常日志与统计。`GPS_GLITCH`、裸气压与 EKF 差异超限的节流 WARN
+ *   均由状态机记录，不进入本模块的 `degraded`/`kFault`，不抢控制。
+ * - **L1 可疑预警（`kHeightWarning`，历史枚举名保留）——只记录 + 告警，不抢控制**：
  *   5. `kHeightMismatch`：低空雷达有效时优先比较 `|雷达 AGL − EKF 相对高度| > radar_height_mismatch_m`
  *      （默认 1.5 m），无雷达时回退真气压 `|真气压 AGL (altitude_monotonic) − EKF 相对高度| > height_mismatch_m`
  *      （默认 2.5 m），持续 `height_mismatch_hold_ms`（默认 3000 ms）锁存 L1；
+ *   6. `kStatustext`：`warn_statustext_valid` 有新时间戳、severity ≤ WARNING 且文本含
+ *      `ekf`/`estimator`（大小写不敏感）。自由文本可能只是主 EKF 切换/正常重置，
+ *      结构化状态正常时只记 L1 可疑告警，不再单凭子串切 HOLD。
  *      **L1 期间后续每拍仍继续评估 L2 判据，命中则升级为 L2（不互锁）**。
  * - **L2 严重估计器故障（`kFault`，瞬时命中即锁存，不可降级）**：
- *   1. `kStatustext`：`warn_statustext_valid` 有新时间戳且文本含 `ekf`/`estimator`（大小写不敏感）；
- *   2. `kEstimatorFlag`：`estimator_status_valid` 且 `(estimator_flags & bad_estimator_flag_mask) != 0`
+ *   1. `kEstimatorFlag`：`estimator_status_valid` 且 `(estimator_flags & bad_estimator_flag_mask) != 0`
  *      （默认 `0x800` = 仅 bit11 `ACCEL_ERROR`，位语义经 PX4 v1.17
  *      `ekf_helper.cpp::get_ekf_soln_status()` 核实；bit10 `GPS_GLITCH` 仅为 EKF2 单帧拒收
  *      GNSS 新息，飞控已自主隔离，不再作 L2 瞬时拉闸故障位）；
- *   3. `kEstimatorSolutionLost`：在观测过核心可用位健康基线后，空中解锁态下
+ *   2. `kEstimatorSolutionLost`：在观测过核心可用位健康基线后，空中解锁态下
  *      `(estimator_flags & required_estimator_flag_mask) != required_estimator_flag_mask`
  *      （默认 `0x13` = bit0 `ATTITUDE` | bit1 `VELOCITY_HORIZ` | bit4 `POS_HORIZ_ABS`，
  *      代表 PX4 自己宣布核心解算失效）；
- *   4. `kLocalPositionStale`：`local_position_time_ms` 距今 > `local_position_stale_ms`（默认 1000 ms）；
- *   5. `kVerticalJump` / `kHorizontalJump`：单拍跳变（扣速度位移 + 余量）。
+ *   3. `kLocalPositionStale`：`local_position_time_ms` 距今 > `local_position_stale_ms`（默认 1000 ms）；
+ *   4. `kVerticalJump` / `kHorizontalJump`：单拍跳变（扣上一帧速度位移 + 余量）。
  *
  * **明确不做**：不判传感器健康位（归 PX4 解锁门禁与起飞前门禁）、不看振动、
  * 不用新息检验比、不猜测高度分歧时“谁坏”。
@@ -40,11 +44,11 @@
 
 namespace drone::state_machine {
 
-/// 估计器保护级别：允许 kOk → kHeightWarning → kFault 升级，不可自动降级。
+/// 估计器保护级别：允许 kOk → kHeightWarning(L1 仅告警) → kFault(L2 才处置) 升级，不可自动降级。
 enum class EstimatorSeverity : uint8_t {
     kOk = 0,
-    kHeightWarning = 1,  ///< L1：高度源持续不一致（预警，允许被 L2 升级）
-    kFault = 2,          ///< L2：严重估计器故障（锁存，最高级）
+    kHeightWarning = 1,  ///< L1：可疑预警（历史枚举名；只记录告警，不抢控制，允许被 L2 升级）
+    kFault = 2,          ///< L2：确认的硬故障（锁存，唯一允许触发 HOLD 的级别）
 };
 
 /// 级别中文文案（日志与事件用）。
@@ -57,7 +61,7 @@ enum class EstimatorIssue : uint8_t {
     kHorizontalJump,      ///< EKF local xy 单拍跳变（L2）
     kEstimatorFlag,       ///< ESTIMATOR_STATUS.flags 命中配置的掩码（L2）
     kHeightMismatch,      ///< 雷达/真气压 AGL 与 EKF 相对高度持续不一致（L1）
-    kStatustext,          ///< warn_statustext 出现 EKF/估计器关键字（L2）
+    kStatustext,          ///< warn_statustext 出现 EKF/估计器关键字（L1 可疑，仅告警）
     kLocalPositionStale,  ///< LOCAL_POSITION_NED 长时间未更新（L2）
     kEstimatorSolutionLost,  ///< PX4 核心解算可用位（姿态/水平速度/绝对位置）丢失（L2）
 };
@@ -108,8 +112,9 @@ struct EstimatorGuardThresholds {
     double xy_jump_m = 2.0;
     double xy_jump_speed_margin_m = 0.3;
     /// 高空/远离 Home 回退真气压不一致门限（m）：|真气压 AGL − EKF 相对高度| 超过本值并持续 hold 判 L1。
-    /// 2026-12-11（实飞日志 0025，飞控已切 EKF2_HGT_REF=0 气压主高）：默认 0.0（关闭以裸气压触发
-    /// L1 切 HOLD，改由状态机打节流 WARN 观测日志，避免高速前飞动压误打断任务）；设为 >0 时恢复启用。
+    /// 2026-12-11（实飞日志 0025，飞控已切 EKF2_HGT_REF=0 气压主高）：默认 0.0（关闭该
+    /// 交叉 L1 预警，改由状态机打节流 WARN 观测日志，避免高速前飞动压产生告警噪声）；
+    /// 设为 >0 时恢复启用（只锁存 L1 可疑预警，仍不抢控制）。
     double height_mismatch_m = 0.0;
     /// Home 附近 / 降落段雷达优先高度不一致门限（m）：仅在起降区平坦范围启用。
     double radar_height_mismatch_m = 2.0;
@@ -167,13 +172,13 @@ public:
     const EstimatorGuardThresholds& Thresholds() const { return thresholds_; }
     void Reset();
     /// 自愈返航解冻后的重新武装：清除 L1/L2 锁存并把位置基线与 warn_statustext 水位
-    /// 对齐到当前快照，但**不把水位归零**——已经触发过处置的旧 PX4 告警文本会一直
-    /// 留在 Px4Link 独立缓冲里直到断连，若归零会在解冻后的下一拍再次命中 L2，
-    /// 形成“刚自愈又冻结”的死循环直至耗尽自愈额度永久锁死。Reset() 仅用于新架次。
+    /// 对齐到当前快照，但**不把水位归零**——旧 PX4 告警文本会一直留在 Px4Link
+    /// 独立缓冲里直到断连，若归零会在解冻后的下一拍重复命中 L1 并重复告警。
+    /// Reset() 仅用于新架次。
     void RearmAfterRecovery(const common::FlightStateSnapshot& state);
 
 private:
-    /// 锁存 L1 高度不一致预警（仅在当前为 kOk 时生效）。
+    /// 锁存 L1 可疑预警（仅在当前为 kOk 时生效）。状态机只记录告警，不抢控制。
     EstimatorGuardResult HitWarning(EstimatorIssue issue, uint64_t now_ms,
                                     double magnitude,
                                     HeightCompareSource compare_source);

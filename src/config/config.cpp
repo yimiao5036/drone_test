@@ -1649,7 +1649,7 @@ AppConfig LoadAppConfig(const std::string& path,
     config.estimator_guard.xy_jump_speed_margin_m = ReadOptionalNonNegativeDouble(
         estimator_guard, "xy_jump_speed_margin_m",
         config.estimator_guard.xy_jump_speed_margin_m);
-    // 2026-12-11：height_mismatch_m 允许 0（仅观测告警、不触发 L1 切 HOLD），用允许 0 的 helper。
+// 2026-12-11：height_mismatch_m 允许 0（仅节流观测日志、不锁存 L1 预警），用允许 0 的 helper。
     config.estimator_guard.height_mismatch_m = ReadOptionalNonNegativeDouble(
         estimator_guard, "height_mismatch_m",
         config.estimator_guard.height_mismatch_m);
