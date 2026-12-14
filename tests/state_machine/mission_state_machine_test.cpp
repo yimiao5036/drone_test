@@ -7012,9 +7012,9 @@ TEST(MissionStateMachineTest, ResetGuard_LandedFromS13Accepted) {
         << "S13 受理后应发出一条 246 重启 PX4";
 }
 
-/// 已在 S2 READY 时重置是幂等完成（kCompleted/kNone），不重复执行清理，
-/// 更不重启飞控（幂等分支在准入判据之前，不读遥测也不发 246）。
-TEST(MissionStateMachineTest, MissionCommandResetStateIdempotentInReady) {
+/// 2026-12-14：SSH 手动启动后默认停在 S2 READY，此时点“重置并重启飞控”
+/// 不能再命中旧的幂等早退（kCompleted、不发 246）；默认配置下必须真正重启飞控。
+TEST(MissionStateMachineTest, MissionCommandResetStateInReadyRebootsPx4WhenEnabled) {
     AssignmentHarness harness(MakeTakeoffTestConfig());
     ASSERT_TRUE(harness.Start(/*with_control=*/true,
                               /*with_estimation=*/true, MakeGroundedFlight()))
@@ -7031,16 +7031,48 @@ TEST(MissionStateMachineTest, MissionCommandResetStateIdempotentInReady) {
         WaitForMissionCommandAck(harness.mission_command_ack_subscription);
     ASSERT_TRUE(ack.has_value())
         << "应收到 65021 回执";
+    EXPECT_EQ(ack->type, common::MissionCommandType::kResetState);
+    EXPECT_EQ(ack->result, common::MissionCommandResult::kAccepted)
+        << "S2 READY 下默认配置必须真正受理重置并重启飞控，不得回已完成";
+    EXPECT_EQ(ack->reason, common::MissionCommandReason::kNone);
+    EXPECT_EQ(ack->mission_state, common::MissionState::kSelfCheck)
+        << "受理后应进入 S1 SELF_CHECK 等飞控回来";
+    EXPECT_EQ(harness.machine.CurrentState(), common::MissionState::kSelfCheck);
+    EXPECT_EQ(CountCommands(harness.sender, 246U), 1U)
+        << "S2 READY 下受理后必须发出一条 246 重启 PX4";
+    EXPECT_TRUE(harness.machine.Px4RebootPending())
+        << "受理后必须进入 PX4 重启等待";
+}
+
+/// 回滚配置 reset_reboot_px4=false（不要求重启飞控）时，已在 S2 的重置
+/// 仍是幂等完成：不重复清理、不发 246、状态不变。
+TEST(MissionStateMachineTest, MissionCommandResetStateIdempotentInReadyWhenRebootDisabled) {
+    auto config = MakeTakeoffTestConfig();
+    config.mission.reset_reboot_px4 = false;
+    AssignmentHarness harness(config);
+    ASSERT_TRUE(harness.Start(/*with_control=*/true,
+                              /*with_estimation=*/true, MakeGroundedFlight()))
+        << "夹具应启动并进入 S2 READY";
+    ASSERT_EQ(harness.machine.CurrentState(), common::MissionState::kReady)
+        << "用例前提：应处于 S2 READY";
+
+    ASSERT_TRUE(harness.mission_command_topic
+                    .Publish(std::make_shared<const common::MissionCommand>(
+                        MakeResetStateCommand(9304)))
+                    .accepted)
+        << "65020 指令应被 Topic 接收";
+    const auto ack =
+        WaitForMissionCommandAck(harness.mission_command_ack_subscription);
+    ASSERT_TRUE(ack.has_value()) << "应收到 65021 回执";
     EXPECT_EQ(ack->result, common::MissionCommandResult::kCompleted)
-        << "已在 S2 的重置必须回幂等完成 kCompleted";
-    EXPECT_EQ(ack->reason, common::MissionCommandReason::kNone)
-        << "幂等完成 reason 必须是 kNone";
+        << "不要求重启飞控且已在 S2 时仍应回幂等完成 kCompleted";
+    EXPECT_EQ(ack->reason, common::MissionCommandReason::kNone);
     EXPECT_EQ(harness.machine.CurrentState(), common::MissionState::kReady)
         << "幂等完成不得改变任务状态";
     EXPECT_EQ(CountCommands(harness.sender, 246U), 0U)
-        << "S2 幂等分支不得重启飞控（不发 246）";
+        << "回滚配置下不得发 246";
     EXPECT_FALSE(harness.machine.Px4RebootPending())
-        << "幂等完成不得进入重启等待";
+        << "回滚配置下不得进入重启等待";
 }
 
 }  // namespace

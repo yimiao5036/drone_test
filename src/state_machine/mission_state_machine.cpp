@@ -3824,18 +3824,24 @@ private:
                                      common::MissionCommandReason::kMissionFault);
             return;
         }
-        // 已在就绪/自检且无任何残留锁存/活动分配：幂等完成。
+        // 2026-12-14：重置并重启的“幂等完成”只在**不要求重启飞控**时成立
+        // （回滚开关 reset_reboot_px4=false 或命令接口未注入）。
+        // 默认配置下即使已在 S1/S2 也必须真正走硬件重启：此前这里先于准入判据
+        // 早退回 kCompleted，导致 SSH 手动启动后的地面待机/自检态点“重置并重启
+        // 飞控”不发 246、界面以为已完成；执行过一次调度离开 S1/S2 后才生效。
         // 2026-12-03 P0-5 修复：若 S1/S2 存在估计器冻结、起飞不确定锁存、重启等待超时
         // 或活动/已消耗分配，绝不得早退吞掉 65020 type=2，必须走完整地面重置流程。
+        const bool reset_reboot_requested =
+            mission_.reset_reboot_px4 && command_sender_ != nullptr;
         const bool has_residual_latch =
             EstimatorDegraded() || takeoff_unavailable_latched_ ||
             px4_reboot_pending_ || assignment_tracker_.HasActiveAssignment() ||
             assignment_tracker_.ConsumedAirborneMission();
-        if (!has_residual_latch &&
+        if (!reset_reboot_requested && !has_residual_latch &&
             (state == common::MissionState::kReady ||
              state == common::MissionState::kSelfCheck ||
              state == common::MissionState::kBoot)) {
-            SPDLOG_INFO("任务指令（重置状态）: 已在 S1/S2，回执完成 state={}",
+            SPDLOG_INFO("任务指令（重置状态）: 已在 S1/S2 且未要求重启飞控，回执完成 state={}",
                         static_cast<int>(state));
             PublishMissionCommandAck(command, common::MissionCommandResult::kCompleted,
                                      common::MissionCommandReason::kNone);
@@ -3901,7 +3907,7 @@ private:
         // ⑥ 执行：清状态 +（默认）重启飞控。
         RecordExecutedMissionCommandId(command.command_id);
         ResetSortieState();
-        const bool reboot = mission_.reset_reboot_px4 && command_sender_ != nullptr;
+        const bool reboot = reset_reboot_requested;
         if (reboot) {
             px4_reboot_pending_.store(true, std::memory_order_release);
             px4_reboot_started_ms_ = now_ms;
