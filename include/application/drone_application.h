@@ -98,6 +98,8 @@ public:
     /// 按数据流逆序停止全部模块；幂等。
     void Stop();
     bool IsRunning() const;
+    /// 查询地面站 65020 type=3/4 触发的待执行生命周期动作（kNone 表示正常运行）。
+    common::HostLifecycleAction PendingHostLifecycleAction() const;
     VideoPipelineLatencySnapshot VideoLatencySnapshot() const;
 
     /// 控制面装配诊断快照（阶段四装配门禁断言与排查用）。
@@ -114,6 +116,7 @@ public:
         bool px4_snapshot_source_injected = false; ///< SetPx4LinkSource 已注入（仅 enable_control=true）
         bool setpoint_bound_to_px4 = false;        ///< Px4Link::SetInput 已绑定（仅 enable_control=true）
         bool command_sender_injected = false;      ///< 状态机命令接口已注入（仅 enable_control=true）
+        bool host_lifecycle_callback_bound = false; ///< 65020 type=3/4 生命周期回调已注入（与 enable_control 无关）
         /// 控制器实际生效的 bootstrap 超时（来自 takeoff.bootstrap_timeout）。
         std::chrono::milliseconds controller_bootstrap_timeout{0};
     };
@@ -152,6 +155,8 @@ private:
 
     ControlAssemblySnapshot control_assembly_;
 
+    std::atomic<common::HostLifecycleAction> pending_host_lifecycle_action_{
+        common::HostLifecycleAction::kNone};
     std::atomic<bool> health_report_running_{false};
     std::thread health_report_thread_;
 };

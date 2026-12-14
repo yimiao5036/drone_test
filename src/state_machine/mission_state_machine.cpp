@@ -838,6 +838,8 @@ public:
         // 单次任务状态复位（per-sortie）：启动与 65020「重置任务状态」指令共用
         // 同一份清单，避免两处漂移（只清一半锁存会导致重置后仍拒绝分配）。
         ResetSortieState();
+        pending_host_lifecycle_action_.store(common::HostLifecycleAction::kNone,
+                                             std::memory_order_release);
         PublishStatus(now_ms);
 
         running_.store(true, std::memory_order_release);
@@ -1111,7 +1113,24 @@ public:
             return;
         }
         mission_command_topic_ = &command;
-        SPDLOG_INFO("任务状态机任务指令输入已绑定（65020 主动返航）");
+        SPDLOG_INFO("任务状态机任务指令输入已绑定（65020 返航/重置/关机/重启）");
+    }
+
+    /// 注入机载生命周期回调（65020 type=3 整机关机 / type=4 重启机载程序）。
+    /// 必须在 Start 前调用；未注入时拒绝受理对应指令，避免假受理。
+    void SetHostLifecycleCallback(
+        MissionStateMachine::HostLifecycleCallback callback) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许修改机载生命周期回调");
+            return;
+        }
+        host_lifecycle_callback_ = std::move(callback);
+        SPDLOG_INFO("任务状态机机载生命周期回调已注入: bound={}",
+                    static_cast<bool>(host_lifecycle_callback_));
+    }
+
+    common::HostLifecycleAction PendingHostLifecycleAction() const {
+        return pending_host_lifecycle_action_.load(std::memory_order_acquire);
     }
 
     /// 围栏多边形只读快照（FlightController 位置意图钳制用；线程安全）。
@@ -3611,9 +3630,14 @@ private:
                                      common::MissionCommandReason::kUnsupportedVersion);
             return;
         }
-        // 指令分派：返航沿用既有路径；重置任务状态走独立分支（2026-11-04）。
+        // 指令分派：返航沿用既有路径；重置任务状态、整机关机、重启机载程序各走独立分支。
         if (command.type == common::MissionCommandType::kResetState) {
             ExecuteResetStateCommand(command);
+            return;
+        }
+        if (command.type == common::MissionCommandType::kShutdownHost ||
+            command.type == common::MissionCommandType::kRestartApp) {
+            ExecuteHostLifecycleCommand(command);
             return;
         }
         if (command.type != common::MissionCommandType::kReturnHome) {
@@ -3860,6 +3884,93 @@ private:
         }
         PublishMissionCommandAck(command, common::MissionCommandResult::kAccepted,
                                  common::MissionCommandReason::kNone);
+    }
+
+    /// 65020 kShutdownHost(type=3) / kRestartApp(type=4)：整机关机或重启机载程序（2026-12-14）。
+    ///
+    /// 安全准入规则（与维护者确认）：
+    /// 1) 必须已注入机载生命周期回调，未注入一律拒绝（kInternalError），绝不假受理；
+    /// 2) S16 任务故障态（mission_faulted_）与估计器保护冻结态**允许**受理（故障后需重启/关机）；
+    /// 3) 飞控遥测在线（latest_flight_ 有值且 connected=true）时，**强制要求**未解锁且已落地
+    ///    （!armed && on_ground，落地判据与 kResetState 一致），否则拒绝（kNotOnGround）；
+    /// 4) 飞控未连接或遥测不可用时**放行**（便于串口异常、飞控断电或地面排查时远程恢复/关机）；
+    /// 5) 受理后先发 65021 kAccepted 再触发回调，保证地面站收到明确确认后再停机。
+    void ExecuteHostLifecycleCommand(const common::MissionCommand& command) {
+        const common::MissionState state = CurrentState();
+        const bool is_shutdown =
+            command.type == common::MissionCommandType::kShutdownHost;
+        const char* action_name = is_shutdown ? "整机关机" : "重启机载程序";
+        const common::HostLifecycleAction action =
+            is_shutdown ? common::HostLifecycleAction::kShutdownHost
+                        : common::HostLifecycleAction::kRestartApp;
+
+        if (!host_lifecycle_callback_) {
+            SPDLOG_WARN("任务指令（{}）: 未注册生命周期执行器，拒绝 command_id={} state={}",
+                        action_name, command.command_id, static_cast<int>(state));
+            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
+                                     common::MissionCommandReason::kInternalError);
+            return;
+        }
+
+        // 若已受理过一次关机/重启且正在停机窗口内：幂等回 kCompleted，不重复触发回调。
+        if (pending_host_lifecycle_action_.load(std::memory_order_acquire) !=
+            common::HostLifecycleAction::kNone) {
+            SPDLOG_INFO("任务指令（{}）: 生命周期动作已在执行中，回执完成 command_id={}",
+                        action_name, command.command_id);
+            PublishMissionCommandAck(command, common::MissionCommandResult::kCompleted,
+                                     common::MissionCommandReason::kNone);
+            return;
+        }
+
+        // 安全准入：飞控在线时强制检查未解锁且已落地；飞控断连/无遥测时放行。
+        const bool px4_connected =
+            latest_flight_.has_value() && latest_flight_->connected;
+        if (px4_connected) {
+            const common::FlightStateSnapshot& flight = *latest_flight_;
+            if (flight.armed) {
+                SPDLOG_WARN("任务指令（{}）: 飞控已解锁(armed)，拒绝 command_id={} state={}",
+                            action_name, command.command_id, static_cast<int>(state));
+                PublishMissionCommandAck(command,
+                                         common::MissionCommandResult::kRejected,
+                                         common::MissionCommandReason::kNotOnGround);
+                return;
+            }
+            bool on_ground = false;
+            if (flight.landed_state_valid) {
+                on_ground = flight.landed;
+            } else if (const auto agl = RelativeAltitudeAgl(flight);
+                       agl.has_value()) {
+                on_ground = *agl <= kResetGroundAltM;
+            }
+            if (!on_ground) {
+                SPDLOG_WARN(
+                    "任务指令（{}）: 未确认落地，拒绝 command_id={} state={} "
+                    "landed_valid={} landed={}",
+                    action_name, command.command_id, static_cast<int>(state),
+                    flight.landed_state_valid ? 1 : 0, flight.landed ? 1 : 0);
+                PublishMissionCommandAck(command,
+                                         common::MissionCommandResult::kRejected,
+                                         common::MissionCommandReason::kNotOnGround);
+                return;
+            }
+        } else {
+            SPDLOG_WARN(
+                "任务指令（{}）: 飞控遥测未连接，按地面/故障恢复策略放行 "
+                "command_id={} state={}",
+                action_name, command.command_id, static_cast<int>(state));
+        }
+
+        // 先登记幂等槽位与挂起标志，再发 65021 kAccepted，最后通知上层有序停机。
+        RecordExecutedMissionCommandId(command.command_id);
+        pending_host_lifecycle_action_.store(action, std::memory_order_release);
+        SPDLOG_WARN(
+            "任务指令（{}）已受理: command_id={} state={} px4_connected={} "
+            "mission_faulted={}，回执后开始有序停机",
+            action_name, command.command_id, static_cast<int>(state),
+            px4_connected, mission_faulted_);
+        PublishMissionCommandAck(command, common::MissionCommandResult::kAccepted,
+                                 common::MissionCommandReason::kNone);
+        host_lifecycle_callback_(action);
     }
 
     /// 空中任务态（可被主动返航中止的状态集合）。
@@ -8252,6 +8363,10 @@ private:
     uint32_t last_mission_command_id_ = 0;
     /// 65021 回执输出。
     common::Topic<common::MissionCommandAck> mission_command_ack_output_;
+    /// 65020 type=3/4 生命周期动作回调与挂起状态（由装配层在 Start 前注入）。
+    MissionStateMachine::HostLifecycleCallback host_lifecycle_callback_;
+    std::atomic<common::HostLifecycleAction> pending_host_lifecycle_action_{
+        common::HostLifecycleAction::kNone};
 
     std::optional<common::GroundStationTarget> latest_ground_target_;
     std::optional<common::FlightStateSnapshot> latest_flight_;
@@ -8772,6 +8887,14 @@ EstimatorSeverity MissionStateMachine::EstimatorGuardSeverity() const {
 }
 bool MissionStateMachine::Px4RebootPending() const {
     return impl_->Px4RebootPending();
+}
+void MissionStateMachine::SetHostLifecycleCallback(
+    HostLifecycleCallback callback) {
+    impl_->SetHostLifecycleCallback(std::move(callback));
+}
+common::HostLifecycleAction
+MissionStateMachine::PendingHostLifecycleAction() const {
+    return impl_->PendingHostLifecycleAction();
 }
 const control::PidTerms& MissionStateMachine::LastVisualDistancePidTerms() const {
     return impl_->LastVisualDistancePidTerms();

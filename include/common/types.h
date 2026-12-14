@@ -1078,7 +1078,7 @@ struct NetFireAck {
 };
 
 /// 地面站任务指令类型（65020 MISSION_COMMAND）。
-/// 与 65014 的区别：65014 是“分配任务”，65020 是“对已起飞任务的即时指令”。
+/// 与 65014 的区别：65014 是“分配任务”，65020 是“对飞机下发的即时指令”。
 enum class MissionCommandType : uint8_t {
     kReturnHome = 1,  ///< 主动返航：中止当前任务并返回 Home
     /// 重置任务状态（2026-11-04）：任务结束（S14 DISARMED）后清空本次任务的
@@ -1086,7 +1086,27 @@ enum class MissionCommandType : uint8_t {
     /// 只在落地且上锁时受理（否则 reason=kNotOnGround）；无此指令时现场只能
     /// 重启机载程序才能重新接任务。
     kResetState = 2,
+    /// 整机关机（2026-12-14）：有序停止机载程序、刷新日志并关闭香橙派操作系统
+    /// （poweroff）。飞控在线时必须未解锁且已落地；飞控未连接或 S16 故障态
+    /// 允许执行，便于现场安全断电前关机。
+    kShutdownHost = 3,
+    /// 重启机载程序（2026-12-14）：仅重启 drone_control 进程（香橙派系统与
+    /// MediaMTX 不重启）。有序停机刷新日志后以约定退出码退出，由 systemd
+    /// 自动拉起干净的新进程。准入与 kShutdownHost 相同。
+    kRestartApp = 4,
 };
+
+/// 机载程序生命周期动作请求（65020 type=3/4 受理后由装配层交 main.cpp 执行）。
+enum class HostLifecycleAction : uint8_t {
+    kNone = 0,         ///< 无待执行动作
+    kShutdownHost = 1, ///< 有序停机并关闭香橙派操作系统（poweroff）
+    kRestartApp = 2,   ///< 有序停机并以 kAppRestartExitCode 退出，由 systemd 拉起
+};
+
+/// 机载程序请求重启时的约定进程退出码（对应 BSD EX_TEMPFAIL）。
+/// systemd 服务配置 Restart=on-failure 时，正常停止/关机返回 0（不拉起），
+/// 重启程序返回本非零退出码（自动拉起全新干净进程，无需进程内 execv 或 sudo）。
+inline constexpr int kAppRestartExitCode = 75;
 
 /// 65021 任务指令回执结果。
 enum class MissionCommandResult : uint8_t {

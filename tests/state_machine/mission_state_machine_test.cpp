@@ -10791,4 +10791,267 @@ TEST(MissionStateMachineTest,
     machine.Stop();
 }
 
+// ============================================================================
+// 65020 type=3（整机关机）与 type=4（重启机载程序）（2026-12-14）
+// ============================================================================
+
+/// 65020 type=3/4：未注入生命周期回调时必须拒绝（kInternalError），绝不假受理。
+TEST(MissionStateMachineTest, HostLifecycleCommandRejectedWithoutCallback) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    common::Topic<common::MissionCommand> cmd_topic;
+
+    state_machine::MissionStateMachine machine;
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetMissionCommandInput(cmd_topic);
+    auto ack_sub = machine.MissionCommandAckOutput().Subscribe(8);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    common::MissionCommand cmd;
+    cmd.protocol_version = 1;
+    cmd.command_id = 9101;
+    cmd.type = common::MissionCommandType::kRestartApp;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(cmd)).accepted);
+
+    auto ack_msg = ack_sub.WaitTakeFor(500ms);
+    ASSERT_TRUE(ack_msg.has_value());
+    EXPECT_EQ((*ack_msg)->command_id, 9101U);
+    EXPECT_EQ((*ack_msg)->type, common::MissionCommandType::kRestartApp);
+    EXPECT_EQ((*ack_msg)->result, common::MissionCommandResult::kRejected);
+    EXPECT_EQ((*ack_msg)->reason, common::MissionCommandReason::kInternalError);
+    EXPECT_EQ(machine.PendingHostLifecycleAction(),
+              common::HostLifecycleAction::kNone);
+    machine.Stop();
+}
+
+/// 65020 type=3/4：飞控在线且已解锁或未落地时强制拒绝（kNotOnGround），不得触发回调。
+TEST(MissionStateMachineTest, HostLifecycleCommandRejectedWhenArmedOrNotLanded) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    common::Topic<common::MissionCommand> cmd_topic;
+
+    state_machine::MissionStateMachine machine;
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetMissionCommandInput(cmd_topic);
+    std::atomic<int> callback_calls{0};
+    machine.SetHostLifecycleCallback(
+        [&](common::HostLifecycleAction) { callback_calls.fetch_add(1); });
+    auto ack_sub = machine.MissionCommandAckOutput().Subscribe(8);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    // 1) 飞控在线且 armed=true：type=3 必须拒绝。
+    common::FlightStateSnapshot armed_flight;
+    armed_flight.connected = true;
+    armed_flight.armed = true;
+    armed_flight.landed_state_valid = true;
+    armed_flight.landed = true;
+    ASSERT_TRUE(PublishFlight(flight_topic, armed_flight));
+    std::this_thread::sleep_for(120ms);
+
+    common::MissionCommand shutdown_cmd;
+    shutdown_cmd.protocol_version = 1;
+    shutdown_cmd.command_id = 9102;
+    shutdown_cmd.type = common::MissionCommandType::kShutdownHost;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(shutdown_cmd)).accepted);
+    auto ack1 = ack_sub.WaitTakeFor(500ms);
+    ASSERT_TRUE(ack1.has_value());
+    EXPECT_EQ((*ack1)->result, common::MissionCommandResult::kRejected);
+    EXPECT_EQ((*ack1)->reason, common::MissionCommandReason::kNotOnGround);
+
+    // 2) 飞控在线、未解锁但未落地（landed=false）：type=4 必须拒绝。
+    common::FlightStateSnapshot airborne_flight;
+    airborne_flight.connected = true;
+    airborne_flight.armed = false;
+    airborne_flight.landed_state_valid = true;
+    airborne_flight.landed = false;
+    ASSERT_TRUE(PublishFlight(flight_topic, airborne_flight));
+    std::this_thread::sleep_for(120ms);
+
+    common::MissionCommand restart_cmd;
+    restart_cmd.protocol_version = 1;
+    restart_cmd.command_id = 9103;
+    restart_cmd.type = common::MissionCommandType::kRestartApp;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(restart_cmd)).accepted);
+    auto ack2 = ack_sub.WaitTakeFor(500ms);
+    ASSERT_TRUE(ack2.has_value());
+    EXPECT_EQ((*ack2)->result, common::MissionCommandResult::kRejected);
+    EXPECT_EQ((*ack2)->reason, common::MissionCommandReason::kNotOnGround);
+
+    // 3) 飞控在线但既无 landed_state 也无相对高度证据：保守拒绝。
+    common::FlightStateSnapshot unknown_land_flight;
+    unknown_land_flight.connected = true;
+    unknown_land_flight.armed = false;
+    unknown_land_flight.landed_state_valid = false;
+    ASSERT_TRUE(PublishFlight(flight_topic, unknown_land_flight));
+    std::this_thread::sleep_for(120ms);
+
+    common::MissionCommand restart_cmd2;
+    restart_cmd2.protocol_version = 1;
+    restart_cmd2.command_id = 9104;
+    restart_cmd2.type = common::MissionCommandType::kRestartApp;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(restart_cmd2)).accepted);
+    auto ack3 = ack_sub.WaitTakeFor(500ms);
+    ASSERT_TRUE(ack3.has_value());
+    EXPECT_EQ((*ack3)->result, common::MissionCommandResult::kRejected);
+    EXPECT_EQ((*ack3)->reason, common::MissionCommandReason::kNotOnGround);
+
+    EXPECT_EQ(callback_calls.load(), 0);
+    EXPECT_EQ(machine.PendingHostLifecycleAction(),
+              common::HostLifecycleAction::kNone);
+    machine.Stop();
+}
+
+/// 65020 type=3（整机关机）：飞控在线且已落地未解锁 → 受理、回 kAccepted、触发 kShutdownHost；
+/// 停机窗口内再次收到不同 command_id 回 kCompleted 且不重复触发回调。
+TEST(MissionStateMachineTest, ShutdownHostAcceptedOnGroundAndDeduplicated) {
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    common::Topic<common::MissionCommand> cmd_topic;
+
+    state_machine::MissionStateMachine machine;
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetMissionCommandInput(cmd_topic);
+    std::atomic<int> callback_calls{0};
+    std::atomic<common::HostLifecycleAction> got_action{
+        common::HostLifecycleAction::kNone};
+    machine.SetHostLifecycleCallback([&](common::HostLifecycleAction action) {
+        got_action.store(action);
+        callback_calls.fetch_add(1);
+    });
+    auto ack_sub = machine.MissionCommandAckOutput().Subscribe(8);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    common::FlightStateSnapshot ground_flight;
+    ground_flight.connected = true;
+    ground_flight.armed = false;
+    ground_flight.landed_state_valid = true;
+    ground_flight.landed = true;
+    ASSERT_TRUE(PublishFlight(flight_topic, ground_flight));
+    std::this_thread::sleep_for(120ms);
+
+    common::MissionCommand cmd;
+    cmd.protocol_version = 1;
+    cmd.command_id = 9110;
+    cmd.type = common::MissionCommandType::kShutdownHost;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(cmd)).accepted);
+
+    auto ack1 = ack_sub.WaitTakeFor(500ms);
+    ASSERT_TRUE(ack1.has_value());
+    EXPECT_EQ((*ack1)->command_id, 9110U);
+    EXPECT_EQ((*ack1)->type, common::MissionCommandType::kShutdownHost);
+    EXPECT_EQ((*ack1)->result, common::MissionCommandResult::kAccepted);
+    EXPECT_EQ((*ack1)->reason, common::MissionCommandReason::kNone);
+    EXPECT_EQ(got_action.load(), common::HostLifecycleAction::kShutdownHost);
+    EXPECT_EQ(machine.PendingHostLifecycleAction(),
+              common::HostLifecycleAction::kShutdownHost);
+    EXPECT_EQ(callback_calls.load(), 1);
+
+    // 停机宽限窗口内又收到新指令：幂等回 kCompleted，不重复触发回调。
+    cmd.command_id = 9111;
+    ASSERT_TRUE(cmd_topic.Publish(
+        std::make_shared<const common::MissionCommand>(cmd)).accepted);
+    auto ack2 = ack_sub.WaitTakeFor(500ms);
+    ASSERT_TRUE(ack2.has_value());
+    EXPECT_EQ((*ack2)->command_id, 9111U);
+    EXPECT_EQ((*ack2)->result, common::MissionCommandResult::kCompleted);
+    EXPECT_EQ(callback_calls.load(), 1);
+    machine.Stop();
+}
+
+/// 65020 type=4（重启机载程序）：飞控未连接（无遥测）与 S16 故障态均允许受理，
+/// 便于串口异常或故障后远程恢复。
+TEST(MissionStateMachineTest, RestartAppAllowedWhenPx4DisconnectedAndInFailsafe) {
+    // 1) 飞控未连接（从未收到快照）：放行 type=4。
+    {
+        common::Topic<common::GroundStationTarget> ground_topic;
+        common::Topic<common::FlightStateSnapshot> flight_topic;
+        common::Topic<common::HealthStatus> health_topic;
+        common::Topic<common::MissionCommand> cmd_topic;
+
+        state_machine::MissionStateMachine machine;
+        machine.SetInputs(ground_topic, flight_topic, health_topic);
+        machine.SetMissionCommandInput(cmd_topic);
+        std::atomic<common::HostLifecycleAction> got_action{
+            common::HostLifecycleAction::kNone};
+        machine.SetHostLifecycleCallback(
+            [&](common::HostLifecycleAction action) { got_action.store(action); });
+        auto ack_sub = machine.MissionCommandAckOutput().Subscribe(8);
+        ASSERT_TRUE(machine.Start());
+        ASSERT_TRUE(WaitForSelfCheck(machine));
+
+        common::MissionCommand cmd;
+        cmd.protocol_version = 1;
+        cmd.command_id = 9120;
+        cmd.type = common::MissionCommandType::kRestartApp;
+        ASSERT_TRUE(cmd_topic.Publish(
+            std::make_shared<const common::MissionCommand>(cmd)).accepted);
+
+        auto ack = ack_sub.WaitTakeFor(500ms);
+        ASSERT_TRUE(ack.has_value());
+        EXPECT_EQ((*ack)->result, common::MissionCommandResult::kAccepted);
+        EXPECT_EQ(got_action.load(), common::HostLifecycleAction::kRestartApp);
+        EXPECT_EQ(machine.PendingHostLifecycleAction(),
+                  common::HostLifecycleAction::kRestartApp);
+        machine.Stop();
+    }
+
+    // 2) S16 任务故障态且已落地未解锁：放行 type=4（type=2 重置在 S16 被拒，
+    //    重启机载程序是 S16 的恢复出口）。
+    {
+        common::Topic<common::GroundStationTarget> ground_topic;
+        common::Topic<common::FlightStateSnapshot> flight_topic;
+        common::Topic<common::HealthStatus> health_topic;
+        common::Topic<common::MissionCommand> cmd_topic;
+
+        state_machine::MissionStateMachineConfig cfg;
+        cfg.test_hooks_enabled = true;
+        state_machine::MissionStateMachine machine(cfg);
+        machine.SetInputs(ground_topic, flight_topic, health_topic);
+        machine.SetMissionCommandInput(cmd_topic);
+        std::atomic<common::HostLifecycleAction> got_action{
+            common::HostLifecycleAction::kNone};
+        machine.SetHostLifecycleCallback(
+            [&](common::HostLifecycleAction action) { got_action.store(action); });
+        auto ack_sub = machine.MissionCommandAckOutput().Subscribe(8);
+        ASSERT_TRUE(machine.Start());
+        ASSERT_TRUE(WaitForSelfCheck(machine));
+
+        common::FlightStateSnapshot ground_flight;
+        ground_flight.connected = true;
+        ground_flight.armed = false;
+        ground_flight.landed_state_valid = true;
+        ground_flight.landed = true;
+        ASSERT_TRUE(PublishFlight(flight_topic, ground_flight));
+        std::this_thread::sleep_for(120ms);
+        machine.ForceStateForTest(common::MissionState::kFailsafe);
+        std::this_thread::sleep_for(120ms);
+        ASSERT_EQ(machine.CurrentState(), common::MissionState::kFailsafe);
+
+        common::MissionCommand cmd;
+        cmd.protocol_version = 1;
+        cmd.command_id = 9121;
+        cmd.type = common::MissionCommandType::kRestartApp;
+        ASSERT_TRUE(cmd_topic.Publish(
+            std::make_shared<const common::MissionCommand>(cmd)).accepted);
+
+        auto ack = ack_sub.WaitTakeFor(500ms);
+        ASSERT_TRUE(ack.has_value());
+        EXPECT_EQ((*ack)->result, common::MissionCommandResult::kAccepted);
+        EXPECT_EQ((*ack)->mission_state, common::MissionState::kFailsafe);
+        EXPECT_EQ(got_action.load(), common::HostLifecycleAction::kRestartApp);
+        machine.Stop();
+    }
+}
+
 }  // namespace

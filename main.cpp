@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <iostream>
@@ -8,6 +9,7 @@
 #include <utility>
 
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <spdlog/spdlog.h>
@@ -18,12 +20,16 @@ extern "C" {
 
 #include "application/drone_application.h"
 #include "common/logger.h"
+#include "common/types.h"
 #include "config/config.h"
 
 namespace {
 
 std::atomic<bool> g_stop{false};
 std::atomic<int> g_stop_signal{0};
+
+/// 收到地面站 65020 type=3/4 后，在停止模块前留给地面站链路刷出 65021 kAccepted 的宽限时间。
+constexpr auto kLifecycleAckFlushDelay = std::chrono::milliseconds(300);
 
 void OnSignal(int signal_number) {
     g_stop_signal.store(signal_number, std::memory_order_release);
@@ -58,6 +64,71 @@ std::string ResolveLogDirectory(const std::string& configured,
         return configured;
     }
     return executable_directory + '/' + configured;
+}
+
+/// 发起一次无交互、无 shell 注入风险的外部命令调用，返回子进程是否以状态 0 退出。
+bool RunExecCommand(const char* executable, char* const argv[]) {
+    if (::access(executable, X_OK) != 0) {
+        return false;
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        ::execv(executable, argv);
+        ::_exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/// 触发香橙派整机关机（poweroff）。
+/// 优先通过 sudo -n 调用 deploy/install_drone_control.sh 配置的最小权限白名单命令，
+/// 若当前进程本身为 root 则直接调用 systemctl/poweroff。
+bool ExecuteHostPoweroff() {
+    ::sync();
+    const bool is_root = (::geteuid() == 0);
+
+    auto try_systemctl = [is_root](const char* systemctl_path) {
+        if (::access(systemctl_path, X_OK) != 0) {
+            return false;
+        }
+        if (is_root) {
+            char* argv[] = {const_cast<char*>(systemctl_path),
+                            const_cast<char*>("poweroff"), nullptr};
+            return RunExecCommand(systemctl_path, argv);
+        }
+        char* argv[] = {const_cast<char*>("/usr/bin/sudo"),
+                        const_cast<char*>("-n"),
+                        const_cast<char*>(systemctl_path),
+                        const_cast<char*>("poweroff"), nullptr};
+        return RunExecCommand("/usr/bin/sudo", argv);
+    };
+
+    auto try_poweroff = [is_root](const char* poweroff_path) {
+        if (::access(poweroff_path, X_OK) != 0) {
+            return false;
+        }
+        if (is_root) {
+            char* argv[] = {const_cast<char*>(poweroff_path), nullptr};
+            return RunExecCommand(poweroff_path, argv);
+        }
+        char* argv[] = {const_cast<char*>("/usr/bin/sudo"),
+                        const_cast<char*>("-n"),
+                        const_cast<char*>(poweroff_path), nullptr};
+        return RunExecCommand("/usr/bin/sudo", argv);
+    };
+
+    return try_systemctl("/usr/bin/systemctl") ||
+           try_systemctl("/bin/systemctl") ||
+           try_poweroff("/usr/sbin/poweroff") ||
+           try_poweroff("/sbin/poweroff");
 }
 
 }  // namespace
@@ -95,8 +166,39 @@ int main(int argc, char** argv) {
         }
 
         SPDLOG_INFO("正式主程序运行中，按Ctrl+C停止");
+        auto lifecycle_action = drone::common::HostLifecycleAction::kNone;
         while (!g_stop.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            lifecycle_action = application.PendingHostLifecycleAction();
+            if (lifecycle_action != drone::common::HostLifecycleAction::kNone) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        if (lifecycle_action != drone::common::HostLifecycleAction::kNone) {
+            const bool is_shutdown =
+                lifecycle_action == drone::common::HostLifecycleAction::kShutdownHost;
+            SPDLOG_WARN("正式主程序收到地面站{}指令，等待 {}ms 刷出 65021 回执后有序停止",
+                        is_shutdown ? "整机关机" : "重启程序",
+                        kLifecycleAckFlushDelay.count());
+            std::this_thread::sleep_for(kLifecycleAckFlushDelay);
+            application.Stop();
+            if (is_shutdown) {
+                SPDLOG_WARN("正式主程序已停止，刷新日志后执行系统整机关机（poweroff）");
+                spdlog::shutdown();
+                if (!ExecuteHostPoweroff()) {
+                    std::cerr
+                        << "正式主程序请求系统关机失败：请确认已运行 "
+                           "deploy/install_drone_control.sh 配置免密 poweroff 权限"
+                        << std::endl;
+                }
+                // 返回 0 避免 systemd 在关机过渡或未配置 sudoers 时误拉起新进程。
+                return 0;
+            }
+            SPDLOG_WARN("正式主程序已停止，刷新日志并以退出码 {} 退出以触发服务重启",
+                        drone::common::kAppRestartExitCode);
+            spdlog::shutdown();
+            return drone::common::kAppRestartExitCode;
         }
 
         SPDLOG_INFO("正式主程序收到退出信号: signal={}，开始有序停止",

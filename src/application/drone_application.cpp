@@ -363,13 +363,21 @@ void DroneApplication::BindTopics() {
         }
     }
 
-    // 人工任务指令（2026-10-29）：65020 主动返航 → 状态机；65021 回执 → 地面站。
-    // 与 65014 分工：65014 分配任务，65020 对已起飞任务下即时指令。
+    // 人工任务指令（2026-10-29）：65020 返航/重置/关机/重启 → 状态机；65021 回执 → 地面站。
+    // 与 65014 分工：65014 分配任务，65020 对飞机下发即时指令。
+    // 机载生命周期回调与 enable_control 无关：只读地面排查同样需要远程重启程序/整机关机。
     if (mission_state_machine_ != nullptr && ground_station_link_ != nullptr) {
         mission_state_machine_->SetMissionCommandInput(
             ground_station_link_->MissionCommandOutput());
         ground_station_link_->SetMissionCommandAckInput(
             mission_state_machine_->MissionCommandAckOutput());
+        mission_state_machine_->SetHostLifecycleCallback(
+            [this](common::HostLifecycleAction action) {
+                auto expected = common::HostLifecycleAction::kNone;
+                pending_host_lifecycle_action_.compare_exchange_strong(
+                    expected, action, std::memory_order_acq_rel);
+            });
+        control_assembly_.host_lifecycle_callback_bound = true;
     }
 
     // 多机任务分配：65014 解析结果 → 状态机；65015 回执 → 地面站链路。
@@ -454,6 +462,8 @@ bool DroneApplication::Start() {
     if (running_) {
         return true;
     }
+    pending_host_lifecycle_action_.store(common::HostLifecycleAction::kNone,
+                                         std::memory_order_release);
 
     bool any_started = false;
     bool degraded = false;
@@ -789,6 +799,11 @@ void DroneApplication::Stop() {
 
 bool DroneApplication::IsRunning() const {
     return running_;
+}
+
+common::HostLifecycleAction
+DroneApplication::PendingHostLifecycleAction() const {
+    return pending_host_lifecycle_action_.load(std::memory_order_acquire);
 }
 
 VideoPipelineLatencySnapshot DroneApplication::VideoLatencySnapshot() const {

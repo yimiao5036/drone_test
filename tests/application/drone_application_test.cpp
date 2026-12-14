@@ -112,6 +112,10 @@ TEST(DroneApplicationTest, EnableControlFalseDoesNotBindSetpoint) {
     EXPECT_FALSE(snapshot.px4_snapshot_source_injected);
     EXPECT_FALSE(snapshot.setpoint_bound_to_px4);
     EXPECT_FALSE(snapshot.command_sender_injected);
+    // 65020 type=3/4 生命周期回调与 enable_control 无关，只读运行也必须绑定。
+    EXPECT_TRUE(snapshot.host_lifecycle_callback_bound);
+    EXPECT_EQ(application.PendingHostLifecycleAction(),
+              common::HostLifecycleAction::kNone);
     // bootstrap 兜底时长来自 takeoff 节，而非 controller 默认值。
     EXPECT_EQ(snapshot.controller_bootstrap_timeout, std::chrono::milliseconds(9000));
     EXPECT_EQ(capture.Count("正式控制输出已启用"), 0);
@@ -129,6 +133,9 @@ TEST(DroneApplicationTest, EnableControlTrueBindsSetpointAndCommandSender) {
     EXPECT_TRUE(snapshot.px4_snapshot_source_injected);
     EXPECT_TRUE(snapshot.setpoint_bound_to_px4);
     EXPECT_TRUE(snapshot.command_sender_injected);
+    EXPECT_TRUE(snapshot.host_lifecycle_callback_bound);
+    EXPECT_EQ(application.PendingHostLifecycleAction(),
+              common::HostLifecycleAction::kNone);
     EXPECT_EQ(snapshot.controller_bootstrap_timeout, std::chrono::milliseconds(12000));
 }
 

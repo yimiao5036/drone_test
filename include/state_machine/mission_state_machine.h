@@ -30,6 +30,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "common/topic.h"
@@ -283,6 +284,15 @@ public:
     /// 65020 `type=2` 受理后在 S1 SELF_CHECK 等飞控回来期间为 true：这段时间本机
     /// **不发任何控制意图与命令**（246 重发除外），只维护 65013。
     bool Px4RebootPending() const;
+
+    /// 机载生命周期动作回调（65020 type=3 整机关机 / type=4 重启机载程序）。
+    /// 必须在 Start 前注入；未注入时状态机拒绝受理 type=3/4（回 kInternalError，
+    /// 绝不假受理）。非虚接口，不扩张 IMissionStateMachine 契约。
+    using HostLifecycleCallback = std::function<void(common::HostLifecycleAction)>;
+    void SetHostLifecycleCallback(HostLifecycleCallback callback);
+
+    /// 最近受理的机载生命周期动作请求（未受理时为 kNone；原子可读，供测试与排查）。
+    common::HostLifecycleAction PendingHostLifecycleAction() const;
 
     /// 最近一拍 S7 距离通道 PID 的三项分解（2026-12-04；SITL 整定/排查用，
     /// 不参与控制决策）。`valid=false` 表示本拍没进距离通道（无测距、降级、
