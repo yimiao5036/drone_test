@@ -88,6 +88,13 @@ constexpr uint16_t kEstimatorFlagRequiredCore =
     kEstimatorFlagPosHorizAbs;                               ///< 0x13：核心解算必选位
 constexpr uint16_t kEstimatorFlagGpsGlitch = 1u << 10;       ///< 1024：GNSS pos/vel 单帧新息拒收（仅观测）
 constexpr uint16_t kEstimatorFlagAccelError = 1u << 11;      ///< 2048：bad_acc_vertical || bad_acc_clipping
+/// 单拍跳变速度补偿上限（m/s）：只在上一帧速度的物理合理范围内扣减正常位移。
+/// 2026-12-14 审查修复：旧实现直接用“当前帧”速度做豁免，EKF 崩坏当帧若同时吐出
+/// 假大速度（如 11-17 的 -17.9 m/s），会把允许位移撑大从而漏掉真实跳变；
+/// 现改为使用上一帧速度并钳制到下列上限（垂直 6 m/s、水平 15 m/s 远高于本机
+/// 正常起降/巡航速度，仅防崩坏帧污染）。
+constexpr double kEstimatorJumpMaxVerticalSpeedMps = 6.0;
+constexpr double kEstimatorJumpMaxHorizontalSpeedMps = 15.0;
 
 /// 判据阈值。生产值来自 `config.json` 的 `estimator_guard` 节，由 `MissionStateMachine`
 /// 构造期换算注入（`config::EstimatorGuardConfig` → 本结构，唯一转换点）；
@@ -136,7 +143,9 @@ public:
 
     /// 喂一帧快照。只有 `armed` 为真时判据才生效：
     /// 地面上的 EKF 重置无害，且上电阶段的对齐抖动会被误报成降级。
-    /// 未上锁时只刷新基线（上一拍位置与 warn_statustext 水位），不置位。
+    /// 未上锁或飞控已确认落地（`landed_state_valid && landed`，覆盖触地后等待
+    /// PX4 自动上锁的 armed=true 窗口）时只刷新基线（上一拍位置与 warn_statustext
+    /// 水位），不置位——地面上的 EKF 重置/着地冲击无害，不该再抢切 HOLD。
     ///
     /// 两级可升级锁存：
     /// - 命中 L1（`kHeightWarning`）后不自动清除，但**后续每拍仍继续评估 L2 判据**，
@@ -157,6 +166,11 @@ public:
     /// 当前生效阈值（只读）。启动日志与排查必须以这里为准，不能回读配置文件。
     const EstimatorGuardThresholds& Thresholds() const { return thresholds_; }
     void Reset();
+    /// 自愈返航解冻后的重新武装：清除 L1/L2 锁存并把位置基线与 warn_statustext 水位
+    /// 对齐到当前快照，但**不把水位归零**——已经触发过处置的旧 PX4 告警文本会一直
+    /// 留在 Px4Link 独立缓冲里直到断连，若归零会在解冻后的下一拍再次命中 L2，
+    /// 形成“刚自愈又冻结”的死循环直至耗尽自愈额度永久锁死。Reset() 仅用于新架次。
+    void RearmAfterRecovery(const common::FlightStateSnapshot& state);
 
 private:
     /// 锁存 L1 高度不一致预警（仅在当前为 kOk 时生效）。
@@ -177,6 +191,9 @@ private:
     double prev_local_x_ = 0.0;
     double prev_local_y_ = 0.0;
     double prev_local_z_ = 0.0;
+    double prev_local_vx_ = 0.0;
+    double prev_local_vy_ = 0.0;
+    double prev_local_vz_ = 0.0;
     uint64_t mismatch_since_ms_ = 0;
     uint64_t statustext_checked_ms_ = 0;
     /// 是否已观测过核心可用位全部健康（避免未初始化/合成 0 标志误判解算丢失）。

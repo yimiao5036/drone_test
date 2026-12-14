@@ -653,5 +653,130 @@ TEST(EstimatorGuardTest, 空中Home重设平移不掩盖真气压与EKF起飞基
     EXPECT_NEAR(hit.magnitude, 4.99, 0.02);
 }
 
+// 回归（2026-12-14 审查 #1）：自愈返航解冻后重新武装必须保留 warn_statustext 水位。
+// 触发本次 L2 的旧告警文本仍留在 Px4Link 缓冲里（仅断连清空），若解冻时把水位归零，
+// 解冻后下一拍会再次命中同一条旧文本 → 自愈死循环直至额度耗尽永久锁死。
+TEST(EstimatorGuardTest, RearmAfterRecovery保留告警水位旧文本不再触发新告警仍可触发) {
+    EstimatorGuard guard;
+    ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
+
+    auto warning = NormalState(1100);
+    warning.warn_statustext_valid = true;
+    warning.warn_statustext_severity = 4;  // WARNING
+    warning.warn_statustext_text =
+        "[ekf2] primary EKF changed 0 (filter fault) -> 1";
+    warning.warn_statustext_time_ms = 1100;
+    const auto hit = guard.Update(warning, 1100, true);
+    ASSERT_EQ(hit.severity, EstimatorSeverity::kFault);
+    ASSERT_EQ(hit.issue, EstimatorIssue::kStatustext);
+
+    // 模拟自愈返航完成：解冻重新武装；旧文本仍在缓冲（时间戳保持 1100）。
+    guard.RearmAfterRecovery(warning);
+    auto next = warning;
+    next.local_position_time_ms = 1140;
+    const auto after_rearm = guard.Update(next, 1140, true);
+    EXPECT_FALSE(after_rearm.degraded)
+        << "同一条已消费的旧告警文本不得在解冻后再次触发 L2";
+
+    // 之后真正新到的告警（更新时间戳）仍必须能触发 L2。
+    auto new_warning = next;
+    new_warning.local_position_time_ms = 1180;
+    new_warning.warn_statustext_time_ms = 1180;
+    new_warning.warn_statustext_text = "[ekf2] emergency yaw reset";
+    const auto again = guard.Update(new_warning, 1180, true);
+    ASSERT_EQ(again.severity, EstimatorSeverity::kFault);
+    EXPECT_EQ(again.issue, EstimatorIssue::kStatustext);
+}
+
+// 回归（2026-12-14 审查 #2）：单拍跳变的速度豁免不得使用崩坏当帧的假大速度，
+// 否则 EKF 同时吐出假大速度与大位移时反而漏判；只信上一健康帧速度并钳制物理上限。
+TEST(EstimatorGuardTest, 单拍跳变速度豁免只信上一帧速度不被崩坏帧假大速度屏蔽) {
+    // 垂直：上一帧静止；500ms 后 z 跳 7m 且当前帧同时报 -50m/s 假大垂速。
+    // 旧实现 allowed_z = 50*0.5 + 0.1 = 25.1m > 7m → 漏判；修复后 allowed=0.1m → 命中。
+    {
+        EstimatorGuard guard;
+        auto base = NormalState(1000);
+        base.local_z_m = -10.f;
+        base.vz_mps = 0.f;
+        ASSERT_FALSE(guard.Update(base, 1000, true).degraded);
+        auto corrupt = NormalState(1500);
+        corrupt.local_z_m = -3.f;  // dz = 7m
+        corrupt.vz_mps = -50.f;    // 崩坏当帧假大速度
+        const auto result = guard.Update(corrupt, 1500, true);
+        ASSERT_TRUE(result.degraded) << "不得用崩坏帧假大速度豁免 7m 高度跳变";
+        EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(result.issue, EstimatorIssue::kVerticalJump);
+        EXPECT_NEAR(result.magnitude, 7.0, 0.01);
+    }
+    // 水平：上一帧静止；500ms 后水平跳 4m 且当前帧报 100m/s 假大地速。
+    {
+        EstimatorGuard guard;
+        auto base = NormalState(2000);
+        base.local_x_m = 0.f;
+        base.vx_mps = 0.f;
+        ASSERT_FALSE(guard.Update(base, 2000, true).degraded);
+        auto corrupt = NormalState(2500);
+        corrupt.local_x_m = 4.f;  // dxy = 4m
+        corrupt.vx_mps = 100.f;   // 崩坏当帧假大地速
+        const auto result = guard.Update(corrupt, 2500, true);
+        ASSERT_TRUE(result.degraded) << "不得用崩坏帧假大地速豁免 4m 水平跳变";
+        EXPECT_EQ(result.severity, EstimatorSeverity::kFault);
+        EXPECT_EQ(result.issue, EstimatorIssue::kHorizontalJump);
+        EXPECT_NEAR(result.magnitude, 4.0, 0.01);
+    }
+    // 正常高速位移（上一帧 10m/s，500ms 内 5m）仍应被上一帧速度合法豁免，不得误报。
+    {
+        EstimatorGuard guard;
+        auto base = NormalState(3000);
+        base.local_x_m = 0.f;
+        base.vx_mps = 10.f;
+        ASSERT_FALSE(guard.Update(base, 3000, true).degraded);
+        auto moving = NormalState(3500);
+        moving.local_x_m = 5.f;
+        moving.vx_mps = 10.f;
+        EXPECT_FALSE(guard.Update(moving, 3500, true).degraded);
+    }
+}
+
+// 回归（2026-12-14 审查 #6）：触地后等待 PX4 自动上锁的窗口（landed=true 但 armed 仍为
+// true）内，着地冲击带来的跳变/ACCEL_ERROR/告警文本不得再触发切 HOLD。
+TEST(EstimatorGuardTest, 已确认落地待上锁窗口不因着地冲击触发L2) {
+    EstimatorGuard guard;
+    ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
+
+    auto touchdown = NormalState(1040);
+    touchdown.armed = true;
+    touchdown.landed_state_valid = true;
+    touchdown.landed = true;
+    touchdown.local_z_m = 0.f;  // 相对上一帧 -10m 跳 10m（着地冲击）
+    touchdown.vz_mps = 0.f;
+    touchdown.estimator_status_valid = true;
+    touchdown.estimator_flags = kEstimatorFlagRequiredCore | kEstimatorFlagAccelError;
+    touchdown.warn_statustext_valid = true;
+    touchdown.warn_statustext_severity = 4;
+    touchdown.warn_statustext_text = "[ekf2] accel bad vertical";
+    touchdown.warn_statustext_time_ms = 1040;
+    const auto result = guard.Update(touchdown, 1040, /*armed=*/true);
+    EXPECT_FALSE(result.degraded)
+        << "飞控已确认落地（landed=true）后不得再抢切 HOLD";
+
+    // 落地后的帧已重建位置基线：继续被报告为落地不误报。
+    auto settled = NormalState(1080);
+    settled.armed = true;
+    settled.landed_state_valid = true;
+    settled.landed = true;
+    settled.local_z_m = 0.f;
+    EXPECT_FALSE(guard.Update(settled, 1080, /*armed=*/true).degraded);
+
+    // landed_state_valid=false 时仍按原空中判据（不能靠未确认落地字段绕过保护）。
+    EstimatorGuard air_guard;
+    ASSERT_FALSE(air_guard.Update(NormalState(2000), 2000, true).degraded);
+    auto air_jump = NormalState(2040);
+    air_jump.armed = true;
+    air_jump.landed_state_valid = false;
+    air_jump.local_z_m = 0.f;
+    EXPECT_TRUE(air_guard.Update(air_jump, 2040, /*armed=*/true).degraded);
+}
+
 }  // namespace
 }  // namespace drone::state_machine

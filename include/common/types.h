@@ -421,6 +421,8 @@ struct FlightStateSnapshot {
 /// 相对起飞点高度基准（NED z，向下为正），供围栏判据、S12/S13、飞控钳制、65011 下传共用：
 /// 1. 优先解锁瞬间抓取的 `takeoff_ref_local_z_m`——避免空中 PX4 刷新 `HOME_POSITION`
 ///    把 `home_local_z_m` 拉偏 6~7.5m（2026-12-03 实飞 0012）导致 REL 虚高与 S13a 不交段；
+///    `Px4Link` 在 `GPS_GLOBAL_ORIGIN` 海拔变化时已同步平移该值（2026-12-14），
+///    因此锚点重设后仍与当前 `local_z_m` 同坐标系；
 ///    真正的 EKF z 重置跳变由 `EstimatorGuard`（>0.50m L2）直接切 HOLD 保护；
 /// 2. 未解锁（地面待命）或空中重连尚未锁起飞快照时，退化到 `HOME_POSITION.z`；
 /// 3. 都不可用返回 nullopt——调用方按“只判水平、不下发相对高度”处理。
@@ -608,6 +610,7 @@ inline std::optional<double> EkfAboveTakeoffM(const FlightStateSnapshot& state) 
 /// 估计器保护交叉校验专用 EKF 相对起飞高度（向上为正，2026-12-02 实飞日志 0006 修复）：
 /// 优先使用解锁起飞瞬间与 `baro_takeoff_ref_monotonic_m` 同刻锁定的 `takeoff_ref_local_z_m`，
 /// 避免空中 PX4 重设 `HOME_POSITION` 平移 `home_local_z_m` 从而掩盖真实 EKF 垂向漂移；
+/// `takeoff_ref_local_z_m` 已由 `Px4Link` 随 `GPS_GLOBAL_ORIGIN` 海拔变化同步平移（2026-12-14）。
 /// 未锁起飞基准时（如空中重连或单测仅填 `home_local_z_m`）回退 `home_local_z_m`。
 inline std::optional<double> EkfAboveTakeoffLockedM(
     const FlightStateSnapshot& state) {

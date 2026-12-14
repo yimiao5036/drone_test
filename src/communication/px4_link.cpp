@@ -1060,6 +1060,19 @@ private:
         if (origin.latitude == 0 && origin.longitude == 0) {
             return;
         }
+        // 2026-12-14 高度基准统一：LOCAL_POSITION_NED.z 是相对 EKF 锚点海拔的 NED 高度
+        // （z = ref_alt - point_alt），锚点海拔每抬升 Δ，同一点的 local_z 就增加 Δ。
+        // 起飞瞬间锁定的 takeoff_ref_local_z_m 属于旧锚点坐标系，必须随锚点海拔变化
+        // 同步平移 +Δ，否则空中 GPS_GLOBAL_ORIGIN 重设后 RelativeAltitudeBaseZ /
+        // EkfAboveTakeoffLockedM 会把 EKF 相对起飞高度算偏 Δ，连带 S13a、围栏高度、
+        // FlightController 钳制与 EstimatorGuard 交叉校验使用不一致的基准。
+        if (state_.ned_ref_valid && state_.takeoff_ref_valid) {
+            const int64_t delta_alt_mm =
+                static_cast<int64_t>(origin.altitude) -
+                static_cast<int64_t>(state_.ned_ref_alt_mm);
+            state_.takeoff_ref_local_z_m +=
+                static_cast<float>(static_cast<double>(delta_alt_mm) * 1e-3);
+        }
         state_.ned_ref_lat_1e7 = origin.latitude;
         state_.ned_ref_lon_1e7 = origin.longitude;
         state_.ned_ref_alt_mm = origin.altitude;

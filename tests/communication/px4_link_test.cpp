@@ -2047,5 +2047,121 @@ TEST(Px4LinkTest, DisarmClearsTakeoffRefsAndCancelDoesNotDeleteLaterSendCommand)
     link.Stop();
 }
 
+// 回归（2026-12-14 审查 #3）：空中 GPS_GLOBAL_ORIGIN 海拔变化时，起飞瞬间锁定的
+// takeoff_ref_local_z_m 必须随锚点坐标系同步平移，使 S12/S13a/围栏/EstimatorGuard
+// 共用的 EKF 相对起飞高度保持一致（不得用旧基准把高度算偏 Δ）。
+TEST(Px4LinkTest, OriginAltitudeShiftKeepsTakeoffRelativeHeightConsistent) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 2000ms;
+    config.telemetry_timeout = 2000ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    // 1) 地面未解锁：起飞点 local_z=-2.5m，EKF 锚点海拔 300.0m。
+    std::vector<uint8_t> ground =
+        EncodePx4Heartbeat(encoder, 1, MAV_COMP_ID_AUTOPILOT1,
+                           /*armed=*/false, 3, 0);
+    mavlink_local_position_ned_t local{};
+    local.z = -2.5f;
+    AppendEncoded(encoder, &ground,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_local_position_ned_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &local);
+                  });
+    mavlink_gps_global_origin_t origin{};
+    origin.latitude = 300000000;
+    origin.longitude = 1040000000;
+    origin.altitude = 300000;  // mm
+    origin.time_usec = 123456789;
+    AppendEncoded(encoder, &ground,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_gps_global_origin_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &origin);
+                  });
+    ASSERT_TRUE(terminal.Write(ground));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto s = link.LatestState();
+        return s.connected && s.local_position_valid && s.ned_ref_valid &&
+               !s.armed;
+    }, 500ms));
+
+    // 2) 地面解锁上升沿 → 锁定起飞基准 -2.5m。
+    ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, /*armed=*/true, 6, 0)));
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.LatestState().takeoff_ref_valid;
+    }, 500ms));
+    EXPECT_FLOAT_EQ(link.LatestState().takeoff_ref_local_z_m, -2.5f);
+
+    // 3) 上升到相对起飞点 6m：local_z=-8.5m（旧坐标系），锚点海拔不变。
+    {
+        std::vector<uint8_t> climb;
+        mavlink_local_position_ned_t up{};
+        up.z = -8.5f;
+        AppendEncoded(encoder, &climb,
+                      [&](mavlink_status_t* status,
+                          mavlink_message_t* message) {
+                          return mavlink_msg_local_position_ned_encode_status(
+                              1, MAV_COMP_ID_AUTOPILOT1, status, message, &up);
+                      });
+        ASSERT_TRUE(terminal.Write(climb));
+        ASSERT_TRUE(WaitUntil([&link] {
+            return std::fabs(link.LatestState().local_z_m + 8.5f) < 1e-3f;
+        }, 500ms));
+    }
+    {
+        const auto s = link.LatestState();
+        ASSERT_TRUE(s.local_position_valid);
+        const auto ekf_ato = common::EkfAboveTakeoffLockedM(s);
+        ASSERT_TRUE(ekf_ato.has_value());
+        EXPECT_NEAR(*ekf_ato, 6.0, 1e-3);
+    }
+
+    // 4) 飞行中锚点海拔抬升 +5m（300→305m）：同一点 local_z 随之 +5m（-8.5→-3.5）。
+    //    takeoff_ref_local_z_m 必须平移为 +2.5m，EKF 相对起飞高度仍为 6m。
+    {
+        std::vector<uint8_t> shifted;
+        mavlink_local_position_ned_t air{};
+        air.z = -3.5f;
+        AppendEncoded(encoder, &shifted,
+                      [&](mavlink_status_t* status,
+                          mavlink_message_t* message) {
+                          return mavlink_msg_local_position_ned_encode_status(
+                              1, MAV_COMP_ID_AUTOPILOT1, status, message, &air);
+                      });
+        mavlink_gps_global_origin_t moved = origin;
+        moved.altitude = 305000;  // +5000 mm
+        AppendEncoded(encoder, &shifted,
+                      [&](mavlink_status_t* status,
+                          mavlink_message_t* message) {
+                          return mavlink_msg_gps_global_origin_encode_status(
+                              1, MAV_COMP_ID_AUTOPILOT1, status, message, &moved);
+                      });
+        ASSERT_TRUE(terminal.Write(shifted));
+        ASSERT_TRUE(WaitUntil([&link] {
+            const auto s = link.LatestState();
+            return s.ned_ref_valid && s.ned_ref_alt_mm == 305000 &&
+                   std::fabs(s.local_z_m + 3.5f) < 1e-3f;
+        }, 500ms));
+    }
+    {
+        const auto s = link.LatestState();
+        EXPECT_NEAR(s.takeoff_ref_local_z_m, 2.5f, 1e-3f)
+            << "起飞基准必须随 EKF 锚点海拔变化同步平移 +5m";
+        const auto base = common::RelativeAltitudeBaseZ(s);
+        ASSERT_TRUE(base.has_value());
+        EXPECT_NEAR(*base, 2.5, 1e-3);
+        const auto ekf_locked = common::EkfAboveTakeoffLockedM(s);
+        ASSERT_TRUE(ekf_locked.has_value());
+        EXPECT_NEAR(*ekf_locked, 6.0, 1e-3);
+        const auto ekf_all = common::EkfAboveTakeoffM(s);
+        ASSERT_TRUE(ekf_all.has_value());
+        EXPECT_NEAR(*ekf_all, 6.0, 1e-3);
+    }
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

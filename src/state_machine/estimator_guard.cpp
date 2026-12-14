@@ -85,6 +85,23 @@ void EstimatorGuard::Reset() {
     *this = EstimatorGuard(thresholds);
 }
 
+void EstimatorGuard::RearmAfterRecovery(
+    const common::FlightStateSnapshot& state) {
+    const EstimatorGuardThresholds thresholds = thresholds_;
+    *this = EstimatorGuard(thresholds);
+    // 保留当前告警文本水位：已触发过处置的旧 EKF 告警文本仍留在 Px4Link 缓冲里，
+    // 解冻后的首拍不得因 watermark 归零而立刻再次命中 L2（否则自愈必死循环）。
+    statustext_checked_ms_ = state.warn_statustext_time_ms;
+    mismatch_since_ms_ = 0;
+    RememberLocalPosition(state);
+    if (thresholds_.required_estimator_flag_mask != 0 &&
+        state.estimator_status_valid &&
+        (state.estimator_flags & thresholds_.required_estimator_flag_mask) ==
+            thresholds_.required_estimator_flag_mask) {
+        seen_required_flags_healthy_ = true;
+    }
+}
+
 bool EstimatorGuard::Hold(uint64_t now_ms, uint64_t hold_ms, uint64_t* since_ms) {
     if (*since_ms == 0) {
         *since_ms = now_ms;
@@ -104,6 +121,9 @@ void EstimatorGuard::RememberLocalPosition(
     prev_local_x_ = static_cast<double>(state.local_x_m);
     prev_local_y_ = static_cast<double>(state.local_y_m);
     prev_local_z_ = static_cast<double>(state.local_z_m);
+    prev_local_vx_ = static_cast<double>(state.vx_mps);
+    prev_local_vy_ = static_cast<double>(state.vy_mps);
+    prev_local_vz_ = static_cast<double>(state.vz_mps);
 }
 
 EstimatorGuardResult EstimatorGuard::HitWarning(
@@ -142,9 +162,12 @@ EstimatorGuardResult EstimatorGuard::Update(
         return result_;
     }
 
-    // 未上锁：只维护基线与 warn_statustext 水位，并记录核心可用位是否已就绪。
-    // 地面上的 EKF 重置无害，上电阶段的对齐抖动也不该报警；若之前已锁存 L1 则保持 L1。
-    if (!armed) {
+    // 未上锁或飞控已确认落地：只维护基线与 warn_statustext 水位，并记录核心可用位是否已就绪。
+    // 地面上的 EKF 重置/着地冲击无害；触地后等待 PX4 自动上锁的窗口内 armed 仍为 true，
+    // 若仍按空中判据评估，着地冲击触发的 ACCEL_ERROR/高度跳变会向已着地飞机抢切 HOLD。
+    // 若之前已锁存 L1 则保持 L1。
+    const bool on_ground = !armed || (state.landed_state_valid && state.landed);
+    if (on_ground) {
         RememberLocalPosition(state);
         mismatch_since_ms_ = 0;
         statustext_checked_ms_ = state.warn_statustext_time_ms;
@@ -169,16 +192,20 @@ EstimatorGuardResult EstimatorGuard::Update(
                         static_cast<double>(state.local_position_time_ms));
     }
 
-    // 2) 单拍跳变：只在收到新的一帧时比较，且要扣掉速度本身带来的位移。
+    // 2) 单拍跳变：只在收到更新的一帧时比较，且要扣掉上一健康帧速度带来的位移。
+    //    速度补偿必须用上一帧速度并钳制在物理上限内：当前帧速度可能已被 EKF 崩坏污染，
+    //    不能拿崩坏值反过来扩大允许位移；时间戳不前进（相等/倒退）时跳过比较并重建基线，
+    //    避免无符号时间差下溢成天文数字令判据静默失效。
     if (has_prev_local_ &&
-        state.local_position_time_ms != prev_local_stamp_ms_) {
+        state.local_position_time_ms > prev_local_stamp_ms_) {
         const double dt_s = static_cast<double>(
                                 state.local_position_time_ms -
                                 prev_local_stamp_ms_) /
                             1000.0;
         const double dz =
             std::fabs(static_cast<double>(state.local_z_m) - prev_local_z_);
-        const double vz = std::fabs(static_cast<double>(state.vz_mps));
+        const double vz = std::min(std::fabs(prev_local_vz_),
+                                   kEstimatorJumpMaxVerticalSpeedMps);
         const double allowed_z = vz * dt_s + thresholds_.z_jump_speed_margin_m;
         if (dz > thresholds_.z_jump_m && dz > allowed_z) {
             return HitFault(EstimatorIssue::kVerticalJump, now_ms, dz);
@@ -188,8 +215,9 @@ EstimatorGuardResult EstimatorGuard::Update(
         const double dy =
             static_cast<double>(state.local_y_m) - prev_local_y_;
         const double dxy = std::hypot(dx, dy);
-        const double ground_speed = std::hypot(
-            static_cast<double>(state.vx_mps), static_cast<double>(state.vy_mps));
+        const double ground_speed =
+            std::min(std::hypot(prev_local_vx_, prev_local_vy_),
+                     kEstimatorJumpMaxHorizontalSpeedMps);
         const double allowed_xy =
             ground_speed * dt_s + thresholds_.xy_jump_speed_margin_m;
         if (dxy > thresholds_.xy_jump_m && dxy > allowed_xy) {

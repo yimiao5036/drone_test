@@ -10385,21 +10385,30 @@ TEST(MissionStateMachineTest,
         ASSERT_TRUE(machine.EstimatorDegraded()) << "第 " << round << " 次应触发冻结";
 
         // 悬停 HOLD(4/3) 稳满 200ms 以上（auto_recover_return=false，不会自动切 6/0）。
-        for (int i = 0; i < 6; ++i) {
-            ASSERT_TRUE(flight_topic.Publish(
-                std::make_shared<const common::FlightStateSnapshot>(
-                    make_snap(TestMonotonicMs(), 4, 3, -14.f))).accepted);
-            std::this_thread::sleep_for(60ms);
+        // 等待状态机把 stage=2 发布到 65013：用轮询截止时间而不是固定睡眠拍数，
+        // 避免调度抖动导致读状态时复核尚未完成（测试自身时序竞态，非业务变化）。
+        std::optional<common::MissionStatus> ready_status;
+        {
+            const auto stage_deadline =
+                std::chrono::steady_clock::now() + 2500ms;
+            while (std::chrono::steady_clock::now() < stage_deadline) {
+                ASSERT_TRUE(flight_topic.Publish(
+                    std::make_shared<const common::FlightStateSnapshot>(
+                        make_snap(TestMonotonicMs(), 4, 3, -14.f))).accepted);
+                if (auto st = latest_status();
+                    st.has_value() && st->estimator_freeze_stage == 2U) {
+                    ready_status = st;
+                    break;
+                }
+                std::this_thread::sleep_for(40ms);
+            }
         }
         ASSERT_TRUE(machine.EstimatorDegraded())
             << "auto_recover_return=false 时未收到 65020 前应保持 HOLD";
-        {
-            const auto st = latest_status();
-            ASSERT_TRUE(st.has_value());
-            EXPECT_EQ(st->estimator_freeze_stage, 2U)
-                << "复核通过待 65020 阶段必须通过 65013 offset 52 上报 stage=2";
-            EXPECT_EQ(st->estimator_recover_count, round - 1U);
-        }
+        ASSERT_TRUE(ready_status.has_value())
+            << "复核通过待 65020 阶段必须通过 65013 offset 52 上报 stage=2";
+        EXPECT_EQ(ready_status->estimator_freeze_stage, 2U);
+        EXPECT_EQ(ready_status->estimator_recover_count, round - 1U);
 
         // 下发 65020 主动返航 → 应回 kAccepted，随后 PX4 切回 6/0 解冻进 S12。
         common::MissionCommand cmd;
@@ -10952,6 +10961,14 @@ TEST(MissionStateMachineTest, ShutdownHostAcceptedOnGroundAndDeduplicated) {
     EXPECT_EQ((*ack1)->type, common::MissionCommandType::kShutdownHost);
     EXPECT_EQ((*ack1)->result, common::MissionCommandResult::kAccepted);
     EXPECT_EQ((*ack1)->reason, common::MissionCommandReason::kNone);
+    // 回调在 65021 发布之后立即触发；等待它落位，避免测试线程先于工作线程读取。
+    {
+        const auto cb_deadline = std::chrono::steady_clock::now() + 500ms;
+        while (std::chrono::steady_clock::now() < cb_deadline &&
+               callback_calls.load() < 1) {
+            std::this_thread::sleep_for(5ms);
+        }
+    }
     EXPECT_EQ(got_action.load(), common::HostLifecycleAction::kShutdownHost);
     EXPECT_EQ(machine.PendingHostLifecycleAction(),
               common::HostLifecycleAction::kShutdownHost);
@@ -11000,6 +11017,14 @@ TEST(MissionStateMachineTest, RestartAppAllowedWhenPx4DisconnectedAndInFailsafe)
         auto ack = ack_sub.WaitTakeFor(500ms);
         ASSERT_TRUE(ack.has_value());
         EXPECT_EQ((*ack)->result, common::MissionCommandResult::kAccepted);
+        {
+            const auto cb_deadline =
+                std::chrono::steady_clock::now() + 500ms;
+            while (std::chrono::steady_clock::now() < cb_deadline &&
+                   got_action.load() == common::HostLifecycleAction::kNone) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
         EXPECT_EQ(got_action.load(), common::HostLifecycleAction::kRestartApp);
         EXPECT_EQ(machine.PendingHostLifecycleAction(),
                   common::HostLifecycleAction::kRestartApp);
@@ -11049,9 +11074,236 @@ TEST(MissionStateMachineTest, RestartAppAllowedWhenPx4DisconnectedAndInFailsafe)
         ASSERT_TRUE(ack.has_value());
         EXPECT_EQ((*ack)->result, common::MissionCommandResult::kAccepted);
         EXPECT_EQ((*ack)->mission_state, common::MissionState::kFailsafe);
+        {
+            const auto cb_deadline =
+                std::chrono::steady_clock::now() + 500ms;
+            while (std::chrono::steady_clock::now() < cb_deadline &&
+                   got_action.load() == common::HostLifecycleAction::kNone) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
         EXPECT_EQ(got_action.load(), common::HostLifecycleAction::kRestartApp);
         machine.Stop();
     }
+}
+
+// 回归（2026-12-14 审查 #5）：悬停复核通过后进入 HOLD→Offboard 重进阶段，
+// 只核硬故障/高度一致/二次跳变/新告警；切换瞬态的倾角或速度抖动不得触发永久锁死。
+TEST(MissionStateMachineTest,
+     EstimatorGuard_OffboardReentryIgnoresTransientTiltAndSpeed) {
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.auto_recover_return = true;
+    config.estimator_guard.max_recover_attempts = 2;
+    config.estimator_guard.recover_verify_hold = 200ms;
+    config.estimator_guard.recover_verify_timeout = 3000ms;
+    config.estimator_guard.recover_offboard_timeout = 2000ms;
+    config.takeoff.bootstrap_lead = 100ms;
+    config.return_home.command_retry = 150ms;
+    config.fence.zone_cache_path.clear();
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto make_snap = [](uint64_t stamp, uint8_t main_mode, uint8_t sub_mode,
+                        float lz, float roll_rad, float vx, float vz) {
+        auto f = MakeEstimatorGuardFlight(lz, stamp, /*armed=*/true);
+        f.flight_mode = main_mode;
+        f.flight_sub_mode = sub_mode;
+        f.attitude_valid = true;
+        f.roll_rad = roll_rad;
+        f.pitch_rad = 0.f;
+        f.yaw_rad = 0.f;
+        f.vx_mps = vx;
+        f.vy_mps = 0.f;
+        f.vz_mps = vz;
+        f.estimator_status_valid = true;
+        f.estimator_flags = state_machine::kEstimatorFlagRequiredCore;
+        f.takeoff_ref_valid = true;
+        f.takeoff_ref_local_z_m = 0.f;
+        f.baro_altitude_valid = true;
+        f.baro_takeoff_ref_valid = true;
+        f.baro_takeoff_ref_monotonic_m = 500.f;
+        f.baro_monotonic_m = 500.f - lz;  // 气压 AGL 与 EKF ATO 同高，复核可通过
+        return f;
+    };
+    auto publish = [&](uint8_t main_mode, uint8_t sub_mode, float lz,
+                       float roll_rad = 0.f, float vx = 0.f, float vz = 0.f) {
+        return flight_topic
+            .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(TestMonotonicMs(), main_mode, sub_mode, lz, roll_rad,
+                          vx, vz)))
+            .accepted;
+    };
+
+    ASSERT_TRUE(publish(6, 0, -10.f));
+    std::this_thread::sleep_for(120ms);
+    // 单拍 9m 跳变触发 L2（气压随之变化保持同一真实高度，不引入高度差）
+    ASSERT_TRUE(publish(6, 0, -19.f));
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !machine.EstimatorDegraded()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded());
+
+    // PX4 进入 HOLD(4/3)，稳满 200ms → 应自动重进 Offboard 并发出 176(6/0)。
+    bool issued_offboard_cmd = false;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !issued_offboard_cmd) {
+            ASSERT_TRUE(publish(4, 3, -19.f));
+            for (const auto& call : sender.History()) {
+                if (call.command == 176U && call.params[1] == 6.0f &&
+                    call.params[2] == 0.0f) {
+                    issued_offboard_cmd = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(30ms);
+        }
+    }
+    ASSERT_TRUE(issued_offboard_cmd);
+
+    // 重进阶段遇到切模式瞬态阵风：倾角 ~34°(>15°)、水平 2m/s(>0.8)、垂速 1m/s(>0.5)。
+    // 旧实现走完整悬停健康检查会直接永久锁死；修复后应忽略运动瞬态、继续等 Offboard。
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(
+            publish(4, 3, -19.f, /*roll_rad=*/0.6f, /*vx=*/2.0f, /*vz=*/1.0f));
+        std::this_thread::sleep_for(40ms);
+    }
+    EXPECT_TRUE(machine.EstimatorDegraded());
+
+    // PX4 确认切回 Offboard(6/0) → 应完成自愈进入 S12，而不是永久锁死。
+    const auto complete_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < complete_deadline &&
+           machine.EstimatorDegraded()) {
+        ASSERT_TRUE(publish(6, 0, -19.f, /*roll_rad=*/0.6f, /*vx=*/2.0f,
+                            /*vz=*/1.0f));
+        std::this_thread::sleep_for(40ms);
+    }
+    EXPECT_FALSE(machine.EstimatorDegraded());
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kReturnHome);
+    machine.Stop();
+}
+
+// 回归（2026-12-14 审查 #1）：自愈返航解冻后不得把 warn_statustext 水位归零。
+// Px4Link 的告警文本只在断连时清空；若解冻时全量 Reset，触发本次处置的旧 EKF
+// 告警文本会在下一拍再次命中 L2，反复耗尽自愈额度直至永久锁死。
+TEST(MissionStateMachineTest,
+     EstimatorGuard_RecoveryRearmDoesNotRetriggerOnStaleStatustext) {
+    state_machine::MissionStateMachineConfig config;
+    config.test_hooks_enabled = true;
+    config.estimator_guard.enabled = true;
+    config.estimator_guard.auto_recover_return = true;
+    config.estimator_guard.max_recover_attempts = 2;
+    config.estimator_guard.recover_verify_hold = 200ms;
+    config.estimator_guard.recover_verify_timeout = 3000ms;
+    config.estimator_guard.recover_offboard_timeout = 2000ms;
+    config.takeoff.bootstrap_lead = 100ms;
+    config.return_home.command_retry = 150ms;
+    config.fence.zone_cache_path.clear();
+
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    const uint64_t warn_stamp = TestMonotonicMs();
+    auto make_snap = [&](uint8_t main_mode, uint8_t sub_mode, float lz) {
+        const uint64_t stamp = TestMonotonicMs();
+        auto f = MakeEstimatorGuardFlight(lz, stamp, /*armed=*/true);
+        f.flight_mode = main_mode;
+        f.flight_sub_mode = sub_mode;
+        f.attitude_valid = true;
+        f.estimator_status_valid = true;
+        f.estimator_flags = state_machine::kEstimatorFlagRequiredCore;
+        f.takeoff_ref_valid = true;
+        f.takeoff_ref_local_z_m = 0.f;
+        f.baro_altitude_valid = true;
+        f.baro_takeoff_ref_valid = true;
+        f.baro_takeoff_ref_monotonic_m = 500.f;
+        f.baro_monotonic_m = 500.f - lz;
+        // 旧 PX4 告警文本保留在 Px4Link 缓冲里，时间戳不随新帧推进。
+        f.warn_statustext_valid = true;
+        f.warn_statustext_severity = 4;
+        f.warn_statustext_text = "[ekf2] primary EKF changed 0 (filter fault) -> 1";
+        f.warn_statustext_time_ms = warn_stamp;
+        return f;
+    };
+    auto publish = [&](uint8_t main_mode, uint8_t sub_mode, float lz) {
+        return flight_topic
+            .Publish(std::make_shared<const common::FlightStateSnapshot>(
+                make_snap(main_mode, sub_mode, lz)))
+            .accepted;
+    };
+
+    ASSERT_TRUE(publish(6, 0, -10.f));
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !machine.EstimatorDegraded()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    }
+    ASSERT_TRUE(machine.EstimatorDegraded()) << "旧 EKF 告警文本应先触发 L2";
+
+    // HOLD 复核 → 自动重进 Offboard。
+    bool issued_offboard_cmd = false;
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               !issued_offboard_cmd) {
+            ASSERT_TRUE(publish(4, 3, -10.f));
+            for (const auto& call : sender.History()) {
+                if (call.command == 176U && call.params[1] == 6.0f &&
+                    call.params[2] == 0.0f) {
+                    issued_offboard_cmd = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(30ms);
+        }
+    }
+    ASSERT_TRUE(issued_offboard_cmd);
+
+    // 飞控切回 Offboard(6/0)，旧告警文本仍在缓冲（时间戳仍为 warn_stamp）。
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               machine.EstimatorDegraded()) {
+            ASSERT_TRUE(publish(6, 0, -10.f));
+            std::this_thread::sleep_for(30ms);
+        }
+    }
+    ASSERT_FALSE(machine.EstimatorDegraded())
+        << "解冻后不得因同一旧告警文本再次冻结";
+    ASSERT_EQ(machine.CurrentState(), common::MissionState::kReturnHome);
+
+    // 继续喂 400ms 同帧（旧文本仍保留）：保持未降级，不得第二次命中/耗尽额度。
+    const auto hold_deadline = std::chrono::steady_clock::now() + 400ms;
+    while (std::chrono::steady_clock::now() < hold_deadline) {
+        ASSERT_TRUE(publish(6, 0, -10.f));
+        EXPECT_FALSE(machine.EstimatorDegraded());
+        std::this_thread::sleep_for(30ms);
+    }
+    machine.Stop();
 }
 
 }  // namespace
