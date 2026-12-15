@@ -90,6 +90,13 @@ public:
     virtual uint64_t ReceiveCount() const = 0;
     /// 累计错误次数。
     virtual uint64_t ErrorCount() const = 0;
+
+    /// 绑定 RTCM3 差分帧输入（机载 RTK 注入模块输出）。必须在 Start 前调用。
+    /// 注入不参与控制指令队列：仅在已连接 PX4 时于通信线程按 GPS_RTCM_DATA 分片发送。
+    virtual void SetRtcmInput(common::Topic<common::RtcmFrame>& rtcm) {
+        (void)rtcm;
+    }
+    virtual uint64_t RtcmInjectedFrameCount() const { return 0; }
 };
 
 /// MAV_CMD_SET_MESSAGE_INTERVAL 请求项。
@@ -161,6 +168,9 @@ public:
     void CancelPendingCommands() override;
     uint64_t ErrorCount() const override;
 
+    void SetRtcmInput(common::Topic<common::RtcmFrame>& rtcm) override;
+    uint64_t RtcmInjectedFrameCount() const override;
+
     /// 指定 MAVLink message ID 的累计接收数（用于硬件 smoke 诊断）。
     uint64_t MessageReceiveCount(uint32_t message_id) const;
 
@@ -200,6 +210,8 @@ public:
     common::CommandAckStatus AckStatus() const override;
     void CancelPendingCommands() override;
     uint64_t ErrorCount() const override;
+    void SetRtcmInput(common::Topic<common::RtcmFrame>& rtcm) override;
+    uint64_t RtcmInjectedFrameCount() const override;
 
 private:
     bool running_ = false;

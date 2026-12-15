@@ -397,6 +397,8 @@ public:
             last_ground_station_boot_id_ = 0;
             last_target_update_seq_ = 0;
             last_gcs_heartbeat_ms_ = 0;
+            ResetRtcmAssembly();
+            rtcm_output_sequence_ = 0;
             ResetFenceAssembly();  // P2-3：启动即清半包拼装态
             // 串口重连状态必须随启动复位，否则上一次 Stop 时的待重连标志会
             // 让新线程一进来就跳过读循环。
@@ -450,6 +452,7 @@ public:
         serial_reconnect_pending_ = false;
         serial_read_error_streak_ = 0;
         next_serial_reconnect_ms_ = 0;
+        ResetRtcmAssembly();
         connected_.store(false, std::memory_order_release);
         ResetTimeSync(false);
         SPDLOG_INFO("地面站通信停止: serial={}", config_.serial.device);
@@ -527,6 +530,8 @@ public:
     common::Topic<common::MissionCommand>& MissionCommandOutput() {
         return mission_command_output_;
     }
+
+    common::Topic<common::RtcmFrame>& RtcmOutput() { return rtcm_output_; }
 
     // 绑定 65021 任务指令回执输入。必须在 Start 前调用，运行中不允许改绑。
     void SetMissionCommandAckInput(common::Topic<common::MissionCommandAck>& topic) {
@@ -624,6 +629,7 @@ private:
         last_ground_station_boot_id_ = 0;
         last_target_update_seq_ = 0;
         last_gcs_heartbeat_ms_ = 0;
+        ResetRtcmAssembly();
         // 2026-12-03 P2-3：围栏多帧拼装态同样必须清——否则重连后残余帧会把
         // 新旧顶点拼进同一个区域快照（上面的注释只提到 boot_id/序号/半包）。
         ResetFenceAssembly();
@@ -648,6 +654,7 @@ private:
             serial_.Open();
             serial_.Flush();
             mavlink_.Reset();
+            ResetRtcmAssembly();
             serial_reconnect_pending_ = false;
             serial_read_error_streak_ = 0;
             serial_reconnect_attempts_ = 0;
@@ -914,6 +921,113 @@ private:
             HandleTimeSync(message);
         } else if (message.msgid == MAVLINK_MSG_ID_V2_EXTENSION) {
             HandleV2Extension(message);
+        } else if (message.msgid == MAVLINK_MSG_ID_GPS_RTCM_DATA) {
+            HandleGpsRtcmData(message);
+        }
+    }
+
+    // 接收地面站（仅 255/190）下发的 GPS_RTCM_DATA(#233) 分片，按协议重组为完整
+    // RTCM3 帧并发布到 RtcmOutput，供机载 RTK 注入模块转发给 PX4。
+    // 边界：只做传输层重组与长度/来源校验，不改动任何飞行控制或任务状态。
+    void HandleGpsRtcmData(const mavlink_message_t& message) {
+        if (message.sysid != config_.ground_system_id ||
+            message.compid != config_.ground_component_id) {
+            return;
+        }
+        mavlink_gps_rtcm_data_t gps_rtcm{};
+        mavlink_msg_gps_rtcm_data_decode(&message, &gps_rtcm);
+        if (gps_rtcm.len > kRtcmDataFragmentMaxBytes) {
+            ++rtcm_invalid_count_;
+            return;
+        }
+        const uint8_t flags = gps_rtcm.flags;
+        const uint8_t seq_id = static_cast<uint8_t>((flags >> 3) & 0x1f);
+        const bool fragmented = (flags & 0x01U) != 0U;
+        const uint8_t frag_id = static_cast<uint8_t>((flags >> 1) & 0x03U);
+
+        if (!fragmented) {
+            if (gps_rtcm.len == 0) {
+                ++rtcm_invalid_count_;
+                return;
+            }
+            PublishRtcmFrame(seq_id, gps_rtcm.data, gps_rtcm.len);
+            return;
+        }
+
+        // 分片重组：seq_id 变化或收到新的 frag_id=0 时丢弃未完成的旧拼接。
+        if (!rtcm_assembly_active_ || seq_id != rtcm_assembly_seq_) {
+            if (rtcm_assembly_active_ && rtcm_assembly_len_ > 0) {
+                ++rtcm_incomplete_count_;
+            }
+            ResetRtcmAssembly();
+            rtcm_assembly_active_ = true;
+            rtcm_assembly_seq_ = seq_id;
+        }
+        if (gps_rtcm.len == 0) {
+            // 360/540 整倍数场景的结束片（或 4 片后的收尾）。
+            FinishRtcmAssembly();
+            return;
+        }
+        if (frag_id == 0 && rtcm_assembly_len_ > 0) {
+            ++rtcm_incomplete_count_;
+            ResetRtcmAssembly();
+            rtcm_assembly_active_ = true;
+            rtcm_assembly_seq_ = seq_id;
+        }
+        if (rtcm_assembly_len_ + gps_rtcm.len > kRtcmDataMaxFrameBytes) {
+            ++rtcm_too_large_count_;
+            ResetRtcmAssembly();
+            return;
+        }
+        const std::size_t expected_offset =
+            static_cast<std::size_t>(frag_id) * kRtcmDataFragmentMaxBytes;
+        if (rtcm_assembly_len_ != expected_offset) {
+            // 乱序/缺片：直接放弃本次拼接，等待下一个新帧。
+            ++rtcm_incomplete_count_;
+            ResetRtcmAssembly();
+            return;
+        }
+        std::memcpy(rtcm_assembly_buffer_.data() + rtcm_assembly_len_,
+                    gps_rtcm.data, gps_rtcm.len);
+        rtcm_assembly_len_ += gps_rtcm.len;
+        // 非满片（len<180）或已收满 4 片即结束。
+        if (gps_rtcm.len < kRtcmDataFragmentMaxBytes || frag_id == 3) {
+            FinishRtcmAssembly();
+        }
+    }
+
+    void ResetRtcmAssembly() {
+        rtcm_assembly_active_ = false;
+        rtcm_assembly_seq_ = 0;
+        rtcm_assembly_len_ = 0;
+    }
+
+    void FinishRtcmAssembly() {
+        if (rtcm_assembly_active_ && rtcm_assembly_len_ > 0) {
+            PublishRtcmFrame(rtcm_assembly_seq_, rtcm_assembly_buffer_.data(),
+                             rtcm_assembly_len_);
+        }
+        ResetRtcmAssembly();
+    }
+
+    void PublishRtcmFrame(uint8_t seq_id, const uint8_t* data, std::size_t len) {
+        if (len == 0 || len > kRtcmDataMaxFrameBytes) {
+            ++rtcm_invalid_count_;
+            return;
+        }
+        common::RtcmFrame frame;
+        frame.header.sequence = ++rtcm_output_sequence_;
+        frame.header.receive_time_ms = MonotonicMs();
+        frame.header.source_id = config_.ground_system_id;
+        frame.header.health = 1;
+        frame.seq_id = seq_id;
+        frame.data.assign(data, data + len);
+        (void)rtcm_output_.Publish(
+            std::make_shared<const common::RtcmFrame>(std::move(frame)));
+        const uint64_t count = ++rtcm_output_count_;
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_INFO("收到地面站 RTCM 分片并重组为完整帧: seq={} len={} 累计 {}",
+                        seq_id, len, count);
         }
     }
 
@@ -2962,6 +3076,19 @@ private:
     common::Topic<common::FenceZone> fence_zone_output_;
     common::Topic<common::MissionCommand> mission_command_output_;
     common::Topic<common::FenceZone> fence_zone_report_output_;
+    // RTCM3 差分重组（地面站 255/190 → GPS_RTCM_DATA 分片 → 完整帧 → RtcmOutput）。
+    static constexpr std::size_t kRtcmDataFragmentMaxBytes = 180;
+    static constexpr std::size_t kRtcmDataMaxFrameBytes = 720;
+    common::Topic<common::RtcmFrame> rtcm_output_;
+    std::array<uint8_t, kRtcmDataMaxFrameBytes> rtcm_assembly_buffer_{};
+    bool rtcm_assembly_active_ = false;
+    uint8_t rtcm_assembly_seq_ = 0;
+    std::size_t rtcm_assembly_len_ = 0;
+    uint64_t rtcm_output_sequence_ = 0;
+    uint64_t rtcm_output_count_ = 0;
+    uint64_t rtcm_invalid_count_ = 0;
+    uint64_t rtcm_incomplete_count_ = 0;
+    uint64_t rtcm_too_large_count_ = 0;
     uint32_t last_ground_station_boot_id_ = 0;
     uint32_t last_target_update_seq_ = 0;
     uint64_t target_v2_extension_count_ = 0;
@@ -3097,6 +3224,9 @@ void GroundStationLink::SetFenceZoneReportInput(
 common::Topic<common::MissionCommand>& GroundStationLink::MissionCommandOutput() {
     return impl_->MissionCommandOutput();
 }
+common::Topic<common::RtcmFrame>& GroundStationLink::RtcmOutput() {
+    return impl_->RtcmOutput();
+}
 void GroundStationLink::SetMissionCommandAckInput(
     common::Topic<common::MissionCommandAck>& topic) {
     impl_->SetMissionCommandAckInput(topic);
@@ -3163,6 +3293,9 @@ void GroundStationLinkStub::SetFenceZoneReportInput(
 common::Topic<common::MissionCommand>&
 GroundStationLinkStub::MissionCommandOutput() {
     return mission_command_output_;
+}
+common::Topic<common::RtcmFrame>& GroundStationLinkStub::RtcmOutput() {
+    return rtcm_output_;
 }
 void GroundStationLinkStub::SetMissionCommandAckInput(
     common::Topic<common::MissionCommandAck>&) {}

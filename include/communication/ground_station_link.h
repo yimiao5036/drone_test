@@ -221,6 +221,13 @@ public:
     virtual void SetMissionCommandAckInput(
         common::Topic<common::MissionCommandAck>& ack) = 0;
 
+    /// RTCM3 差分数据输出（已通过 CRC-24Q 校验的完整帧，供机载 RTK 注入 PX4）。
+    /// 默认返回空主题；真实链路实现会发布收到的合法 GPS_RTCM_DATA 重组帧。
+    virtual common::Topic<common::RtcmFrame>& RtcmOutput() {
+        static common::Topic<common::RtcmFrame> empty;
+        return empty;
+    }
+
     /// 绑定 PX4 飞行状态快照。必须在 Start 前调用。
     virtual void SetFlightStateInput(
         common::Topic<common::FlightStateSnapshot>& flight_state) = 0;
@@ -262,6 +269,7 @@ public:
     common::Topic<common::MissionCommand>& MissionCommandOutput() override;
     void SetMissionCommandAckInput(
         common::Topic<common::MissionCommandAck>& ack) override;
+    common::Topic<common::RtcmFrame>& RtcmOutput() override;
     /// 标记 65016 是否存在消费者（GcsNetFire 是否装配）。只用于把“开关关闭导致指令
     /// 无人处理”变成一条可自证的节流 WARN，不改变任何发射语义；必须在 Start 前调用。
     void SetNetFireConsumerPresent(bool present);
@@ -307,6 +315,7 @@ public:
     common::Topic<common::MissionCommand>& MissionCommandOutput() override;
     void SetMissionCommandAckInput(
         common::Topic<common::MissionCommandAck>& ack) override;
+    common::Topic<common::RtcmFrame>& RtcmOutput() override;
     void SetFlightStateInput(
         common::Topic<common::FlightStateSnapshot>& flight_state) override;
     void SetMissionStatusInput(
@@ -327,6 +336,7 @@ private:
     common::Topic<common::NetFireCommand> net_fire_command_output_;
     common::Topic<common::FenceZone> fence_zone_output_;
     common::Topic<common::MissionCommand> mission_command_output_;
+    common::Topic<common::RtcmFrame> rtcm_output_;
 };
 
 }  // namespace drone::communication

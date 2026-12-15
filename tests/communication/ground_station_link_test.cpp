@@ -2165,5 +2165,130 @@ TEST(GroundStationLinkTest, ForwardsDistanceSensorReadingToGroundStation) {
     link.Stop();
 }
 
+// ============================================================================
+// RTK 差分中转：地面站 GPS_RTCM_DATA 分片 → 机载重组（RtcmOutput）
+// ============================================================================
+
+std::vector<uint8_t> EncodeGpsRtcmData(uint8_t flags, const uint8_t* data,
+                                       uint8_t len,
+                                       uint8_t sysid = kGroundStationSystemId,
+                                       uint8_t compid = kGroundStationComponentId) {
+    std::array<uint8_t, MAVLINK_MSG_GPS_RTCM_DATA_FIELD_DATA_LEN> payload{};
+    if (data != nullptr && len > 0) {
+        std::memcpy(payload.data(), data, len);
+    }
+    MavlinkHandler encoder(MavlinkVersion::kV2);
+    return encoder.Encode([=, &payload](mavlink_status_t* status,
+                                        mavlink_message_t* message) {
+        return mavlink_msg_gps_rtcm_data_pack_status(
+            sysid, compid, status, message, flags, len, payload.data());
+    });
+}
+
+TEST(GroundStationLinkRtcmTest, ReassemblesFragmentedGpsRtcmDataIntoRtcmOutput) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    // 400 字节 RTCM 帧按 180 字节分 3 片发送，seq=5
+    std::array<uint8_t, 400> frame{};
+    for (std::size_t i = 0; i < frame.size(); ++i) {
+        frame[i] = static_cast<uint8_t>((0x31 + i * 5) & 0xff);
+    }
+    const uint8_t seq = 5;
+    const std::size_t pieces[3] = {180, 180, 40};
+    for (std::size_t frag = 0; frag < 3; ++frag) {
+        const std::size_t offset = frag * 180;
+        const uint8_t flags = static_cast<uint8_t>(
+            ((seq << 3) | ((frag & 0x03) << 1) | 0x01) & 0xff);
+        ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+            flags, frame.data() + offset, static_cast<uint8_t>(pieces[frag]))));
+    }
+
+    std::optional<common::RtcmFrame> received;
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < deadline && !received) {
+        auto message = rtcm_subscription.WaitTakeFor(50ms);
+        if (message) {
+            received = **message;
+        }
+    }
+    ASSERT_TRUE(received.has_value());
+    EXPECT_EQ(received->seq_id, 5U);
+    EXPECT_EQ(received->data.size(), frame.size());
+    EXPECT_EQ(std::memcmp(received->data.data(), frame.data(), frame.size()), 0);
+    link.Stop();
+}
+
+TEST(GroundStationLinkRtcmTest, ReassemblesUnfragmentedFrameAndZeroLengthTerminator) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    std::array<uint8_t, 60> small{};
+    for (std::size_t i = 0; i < small.size(); ++i) {
+        small[i] = static_cast<uint8_t>(0x90 + i);
+    }
+    // 未分片（<=180 字节）：flags bit0=0
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>((3 << 3) & 0xf8), small.data(), 60)));
+    std::optional<common::RtcmFrame> got_small;
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < deadline && !got_small) {
+        auto message = rtcm_subscription.WaitTakeFor(50ms);
+        if (message) got_small = **message;
+    }
+    ASSERT_TRUE(got_small.has_value());
+    EXPECT_EQ(got_small->seq_id, 3U);
+    EXPECT_EQ(got_small->data.size(), 60U);
+    EXPECT_EQ(std::memcmp(got_small->data.data(), small.data(), small.size()), 0);
+
+    // 360 字节整倍数：两片 180 + len=0 结束片（frag_id=2）
+    std::array<uint8_t, 360> big{};
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        big[i] = static_cast<uint8_t>((0x11 + i) & 0xff);
+    }
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((7 << 3) | 0x01) & 0xff), big.data(), 180)));
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((7 << 3) | (1 << 1) | 0x01) & 0xff),
+        big.data() + 180, 180)));
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((7 << 3) | (2 << 1) | 0x01) & 0xff), nullptr, 0)));
+    std::optional<common::RtcmFrame> got_big;
+    const auto deadline2 = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < deadline2 && !got_big) {
+        auto message = rtcm_subscription.WaitTakeFor(50ms);
+        if (message) got_big = **message;
+    }
+    ASSERT_TRUE(got_big.has_value());
+    EXPECT_EQ(got_big->seq_id, 7U);
+    EXPECT_EQ(got_big->data.size(), 360U);
+    EXPECT_EQ(std::memcmp(got_big->data.data(), big.data(), big.size()), 0);
+    link.Stop();
+}
+
+TEST(GroundStationLinkRtcmTest, IgnoresGpsRtcmDataFromWrongSourceIdentity) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    std::array<uint8_t, 40> frame{};
+    frame.fill(0x5a);
+    // 来源不是 255/190（用 1/1），必须被忽略
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(0, frame.data(), 40, 1, 1)));
+    EXPECT_FALSE(rtcm_subscription.WaitTakeFor(150ms).has_value());
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

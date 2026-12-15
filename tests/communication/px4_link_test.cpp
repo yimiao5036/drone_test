@@ -2163,5 +2163,122 @@ TEST(Px4LinkTest, OriginAltitudeShiftKeepsTakeoffRelativeHeightConsistent) {
     link.Stop();
 }
 
+// ============================================================================
+// RTCM3 差分注入：PX4 通信线程按 GPS_RTCM_DATA 分片发送
+// ============================================================================
+
+TEST(Px4LinkRtcmTest, InjectsSingleUnfragmentedFrameWhenConnected) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    Px4Link link(config);
+    common::Topic<common::RtcmFrame> rtcm_topic;
+    link.SetRtcmInput(rtcm_topic);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler px4_encoder;
+    ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+        px4_encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.IsConnected(); }, 500ms));
+
+    common::RtcmFrame frame;
+    frame.seq_id = 0;
+    frame.data.assign(64, 0x5a);
+    frame.data[0] = 0xd3;
+    ASSERT_TRUE(rtcm_topic.Publish(std::make_shared<const common::RtcmFrame>(frame)).accepted);
+
+    mavlink_message_t message{};
+    ASSERT_TRUE(terminal.WaitForMessage(MAVLINK_MSG_ID_GPS_RTCM_DATA, 500ms, &message));
+    mavlink_gps_rtcm_data_t decoded{};
+    mavlink_msg_gps_rtcm_data_decode(&message, &decoded);
+    EXPECT_EQ(message.sysid, 1);
+    EXPECT_EQ(message.compid, MAV_COMP_ID_ONBOARD_COMPUTER);
+    EXPECT_EQ(decoded.flags & 0x01, 0U);
+    EXPECT_EQ((decoded.flags >> 3) & 0x1f, 0U);
+    EXPECT_EQ(decoded.len, 64U);
+    EXPECT_EQ(std::memcmp(decoded.data, frame.data.data(), 64), 0);
+    EXPECT_EQ(link.RtcmInjectedFrameCount(), 1U);
+    link.Stop();
+}
+
+TEST(Px4LinkRtcmTest, FragmentedFrameSendsAllPartsAndZeroLengthTerminatorForExactMultiple) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 5000ms;
+    Px4Link link(config);
+    common::Topic<common::RtcmFrame> rtcm_topic;
+    link.SetRtcmInput(rtcm_topic);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler px4_encoder;
+    ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+        px4_encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.IsConnected(); }, 500ms));
+
+    // 360 字节整倍数：两片 180 + 一包 len=0 结束片 = 3 条 GPS_RTCM_DATA
+    common::RtcmFrame frame;
+    frame.data.resize(360);
+    for (std::size_t i = 0; i < frame.data.size(); ++i) {
+        frame.data[i] = static_cast<uint8_t>((0x21 + i * 3) & 0xff);
+    }
+    ASSERT_TRUE(rtcm_topic.Publish(std::make_shared<const common::RtcmFrame>(frame)).accepted);
+
+    std::vector<mavlink_message_t> messages;
+    ASSERT_TRUE(terminal.CollectMessages(MAVLINK_MSG_ID_GPS_RTCM_DATA, 3, 800ms, &messages))
+        << "应收到 3 条 GPS_RTCM_DATA（两片 180 + 一包 len=0 结束片），实际 " << messages.size();
+    ASSERT_EQ(messages.size(), 3U);
+    std::vector<uint8_t> reassembled;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        mavlink_gps_rtcm_data_t decoded{};
+        mavlink_msg_gps_rtcm_data_decode(&messages[i], &decoded);
+        EXPECT_EQ(decoded.flags & 0x01, 1U);
+        EXPECT_EQ((decoded.flags >> 1) & 0x03, static_cast<uint8_t>(i));
+        EXPECT_EQ((decoded.flags >> 3) & 0x1f, 0U);
+        EXPECT_EQ(decoded.len, i < 2 ? 180U : 0U);
+        reassembled.insert(reassembled.end(), decoded.data, decoded.data + decoded.len);
+    }
+    EXPECT_EQ(reassembled, frame.data);
+    EXPECT_EQ(link.RtcmInjectedFrameCount(), 1U);
+    link.Stop();
+}
+
+TEST(Px4LinkRtcmTest, DoesNotInjectWhenPx4NotConnected) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    Px4Link link(config);
+    common::Topic<common::RtcmFrame> rtcm_topic;
+    link.SetRtcmInput(rtcm_topic);
+    ASSERT_TRUE(link.Start());
+
+    common::RtcmFrame frame;
+    frame.data.assign(40, 0x33);
+    ASSERT_TRUE(rtcm_topic.Publish(std::make_shared<const common::RtcmFrame>(frame)).accepted);
+    mavlink_message_t message{};
+    EXPECT_FALSE(terminal.WaitForMessage(MAVLINK_MSG_ID_GPS_RTCM_DATA, 200ms, &message));
+    EXPECT_EQ(link.RtcmInjectedFrameCount(), 0U);
+    link.Stop();
+}
+
+TEST(Px4LinkRtcmTest, DropsOversizedFrameAndDoesNotCountIt) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    Px4Link link(config);
+    common::Topic<common::RtcmFrame> rtcm_topic;
+    link.SetRtcmInput(rtcm_topic);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler px4_encoder;
+    ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+        px4_encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.IsConnected(); }, 500ms));
+
+    common::RtcmFrame oversized;
+    oversized.data.assign(721, 0x44);
+    ASSERT_TRUE(rtcm_topic.Publish(std::make_shared<const common::RtcmFrame>(oversized)).accepted);
+    mavlink_message_t message{};
+    EXPECT_FALSE(terminal.WaitForMessage(MAVLINK_MSG_ID_GPS_RTCM_DATA, 200ms, &message));
+    EXPECT_EQ(link.RtcmInjectedFrameCount(), 0U);
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

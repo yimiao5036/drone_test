@@ -1158,6 +1158,15 @@ struct MissionCommandAck {
     MissionState mission_state = MissionState::kBoot;  ///< 处理后的任务状态
 };
 
+/// RTCM3 差分数据帧（地面站 → 机载 → PX4 GPS_RTCM_DATA 注入）。
+/// 仅承载已通过 CRC-24Q 校验的完整 RTCM3 帧，只用于改善 GNSS 定位质量，
+/// 不参与任何飞行控制或任务决策。
+struct RtcmFrame {
+    MessageHeader header;
+    uint32_t seq_id = 0;          ///< 对应 GPS_RTCM_DATA 的 seq_id（0..31）
+    std::vector<uint8_t> data;    ///< 完整 RTCM3 帧（含 0xD3 帧头与 3 字节 CRC）
+};
+
 /// 目标估计状态（感知融合/目标估计 → 状态机与控制）。
 struct TargetState {
     MessageHeader header;
@@ -1205,6 +1214,7 @@ inline constexpr char kFenceStatus[] = "fence_status";
 inline constexpr char kFenceZoneReport[] = "fence_zone_report";                    ///< FenceStatus（65019）
 inline constexpr char kMissionCommand[] = "mission_command";              ///< MissionCommand（65020）
 inline constexpr char kMissionCommandAck[] = "mission_command_ack";       ///< MissionCommandAck（65021）
+inline constexpr char kRtcmFrame[] = "rtcm_frame";                        ///< RtcmFrame（RTK 差分数据）
 inline constexpr char kHealthStatus[] = "health_status";      ///< HealthStatus
 inline constexpr char kAnnotatedFrame[] = "annotated_frame";  ///< video::FrameHandle
 }  // namespace topics

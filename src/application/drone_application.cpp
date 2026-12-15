@@ -317,6 +317,9 @@ void DroneApplication::BindTopics() {
 
     if (ground_station_link_ != nullptr && px4_link_ != nullptr) {
         ground_station_link_->SetFlightStateInput(px4_link_->StateOutput());
+        // RTK 差分中转（地面站 → 香橙派重组 → PX4 GPS_RTCM_DATA）：只改善 GNSS 定位，
+        // 不属于控制能力，不按 enable_control 分支；仅在两条链路都装配时绑定。
+        px4_link_->SetRtcmInput(ground_station_link_->RtcmOutput());
     }
 
     if (ground_station_link_ != nullptr && health_manager_ != nullptr) {

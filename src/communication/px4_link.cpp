@@ -204,6 +204,11 @@ public:
                     config_.setpoint_queue_capacity,
                     common::Topic<common::Px4Setpoint>::OverflowPolicy::kDropOldest);
             }
+            if (rtcm_topic_ != nullptr) {
+                rtcm_subscription_ = rtcm_topic_->Subscribe(
+                    16, common::Topic<common::RtcmFrame>::OverflowPolicy::kDropOldest);
+            }
+            rtcm_seq_id_ = 0;
 
             running_.store(true, std::memory_order_release);
             worker_ = std::thread(&Impl::WorkerLoop, this);
@@ -236,6 +241,7 @@ public:
             worker_.join();
         }
         setpoint_subscription_.Reset();
+        rtcm_subscription_.Reset();
         ClearCommands();
         cached_setpoint_.reset();
         transport_->Close();
@@ -281,6 +287,97 @@ public:
         request.params = {param1, param2, param3, param4, param5, param6, param7};
         request.internal = false;
         return EnqueueCommand(std::move(request));
+    }
+
+    // 绑定 RTCM 输入 Topic。必须 Start 前调用；运行中拒绝并计错。
+    void SetRtcmInput(common::Topic<common::RtcmFrame>& rtcm) {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (running_.load(std::memory_order_acquire)) {
+            error_count_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        rtcm_topic_ = &rtcm;
+    }
+
+    uint64_t RtcmInjectedFrameCount() const {
+        return rtcm_injected_frame_count_.load(std::memory_order_relaxed);
+    }
+
+    // 消费 RTCM 输入队列并在通信线程内发送。只发送已通过地面站校验的完整 RTCM3 帧：
+    // 未连接 PX4 时直接丢弃（不缓存旧差分数据，避免重连后灌入过期帧）。
+    void DrainRtcmInput() {
+        if (rtcm_topic_ == nullptr) {
+            return;
+        }
+        while (auto message = rtcm_subscription_.TryTake()) {
+            const common::RtcmFrame& rtcm = **message;
+            if (!connected_.load(std::memory_order_acquire)) {
+                continue;
+            }
+            (void)SendRtcmFrame(rtcm.data);
+        }
+    }
+
+    // 将一帧 RTCM3 按 GPS_RTCM_DATA(#233) 规则分片发送（MAVLink 2，身份为机载）。
+    // 超过 720 字节直接丢弃并计数；恰好 180 整数倍时补 len=0 结束片。
+    bool SendRtcmFrame(const std::vector<uint8_t>& data) {
+        const std::size_t len = data.size();
+        if (len == 0 || len > 720) {
+            rtcm_dropped_count_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const uint8_t seq = rtcm_seq_id_ & 0x1f;
+        rtcm_seq_id_ = static_cast<uint8_t>((rtcm_seq_id_ + 1) & 0x1f);
+        bool any_sent = false;
+        if (len <= 180) {
+            any_sent = SendRtcmFragment(static_cast<uint8_t>((seq << 3) & 0xf8),
+                                        data.data(), static_cast<uint8_t>(len));
+        } else {
+            std::size_t frag_id = 0;
+            for (std::size_t offset = 0; offset < len;
+                 offset += 180, ++frag_id) {
+                const std::size_t chunk = std::min<std::size_t>(180, len - offset);
+                const uint8_t flags = static_cast<uint8_t>(
+                    ((seq << 3) | ((frag_id & 0x03) << 1) | 0x01) & 0xff);
+                any_sent |= SendRtcmFragment(flags, data.data() + offset,
+                                             static_cast<uint8_t>(chunk));
+            }
+            if (len % 180 == 0 && frag_id < 4) {
+                const uint8_t flags = static_cast<uint8_t>(
+                    ((seq << 3) | ((frag_id & 0x03) << 1) | 0x01) & 0xff);
+                any_sent |= SendRtcmFragment(flags, nullptr, 0);
+            }
+        }
+        if (any_sent) {
+            rtcm_injected_frame_count_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return any_sent;
+    }
+
+    // 发送单个 GPS_RTCM_DATA 分片；data 为 nullptr 时发送 len=0 结束片。
+    bool SendRtcmFragment(uint8_t flags, const uint8_t* data, uint8_t len) {
+        std::array<uint8_t, 180> payload{};
+        if (data != nullptr && len > 0) {
+            std::memcpy(payload.data(), data, len);
+        }
+        const auto frame = mavlink_.Encode(
+            [this, flags, len, &payload](mavlink_status_t* status,
+                                         mavlink_message_t* message) {
+                return mavlink_msg_gps_rtcm_data_pack_status(
+                    config_.onboard_system_id, config_.onboard_component_id,
+                    status, message, flags, len, payload.data());
+            });
+        if (frame.empty() || !transport_->Write(frame.data(), frame.size())) {
+            error_count_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t count = ++rtcm_send_failure_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN("RTCM 注入帧发送失败: flags={} len={} 累计 {}",
+                            flags, len, count);
+            }
+            return false;
+        }
+        mavlink_.RecordSentFrame(frame.size());
+        return true;
     }
 
     uint64_t SetpointSendCount() const {
@@ -564,6 +661,7 @@ private:
             const auto now = std::chrono::steady_clock::now();
             const uint64_t now_ms = MonotonicMs();
             DrainSetpointInput(now_ms);   // 消费控制器新设定值
+            DrainRtcmInput();             // 消费 RTCM3 差分帧并注入 PX4
             CheckHeartbeatTimeout(now_ms); // 心跳超时断连
             SendParameterRequestsIfDue(now_ms);  // 重试未读到的电池参数
             CheckCommandTimeout(now_ms);   // 在途命令 ACK 超时
@@ -1894,6 +1992,14 @@ private:
 
     common::Topic<common::Px4Setpoint>* setpoint_topic_ = nullptr;
     SetpointSubscription setpoint_subscription_;
+    // RTCM3 差分输入（地面站/机载注入模块 → PX4 GPS_RTCM_DATA）。
+    using RtcmSubscription = common::Topic<common::RtcmFrame>::Subscription;
+    common::Topic<common::RtcmFrame>* rtcm_topic_ = nullptr;
+    RtcmSubscription rtcm_subscription_;
+    uint8_t rtcm_seq_id_ = 0;
+    std::atomic<uint64_t> rtcm_injected_frame_count_{0};
+    std::atomic<uint64_t> rtcm_dropped_count_{0};
+    uint64_t rtcm_send_failure_count_ = 0;
     common::Topic<common::FlightStateSnapshot> state_output_;
     common::FlightStateSnapshot state_;
     mutable std::mutex state_mutex_;
@@ -2001,6 +2107,12 @@ uint64_t Px4Link::AckTimeoutCount() const { return impl_->AckTimeoutCount(); }
 common::CommandAckStatus Px4Link::AckStatus() const { return impl_->AckStatus(); }
 void Px4Link::CancelPendingCommands() { impl_->CancelPendingCommands(); }
 uint64_t Px4Link::ErrorCount() const { return impl_->ErrorCount(); }
+void Px4Link::SetRtcmInput(common::Topic<common::RtcmFrame>& rtcm) {
+    impl_->SetRtcmInput(rtcm);
+}
+uint64_t Px4Link::RtcmInjectedFrameCount() const {
+    return impl_->RtcmInjectedFrameCount();
+}
 common::FlightStateSnapshot Px4Link::LatestState() const {
     return impl_->LatestState();
 }
@@ -2059,6 +2171,8 @@ uint64_t Px4LinkStub::AckTimeoutCount() const { return ack_timeout_count_; }
 common::CommandAckStatus Px4LinkStub::AckStatus() const { return {}; }
 void Px4LinkStub::CancelPendingCommands() {}
 uint64_t Px4LinkStub::ErrorCount() const { return error_count_; }
+void Px4LinkStub::SetRtcmInput(common::Topic<common::RtcmFrame>&) {}
+uint64_t Px4LinkStub::RtcmInjectedFrameCount() const { return 0; }
 
 common::FlightStateSnapshot Px4LinkStub::LatestState() const {
     return common::FlightStateSnapshot{};
