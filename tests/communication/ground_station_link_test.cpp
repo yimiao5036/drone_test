@@ -2353,5 +2353,135 @@ TEST(GroundStationLinkRtcmTest, TracksRtcmStatsForSingleFragmentedAndDroppedFram
     link.Stop();
 }
 
+std::vector<uint8_t> EncodeRtcmChunk65023(uint8_t seq_id, uint8_t frag_index,
+                                          uint8_t frag_count,
+                                          const uint8_t* data,
+                                          uint8_t chunk_len,
+                                          uint8_t target_sys = 0,
+                                          uint8_t target_comp = 0,
+                                          uint8_t src_sys = 255,
+                                          uint8_t src_comp = 190) {
+    MavlinkHandler encoder;
+    std::array<uint8_t, MAVLINK_MSG_V2_EXTENSION_FIELD_PAYLOAD_LEN> payload{};
+    payload[0] = seq_id;
+    payload[1] = frag_index;
+    payload[2] = frag_count;
+    payload[3] = chunk_len;
+    if (data != nullptr && chunk_len > 0) {
+        std::memcpy(payload.data() + kRtcmChunkHeaderBytes, data, chunk_len);
+    }
+    return encoder.Encode([&](mavlink_status_t* status,
+                              mavlink_message_t* message) {
+        return mavlink_msg_v2_extension_pack_status(
+            src_sys, src_comp, status, message, 0, target_sys, target_comp,
+            kRtcmChunkMessageType, payload.data());
+    });
+}
+
+TEST(GroundStationLinkRtcmTest,
+     ReassemblesRtcmChunks65023IncludingTrailingZerosAndWireLimit) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    // 1) 25B 单片 1005（广播 0/0）
+    std::array<uint8_t, 25> small{};
+    small[0] = 0xD3U;
+    small[1] = 0x00U;
+    small[2] = 19U;
+    small[3] = static_cast<uint8_t>((1005U >> 4) & 0xFFU);
+    small[4] = static_cast<uint8_t>((1005U & 0x0FU) << 4);
+    small[24] = 0x00U;  // 末尾故意放 0x00 验证 MAVLink2 尾零截断恢复
+    const auto small_wire = EncodeRtcmChunk65023(9, 0, 1, small.data(), 25);
+    EXPECT_LE(small_wire.size(), 61U);
+    ASSERT_TRUE(terminal.Write(small_wire));
+
+    auto got_small = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got_small.has_value());
+    EXPECT_EQ((*got_small)->seq_id, 9U);
+    EXPECT_EQ((*got_small)->data.size(), 25U);
+    EXPECT_EQ(std::memcmp((*got_small)->data.data(), small.data(), 25), 0);
+
+    // 2) 135B 多片 1074（4 片：40+40+40+15；每片线长严格 <= 61B，且第 0/3 片末尾含 0x00）
+    std::array<uint8_t, 135> big{};
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        big[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+    }
+    big[0] = 0xD3U;
+    big[1] = 0x00U;
+    big[2] = 129U;
+    big[3] = static_cast<uint8_t>((1074U >> 4) & 0xFFU);
+    big[4] = static_cast<uint8_t>((1074U & 0x0FU) << 4);
+    big[39] = 0x00U;   // frag 0 尾字节 0x00
+    big[134] = 0x00U;  // frag 3 尾字节 0x00
+
+    constexpr std::array<uint8_t, 4> lens = {40, 40, 40, 15};
+    std::size_t offset = 0;
+    for (uint8_t frag = 0; frag < 4; ++frag) {
+        const auto wire = EncodeRtcmChunk65023(10, frag, 4, big.data() + offset,
+                                               lens[frag]);
+        EXPECT_LE(wire.size(), 61U);
+        ASSERT_TRUE(terminal.Write(wire));
+        offset += lens[frag];
+    }
+
+    auto got_big = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got_big.has_value());
+    EXPECT_EQ((*got_big)->seq_id, 10U);
+    EXPECT_EQ((*got_big)->data.size(), 135U);
+    EXPECT_EQ(std::memcmp((*got_big)->data.data(), big.data(), 135), 0);
+
+    const GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.packet_rx_count, 5U);
+    EXPECT_EQ(stats.output_count, 2U);
+    EXPECT_EQ(stats.single_frame_count, 1U);
+    EXPECT_EQ(stats.fragmented_frame_count, 1U);
+    EXPECT_EQ(stats.incomplete_count, 0U);
+    EXPECT_EQ(stats.invalid_count, 0U);
+    EXPECT_EQ(stats.max_frame_bytes, 135U);
+    link.Stop();
+}
+
+TEST(GroundStationLinkRtcmTest,
+     RtcmChunks65023FiltersTargetAndRecoversFromMissingFragments) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    std::array<uint8_t, 40> part{};
+    part.fill(0x5AU);
+
+    // 1) 发给其他飞机的 65023 应静默忽略（不计入收包）
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(1, 0, 1, part.data(), 20, /*target_sys=*/2, 25)));
+    // 2) 非地面站来源应静默忽略
+    ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(
+        2, 0, 1, part.data(), 20, 0, 0, /*src_sys=*/10, 190)));
+    // 3) 缺首片（直接来 frag=1/2）应丢弃并计 incomplete
+    ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(3, 1, 2, part.data(), 20)));
+    // 4) seq=4 只发 frag=0/2 后被定向本机(1/25)单包 seq=5 打断 -> 再计 incomplete 并成功发布 seq=5
+    ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(4, 0, 2, part.data(), 40)));
+    ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(
+        5, 0, 1, part.data(), 24, /*target_sys=*/1, /*target_comp=*/25)));
+
+    auto got = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ((*got)->seq_id, 5U);
+    EXPECT_EQ((*got)->data.size(), 24U);
+
+    const GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.packet_rx_count, 3U);
+    EXPECT_EQ(stats.output_count, 1U);
+    EXPECT_EQ(stats.incomplete_count, 2U);
+    EXPECT_EQ(stats.invalid_count, 0U);
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

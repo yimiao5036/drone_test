@@ -193,6 +193,7 @@ public:
             next_command_sequence_.store(1, std::memory_order_relaxed);
             telemetry_requests_queued_ = false;
             firmware_version_logged_ = false;
+            last_logged_gps_fix_type_.reset();
             reconnect_pending_ = false;
             read_error_streak_ = 0;
             next_reconnect_ms_ = 0;
@@ -1220,7 +1221,22 @@ private:
         last_attitude_time_ms_ = now_ms;
     }
 
-    // GPS：记录 fix_type 与是否达到 3D fix。
+    static const char* GpsFixTypeName(uint8_t fix_type) {
+        switch (fix_type) {
+            case 0: return "无GPS";
+            case 1: return "无定位";
+            case 2: return "2D定位";
+            case 3: return "3D定位";
+            case 4: return "DGPS";
+            case 5: return "RTK浮点";
+            case 6: return "RTK固定";
+            case 7: return "静态基站";
+            case 8: return "PPP";
+            default: return "未知";
+        }
+    }
+
+    // GPS：记录 fix_type 与是否达到 3D fix；fix_type 变化时记一条状态日志（便于外场确认 RTK Float/Fixed）。
     void HandleGps(const mavlink_message_t& message, uint64_t now_ms) {
         mavlink_gps_raw_int_t gps{};
         mavlink_msg_gps_raw_int_decode(&message, &gps);
@@ -1240,6 +1256,23 @@ private:
         if (state_.gps_accuracy_valid) {
             state_.gps_eph_m = static_cast<float>(gps.eph) / 100.f;
             state_.gps_epv_m = static_cast<float>(gps.epv) / 100.f;
+        }
+        if (!last_logged_gps_fix_type_.has_value() ||
+            *last_logged_gps_fix_type_ != gps.fix_type) {
+            const std::string prev_text =
+                last_logged_gps_fix_type_.has_value()
+                    ? fmt::format("{}({})", *last_logged_gps_fix_type_,
+                                  GpsFixTypeName(*last_logged_gps_fix_type_))
+                    : std::string("--");
+            SPDLOG_INFO(
+                "PX4 GPS定位状态变化: {} -> {}({}) 卫星={} eph={:.2f}m epv={:.2f}m",
+                prev_text, gps.fix_type, GpsFixTypeName(gps.fix_type),
+                state_.gps_satellites_valid
+                    ? std::to_string(state_.gps_satellites_visible)
+                    : std::string("--"),
+                state_.gps_accuracy_valid ? state_.gps_eph_m : -1.f,
+                state_.gps_accuracy_valid ? state_.gps_epv_m : -1.f);
+            last_logged_gps_fix_type_ = gps.fix_type;
         }
         last_gps_time_ms_ = now_ms;
     }
@@ -1797,6 +1830,7 @@ private:
         state_.gps_fix = false;
         state_.gps_satellites_valid = false;
         state_.gps_accuracy_valid = false;
+        last_logged_gps_fix_type_.reset();
         state_.battery_valid = false;
         state_.battery_current_valid = false;
         state_.battery_remaining_valid = false;
@@ -2047,6 +2081,7 @@ private:
     /// 解锁上升沿已置位、等待第一帧局部位置来锁定起飞基准（见 CaptureTakeoffReference）。
     bool takeoff_ref_pending_ = false;
     bool firmware_version_logged_ = false;
+    std::optional<uint8_t> last_logged_gps_fix_type_;
     bool telemetry_requests_queued_ = false;
 
     // STATUSTEXT 落盘节流（仅通信线程访问）：同文本 10s 内只打一条，

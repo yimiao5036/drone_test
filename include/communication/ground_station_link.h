@@ -62,6 +62,17 @@ constexpr uint8_t kFenceMaxVertices = 8;       ///< 一个区域的总顶点上�
 /// （reason=kCancelledByGcs）同步，因此两条回执各管一件事（2026-10-29）。
 constexpr uint16_t kMissionCommandMessageType = 65020;
 constexpr uint16_t kMissionCommandAckMessageType = 65021;
+/// RTK 短帧分片（65023，地面站 → 广播 0/0 或指定飞机）：用于 HM30 数传串口
+/// （单帧 >67B 会被 HM30 透传截断）下承载完整 RTCM3 帧。
+/// payload 布局（4B 头 + 1..40B RTCM 切片，MAVLink2 整帧 <= 61B）：
+///   [0] seq_id (0..255)   [1] frag_index (0..frag_count-1)
+///   [2] frag_count (1..18) [3] chunk_len (1..40，显式长度防 MAVLink2 尾零截断)
+///   [4..4+chunk_len-1] RTCM3 原始切片
+/// 机载重组出完整 RTCM3 帧后与标准 GPS_RTCM_DATA(#233) 共用 RtcmOutput 发布给 PX4。
+constexpr uint16_t kRtcmChunkMessageType = 65023;
+constexpr std::size_t kRtcmChunkHeaderBytes = 4;
+constexpr std::size_t kRtcmChunkMaxDataBytes = 40;
+constexpr uint8_t kRtcmChunkMaxFragments = 18;
 constexpr uint8_t kMissionCommandProtocolVersion = 1;
 constexpr uint8_t kMissionAssignmentProtocolVersion = 1;
 constexpr uint8_t kTrackTargetProtocolVersion = 1;

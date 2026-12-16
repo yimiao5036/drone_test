@@ -1050,6 +1050,107 @@ private:
         rtcm_assembly_active_ = false;
         rtcm_assembly_seq_ = 0;
         rtcm_assembly_len_ = 0;
+        ResetRtcmChunkAssembly();
+    }
+
+    void ResetRtcmChunkAssembly() {
+        rtcm_chunk_assembly_active_ = false;
+        rtcm_chunk_assembly_seq_ = 0;
+        rtcm_chunk_assembly_frag_count_ = 0;
+        rtcm_chunk_assembly_next_frag_ = 0;
+        rtcm_chunk_assembly_len_ = 0;
+    }
+
+    // 处理 V2_EXTENSION(65023) 短帧分片 RTCM：支持广播(0/0)或指向本机；
+    // 单帧<=61B（<=40B RTCM 切片）适配 HM30 数传串口，重组后走与 #233 相同的
+    // PublishRtcmFrame() 出口交给 Px4Link 按标准 GPS_RTCM_DATA 注入 PX4。
+    void HandleRtcmChunk(const mavlink_message_t& message,
+                         const mavlink_v2_extension_t& extension) {
+        const bool is_broadcast =
+            extension.target_system == 0 && extension.target_component == 0;
+        const bool matches_self =
+            extension.target_system == config_.aircraft_system_id &&
+            extension.target_component == config_.aircraft_component_id;
+        if (!is_broadcast && !matches_self) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+            ++rtcm_stats_.packet_rx_count;
+        }
+        const uint16_t payload_length =
+            message.len > kV2ExtensionFixedHeaderLength
+                ? static_cast<uint16_t>(message.len -
+                                        kV2ExtensionFixedHeaderLength)
+                : 0U;
+        if (payload_length < kRtcmChunkHeaderBytes) {
+            RecordRtcmInvalid("65023头部不完整", 0, payload_length);
+            return;
+        }
+        const uint8_t seq_id = extension.payload[0];
+        const uint8_t frag_index = extension.payload[1];
+        const uint8_t frag_count = extension.payload[2];
+        const uint8_t chunk_len = extension.payload[3];
+        if (frag_count == 0 || frag_count > kRtcmChunkMaxFragments ||
+            frag_index >= frag_count || chunk_len == 0 ||
+            chunk_len > kRtcmChunkMaxDataBytes) {
+            RecordRtcmInvalid("65023分片头字段非法", seq_id, chunk_len);
+            return;
+        }
+        const uint8_t* chunk_data = extension.payload + kRtcmChunkHeaderBytes;
+        if (frag_count == 1) {
+            if (rtcm_chunk_assembly_active_ && rtcm_chunk_assembly_len_ > 0) {
+                RecordRtcmIncomplete("65023单包打断未完成分片", seq_id,
+                                     frag_index, chunk_len);
+                ResetRtcmChunkAssembly();
+            }
+            PublishRtcmFrame(seq_id, chunk_data, chunk_len, false);
+            return;
+        }
+        if (!rtcm_chunk_assembly_active_ ||
+            seq_id != rtcm_chunk_assembly_seq_ || frag_index == 0) {
+            if (rtcm_chunk_assembly_active_ && rtcm_chunk_assembly_len_ > 0) {
+                RecordRtcmIncomplete(
+                    frag_index == 0 && seq_id == rtcm_chunk_assembly_seq_
+                        ? "65023同seq新frag0打断未完成分片"
+                        : "65023新seq打断未完成分片",
+                    seq_id, frag_index, chunk_len);
+            }
+            ResetRtcmChunkAssembly();
+            if (frag_index != 0) {
+                RecordRtcmIncomplete("65023首片缺失", seq_id, frag_index,
+                                     chunk_len);
+                return;
+            }
+            rtcm_chunk_assembly_active_ = true;
+            rtcm_chunk_assembly_seq_ = seq_id;
+            rtcm_chunk_assembly_frag_count_ = frag_count;
+            rtcm_chunk_assembly_next_frag_ = 0;
+        }
+        if (frag_count != rtcm_chunk_assembly_frag_count_ ||
+            frag_index != rtcm_chunk_assembly_next_frag_) {
+            RecordRtcmIncomplete("65023分片缺片或乱序", seq_id, frag_index,
+                                 chunk_len);
+            ResetRtcmChunkAssembly();
+            return;
+        }
+        if (rtcm_chunk_assembly_len_ + chunk_len > kRtcmDataMaxFrameBytes) {
+            RecordRtcmTooLarge(seq_id, frag_index,
+                               rtcm_chunk_assembly_len_ + chunk_len);
+            ResetRtcmChunkAssembly();
+            return;
+        }
+        std::memcpy(rtcm_chunk_assembly_buffer_.data() +
+                        rtcm_chunk_assembly_len_,
+                    chunk_data, chunk_len);
+        rtcm_chunk_assembly_len_ += chunk_len;
+        ++rtcm_chunk_assembly_next_frag_;
+        if (rtcm_chunk_assembly_next_frag_ == rtcm_chunk_assembly_frag_count_) {
+            PublishRtcmFrame(rtcm_chunk_assembly_seq_,
+                             rtcm_chunk_assembly_buffer_.data(),
+                             rtcm_chunk_assembly_len_, true);
+            ResetRtcmChunkAssembly();
+        }
     }
 
     void FinishRtcmAssembly() {
@@ -1251,6 +1352,11 @@ private:
         }
         mavlink_v2_extension_t extension{};
         mavlink_msg_v2_extension_decode(&message, &extension);
+        // 65023 是高频 RTCM 短帧分片，单独归口到 RTCM 统计，不污染通用 V2_EXTENSION 计数/日志。
+        if (extension.message_type == kRtcmChunkMessageType) {
+            HandleRtcmChunk(message, extension);
+            return;
+        }
         const uint64_t count = ++target_v2_extension_count_;
         if (ShouldLogThrottled(count)) {
             SPDLOG_INFO("收到地面站V2_EXTENSION: type={} target={}/{} count={}",
@@ -3224,6 +3330,12 @@ private:
     bool rtcm_assembly_active_ = false;
     uint8_t rtcm_assembly_seq_ = 0;
     std::size_t rtcm_assembly_len_ = 0;
+    std::array<uint8_t, kRtcmDataMaxFrameBytes> rtcm_chunk_assembly_buffer_{};
+    bool rtcm_chunk_assembly_active_ = false;
+    uint8_t rtcm_chunk_assembly_seq_ = 0;
+    uint8_t rtcm_chunk_assembly_frag_count_ = 0;
+    uint8_t rtcm_chunk_assembly_next_frag_ = 0;
+    std::size_t rtcm_chunk_assembly_len_ = 0;
     uint64_t rtcm_output_sequence_ = 0;
     mutable std::mutex rtcm_stats_mutex_;
     GroundStationRtcmStats rtcm_stats_;
