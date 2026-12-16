@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -304,6 +305,12 @@ void GroundStationLinkConfig::Validate() const {
         mission_status_send_interval.count() <= 0) {
         throw std::invalid_argument("地面站链路发送周期和心跳超时必须为正数");
     }
+    if (fence_report_frame_gap.count() < 0) {
+        throw std::invalid_argument("地面站围栏回读分帧间隔不能为负数");
+    }
+    if (tx_frame_min_gap.count() < 0) {
+        throw std::invalid_argument("地面站下行最小帧间隔不能为负数");
+    }
     if (flight_state_queue_capacity == 0) {
         throw std::invalid_argument("地面站飞行状态订阅队列容量必须大于0");
     }
@@ -419,6 +426,11 @@ public:
             }
             rtcm_msg_type_counts_.clear();
             ResetFenceAssembly();  // P2-3：启动即清半包拼装态
+            pending_fence_report_.reset();
+            pending_fence_status_.reset();
+            high_priority_tx_queue_.clear();
+            next_tx_time_ = std::chrono::steady_clock::time_point{};
+            telemetry_rr_cursor_ = 0;
             // 串口重连状态必须随启动复位，否则上一次 Stop 时的待重连标志会
             // 让新线程一进来就跳过读循环。
             serial_reconnect_pending_ = false;
@@ -467,6 +479,11 @@ public:
         latest_state_.reset();
         latest_health_.reset();
         latest_mission_status_.reset();
+        pending_fence_report_.reset();
+        pending_fence_status_.reset();
+        high_priority_tx_queue_.clear();
+        next_tx_time_ = std::chrono::steady_clock::time_point{};
+        telemetry_rr_cursor_ = 0;
         serial_.Close();
         serial_reconnect_pending_ = false;
         serial_read_error_streak_ = 0;
@@ -670,6 +687,11 @@ private:
         // 2026-12-03 P2-3：围栏多帧拼装态同样必须清——否则重连后残余帧会把
         // 新旧顶点拼进同一个区域快照（上面的注释只提到 boot_id/序号/半包）。
         ResetFenceAssembly();
+        pending_fence_report_.reset();
+        pending_fence_status_.reset();
+        high_priority_tx_queue_.clear();
+        next_tx_time_ = std::chrono::steady_clock::time_point{};
+        telemetry_rr_cursor_ = 0;
         ResetTimeSync(false);
         const uint64_t count = ++serial_reconnect_count_;
         if (ShouldLogThrottled(count)) {
@@ -711,11 +733,29 @@ private:
         }
     }
 
-    // 工作线程主循环：阻塞读串口 → 增量解析 MAVLink → 消费飞行快照 →
-    // 心跳/时间同步超时检查 → 各类遥测按各自截止时间发送。
+    // 工作线程主循环：阻塞读串口 → 增量解析 MAVLink → 消费飞行快照/事件 →
+    // 心跳/时间同步超时检查 → 按优先级与最小帧间隔错峰发送遥测和回执。
     void WorkerLoop() {
         const auto now = std::chrono::steady_clock::now();
-        Deadlines deadlines{now, now, now, now, now, now, now, now, now, now, now, now, now};
+        // 2026-12-16：13 路周期遥测初始相位按 tx_frame_min_gap 错开（heartbeat 立即
+        // 到期），避免周期均为 100/200/500/1000/5000ms 整倍数时每整秒同步齐发 10~13 帧
+        // 撞击 HM30 115200 串口缓冲。
+        const auto gap = config_.tx_frame_min_gap;
+        Deadlines deadlines{
+            now,             // heartbeat
+            now + gap * 1,   // time_sync
+            now + gap * 2,   // health_status
+            now + gap * 3,   // mission_status
+            now + gap * 4,   // attitude
+            now + gap * 5,   // local_position
+            now + gap * 6,   // global_position
+            now + gap * 7,   // gps
+            now + gap * 8,   // extended_state
+            now + gap * 9,   // system_status
+            now + gap * 10,  // battery
+            now + gap * 11,  // home
+            now + gap * 12,  // distance_sensor
+        };
         std::array<uint8_t, 512> read_buffer{};
 
         while (running_.load(std::memory_order_acquire)) {
@@ -756,89 +796,204 @@ private:
                 serial_read_error_streak_ = 0;
             }
 
-            // 把各输入队列里最新的状态捞出，并判断是否有“事件”需要立即下行。
-            DrainFlightState();
-            DrainStatusInputs();
+            // 把各输入队列里最新的状态与事件捞出：高优先级事件回执入队，状态快照
+            // 仅把对应 deadline 提前到 now，由下方 PumpTx 按最小帧间隔统一错峰写出。
+            const auto current = std::chrono::steady_clock::now();
+            DrainFlightState(current, deadlines);
+            DrainStatusInputs(current, deadlines);
             DrainMissionAssignmentAcks();
             DrainNetFireAcks();
             DrainFenceStatuses();
-            DrainFenceZoneReports();
+            DrainFenceZoneReports(current);
             DrainMissionCommandAcks();
             const uint64_t current_ms = MonotonicMs();
             CheckHeartbeatTimeout(current_ms);
             CheckTimeSyncTimeout(current_ms);
-            const auto current = std::chrono::steady_clock::now();
-            if (current >= deadlines.heartbeat) {
-                SendHeartbeat();
-                deadlines.heartbeat = current + config_.heartbeat_send_interval;
-            }
-            if (config_.enable_time_sync &&
-                connected_.load(std::memory_order_acquire) &&
-                current >= deadlines.time_sync) {
-                SendTimeSyncRequest();
-                deadlines.time_sync = current + TimeSyncSendInterval();
-            }
-            if (latest_health_) {
-                SendIfDue(current, deadlines.health_status,
-                          config_.health_status_send_interval,
-                          [&] { return SendHealthStatus(*latest_health_); });
-            }
-            if (latest_mission_status_) {
-                SendIfDue(current, deadlines.mission_status,
-                          config_.mission_status_send_interval,
-                          [&] { return SendMissionStatus(*latest_mission_status_); });
-            }
-            if (!latest_state_) {
-                continue;
-            }
-            const auto& state = *latest_state_;
-            SendIfDue(current, deadlines.attitude, config_.attitude_send_interval,
-                      [&] { return SendAttitude(state); });
-            SendIfDue(current, deadlines.local_position,
-                      config_.local_position_send_interval,
-                      [&] { return SendLocalPosition(state); });
-            SendIfDue(current, deadlines.global_position,
-                      config_.global_position_send_interval,
-                      [&] { return SendGlobalPosition(state); });
-            SendIfDue(current, deadlines.gps, config_.gps_send_interval,
-                      [&] { return SendGps(state); });
-            SendIfDue(current, deadlines.extended_state,
-                      config_.extended_state_send_interval,
-                      [&] { return SendExtendedState(state); });
-            SendIfDue(current, deadlines.system_status,
-                      config_.system_status_send_interval,
-                      [&] { return SendSystemStatus(state); });
-            SendIfDue(current, deadlines.battery, config_.battery_send_interval,
-                      [&] { return SendBatteryStatus(state); });
-            SendIfDue(current, deadlines.home, config_.home_send_interval,
-                      [&] { return SendHomePosition(state); });
-            SendIfDue(current, deadlines.distance_sensor,
-                      config_.distance_sensor_send_interval,
-                      [&] { return SendDistanceSensor(state); });
+            PumpTx(current, deadlines);
         }
     }
 
-    // 到期的遥测发送；每类维护各自 deadline，按 JSON 周期限频。
-    // 发送失败（编码为空或写串口失败）不推进正常周期，只按短退避重试：
-    // 一次瞬态失败不应该把该帧推迟一整个周期，失败本身由 EncodeAndWrite 计入
-    // ErrorCount 并被上层可观测。
+    // 高优先级事件帧入队（65011/65015/65017/65021/TIMESYNC 响应），有界保底防内存堆积。
+    void EnqueueHighPriorityTx(std::function<bool()> task) {
+        if (high_priority_tx_queue_.size() >= kMaxHighPriorityTxQueue) {
+            high_priority_tx_queue_.pop_front();
+            const uint64_t drop_count = ++high_priority_tx_drop_count_;
+            if (ShouldLogThrottled(drop_count)) {
+                SPDLOG_WARN("地面站下行高优先级队列满，丢弃最旧帧: capacity={} 累计丢弃={}",
+                            kMaxHighPriorityTxQueue, drop_count);
+            }
+        }
+        high_priority_tx_queue_.push_back(std::move(task));
+    }
+
+    // 尝试发送一个到期周期槽位：未到期或无有效数据返回 false 且不消耗发包节拍；
+    // 真正写出串口时返回 true 并推进该槽位 deadline。
     template <typename Sender>
-    void SendIfDue(const std::chrono::steady_clock::time_point& now,
-                   std::chrono::steady_clock::time_point& deadline,
-                   std::chrono::milliseconds interval, Sender&& sender) {
+    bool TrySendPeriodicSlot(const std::chrono::steady_clock::time_point& now,
+                             std::chrono::steady_clock::time_point& deadline,
+                             std::chrono::milliseconds interval, Sender&& sender) {
         if (now < deadline) {
-            return;
+            return false;
         }
         if (!sender()) {
             deadline = now + std::min(interval, kSendRetryBackoff);
-            return;
+            return false;
         }
         deadline = now + interval;
+        return true;
     }
 
-    // 消费飞行快照队列；对比新旧状态，若关键字段变化则立即发送关键遥测，
-    // 以减少地面站对该事件的显示延迟，不必等周期到点。
-    void DrainFlightState() {
+    // 统一非阻塞下行节拍器：
+    // - tx_frame_min_gap > 0 时，每次调用最多写出 1 帧并设置下次允许写串口时刻；
+    // - tx_frame_min_gap == 0 时，单拍把全部到期帧吐空（兼容零间隔测试）。
+    // 优先级：1) ACK/TIMESYNC 响应 2) 心跳 3) 本机 TIMESYNC 请求（现打 ts1，0 排队误差）
+    //         4) 65022 围栏回读分片（保留 100ms 自身帧间隔）5) 12 路遥测/状态 Round-Robin。
+    void PumpTx(std::chrono::steady_clock::time_point now, Deadlines& deadlines) {
+        while (now >= next_tx_time_) {
+            bool wrote_frame = false;
+
+            if (!high_priority_tx_queue_.empty()) {
+                auto task = std::move(high_priority_tx_queue_.front());
+                high_priority_tx_queue_.pop_front();
+                wrote_frame = task();
+            } else if (now >= deadlines.heartbeat) {
+                wrote_frame = SendHeartbeat();
+                deadlines.heartbeat = now + config_.heartbeat_send_interval;
+            } else if (config_.enable_time_sync &&
+                       connected_.load(std::memory_order_acquire) &&
+                       now >= deadlines.time_sync) {
+                wrote_frame = SendTimeSyncRequest();
+                deadlines.time_sync = now + TimeSyncSendInterval();
+            } else if (pending_fence_report_.has_value() &&
+                       now >= pending_fence_report_->next_send_time) {
+                wrote_frame = PumpOnePendingFenceZoneReportFrame(now);
+            } else {
+                constexpr std::size_t kTelemetrySlotCount = 12;
+                for (std::size_t step = 0; step < kTelemetrySlotCount; ++step) {
+                    const std::size_t slot =
+                        (telemetry_rr_cursor_ + step) % kTelemetrySlotCount;
+                    switch (slot) {
+                        case 0:
+                            if (latest_mission_status_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.mission_status,
+                                    config_.mission_status_send_interval,
+                                    [&] { return SendMissionStatus(*latest_mission_status_); });
+                            }
+                            break;
+                        case 1:
+                            if (latest_health_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.health_status,
+                                    config_.health_status_send_interval,
+                                    [&] { return SendHealthStatus(*latest_health_); });
+                            }
+                            break;
+                        case 2:
+                            if (pending_fence_status_.has_value()) {
+                                const common::FenceStatus status = *pending_fence_status_;
+                                pending_fence_status_.reset();
+                                wrote_frame = SendFenceStatus(status);
+                            }
+                            break;
+                        case 3:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.extended_state,
+                                    config_.extended_state_send_interval,
+                                    [&] { return SendExtendedState(*latest_state_); });
+                            }
+                            break;
+                        case 4:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.system_status,
+                                    config_.system_status_send_interval,
+                                    [&] { return SendSystemStatus(*latest_state_); });
+                            }
+                            break;
+                        case 5:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.battery,
+                                    config_.battery_send_interval,
+                                    [&] { return SendBatteryStatus(*latest_state_); });
+                            }
+                            break;
+                        case 6:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.home,
+                                    config_.home_send_interval,
+                                    [&] { return SendHomePosition(*latest_state_); });
+                            }
+                            break;
+                        case 7:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.attitude,
+                                    config_.attitude_send_interval,
+                                    [&] { return SendAttitude(*latest_state_); });
+                            }
+                            break;
+                        case 8:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.local_position,
+                                    config_.local_position_send_interval,
+                                    [&] { return SendLocalPosition(*latest_state_); });
+                            }
+                            break;
+                        case 9:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.global_position,
+                                    config_.global_position_send_interval,
+                                    [&] { return SendGlobalPosition(*latest_state_); });
+                            }
+                            break;
+                        case 10:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.gps,
+                                    config_.gps_send_interval,
+                                    [&] { return SendGps(*latest_state_); });
+                            }
+                            break;
+                        case 11:
+                            if (latest_state_) {
+                                wrote_frame = TrySendPeriodicSlot(
+                                    now, deadlines.distance_sensor,
+                                    config_.distance_sensor_send_interval,
+                                    [&] { return SendDistanceSensor(*latest_state_); });
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                    if (wrote_frame) {
+                        telemetry_rr_cursor_ = (slot + 1) % kTelemetrySlotCount;
+                        break;
+                    }
+                }
+            }
+
+            if (!wrote_frame) {
+                break;
+            }
+            if (config_.tx_frame_min_gap.count() > 0) {
+                next_tx_time_ =
+                    std::chrono::steady_clock::now() + config_.tx_frame_min_gap;
+                break;
+            }
+            now = std::chrono::steady_clock::now();
+        }
+    }
+
+    // 消费飞行快照队列；对比新旧状态，若关键字段变化则将对应遥测 deadline 立即提前，
+    // 由 PumpTx 按最小帧间隔逐帧发出，避免 5 帧 0ms 背靠背冲击 HM30 串口。
+    void DrainFlightState(std::chrono::steady_clock::time_point now,
+                          Deadlines& deadlines) {
         while (auto message = flight_state_subscription_.TryTake()) {
             const common::FlightStateSnapshot& next = **message;
             const bool event = !latest_state_ ||
@@ -854,18 +1009,19 @@ private:
                                next.home_valid != latest_state_->home_valid;
             latest_state_ = next;
             if (event) {
-                SendHeartbeat();
-                (void)SendExtendedState(next);
-                (void)SendSystemStatus(next);
-                (void)SendBatteryStatus(next);
-                (void)SendHomePosition(next);
+                deadlines.heartbeat = std::min(deadlines.heartbeat, now);
+                deadlines.extended_state = std::min(deadlines.extended_state, now);
+                deadlines.system_status = std::min(deadlines.system_status, now);
+                deadlines.battery = std::min(deadlines.battery, now);
+                deadlines.home = std::min(deadlines.home, now);
             }
         }
     }
 
-    // 消费健康和任务状态队列。只保留最新快照；关键字段变化时立即发送，
-    // 普通周期发送由 WorkerLoop 的 deadline 控制。
-    void DrainStatusInputs() {
+    // 消费健康和任务状态队列。只保留最新快照；关键字段变化时提前 deadline，
+    // 由 PumpTx 按最小帧间隔发出，普通周期仍由各自 interval 控制。
+    void DrainStatusInputs(std::chrono::steady_clock::time_point now,
+                           Deadlines& deadlines) {
         while (auto message = health_subscription_.TryTake()) {
             const common::HealthStatus& next = **message;
             const bool event = !latest_health_ ||
@@ -877,7 +1033,7 @@ private:
                                next.cpu_load_pct != latest_health_->cpu_load_pct;
             latest_health_ = next;
             if (event) {
-                (void)SendHealthStatus(next);
+                deadlines.health_status = std::min(deadlines.health_status, now);
             }
         }
         while (auto message = mission_status_subscription_.TryTake()) {
@@ -909,43 +1065,50 @@ private:
                                    latest_mission_status_->estimator_recover_count;
             latest_mission_status_ = next;
             if (event) {
-                (void)SendMissionStatus(next);
+                deadlines.mission_status = std::min(deadlines.mission_status, now);
             }
         }
     }
 
-    // 逐条消费 65015 回执输入。分配回执是事件消息，不能只保留最新一条。
+    // 逐条消费 65015 回执输入。分配回执是事件消息，入高优先级发送队列不合并。
     void DrainMissionAssignmentAcks() {
         while (auto message = mission_assignment_ack_subscription_.TryTake()) {
-            (void)SendMissionAssignmentAck(**message);
+            const common::MissionAssignmentAck ack = **message;
+            EnqueueHighPriorityTx([this, ack]() { return SendMissionAssignmentAck(ack); });
         }
     }
 
-    // 逐条消费 65017 发射回执输入。发射回执同样是事件消息，不能只留最新一条。
+    // 逐条消费 65017 发射回执输入。发射回执同样是事件消息，入高优先级发送队列不合并。
     void DrainNetFireAcks() {
         while (auto message = net_fire_ack_subscription_.TryTake()) {
-            (void)SendNetFireAck(**message);
+            const common::NetFireAck ack = **message;
+            EnqueueHighPriorityTx([this, ack]() { return SendNetFireAck(ack); });
         }
     }
 
     // 消费 65019 围栏状态输入：只保留最新一条（状态是周期性快照，不是事件）。
     void DrainFenceStatuses() {
         while (auto message = fence_status_subscription_.TryTake()) {
-            (void)SendFenceStatus(**message);
+            pending_fence_status_ = **message;
         }
     }
 
-    // 消费 65022 区域回读输入：区域是持久快照，只发最新一份。
-    void DrainFenceZoneReports() {
+    // 消费 65022 区域回读输入：区域是持久快照，只保留最新一份并按非阻塞节拍分帧下发。
+    void DrainFenceZoneReports(std::chrono::steady_clock::time_point now) {
+        std::shared_ptr<const common::FenceZone> latest;
         while (auto message = fence_zone_report_subscription_.TryTake()) {
-            (void)SendFenceZoneReport(**message);
+            latest = std::move(*message);
+        }
+        if (latest) {
+            QueueFenceZoneReport(*latest, now);
         }
     }
 
-    // 消费 65021 任务指令回执输入：每条都发（回执是一对一事件，不能合并）。
+    // 消费 65021 任务指令回执输入：每条都发（回执是一对一事件，入高优先级队列不合并）。
     void DrainMissionCommandAcks() {
         while (auto message = mission_command_ack_subscription_.TryTake()) {
-            (void)SendMissionCommandAck(**message);
+            const common::MissionCommandAck ack = **message;
+            EnqueueHighPriorityTx([this, ack]() { return SendMissionCommandAck(ack); });
         }
     }
 
@@ -2370,10 +2533,22 @@ private:
     }
 
     // 组装并发送 TRACK_TARGET_ACK：回填 boot/seq/target_id/年龄/RTT 与结果/原因码。
+    // 目标 ACK 入高优先级节拍队列，避免在接收回调内与刚发出的下行遥测 0ms 相撞。
     void SendTrackTargetAck(uint32_t boot_id, uint32_t update_seq,
                             uint32_t target_id, uint64_t measured_age_ms,
                             TrackTargetAckResult result,
                             TrackTargetAckReason reason) {
+        EnqueueHighPriorityTx([this, boot_id, update_seq, target_id,
+                               measured_age_ms, result, reason]() {
+            return SendTrackTargetAckNow(boot_id, update_seq, target_id,
+                                         measured_age_ms, result, reason);
+        });
+    }
+
+    bool SendTrackTargetAckNow(uint32_t boot_id, uint32_t update_seq,
+                               uint32_t target_id, uint64_t measured_age_ms,
+                               TrackTargetAckResult result,
+                               TrackTargetAckReason reason) {
         std::array<uint8_t, MAVLINK_MSG_V2_EXTENSION_FIELD_PAYLOAD_LEN> payload{};
         WriteLe<uint32_t>(payload, 0, boot_id);
         WriteLe<uint32_t>(payload, 4, update_seq);
@@ -2402,6 +2577,7 @@ private:
                         target_id, measured_age_ms,
                         time_sync_round_trip_time_ns_ / 1000000ULL, count);
         }
+        return sent;
     }
 
     static uint32_t CpuLoadX100(float cpu_load_pct) {
@@ -2553,12 +2729,15 @@ private:
         return SendStatusExtension(kMissionStatusMessageType, payload);
     }
 
-    // 发送 65022 围栏区域回读（v2 分帧，2026-11-11）：与 65018 v2 完全同构，
-    // 把机载生效区域按每帧 kFenceVerticesPerFrame 个顶点回传，地面站按帧序号
-    // 拼装。顶点用 int32 厘米偏移，不再有 ±327m 量程限制。
-    bool SendFenceZoneReport(const common::FenceZone& zone) {
+    // 编码 65022 围栏区域回读（v2 分帧，2026-11-11；2026-12-16 改为非阻塞节拍发送）：
+    // 与 65018 v2 完全同构，把机载生效区域按每帧 kFenceVerticesPerFrame 个顶点回传，
+    // 地面站按帧序号拼装。顶点用 int32 厘米偏移，不再有 ±327m 量程限制。
+    // 多帧（5~8 顶点 → 2 帧 × 72B）按 fence_report_frame_gap（默认 100ms）逐帧下发，
+    // 避免 HM30 在 0ms 背靠背连发时覆盖/截断第 2 帧导致地面站拼装永远失败。
+    void QueueFenceZoneReport(const common::FenceZone& zone,
+                              std::chrono::steady_clock::time_point now) {
         // 顶点数越界属上游数据缺陷（区域加载/回填错误），显式失败并节流告警，
-        // 不能静默 return false —— 否则地面站永远收不到回读也查不到原因。
+        // 不能静默 return —— 否则地面站永远收不到回读也查不到原因。
         if (zone.vertices.size() < 3U || zone.vertices.size() > kFenceMaxVertices) {
             const uint64_t invalid_count = ++fence_report_invalid_count_;
             if (ShouldLogThrottled(invalid_count)) {
@@ -2567,7 +2746,7 @@ private:
                             zone.vertices.size(), kFenceMaxVertices, zone.zone_id,
                             zone.version, invalid_count);
             }
-            return false;
+            return;
         }
         const uint8_t vertex_count = static_cast<uint8_t>(zone.vertices.size());
         const uint8_t frame_count = FramedFrameCount(vertex_count);
@@ -2590,7 +2769,16 @@ private:
         // 顶点偏移 int32 厘米：非有限值→0、超量程夹逼，避免实现定义回绕。
         constexpr int32_t kInt32Min = std::numeric_limits<int32_t>::min();
         constexpr int32_t kInt32Max = std::numeric_limits<int32_t>::max();
-        bool all_sent = true;
+
+        PendingFenceZoneReport pending;
+        pending.zone_id = zone.zone_id;
+        pending.version = zone.version;
+        pending.vertex_count = vertex_count;
+        pending.action = static_cast<uint8_t>(zone.action);
+        pending.all_sent = true;
+        pending.next_frame_index = 0;
+        pending.next_send_time = now;
+        pending.frames.reserve(frame_count);
         for (uint8_t frame_index = 0; frame_index < frame_count; ++frame_index) {
             std::array<uint8_t, MAVLINK_MSG_V2_EXTENSION_FIELD_PAYLOAD_LEN> payload{};
             WriteLe<uint8_t>(payload, 0, kFenceZoneFramedProtocolVersion);
@@ -2629,17 +2817,44 @@ private:
                                                 kInt32Max));
             }
             WriteLe<uint8_t>(payload, 54, kFrameLengthMarker);
-            all_sent =
-                SendStatusExtension(kFenceZoneReportMessageType, payload) && all_sent;
+            pending.frames.push_back(payload);
         }
-        const uint64_t count = ++fence_report_send_count_;
-        if (ShouldLogThrottled(count)) {
-            SPDLOG_INFO("围栏区域回读发送{}: zone={}/{} 顶点={} 帧数={} 动作={} count={}",
-                        all_sent ? "" : "失败", zone.zone_id, zone.version,
-                        zone.vertices.size(), frame_count,
-                        static_cast<int>(zone.action), count);
+        // 新区域快照立即覆盖尚未发完的旧回读，避免不同版本的分帧在链路上交错。
+        pending_fence_report_ = std::move(pending);
+    }
+
+    // 非阻塞推进 65022 待发分帧（单次最多发 1 帧，由 PumpTx 统一配合 tx_frame_min_gap 调度）；
+    // 末帧发出后打节流汇总日志。返回是否实际写出串口。
+    bool PumpOnePendingFenceZoneReportFrame(std::chrono::steady_clock::time_point now) {
+        if (!pending_fence_report_.has_value() ||
+            now < pending_fence_report_->next_send_time) {
+            return false;
         }
-        return all_sent;
+        auto& pending = *pending_fence_report_;
+        bool wrote = false;
+        if (pending.next_frame_index < pending.frames.size()) {
+            wrote = SendStatusExtension(
+                kFenceZoneReportMessageType,
+                pending.frames[pending.next_frame_index]);
+            pending.all_sent = wrote && pending.all_sent;
+            ++pending.next_frame_index;
+        }
+        if (pending.next_frame_index >= pending.frames.size()) {
+            const uint64_t count = ++fence_report_send_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_INFO(
+                    "围栏区域回读发送{}: zone={}/{} 顶点={} 帧数={} 动作={} "
+                    "帧间隔={}ms count={}",
+                    pending.all_sent ? "" : "失败", pending.zone_id,
+                    pending.version, pending.vertex_count,
+                    pending.frames.size(), static_cast<int>(pending.action),
+                    config_.fence_report_frame_gap.count(), count);
+            }
+            pending_fence_report_.reset();
+        } else if (config_.fence_report_frame_gap.count() > 0) {
+            pending.next_send_time = now + config_.fence_report_frame_gap;
+        }
+        return wrote;
     }
 
     // 发送 65019 围栏状态：以本机身份发往 255/190。状态是周期快照，地面站据此
@@ -2758,7 +2973,8 @@ private:
     }
 
     // 主动发起定向 TIMESYNC 请求：tc1=0、ts1=当前飞机单调纳秒，入队用于后续匹配。
-    void SendTimeSyncRequest() {
+    // 仅由 PumpTx 在发包窗口就绪时调用，保证 ts1 无排队偏差。
+    bool SendTimeSyncRequest() {
         const int64_t request_time_ns = MonotonicNs();
         PrunePendingTimeSyncRequests(request_time_ns);
         const bool sent = EncodeAndWrite(
@@ -2770,7 +2986,7 @@ private:
                     config_.ground_system_id, config_.ground_component_id);
             });
         if (!sent) {
-            return;
+            return false;
         }
 
         pending_time_sync_requests_.push_back(request_time_ns);
@@ -2785,19 +3001,22 @@ private:
             time_sync_state_ = GroundStationTimeSyncState::kAcquiring;
         }
         PublishTimeSyncStatus(request_time_ns);
+        return true;
     }
 
-    // 响应地面站发起的 TIMESYNC：回填 tc1=接收时刻、ts1=对端请求时间。
+    // 响应地面站发起的 TIMESYNC：入高优先级节拍队列，写出瞬间现打 tc1。
     void SendTimeSyncResponse(int64_t requester_time_ns) {
-        const int64_t response_time_ns = MonotonicNs();
-        (void)EncodeAndWrite(
-            [this, requester_time_ns, response_time_ns](mavlink_status_t* status,
-                                                        mavlink_message_t* message) {
-                return mavlink_msg_timesync_pack_status(
-                    config_.aircraft_system_id, config_.aircraft_component_id,
-                    status, message, response_time_ns, requester_time_ns,
-                    config_.ground_system_id, config_.ground_component_id);
-            });
+        EnqueueHighPriorityTx([this, requester_time_ns]() {
+            const int64_t response_time_ns = MonotonicNs();
+            return EncodeAndWrite(
+                [this, requester_time_ns, response_time_ns](
+                    mavlink_status_t* status, mavlink_message_t* message) {
+                    return mavlink_msg_timesync_pack_status(
+                        config_.aircraft_system_id, config_.aircraft_component_id,
+                        status, message, response_time_ns, requester_time_ns,
+                        config_.ground_system_id, config_.ground_component_id);
+                });
+        });
     }
 
     // 处理本机请求的响应：按 ts1 匹配在途请求，计算 RTT 与 offset 并进入样本估计。
@@ -3059,11 +3278,11 @@ private:
     }
 
     // HEARTBEAT：回传 armed/mode/system_status；未连接时用 UNINIT。
-    void SendHeartbeat() {
+    bool SendHeartbeat() {
         const common::FlightStateSnapshot state =
             latest_state_.value_or(common::FlightStateSnapshot{});
-        (void)EncodeAndWrite([this, &state](mavlink_status_t* status,
-                                           mavlink_message_t* message) {
+        return EncodeAndWrite([this, &state](mavlink_status_t* status,
+                                             mavlink_message_t* message) {
             return mavlink_msg_heartbeat_pack_status(
                 config_.aircraft_system_id, config_.aircraft_component_id, status,
                 message, MAV_TYPE_ONBOARD_CONTROLLER, MAV_AUTOPILOT_INVALID,
@@ -3309,7 +3528,24 @@ private:
     AssignmentAckSubscription mission_assignment_ack_subscription_;
     NetFireAckSubscription net_fire_ack_subscription_;
     FenceStatusSubscription fence_status_subscription_;
+    struct PendingFenceZoneReport {
+        uint16_t zone_id = 0;
+        uint16_t version = 0;
+        uint8_t vertex_count = 0;
+        uint8_t action = 0;
+        bool all_sent = true;
+        std::size_t next_frame_index = 0;
+        std::chrono::steady_clock::time_point next_send_time{};
+        std::vector<std::array<uint8_t, MAVLINK_MSG_V2_EXTENSION_FIELD_PAYLOAD_LEN>> frames;
+    };
+    static constexpr std::size_t kMaxHighPriorityTxQueue = 32;
     FenceZoneReportSubscription fence_zone_report_subscription_;
+    std::optional<PendingFenceZoneReport> pending_fence_report_;
+    std::optional<common::FenceStatus> pending_fence_status_;
+    std::deque<std::function<bool()>> high_priority_tx_queue_;
+    std::chrono::steady_clock::time_point next_tx_time_{};
+    std::size_t telemetry_rr_cursor_ = 0;
+    uint64_t high_priority_tx_drop_count_ = 0;
     uint64_t fence_report_send_count_ = 0;
     uint64_t fence_report_invalid_count_ = 0;
     MissionCommandAckSubscription mission_command_ack_subscription_;

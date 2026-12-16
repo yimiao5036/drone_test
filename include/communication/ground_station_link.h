@@ -183,6 +183,16 @@ struct GroundStationLinkConfig {
     std::chrono::milliseconds distance_sensor_send_interval{500};
     std::chrono::milliseconds health_status_send_interval{1000};
     std::chrono::milliseconds mission_status_send_interval{500};
+    /// 65022 围栏区域回读多帧发送间隔（2026-12-16）：
+    /// HM30 空口对 72B×2 背靠背 0ms 连发易覆盖/截断第 2 帧（与 65018 对称，默认 100ms，
+    /// 远小于地面站 2000ms 拼装超时）；0ms 允许测试立即连发。
+    std::chrono::milliseconds fence_report_frame_gap{100};
+    /// 地面站数传下行任意两帧之间的最小静默间隔（2026-12-16）：
+    /// 仅作用于 GroundStationLink（/dev/ttyS6），不修改公用 SerialPort 或 Px4Link。
+    /// 115200 bps 上 72B 单帧耗时约 6.25ms，默认 12ms 留出 ~6ms 空口静默间隔，
+    /// 并配合 13 路遥测初始相位错峰，彻底消除整秒齐发（10~13 帧）与事件 5 帧 0ms 连发；
+    /// 上限 83.3 帧/s（稳态业务约 35 帧/s），0ms 可关闭节拍（供测试按需使用）。
+    std::chrono::milliseconds tx_frame_min_gap{12};
     std::size_t flight_state_queue_capacity = 2;
 
     void Validate() const;

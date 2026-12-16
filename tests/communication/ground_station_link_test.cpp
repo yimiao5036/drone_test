@@ -148,6 +148,8 @@ GroundStationLinkConfig MakeConfig(
     config.system_status_send_interval = 20ms;
     config.battery_send_interval = 20ms;
     config.home_send_interval = 20ms;
+    // 既有单测沿用 0ms 节拍（保持历史时序假设）；节拍专项测试单独显式配置。
+    config.tx_frame_min_gap = 0ms;
     config.flight_state_queue_capacity = 2;
     return config;
 }
@@ -1924,6 +1926,152 @@ TEST(GroundStationLinkTest, FenceZoneReportRejectsTooManyVertices) {
             mavlink_msg_v2_extension_decode(&message, &extension);
             return extension.message_type == kFenceZoneReportMessageType;
         }, 300ms));
+    link.Stop();
+}
+
+// 2026-12-16：65022 多帧回读（5~8 顶点 → 2 帧 × 72B）必须按 fence_report_frame_gap
+// 非阻塞错峰下发，避免 HM30 0ms 背靠背连发丢第 2 帧导致地面站永远拼不齐回读。
+TEST(GroundStationLinkTest, FenceZoneReportPacesMultiFrameOutput) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.serial.read_timeout = 10ms;
+    config.fence_report_frame_gap = 60ms;
+    {
+        auto invalid = config;
+        invalid.fence_report_frame_gap = -1ms;
+        EXPECT_THROW(invalid.Validate(), std::invalid_argument);
+    }
+
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    common::Topic<common::FenceZone> report_input;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    link.SetFenceZoneReportInput(report_input);
+    ASSERT_TRUE(link.Start());
+
+    common::FenceZone zone;
+    zone.zone_id = 1;
+    zone.version = 10;
+    zone.action = common::FenceAction::kReturn;
+    zone.altitude_reference = 1;
+    zone.alt_min_m = 0.0;
+    zone.alt_max_m = 100.0;
+    zone.ref_lat_1e7 = 288605000;
+    zone.ref_lon_1e7 = 1054955000;
+    for (int index = 0; index < 6; ++index) {
+        zone.vertices.push_back(
+            {28.8605 + 0.0005 * (index % 3), 105.4955 + 0.0005 * (index / 3)});
+    }
+    ASSERT_TRUE(report_input.Publish(
+        std::make_shared<const common::FenceZone>(zone)).accepted);
+
+    const auto is_report = [](const mavlink_message_t& message) {
+        if (message.msgid != MAVLINK_MSG_ID_V2_EXTENSION) {
+            return false;
+        }
+        mavlink_v2_extension_t extension{};
+        mavlink_msg_v2_extension_decode(&message, &extension);
+        return extension.message_type == kFenceZoneReportMessageType;
+    };
+
+    mavlink_message_t frame0{};
+    mavlink_message_t frame1{};
+    ASSERT_TRUE(terminal.WaitFor(is_report, 500ms, &frame0));
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(terminal.WaitFor(is_report, 500ms, &frame1));
+    const auto t1 = std::chrono::steady_clock::now();
+
+    mavlink_v2_extension_t ext0{};
+    mavlink_v2_extension_t ext1{};
+    mavlink_msg_v2_extension_decode(&frame0, &ext0);
+    mavlink_msg_v2_extension_decode(&frame1, &ext1);
+    EXPECT_EQ(frame0.len, 60);
+    EXPECT_EQ(frame1.len, 60);
+    EXPECT_EQ(ReadLe<uint16_t>(ext0.payload, 1), 1);
+    EXPECT_EQ(ReadLe<uint16_t>(ext0.payload, 3), 10);
+    EXPECT_EQ(ReadLe<uint8_t>(ext0.payload, 5), 0);
+    EXPECT_EQ(ReadLe<uint8_t>(ext0.payload, 6), 2);
+    EXPECT_EQ(ReadLe<uint8_t>(ext0.payload, 13), 6);
+    EXPECT_EQ(ReadLe<uint16_t>(ext1.payload, 1), 1);
+    EXPECT_EQ(ReadLe<uint16_t>(ext1.payload, 3), 10);
+    EXPECT_EQ(ReadLe<uint8_t>(ext1.payload, 5), 1);
+    EXPECT_EQ(ReadLe<uint8_t>(ext1.payload, 6), 2);
+    EXPECT_EQ(ReadLe<uint8_t>(ext1.payload, 13), 6);
+    // 两帧间隔应显著大于 0ms（设定 60ms，放宽调度抖动断言 >=40ms）。
+    EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(), 40);
+    link.Stop();
+}
+
+// 2026-12-16：下行最小帧间隔（tx_frame_min_gap）消除 DrainFlightState 5 帧事件
+// 0ms 连发与整秒齐发，并确保高优先级回执（65021）不被低优先级遥测饿死。
+TEST(GroundStationLinkTest, TxFrameMinGapPacesBurstAndPrioritizesAcks) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.serial.read_timeout = 5ms;
+    config.tx_frame_min_gap = 25ms;
+    {
+        auto invalid = config;
+        invalid.tx_frame_min_gap = -1ms;
+        EXPECT_THROW(invalid.Validate(), std::invalid_argument);
+    }
+
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    common::Topic<common::MissionCommandAck> command_ack;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    link.SetMissionCommandAckInput(command_ack);
+    ASSERT_TRUE(link.Start());
+
+    // 先等首帧心跳发出，避免把启动阶段混进本次事件突发测时。
+    ASSERT_TRUE(terminal.WaitFor(
+        [](const mavlink_message_t& m) { return m.msgid == MAVLINK_MSG_ID_HEARTBEAT; },
+        500ms));
+
+    // 同时触发 DrainFlightState 5 帧关键变化与 1 条高优先级 65021 回执。
+    common::FlightStateSnapshot state;
+    state.connected = true;
+    state.armed = true;
+    state.landed_state_valid = true;
+    state.landed = false;
+    state.battery_valid = true;
+    state.battery_voltage_v = 24.0f;
+    state.battery_remaining_valid = true;
+    state.battery_remaining_pct = 85.0f;
+    state.home_valid = true;
+    state.home_lat_1e7 = 288605000;
+    state.home_lon_1e7 = 1054955000;
+    state.home_altitude_mm = 255000;
+    ASSERT_TRUE(flight_state.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(state)).accepted);
+
+    common::MissionCommandAck ack;
+    ack.command_id = 42;
+    ack.type = common::MissionCommandType::kReturnHome;
+    ack.result = common::MissionCommandResult::kAccepted;
+    ASSERT_TRUE(command_ack.Publish(
+        std::make_shared<const common::MissionCommandAck>(ack)).accepted);
+
+    std::vector<std::chrono::steady_clock::time_point> rx_times;
+    bool saw_command_ack = false;
+    for (int i = 0; i < 4; ++i) {
+        mavlink_message_t msg{};
+        ASSERT_TRUE(terminal.WaitFor([](const mavlink_message_t&) { return true; },
+                                     500ms, &msg));
+        rx_times.push_back(std::chrono::steady_clock::now());
+        if (msg.msgid == MAVLINK_MSG_ID_V2_EXTENSION) {
+            mavlink_v2_extension_t ext{};
+            mavlink_msg_v2_extension_decode(&msg, &ext);
+            if (ext.message_type == kMissionCommandAckMessageType) {
+                saw_command_ack = true;
+            }
+        }
+    }
+    EXPECT_TRUE(saw_command_ack);
+    const auto span_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             rx_times.back() - rx_times.front())
+                             .count();
+    // 4 帧（3 个间隔 × 25ms = 75ms）：放宽调度抖动断言 >= 45ms，证实绝非 0ms 背靠背连发。
+    EXPECT_GE(span_ms, 45);
     link.Stop();
 }
 
