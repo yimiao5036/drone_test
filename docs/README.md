@@ -61,6 +61,7 @@
 
 ### 工具（`tools/`）
 
+- [`../tools/README.md`](../tools/README.md)：**工具总索引**（C++ 探针、SITL 装置、离线分析、标定与证据目录）
 - [`../tools/sitl_harness.md`](../tools/sitl_harness.md)：**SITL 验收装置**（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序；`stack`/`app`/`smoke`/`stop`/`status`）
 - [`../tools/px4_link_smoke.md`](../tools/px4_link_smoke.md)：PX4 串口冒烟/SITL 分级测试（G1~G3、G4 台架）
 - [`../tools/PX4_SITL分级测试.md`](../tools/PX4_SITL分级测试.md)：分级测试实测记录
