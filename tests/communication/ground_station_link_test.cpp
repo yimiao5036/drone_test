@@ -2290,5 +2290,68 @@ TEST(GroundStationLinkRtcmTest, IgnoresGpsRtcmDataFromWrongSourceIdentity) {
     link.Stop();
 }
 
+TEST(GroundStationLinkRtcmTest, TracksRtcmStatsForSingleFragmentedAndDroppedFrames) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    auto make_rtcm_header = [](uint8_t* buf, std::size_t total_len,
+                               uint16_t msg_type) {
+        const uint16_t payload_len = static_cast<uint16_t>(total_len - 6);
+        buf[0] = 0xD3U;
+        buf[1] = static_cast<uint8_t>((payload_len >> 8) & 0x03U);
+        buf[2] = static_cast<uint8_t>(payload_len & 0xFFU);
+        buf[3] = static_cast<uint8_t>((msg_type >> 4) & 0xFFU);
+        buf[4] = static_cast<uint8_t>((msg_type & 0x0FU) << 4);
+    };
+
+    // 1) 未分片 RTCM 1005 帧（25B）
+    std::array<uint8_t, 25> frame_1005{};
+    make_rtcm_header(frame_1005.data(), frame_1005.size(), 1005U);
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>((1 << 3) & 0xf8), frame_1005.data(), 25)));
+    ASSERT_TRUE(rtcm_subscription.WaitTakeFor(500ms).has_value());
+
+    // 2) 分片帧 seq=2 只发 frag=0（180B），随后被单包帧 seq=3 打断 -> 记 1 次缺片丢弃
+    std::array<uint8_t, 180> partial{};
+    partial.fill(0x22);
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((2 << 3) | 0x01) & 0xff), partial.data(), 180)));
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>((3 << 3) & 0xf8), frame_1005.data(), 25)));
+    ASSERT_TRUE(rtcm_subscription.WaitTakeFor(500ms).has_value());
+
+    // 3) 乱序缺片：seq=5 直接来 frag=1（缺 frag=0）-> 再记 1 次缺片丢弃
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((5 << 3) | (1 << 1) | 0x01) & 0xff),
+        partial.data(), 40)));
+
+    // 4) 完整 2 片 RTCM 1124 帧（220B，seq=4）
+    std::array<uint8_t, 220> frame_1124{};
+    make_rtcm_header(frame_1124.data(), frame_1124.size(), 1124U);
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((4 << 3) | 0x01) & 0xff), frame_1124.data(), 180)));
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((4 << 3) | (1 << 1) | 0x01) & 0xff),
+        frame_1124.data() + 180, 40)));
+    auto got_1124 = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got_1124.has_value());
+    EXPECT_EQ((*got_1124)->data.size(), 220U);
+
+    const GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.packet_rx_count, 6U);
+    EXPECT_EQ(stats.output_count, 3U);
+    EXPECT_EQ(stats.single_frame_count, 2U);
+    EXPECT_EQ(stats.fragmented_frame_count, 1U);
+    EXPECT_EQ(stats.incomplete_count, 2U);
+    EXPECT_EQ(stats.too_large_count, 0U);
+    EXPECT_EQ(stats.invalid_count, 0U);
+    EXPECT_EQ(stats.max_frame_bytes, 220U);
+    link.Stop();
+}
+
 }  // namespace
 }  // namespace drone::communication

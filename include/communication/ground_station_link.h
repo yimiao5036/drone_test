@@ -177,6 +177,18 @@ struct GroundStationLinkConfig {
     void Validate() const;
 };
 
+/// 地面站 RTCM3 接收与分片重组诊断统计（仅观测，不影响业务与控制逻辑）。
+struct GroundStationRtcmStats {
+    uint64_t packet_rx_count = 0;         ///< 收到的合法来源 GPS_RTCM_DATA 包总数
+    uint64_t output_count = 0;            ///< 成功重组并发布的完整帧总数
+    uint64_t single_frame_count = 0;      ///< 未分片（<=180B）完整帧数
+    uint64_t fragmented_frame_count = 0;  ///< 分片重组（>180B）完整帧数
+    uint64_t incomplete_count = 0;        ///< 缺片/乱序/被打断导致的重组丢弃次数
+    uint64_t too_large_count = 0;         ///< 超过 720B 上限丢弃次数
+    uint64_t invalid_count = 0;           ///< 长度非法（0 或 >180B）丢弃次数
+    std::size_t max_frame_bytes = 0;      ///< 已发布帧的最大字节数
+};
+
 /// 地面站通信部件抽象接口。
 class IGroundStationLink {
 public:
@@ -270,6 +282,8 @@ public:
     void SetMissionCommandAckInput(
         common::Topic<common::MissionCommandAck>& ack) override;
     common::Topic<common::RtcmFrame>& RtcmOutput() override;
+    /// 获取 RTCM 接收与重组统计快照（线程安全，用于诊断汇总与单测断言）。
+    GroundStationRtcmStats GetRtcmStats() const;
     /// 标记 65016 是否存在消费者（GcsNetFire 是否装配）。只用于把“开关关闭导致指令
     /// 无人处理”变成一条可自证的节流 WARN，不改变任何发射语义；必须在 Start 前调用。
     void SetNetFireConsumerPresent(bool present);

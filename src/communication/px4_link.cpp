@@ -209,6 +209,11 @@ public:
                     16, common::Topic<common::RtcmFrame>::OverflowPolicy::kDropOldest);
             }
             rtcm_seq_id_ = 0;
+            rtcm_injected_frame_count_.store(0, std::memory_order_relaxed);
+            rtcm_dropped_count_.store(0, std::memory_order_relaxed);
+            rtcm_fragment_sent_count_ = 0;
+            rtcm_disconnected_drop_count_ = 0;
+            rtcm_send_failure_count_ = 0;
 
             running_.store(true, std::memory_order_release);
             worker_ = std::thread(&Impl::WorkerLoop, this);
@@ -246,6 +251,17 @@ public:
         cached_setpoint_.reset();
         transport_->Close();
         connected_.store(false, std::memory_order_release);
+        const uint64_t injected =
+            rtcm_injected_frame_count_.load(std::memory_order_relaxed);
+        const uint64_t dropped =
+            rtcm_dropped_count_.load(std::memory_order_relaxed);
+        if (injected > 0 || dropped > 0 || rtcm_disconnected_drop_count_ > 0 ||
+            rtcm_send_failure_count_ > 0) {
+            SPDLOG_INFO(
+                "PX4 RTCM 注入汇总: 注入帧={} 发送分片={} 丢弃(超长/空={} 断连跳过={}) 写失败={}",
+                injected, rtcm_fragment_sent_count_, dropped,
+                rtcm_disconnected_drop_count_, rtcm_send_failure_count_);
+        }
         SPDLOG_INFO("PX4 通信停止: transport={}", transport_->Description());
     }
 
@@ -312,6 +328,7 @@ public:
         while (auto message = rtcm_subscription_.TryTake()) {
             const common::RtcmFrame& rtcm = **message;
             if (!connected_.load(std::memory_order_acquire)) {
+                ++rtcm_disconnected_drop_count_;
                 continue;
             }
             (void)SendRtcmFrame(rtcm.data);
@@ -323,7 +340,12 @@ public:
     bool SendRtcmFrame(const std::vector<uint8_t>& data) {
         const std::size_t len = data.size();
         if (len == 0 || len > 720) {
-            rtcm_dropped_count_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t dropped =
+                rtcm_dropped_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (ShouldLogThrottled(dropped)) {
+                SPDLOG_WARN("PX4 RTCM 帧长度非法已丢弃: len={}B 上限=720B 累计={}",
+                            len, dropped);
+            }
             return false;
         }
         const uint8_t seq = rtcm_seq_id_ & 0x1f;
@@ -377,6 +399,7 @@ public:
             return false;
         }
         mavlink_.RecordSentFrame(frame.size());
+        ++rtcm_fragment_sent_count_;
         return true;
     }
 
@@ -1999,6 +2022,8 @@ private:
     uint8_t rtcm_seq_id_ = 0;
     std::atomic<uint64_t> rtcm_injected_frame_count_{0};
     std::atomic<uint64_t> rtcm_dropped_count_{0};
+    uint64_t rtcm_fragment_sent_count_ = 0;
+    uint64_t rtcm_disconnected_drop_count_ = 0;
     uint64_t rtcm_send_failure_count_ = 0;
     common::Topic<common::FlightStateSnapshot> state_output_;
     common::FlightStateSnapshot state_;

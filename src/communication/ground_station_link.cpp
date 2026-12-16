@@ -10,10 +10,12 @@
 #include <deque>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -59,6 +61,18 @@ int64_t MonotonicNs() {
 uint64_t AbsoluteDifference(int64_t left, int64_t right) {
     return left >= right ? static_cast<uint64_t>(left - right)
                          : static_cast<uint64_t>(right - left);
+}
+
+// 从 RTCM3 完整帧头提取 12-bit 报文类型号（0xD3 + 6位0保留 + 10位长度 + 12位类型号）。
+// 仅用于诊断统计，不校验 CRC 或拦截非 RTCM3 测试载荷。
+std::optional<uint16_t> ExtractRtcm3MessageType(const uint8_t* data,
+                                                std::size_t len) {
+    if (data == nullptr || len < 6 || data[0] != 0xD3U ||
+        (data[1] & 0xFCU) != 0U) {
+        return std::nullopt;
+    }
+    return static_cast<uint16_t>(
+        (static_cast<uint16_t>(data[3]) << 4) | (data[4] >> 4));
 }
 
 const char* TimeSyncStateName(GroundStationTimeSyncState state) {
@@ -399,6 +413,11 @@ public:
             last_gcs_heartbeat_ms_ = 0;
             ResetRtcmAssembly();
             rtcm_output_sequence_ = 0;
+            {
+                std::lock_guard<std::mutex> stats_lock(rtcm_stats_mutex_);
+                rtcm_stats_ = GroundStationRtcmStats{};
+            }
+            rtcm_msg_type_counts_.clear();
             ResetFenceAssembly();  // P2-3：启动即清半包拼装态
             // 串口重连状态必须随启动复位，否则上一次 Stop 时的待重连标志会
             // 让新线程一进来就跳过读循环。
@@ -455,6 +474,19 @@ public:
         ResetRtcmAssembly();
         connected_.store(false, std::memory_order_release);
         ResetTimeSync(false);
+        const GroundStationRtcmStats rtcm_summary = GetRtcmStats();
+        if (rtcm_summary.packet_rx_count > 0 || rtcm_summary.output_count > 0) {
+            SPDLOG_INFO(
+                "地面站 RTCM 统计汇总: 收包={} 发布={} (单包={} 分片={} 最大={}B) "
+                "丢弃(缺片={} 超长={} 非法={}) 串口MAV(解析错={} 丢包={}) 类型=[{}]",
+                rtcm_summary.packet_rx_count, rtcm_summary.output_count,
+                rtcm_summary.single_frame_count,
+                rtcm_summary.fragmented_frame_count,
+                rtcm_summary.max_frame_bytes, rtcm_summary.incomplete_count,
+                rtcm_summary.too_large_count, rtcm_summary.invalid_count,
+                mavlink_.ParseErrorCount(), mavlink_.DroppedPacketCount(),
+                FormatRtcmMessageTypes());
+        }
         SPDLOG_INFO("地面站通信停止: serial={}", config_.serial.device);
     }
 
@@ -532,6 +564,11 @@ public:
     }
 
     common::Topic<common::RtcmFrame>& RtcmOutput() { return rtcm_output_; }
+
+    GroundStationRtcmStats GetRtcmStats() const {
+        std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+        return rtcm_stats_;
+    }
 
     // 绑定 65021 任务指令回执输入。必须在 Start 前调用，运行中不允许改绑。
     void SetMissionCommandAckInput(common::Topic<common::MissionCommandAck>& topic) {
@@ -936,28 +973,38 @@ private:
         }
         mavlink_gps_rtcm_data_t gps_rtcm{};
         mavlink_msg_gps_rtcm_data_decode(&message, &gps_rtcm);
-        if (gps_rtcm.len > kRtcmDataFragmentMaxBytes) {
-            ++rtcm_invalid_count_;
-            return;
+        {
+            std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+            ++rtcm_stats_.packet_rx_count;
         }
         const uint8_t flags = gps_rtcm.flags;
         const uint8_t seq_id = static_cast<uint8_t>((flags >> 3) & 0x1f);
         const bool fragmented = (flags & 0x01U) != 0U;
         const uint8_t frag_id = static_cast<uint8_t>((flags >> 1) & 0x03U);
+        if (gps_rtcm.len > kRtcmDataFragmentMaxBytes) {
+            RecordRtcmInvalid("单包长度超过180B", seq_id, gps_rtcm.len);
+            return;
+        }
 
         if (!fragmented) {
+            if (rtcm_assembly_active_ && rtcm_assembly_len_ > 0) {
+                RecordRtcmIncomplete("未完成分片被单包帧打断", seq_id, frag_id,
+                                     gps_rtcm.len);
+                ResetRtcmAssembly();
+            }
             if (gps_rtcm.len == 0) {
-                ++rtcm_invalid_count_;
+                RecordRtcmInvalid("单包帧长度为0", seq_id, gps_rtcm.len);
                 return;
             }
-            PublishRtcmFrame(seq_id, gps_rtcm.data, gps_rtcm.len);
+            PublishRtcmFrame(seq_id, gps_rtcm.data, gps_rtcm.len, false);
             return;
         }
 
         // 分片重组：seq_id 变化或收到新的 frag_id=0 时丢弃未完成的旧拼接。
         if (!rtcm_assembly_active_ || seq_id != rtcm_assembly_seq_) {
             if (rtcm_assembly_active_ && rtcm_assembly_len_ > 0) {
-                ++rtcm_incomplete_count_;
+                RecordRtcmIncomplete("新seq打断未完成分片", seq_id, frag_id,
+                                     gps_rtcm.len);
             }
             ResetRtcmAssembly();
             rtcm_assembly_active_ = true;
@@ -969,13 +1016,15 @@ private:
             return;
         }
         if (frag_id == 0 && rtcm_assembly_len_ > 0) {
-            ++rtcm_incomplete_count_;
+            RecordRtcmIncomplete("同seq新frag0打断未完成分片", seq_id, frag_id,
+                                 gps_rtcm.len);
             ResetRtcmAssembly();
             rtcm_assembly_active_ = true;
             rtcm_assembly_seq_ = seq_id;
         }
         if (rtcm_assembly_len_ + gps_rtcm.len > kRtcmDataMaxFrameBytes) {
-            ++rtcm_too_large_count_;
+            RecordRtcmTooLarge(seq_id, frag_id,
+                               rtcm_assembly_len_ + gps_rtcm.len);
             ResetRtcmAssembly();
             return;
         }
@@ -983,7 +1032,8 @@ private:
             static_cast<std::size_t>(frag_id) * kRtcmDataFragmentMaxBytes;
         if (rtcm_assembly_len_ != expected_offset) {
             // 乱序/缺片：直接放弃本次拼接，等待下一个新帧。
-            ++rtcm_incomplete_count_;
+            RecordRtcmIncomplete("分片缺片或乱序", seq_id, frag_id,
+                                 gps_rtcm.len);
             ResetRtcmAssembly();
             return;
         }
@@ -1005,15 +1055,82 @@ private:
     void FinishRtcmAssembly() {
         if (rtcm_assembly_active_ && rtcm_assembly_len_ > 0) {
             PublishRtcmFrame(rtcm_assembly_seq_, rtcm_assembly_buffer_.data(),
-                             rtcm_assembly_len_);
+                             rtcm_assembly_len_, true);
         }
         ResetRtcmAssembly();
     }
 
-    void PublishRtcmFrame(uint8_t seq_id, const uint8_t* data, std::size_t len) {
+    void RecordRtcmIncomplete(const char* reason, uint8_t seq_id,
+                              uint8_t frag_id, uint8_t len) {
+        uint64_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+            count = ++rtcm_stats_.incomplete_count;
+        }
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_WARN(
+                "地面站 RTCM 分片重组丢弃: reason={} 收包(seq={} frag={} len={}B) "
+                "旧缓冲(seq={} 已拼={}B) 累计={} 串口MAV(解析错={} 丢包={})",
+                reason, seq_id, frag_id, len, rtcm_assembly_seq_,
+                rtcm_assembly_len_, count, mavlink_.ParseErrorCount(),
+                mavlink_.DroppedPacketCount());
+        }
+    }
+
+    void RecordRtcmTooLarge(uint8_t seq_id, uint8_t frag_id,
+                            std::size_t total_len) {
+        uint64_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+            count = ++rtcm_stats_.too_large_count;
+        }
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_WARN(
+                "地面站 RTCM 帧超长丢弃: seq={} frag={} 总长={}B 上限={}B 累计={}",
+                seq_id, frag_id, total_len, kRtcmDataMaxFrameBytes, count);
+        }
+    }
+
+    void RecordRtcmInvalid(const char* reason, uint8_t seq_id,
+                           std::size_t len) {
+        uint64_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+            count = ++rtcm_stats_.invalid_count;
+        }
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_WARN("地面站 RTCM 非法包丢弃: reason={} seq={} len={}B 累计={}",
+                        reason, seq_id, len, count);
+        }
+    }
+
+    std::string FormatRtcmMessageTypes() const {
+        if (rtcm_msg_type_counts_.empty()) {
+            return "无";
+        }
+        std::string out;
+        bool first = true;
+        for (const auto& [msg_type, count] : rtcm_msg_type_counts_) {
+            if (!first) {
+                out += ',';
+            }
+            first = false;
+            out += std::to_string(msg_type);
+            out += ':';
+            out += std::to_string(count);
+        }
+        return out;
+    }
+
+    void PublishRtcmFrame(uint8_t seq_id, const uint8_t* data, std::size_t len,
+                          bool fragmented) {
         if (len == 0 || len > kRtcmDataMaxFrameBytes) {
-            ++rtcm_invalid_count_;
+            RecordRtcmInvalid("完整帧长度非法", seq_id, len);
             return;
+        }
+        const auto msg_type = ExtractRtcm3MessageType(data, len);
+        if (msg_type.has_value()) {
+            ++rtcm_msg_type_counts_[*msg_type];
         }
         common::RtcmFrame frame;
         frame.header.sequence = ++rtcm_output_sequence_;
@@ -1024,10 +1141,33 @@ private:
         frame.data.assign(data, data + len);
         (void)rtcm_output_.Publish(
             std::make_shared<const common::RtcmFrame>(std::move(frame)));
-        const uint64_t count = ++rtcm_output_count_;
-        if (ShouldLogThrottled(count)) {
-            SPDLOG_INFO("收到地面站 RTCM 分片并重组为完整帧: seq={} len={} 累计 {}",
-                        seq_id, len, count);
+        GroundStationRtcmStats snapshot;
+        {
+            std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
+            ++rtcm_stats_.output_count;
+            if (fragmented) {
+                ++rtcm_stats_.fragmented_frame_count;
+            } else {
+                ++rtcm_stats_.single_frame_count;
+            }
+            rtcm_stats_.max_frame_bytes =
+                std::max(rtcm_stats_.max_frame_bytes, len);
+            snapshot = rtcm_stats_;
+        }
+        if (ShouldLogThrottled(snapshot.output_count)) {
+            SPDLOG_INFO(
+                "收到地面站 RTCM 完整帧: seq={} msg={} len={}B ({}) 累计={} "
+                "(单包={} 分片={} 最大={}B) 丢弃(缺片={} 超长={} 非法={}) "
+                "串口MAV(解析错={} 丢包={}) 类型=[{}]",
+                seq_id,
+                msg_type.has_value() ? std::to_string(*msg_type)
+                                     : std::string("--"),
+                len, fragmented ? "分片" : "单包", snapshot.output_count,
+                snapshot.single_frame_count, snapshot.fragmented_frame_count,
+                snapshot.max_frame_bytes, snapshot.incomplete_count,
+                snapshot.too_large_count, snapshot.invalid_count,
+                mavlink_.ParseErrorCount(), mavlink_.DroppedPacketCount(),
+                FormatRtcmMessageTypes());
         }
     }
 
@@ -3085,10 +3225,10 @@ private:
     uint8_t rtcm_assembly_seq_ = 0;
     std::size_t rtcm_assembly_len_ = 0;
     uint64_t rtcm_output_sequence_ = 0;
-    uint64_t rtcm_output_count_ = 0;
-    uint64_t rtcm_invalid_count_ = 0;
-    uint64_t rtcm_incomplete_count_ = 0;
-    uint64_t rtcm_too_large_count_ = 0;
+    mutable std::mutex rtcm_stats_mutex_;
+    GroundStationRtcmStats rtcm_stats_;
+    // 仅由通信线程写入、Stop() 在 worker_.join() 后读取，无并发竞争。
+    std::map<uint16_t, uint64_t> rtcm_msg_type_counts_;
     uint32_t last_ground_station_boot_id_ = 0;
     uint32_t last_target_update_seq_ = 0;
     uint64_t target_v2_extension_count_ = 0;
@@ -3226,6 +3366,9 @@ common::Topic<common::MissionCommand>& GroundStationLink::MissionCommandOutput()
 }
 common::Topic<common::RtcmFrame>& GroundStationLink::RtcmOutput() {
     return impl_->RtcmOutput();
+}
+GroundStationRtcmStats GroundStationLink::GetRtcmStats() const {
+    return impl_->GetRtcmStats();
 }
 void GroundStationLink::SetMissionCommandAckInput(
     common::Topic<common::MissionCommandAck>& topic) {
