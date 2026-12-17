@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """stage4-tune 整定报告：读取 --sitl-stage4-tune 的 CSV，按阶段/阶跃段计算
-三通道整定指标并打印 PASS/FAIL 表。指标定义与验收值见 tools/tune_report.md。
+三通道整定指标并打印 PASS/FAIL 表。指标定义与验收值见 tools/analysis/tune_report.md。
 
-用法：python3 tools/tune_report.py <csv路径>
+用法：python3 tools/analysis/tune_report.py <csv路径>
 纯 stdlib 实现；指标一律用发布侧意图 + 注入几何真值计算（不用遥测差分）。
 """
 
@@ -11,7 +11,7 @@ import math
 import sys
 from dataclasses import dataclass, field
 
-# ---- 验收阈值（与 tools/tune_report.md 同源，改动须同步） ----
+# ---- 验收阈值（与 tools/analysis/tune_report.md 同源，改动须同步） ----
 ANGLE_SETTLE_DEG = 0.5        # 视线角收敛带
 ANGLE_SETTLE_HOLD_S = 2.0     # 收敛保持时长
 ANGLE_SETTLE_LIMIT_S = 4.0    # 航向收敛时间上限
@@ -221,7 +221,7 @@ def report_cross_cutting(segments):
 
 def main():
     if len(sys.argv) != 2:
-        print("用法: python3 tools/tune_report.py <stage4_tune CSV>")
+        print("用法: python3 tools/analysis/tune_report.py <stage4_tune CSV>")
         return 1
     segments = load_segments(sys.argv[1])
     if not segments:

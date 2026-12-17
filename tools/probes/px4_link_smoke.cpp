@@ -4648,13 +4648,13 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// --sitl-stage4-tune：控制律参数整定场景（SITL，详见 tools/px4_link_smoke.md §2.3）
+// --sitl-stage4-tune：控制律参数整定场景（SITL，详见 tools/probes/px4_link_smoke.md §2.3）
 //
 // 装配与 G3 同构（MissionStateMachine + FlightController + Px4Link + 注入构件），
 // 剧本改为：起飞悬停 → 注入主目标 → S5 接近至射程内 → SEARCHING→LOCKED → S7
 // 长驻留（初始捕获暂态 + 稳态）→ 分通道阶跃换位（横向/距离/垂直）→ 停视觉回退
 // S5 → 停目标过期停发链 → AUTO.LAND/DISARM。逐拍数据落 CSV，
-// tools/tune_report.py 计算整定指标。
+// tools/analysis/tune_report.py 计算整定指标。
 //
 // 飞行甲板逻辑（引导流/Offboard/ARM/起飞/降落/包线/回收）移植自
 // Stage4MissionRun 同款实现并精简（无模式停发探针/围栏探针/重入段）。
@@ -4779,7 +4779,7 @@ constexpr uint64_t kFeedforwardTimeoutMs = 50000;
 constexpr double kFeedforwardPassGapM = 5.0;       // 运动段结束时的水平间隙上限
 constexpr double kFeedforwardFfToleranceMps = 0.3;  // 前馈值 vs 注入速度容差
 
-/// 整定 CSV 记录器（20Hz 逐拍一行；分析脚本见 tools/tune_report.py）。
+/// 整定 CSV 记录器（20Hz 逐拍一行；分析脚本见 tools/analysis/tune_report.py）。
 class TuneCsvLogger {
 public:
     explicit TuneCsvLogger(const std::string& path) : out_(path) {

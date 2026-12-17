@@ -246,7 +246,7 @@ add_dependencies(drone_control drone_runtime_assets)
 
 # 香橙派视频链路延迟探针：复用正式装配，仅启用视频并输出阶段P50/P95/P99。
 add_executable(video_latency_probe
-    tools/video_latency_probe.cpp
+    tools/probes/video_latency_probe.cpp
     src/common/logger.cpp)
 target_link_libraries(video_latency_probe PRIVATE
     drone_common
@@ -263,7 +263,7 @@ add_dependencies(video_latency_probe drone_runtime_assets)
 # 双目测距开发机性能基准（手动运行，不注册 ctest；见文件头说明）。
 # 合成图 + 预置校正矩阵，输出核心各阶段 avg/p95 耗时，用于定位热点与验证优化。
 add_executable(stereo_ranger_bench
-    tools/stereo_ranger_bench.cpp)
+    tools/probes/stereo_ranger_bench.cpp)
 target_link_libraries(stereo_ranger_bench PRIVATE
     drone_common
     drone_perception
@@ -291,7 +291,7 @@ endif()
 
 # PX4 串口冒烟与强制UDP的SITL分级测试：独立于正式主程序。
 add_executable(px4_link_smoke
-    tools/px4_link_smoke.cpp
+    tools/probes/px4_link_smoke.cpp
     src/common/logger.cpp)
 # drone_control_core：stage4 装配真实 FlightController（G2 执行层门禁）；
 # drone_state_machine/drone_perception：stage4-mission 装配状态机全链（G3，

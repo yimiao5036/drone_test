@@ -1,6 +1,6 @@
 # PX4 串口冒烟与 SITL 分级控制测试（px4_link_smoke）
 
-> 对应实现：`tools/px4_link_smoke.cpp`
+> 对应实现：`tools/probes/px4_link_smoke.cpp`
 > 使用模块：`SerialPort`、`MavlinkHandler`、`Px4Link`、`FlightStateSnapshot`、
 > `FlightController`（stage4/stage4-mission/bench-stage4）、`MissionStateMachine` +
 > `TargetEstimator`（stage4-mission）
@@ -236,8 +236,8 @@ Px4Link 真实遥测 → FlightStateSnapshot（导航门禁/Home/伺服姿态/�
   地面站目标与视觉/测距注入点（卡尔曼热备份不发散），换位合法性校验：围栏内
   （≤max_radius−10m）且换位后预算 cam_z ≥2m；
 - 逐拍（20Hz）落 CSV：注入像素/视线角/距离真值、意图与设定值（发布侧）、自机
-  遥测 NED/yaw、phase/目标列天然分段；指标分析用 `tools/tune_report.py`
-  （指标定义与验收值见 `tools/tune_report.md`）；
+  遥测 NED/yaw、phase/目标列天然分段；指标分析用 `tools/analysis/tune_report.py`
+  （指标定义与验收值见 `tools/analysis/tune_report.md`）；
 - `--tune-script static|heading|distance|vertical|full`（默认 full）按通道裁剪
   剧本；硬包线（armed 越界即 AUTO.LAND 回收）：相对高度 0.3~6.0m（垂直阶跃会爬升
   至 ~4m，故高于 G3 的 1.3m）、水平半径 ≤90m；环境前置条件与 G3 完全相同
@@ -269,7 +269,7 @@ S6/S7），用于验证 P3 位置+速度前馈：
 # FF 打开（命令行仅覆盖本进程 controller 副本，不改 JSON）
 ./build/px4_link_smoke --config config/px4_sitl.json --duration 90 \
   --sitl-stage4-feedforward --feedforward --tune-csv logs/ff_on.csv
-python3 tools/feedforward_report.py logs/ff_off.csv logs/ff_on.csv
+python3 tools/analysis/feedforward_report.py logs/ff_off.csv logs/ff_on.csv
 ```
 
 - **环境前置与 G3 完全相同**（§2.2 末节：朝北出生、干净会话、
@@ -279,7 +279,7 @@ python3 tools/feedforward_report.py logs/ff_off.csv logs/ff_on.csv
 - **判定（工具报告，硬判据）**：剧本走通/回收链完整/无安全回收/控制器无异常；
   S5 接管且位置设定值流建立；FF 关闭时 N 轴前馈样本为 0，FF 打开时 >0 且
   均值≈目标速度（容差 0.3m/s）；运动段结束水平间隙 ≤5m；
-- **A/B 指标（软判据）**：`tools/feedforward_report.py` 统计最后 5s 北向
+- **A/B 指标（软判据）**：`tools/analysis/feedforward_report.py` 统计最后 5s 北向
   稳态滞后。2026-10-19 本机 WSL2 SITL 实测（目标 1.0m/s、MPC_XY_VEL_MAX=2.0）：
 
   | 运行 | N 轴前馈样本 | 平均前馈 | 滞后均值 | p95\|lag\| | 末端间隙 |
@@ -288,7 +288,7 @@ python3 tools/feedforward_report.py logs/ff_off.csv logs/ff_on.csv
   | FF on | 413 | 1.000 m/s | 0.321 m | 0.400 m | 0.329 m |
 
   p95\|lag\| 降低约 73%，均值降低约 77%。证据 CSV：
-  `tools/feedforward_evidence/ff_off_20261019.csv`、
+  `tools/evidence/feedforward/ff_off_20261019.csv`、
   `ff_on_20261019.csv`；
 - **非门禁**：不替代 G2/G3；G3 以 FF 默认关闭回归（2026-10-19 复跑全 PASS）。
   退出码：FF 专项剧本/判据通过 → 0，否则 3。
@@ -323,15 +323,15 @@ bootstrap/Offboard/ARM/起飞 1m → 目标 40m（S5 位置引导）→ SEARCHIN
   多余 187 命令；判据与 `--selftest` 的纯函数用例共用。
 - 2026-10-19 本机 WSL2 实跑：**全 PASS**，状态机迁移 11 次、错误 0 次；
   最大相对高度 4.99m、最大北向 28.93m；S12 起始射程约 11.6m；证据 CSV
-  `tools/return_evidence/stage4_return_20261019.csv`。
+  `tools/evidence/return/stage4_return_20261019.csv`。
 - 2026-10-21 新 ACK 时序复跑：**全 PASS**，状态机迁移 11 次、错误 0 次；
   187 触发 ACK 24ms、复位在触发 ACK 后 **1.585s** 发出、复位 ACK 10ms；
   S12/S13/S14 全 PASS，无 S16；证据 CSV
-  `tools/return_evidence/stage4_return_20261021.csv`。
+  `tools/evidence/return/stage4_return_20261021.csv`。
 - 2026-10-22 报告自动断言复跑：**全 PASS**，187 触发/复位 ACK 均 accepted，
   复位相对触发 **1596ms**（`reset_delay=1500ms`，容差 500ms），无 ACK 超时/
-  多余命令；证据 CSV `tools/return_evidence/stage4_return_20261022.csv`、
-  报告日志 `tools/return_evidence/stage4_return_20261022_ack.log`。
+  多余命令；证据 CSV `tools/evidence/return/stage4_return_20261022.csv`、
+  报告日志 `tools/evidence/return/stage4_return_20261022_ack.log`。
 - **非门禁**：不替代 G2/G3；`interception.enabled` 生产默认关闭，射程为
   占位值，需按实机捕网有效射程与授权策略冻结后再开启。
 
@@ -364,7 +364,7 @@ bootstrap/Offboard/ARM/起飞 1m → 目标 40m（S5 位置引导）→ LOCKED �
   本场景没有 65014 分配，故按既有设计不发 65015（带分配路径由单测覆盖）。
 - 2026-10-28 WSL2 实跑：**PASS**，65021 `result=0 state=12`，返航航向样本 276 帧
   全部指向 Home，迁移 8 次、错误 0；日志
-  `tools/sitl_evidence/command_fence_20261028/stage4_command_20261028_pass.log`。
+  `tools/evidence/sitl/command_fence_20261028/stage4_command_20261028_pass.log`。
 - **2026-11-17 P2 实跑：PASS**，65021 `result=0 state=12`、返航航向样本 452 帧全部
   指向 Home、迁移 8 次、错误 0、最大相对高度 5.04 m。S13 两段实测：14:55:57.582
   进 S13（相对高度 5.01 m）→ 0.8 m/s 降到 2.74 m 后切 0.3 m/s → 14:56:05.589
@@ -376,11 +376,11 @@ bootstrap/Offboard/ARM/起飞 1m → 目标 40m（S5 位置引导）→ LOCKED �
 - **2026-12-14 信号分级 + 无雷达 S13a 退化链仿真（新增开关）**：在 `--sitl-stage4-command` 基础上加 `--sitl-inject-ekf-statustext`。工具把 Px4Link 真实快照转发给状态机，并在起飞后的 S5 巡航开始后对副本注入 `warn_statustext_valid=true`、`severity=WARNING(4)`、`text="[ekf2] synthetic estimator warning (non-fault)"`。由于转发 Topic 是最新帧语义，工具在**尚未观测到机载 L1 前逐帧重注**（单发副本可能被下一真实快照覆盖，首次试跑曾偶发未消费）；观测到 L1 后立即停注并恢复转发原始健康快照。该开关要求配置 `radar.enabled=false`（`config/px4_sitl.json` 默认满足），因而后续 S13a 必须走 **雷达→EKF 差分** 的退化链。报告新增断言：合成 EKF 文本已注入；机载 `EstimatorGuardSeverity` 锁存 `L1`；未升级 L2/未 `EstimatorDegraded`；65013 bit14 未置位；未切 `AUTO.LOITER(4/3)`；最终 S13→AUTO.LAND→S14 完成。未加开关时 `--sitl-stage4-command` 的状态机仍直连 Px4Link，行为不变。
 
   ```bash
-  bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 \
+  bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 \
     --sitl-stage4-command --sitl-inject-ekf-statustext
   ```
 
-  2026-12-14 WSL2 Ubuntu 24.04 实跑 PASS（退出码 0）：注入=是、L1 观测=是、L2 误升级=否、bit14 误置=否、HOLD 误切=否、`radar.enabled=false`、S13→S14=是；状态机迁移 8 次、错误 0。证据 [`sitl_evidence/estimator_guard_20261214/`](sitl_evidence/estimator_guard_20261214/README.md)。HOLD 命令 ACK 迟到/耗尽日志时机由 `mission_state_machine_test` 的 3 个 `EstimatorGuard_HoldExhaustion*` 用例覆盖（真实 SITL 的 PX4 正常立即 ACK，无法自然制造该超时窗口）。
+  2026-12-14 WSL2 Ubuntu 24.04 实跑 PASS（退出码 0）：注入=是、L1 观测=是、L2 误升级=否、bit14 误置=否、HOLD 误切=否、`radar.enabled=false`、S13→S14=是；状态机迁移 8 次、错误 0。证据 [`evidence/sitl/estimator_guard_20261214/`](../evidence/sitl/estimator_guard_20261214/README.md)。HOLD 命令 ACK 迟到/耗尽日志时机由 `mission_state_machine_test` 的 3 个 `EstimatorGuard_HoldExhaustion*` 用例覆盖（真实 SITL 的 PX4 正常立即 ACK，无法自然制造该超时窗口）。
 
 ### 2.3.4 stage4-fence 围栏越界专项（`--sitl-stage4-fence`，非门禁）
 
@@ -404,7 +404,7 @@ bootstrap/Offboard/ARM/起飞 1m → 目标 40m → LOCKED → S6→S7（稳态�
   若半径大于当前位移，越界不会发生，场景会等到超时。
 - 2026-10-28 WSL2 实跑：**PASS**，注入时局部 `N=22.312m`、65019 距边界
   `−3.88015m`、持续 `901ms`、最大设定值模长 `18.9761m`，迁移 8 次；日志
-  `tools/sitl_evidence/command_fence_20261028/stage4_fence_20261028_pass.log`。
+  `tools/evidence/sitl/command_fence_20261028/stage4_fence_20261028_pass.log`。
 
 ### 2.3.5 stage4-command-assigned 中止回执专项（`--sitl-stage4-command-assigned`，非门禁）
 
@@ -430,7 +430,7 @@ bootstrap/Offboard/ARM/起飞 1m → 目标 40m → LOCKED → S6→S7
   `MissionStateMachineConfig::test_hooks_enabled=true` 才生效（生产装配不置位，
   误调会记错误并拒绝），语义等同「S2 已接受 65014」。
 - 2026-10-28 WSL2 实跑：**PASS**，`65021 接受=是`、`65015 cancelled=是`、迁移 8 次；
-  日志 `tools/sitl_evidence/command_fence_20261028/stage4_command_assigned_20261028_pass.log`。
+  日志 `tools/evidence/sitl/command_fence_20261028/stage4_command_assigned_20261028_pass.log`。
 
 ### 2.3.6 stage4-fence-hold 围栏保持专项（`--sitl-stage4-fence-hold`，非门禁）
 
@@ -455,7 +455,7 @@ S7 稳定伺服 → 注入 65018(zone=21/1, 半径 20m, action=hold) → 65019 V
   实测该偏差 6.88m，属正常现象（报告里作为诊断输出，不作判据）。
 - 2026-10-28 WSL2 实跑：**PASS**，观察窗 2500ms 内保持 `state=7`，hold 区内设定点
   38 帧、离目标最近 21.03m、最大设定值模长 18.97m；日志
-  `tools/sitl_evidence/command_fence_20261028/stage4_fence_hold_20261028_pass.log`。
+  `tools/evidence/sitl/command_fence_20261028/stage4_fence_hold_20261028_pass.log`。
 
 ### 2.3.7 stage4-fence-land 围栏降落专项（`--sitl-stage4-fence-land`，非门禁）
 
@@ -475,7 +475,7 @@ S7 稳定伺服 → 注入 65018(zone=21/1, 半径 20m, action=land) → 65019 V
 - 2026-10-28 WSL2 实跑：**PASS**，注入后局部位置 `N=22.34`（区域外），首次越界帧
   `距边界=-3.97m`，状态机直接 `7 → 13`（无 S12 停留）、随后 `13 → 14`；包线最大相对
   高度 1.08m、最大北向 24.79m；迁移 7 次、错误 0；日志
-  `tools/sitl_evidence/command_fence_20261028/stage4_fence_land_20261028_pass.log`。
+  `tools/evidence/sitl/command_fence_20261028/stage4_fence_land_20261028_pass.log`。
 - 报告里不再打印「设定值模长」：S7 阶段机载发的是速度型意图，而 land 路径不进 S12，
   全程没有位置型设定值，该指标恒 0、不具判读价值，改用「越界距离」。
 
@@ -501,7 +501,7 @@ S7 稳定伺服 → 注入 65018(zone=21/1, 半径 100m, 高度带 [2m, 不限],
 - 2026-10-28 WSL2 实跑：**PASS**，首次越界帧 `距边界=76.38m`（水平在区内）、
   `高度=1.04m`（低于下界 2m），S12→S13→S14；包线最大相对高度 5.02m（爬升到返航
   高度）、最大北向 25.77m；迁移 8 次、错误 0；日志
-  `tools/sitl_evidence/command_fence_20261028/stage4_fence_altitude_20261028_pass.log`。
+  `tools/evidence/sitl/command_fence_20261028/stage4_fence_altitude_20261028_pass.log`。
 
 ### 2.3.9 stage4-reset 重置并重启飞控专项（`--sitl-stage4-reset`，非门禁）
 

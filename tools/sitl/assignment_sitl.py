@@ -10,25 +10,25 @@
 
 用法示例（SITL）：
   # SITL 以 --out udp:127.0.0.1:14550 推送时，用 udpin 监听并回发
-  python3 tools/assignment_sitl.py --connection udpin:0.0.0.0:14550 \
+  python3 tools/sitl/assignment_sitl.py --connection udpin:0.0.0.0:14550 \
       --aircraft-system 1 --aircraft-component 25 \
       --assignment-id 1 --target-id 7 --interceptor-type 25 \
       --send-target --duration 30
 
   # 取消当前分配（flags.bit1）
-  python3 tools/assignment_sitl.py --assignment-id 1 --cancel
+  python3 tools/sitl/assignment_sitl.py --assignment-id 1 --cancel
 
   # 起飞前取消（800ms 后切取消）/ 起飞后取消（如 15000ms）
-  python3 tools/assignment_sitl.py ... --cancel-after-ms 800
+  python3 tools/sitl/assignment_sitl.py ... --cancel-after-ms 800
 
   # 目标丢失：先持续发送 65010，15s 后停止，等待目标超龄/丢失看门狗
-  python3 tools/assignment_sitl.py ... --send-target --stop-target-after-ms 15000
+  python3 tools/sitl/assignment_sitl.py ... --send-target --stop-target-after-ms 15000
 
   # 台架/实机：经 HM30/串口转发时沿用地面站链路连接串
-  python3 tools/assignment_sitl.py --connection udpout:192.168.144.12:19856 \
+  python3 tools/sitl/assignment_sitl.py --connection udpout:192.168.144.12:19856 \
       --aircraft-system 1 --aircraft-component 25 --assignment-id 1 --target-id 7
   # 直连串口设备时 pymavlink 直接传设备路径（默认 115200）：
-  python3 tools/assignment_sitl.py --connection /dev/ttyUSB0
+  python3 tools/sitl/assignment_sitl.py --connection /dev/ttyUSB0
 
 前置条件（自动分配才会被接受）：
 - 目标飞机 enable_control=true 且已通过 G2~G4 门禁（生产配置保持 false）；

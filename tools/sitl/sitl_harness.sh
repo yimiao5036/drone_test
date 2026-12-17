@@ -4,23 +4,23 @@
 # SITL 验收装置（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序 / px4_link_smoke）
 #
 # 用途：在 WSL2 Ubuntu 24.04 上一键起停 SITL 验收环境，供
-#       tools/assignment_sitl.py（65014/65010 任务分配）与
+#       tools/sitl/assignment_sitl.py（65014/65010 任务分配）与
 #       build/px4_link_smoke（G1~G3/S11~S14 场景）使用。
 #
 # 用法：
-#   tools/sitl_harness.sh stack [--config <cfg>]   起 PX4+桥+GCS+drone_control 并等 READY
-#   tools/sitl_harness.sh app   [--config <cfg>]   仅重启 drone_control（PX4/桥/GCS 保持）
-#   tools/sitl_harness.sh smoke --config <cfg> <px4_link_smoke 参数...>
+#   tools/sitl/sitl_harness.sh stack [--config <cfg>]   起 PX4+桥+GCS+drone_control 并等 READY
+#   tools/sitl/sitl_harness.sh app   [--config <cfg>]   仅重启 drone_control（PX4/桥/GCS 保持）
+#   tools/sitl/sitl_harness.sh smoke --config <cfg> <px4_link_smoke 参数...>
 #                                                  起 PX4+GCS 后运行冒烟/SITL 场景
-#   tools/sitl_harness.sh webgcs [--port 5761]     把 /tmp/gcs_test 桥到 TCP，交给 Web 地面站
+#   tools/sitl/sitl_harness.sh webgcs [--port 5761]     把 /tmp/gcs_test 桥到 TCP，交给 Web 地面站
 #                                                  （PX4 侧 14550 心跳由 sitl_gcs.py 继续提供，
 #                                                    没在跑会自动补启；两条链路互不重叠）
-#   tools/sitl_harness.sh stop                     停止全部（tmux 会话与进程）
-#   tools/sitl_harness.sh status                   打印会话/进程/最新日志路径
+#   tools/sitl/sitl_harness.sh stop                     停止全部（tmux 会话与进程）
+#   tools/sitl/sitl_harness.sh status                   打印会话/进程/最新日志路径
 #
 # 环境变量：
 #   PX4_DIR  PX4-Autopilot 源码目录（默认 $HOME/PX4-Autopilot）
-#   REPO     工程根目录（默认本脚本上级目录，一般无需设置）
+#   REPO     工程根目录（默认本脚本上两级目录，一般无需设置）
 #   LOG_DIR  运行日志目录（默认 /tmp/sitl_harness）
 #   SITL_GUI 1=启动 Gazebo 图形界面（需 WSLg/显示器，默认 0 无界面）
 #   PX4_GZ_MODEL  gz 机体名，默认 x500（与改动前完全一致）。实际执行
@@ -40,7 +40,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+REPO="${REPO:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 PX4_DIR="${PX4_DIR:-$HOME/PX4-Autopilot}"
 LOG_DIR="${LOG_DIR:-/tmp/sitl_harness}"
 # SITL_GUI=1 时去掉 HEADLESS=1，让 Gazebo 拉起图形界面（WSLg 下可直接看到 3D）
@@ -68,9 +68,9 @@ esac
 
 APP_BIN="$REPO/build/drone_control"
 SMOKE_BIN="$REPO/build/px4_link_smoke"
-BRIDGE_PY="$REPO/tools/sitl_pty_bridge.py"
-GCS_PY="$REPO/tools/sitl_gcs.py"
-WEB_GCS_PY="$REPO/tools/sitl_web_gcs.py"
+BRIDGE_PY="$REPO/tools/sitl/sitl_pty_bridge.py"
+GCS_PY="$REPO/tools/sitl/sitl_gcs.py"
+WEB_GCS_PY="$REPO/tools/sitl/sitl_web_gcs.py"
 DEFAULT_APP_CONFIG="$REPO/config/px4_sitl_assignment.json"
 
 PX4_LOG="$LOG_DIR/px4.log"
@@ -272,7 +272,7 @@ cmd_stack() {
     start_gcs
     start_app "$cfg"
     info "环境就绪。验收工具示例："
-    info "  python3 tools/assignment_sitl.py --connection /tmp/gcs_test \\"
+    info "  python3 tools/sitl/assignment_sitl.py --connection /tmp/gcs_test \\"
     info "    --aircraft-system 1 --aircraft-component 25 --assignment-id 1 \\"
     info "    --target-id 7 --interceptor-type 25 --send-target \\"
     info "    --target-latitude <Home+20m> --target-longitude <Home> --target-altitude-m 2.0 \\"

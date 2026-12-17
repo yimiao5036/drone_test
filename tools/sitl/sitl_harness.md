@@ -1,4 +1,4 @@
-# SITL 验收装置（tools/sitl_harness.sh）
+# SITL 验收装置（tools/sitl/sitl_harness.sh）
 
 > 更新：2026-10-22。适用环境：Windows 主机 WSL2 的 **Ubuntu 24.04**（唯一构建环境）。
 
@@ -7,11 +7,11 @@
 **做什么**：在 WSL2 内一键起停 PX4 SITL 验收环境，把「仿真飞控 + 机载地面站串口 +
 地面站心跳 + 生产程序 `drone_control`」装配起来，供两类验收使用：
 
-- `tools/assignment_sitl.py`：多机任务分配（65014/65015/65013 v2）与自动起飞
+- `tools/sitl/assignment_sitl.py`：多机任务分配（65014/65015/65013 v2）与自动起飞
   场景（S2→S5、取消、目标等待/丢失、低电等），见
-  [`docs/PX4实链验证清单.md`](../docs/PX4实链验证清单.md) §7.4；
+  [`docs/PX4实链验证清单.md`](../../docs/PX4实链验证清单.md) §7.4；
 - `build/px4_link_smoke`：G1~G3 与 S11~S14 分级场景，见
-  [`px4_link_smoke.md`](px4_link_smoke.md)、[`PX4_SITL分级测试.md`](PX4_SITL分级测试.md)；
+  [`px4_link_smoke.md`](../probes/px4_link_smoke.md)、[`PX4_SITL分级测试.md`](../probes/PX4_SITL分级测试.md)；
 - Web 地面站（`tools/web平台`，跑在 Windows）：`webgcs` 子命令把 `/tmp/gcs_test`
   桥成 TCP，让 Web 端用「TCP 客户端」链路做真实界面联调（65011/65012/65013 回传、
   65020 返航/重置、65018 围栏下发），机载代码不改。
@@ -28,12 +28,12 @@
 
 | 文件 | 作用 |
 |---|---|
-| `tools/sitl_harness.sh` | 本装置入口（子命令 `stack`/`app`/`smoke`/`webgcs`/`stop`/`status`） |
-| `tools/sitl_pty_bridge.py` | 双 PTY 桥：`/tmp/gcs_app`（机载串口）↔ `/tmp/gcs_test`（验收工具） |
-| `tools/sitl_gcs.py` | PX4 GCS 链路（UDP 14550）255/190 心跳，并打印 Home/模式；**PX4 解锁前置只认这条链路**，`webgcs` 下也保留运行 |
-| `tools/sitl_web_gcs.py` | 把 `/tmp/gcs_test` 桥到 TCP（默认 5761），供 Windows 上的 Web 地面站接入（2026-11-04） |
+| `tools/sitl/sitl_harness.sh` | 本装置入口（子命令 `stack`/`app`/`smoke`/`webgcs`/`stop`/`status`） |
+| `tools/sitl/sitl_pty_bridge.py` | 双 PTY 桥：`/tmp/gcs_app`（机载串口）↔ `/tmp/gcs_test`（验收工具） |
+| `tools/sitl/sitl_gcs.py` | PX4 GCS 链路（UDP 14550）255/190 心跳，并打印 Home/模式；**PX4 解锁前置只认这条链路**，`webgcs` 下也保留运行 |
+| `tools/sitl/sitl_web_gcs.py` | 把 `/tmp/gcs_test` 桥到 TCP（默认 5761），供 Windows 上的 Web 地面站接入（2026-11-04） |
 | `config/px4_sitl_assignment.json` | SITL 验收配置：PX4 走 UDP、地面站串口=`/tmp/gcs_app`、`enable_control=true` |
-| `tools/sitl_restart.sh` | 兼容入口（等价 `sitl_harness.sh stack`），保留给既有证据 README 的复现步骤 |
+| `tools/sitl/sitl_restart.sh` | 兼容入口（等价 `sitl_harness.sh stack`），保留给既有证据 README 的复现步骤 |
 
 ```text
 assignment_sitl.py --connection /tmp/gcs_test
@@ -58,7 +58,7 @@ sitl_web_gcs.py → TCP 5761（只桥机载地面站链路，与上一行是两�
    `smoke` 另设 `MPC_XY_VEL_MAX=2.0`）。
 5. **想看 3D（可选）**：需要 WSLg（`/mnt/wslg` 存在、`$DISPLAY` 有值，Windows 11 +
    WSL2 默认自带；缺了先 `wsl --update`），然后
-   `SITL_GUI=1 bash tools/sitl_harness.sh stack` —— Gazebo 窗口会直接出现在 Windows
+   `SITL_GUI=1 bash tools/sitl/sitl_harness.sh stack` —— Gazebo 窗口会直接出现在 Windows
    桌面。默认 `HEADLESS=1` 无窗口。注意 GUI 会拉低仿真实时率（画面卡顿、起飞更慢），
    自动化时序断言（`height_timeout=15000ms` 等）仍建议无界面跑。
 
@@ -66,30 +66,30 @@ sitl_web_gcs.py → TCP 5761（只桥机载地面站链路，与上一行是两�
 
 ```bash
 # 起完整环境（PX4+桥+GCS+生产程序），等待机载进入 READY 并打印 Home
-bash tools/sitl_harness.sh stack
+bash tools/sitl/sitl_harness.sh stack
 
 # 仅重启生产程序（PX4/桥/GCS 保持）——换配置或重跑场景时用，省去 40s 起飞等待
-bash tools/sitl_harness.sh app [--config config/px4_sitl_assignment.json]
+bash tools/sitl/sitl_harness.sh app [--config config/px4_sitl_assignment.json]
 
 # 起 PX4+GCS 后运行 px4_link_smoke 场景（配置可换）
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-mission
-bash tools/sitl_harness.sh smoke --config config/px4_sitl_return.json --duration 120 --sitl-stage4-return
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-mission
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl_return.json --duration 120 --sitl-stage4-return
 # 65020 主动返航 / 65018 围栏（2026-10-28 起，非门禁，用 px4_sitl.json 即可）
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-command
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-fence
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-command
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-fence
 # 65014 已接受 + 65020（验证 65015 中止回执）/ 65018 action=hold（越界保持后再由 65020 收尾）
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-command-assigned
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-hold
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-land
-bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-altitude
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-command-assigned
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-hold
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-land
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-altitude
 # 65020 type=2 重置并重启飞控（2026-11-17 P4b，非门禁）：S14 后注入重置，验
 # 65021 accepted(state=S1) → 65013 回 S2 READY（SITL 的 PX4 恒拒绝 246 的降级回退）
 # → 再注入一条验幂等 completed
-bash tools/sitl_harness.sh smoke --config config/px4_sitl_assignment.json --duration 150 --sitl-stage4-reset
+bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl_assignment.json --duration 150 --sitl-stage4-reset
 
 # 查看状态 / 停止
-bash tools/sitl_harness.sh status
-bash tools/sitl_harness.sh stop
+bash tools/sitl/sitl_harness.sh status
+bash tools/sitl/sitl_harness.sh stop
 ```
 
 > `--sitl-stage4-reset` 要求机载 `mission.reset_reboot_px4=true`（默认），会看到
@@ -99,13 +99,13 @@ bash tools/sitl_harness.sh stop
 ### 4.1 接 Web 地面站（`webgcs`，2026-11-04）
 
 Web 地面站（`tools/web平台`）跑在 Windows 上，打不开 WSL 里的 PTY；`webgcs` 用
-`tools/sitl_web_gcs.py` 把验收端点 `/tmp/gcs_test` 桥成 TCP，让 Web 服务端用
+`tools/sitl/sitl_web_gcs.py` 把验收端点 `/tmp/gcs_test` 桥成 TCP，让 Web 服务端用
 「TCP 客户端」链路接进来。**机载代码与 `serial.device` 都不改**。
 
 ```bash
-bash tools/sitl_harness.sh stack                 # 先起环境（PX4+桥+机载+PX4 侧 GCS 心跳）
-bash tools/sitl_harness.sh webgcs                # 桥到 TCP 5761；sitl_gcs.py 保持运行
-bash tools/sitl_harness.sh webgcs --port 5762    # 换端口
+bash tools/sitl/sitl_harness.sh stack                 # 先起环境（PX4+桥+机载+PX4 侧 GCS 心跳）
+bash tools/sitl/sitl_harness.sh webgcs                # 桥到 TCP 5761；sitl_gcs.py 保持运行
+bash tools/sitl/sitl_harness.sh webgcs --port 5762    # 换端口
 ```
 
 然后在 Web 端「连接设备」选 **TCP 客户端**：地址 `127.0.0.1`（WSL2 本地转发不通时
@@ -127,9 +127,9 @@ bash tools/sitl_harness.sh webgcs --port 5762    # 换端口
 > 会话状态，紧接着再起下一段会带着上一段的初值起飞，表现为悬停窗口不达标
 > （相对高度 1.35m）、`[FAIL] 飞行未触发高度/漂移安全回收`，或视觉交接段 S7 启动后回退 S5
 > 导致 `[FAIL] S9/S10 进入`。这些是假失败，`stop` 后干净起始复跑即为 PASS；
-> 证据与判读见 `tools/sitl_evidence/g5_prep_20261028/README.md`。
+> 证据与判读见 `tools/evidence/sitl/g5_prep_20261028/README.md`。
 
-环境变量（可选）：`PX4_DIR`（默认 `$HOME/PX4-Autopilot`）、`REPO`（默认脚本上级
+环境变量（可选）：`PX4_DIR`（默认 `$HOME/PX4-Autopilot`）、`REPO`（默认脚本上两级
 目录）、`LOG_DIR`（默认 `/tmp/sitl_harness`）、`SITL_GUI=1`（拉起 Gazebo 3D 图形界面，
 WSLg 下窗口直接出现在 Windows 桌面；默认 0 无界面）、`PX4_GZ_MODEL`（gz 机体名，
 默认 `x500`）、`SITL_LIDAR=1`（雷达机体，等价 `PX4_GZ_MODEL=x500_lidar_down`，见 §4.2）。
@@ -142,14 +142,14 @@ WSLg 下窗口直接出现在 Windows 桌面；默认 0 无界面）、`PX4_GZ_M
 
 ```bash
 # 场景 7b：正常起飞 → 20s 后停止 65010 → 保持 10s → S12 返航降落
-python3 tools/assignment_sitl.py --connection /tmp/gcs_test \
+python3 tools/sitl/assignment_sitl.py --connection /tmp/gcs_test \
   --aircraft-system 1 --aircraft-component 25 \
   --assignment-id 2 --target-id 7 --interceptor-type 25 \
   --send-target --target-latitude <Home+20m 纬度> --target-longitude <Home 经度> \
   --target-altitude-m 2.0 --stop-target-after-ms 20000 --duration 75
 
 # 场景 7a：不发 65010（从未获得目标）→ 保持 10s → S12 返航降落
-python3 tools/assignment_sitl.py --connection /tmp/gcs_test \
+python3 tools/sitl/assignment_sitl.py --connection /tmp/gcs_test \
   --aircraft-system 1 --aircraft-component 25 \
   --assignment-id 3 --target-id 7 --interceptor-type 25 --duration 45
 ```
@@ -163,9 +163,9 @@ python3 tools/assignment_sitl.py --connection /tmp/gcs_test \
 
 ```bash
 # 等价写法，二选一（同时给出时以 PX4_GZ_MODEL 为准）
-SITL_LIDAR=1 bash tools/sitl_harness.sh stack
-PX4_GZ_MODEL=x500_lidar_down bash tools/sitl_harness.sh stack
-SITL_LIDAR=1 bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --duration 60
+SITL_LIDAR=1 bash tools/sitl/sitl_harness.sh stack
+PX4_GZ_MODEL=x500_lidar_down bash tools/sitl/sitl_harness.sh stack
+SITL_LIDAR=1 bash tools/sitl/sitl_harness.sh smoke --config config/px4_sitl.json --duration 60
 ```
 
 **默认仍是 `gz_x500`**：不设这两个变量时，脚本执行的命令与设置的参数与 P5 之前
@@ -237,8 +237,8 @@ SITL_LIDAR=1 bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --du
   `到达 Home 附近，进入降落`；若出现 `返航中 PX4 已离开 Offboard` 或 px4.log
   有 RTL/failsafe，则是 PX4 接管（当前设计下不应发生在 S5 目标保持场景）。
 - **证据归档**：`*.log` 被 `.gitignore` 排除，入库需 `git add -f`；建议按
-  `tools/sitl_evidence/<主题>_<日期>/` 归档并写 README（示例见
-  `tools/sitl_evidence/assignment_hold_20261022/`）。
+  `tools/evidence/sitl/<主题>_<日期>/` 归档并写 README（示例见
+  `tools/evidence/sitl/assignment_hold_20261022/`）。
 
 ## 6. 排查要点
 
@@ -256,5 +256,5 @@ SITL_LIDAR=1 bash tools/sitl_harness.sh smoke --config config/px4_sitl.json --du
 
 - 仅用于 WSL2 内的 PX4 SITL；**禁止**把本装置或 `config/px4_sitl_assignment.json`
   用于真实机体（该配置 `enable_control=true`，会向飞控发控制指令）；
-- 真实台架/实机流程见 [`docs/PX4实链验证清单.md`](../docs/PX4实链验证清单.md)
+- 真实台架/实机流程见 [`docs/PX4实链验证清单.md`](../../docs/PX4实链验证清单.md)
   §7.3（拆桨、RC 兜底、预检要求），与 SITL 装置不是同一条路径。

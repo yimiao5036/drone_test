@@ -62,9 +62,9 @@
 ### 工具（`tools/`）
 
 - [`../tools/README.md`](../tools/README.md)：**工具总索引**（C++ 探针、SITL 装置、离线分析、标定与证据目录）
-- [`../tools/sitl_harness.md`](../tools/sitl_harness.md)：**SITL 验收装置**（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序；`stack`/`app`/`smoke`/`stop`/`status`）
-- [`../tools/px4_link_smoke.md`](../tools/px4_link_smoke.md)：PX4 串口冒烟/SITL 分级测试（G1~G3、G4 台架）
-- [`../tools/PX4_SITL分级测试.md`](../tools/PX4_SITL分级测试.md)：分级测试实测记录
+- [`../tools/sitl/sitl_harness.md`](../tools/sitl/sitl_harness.md)：**SITL 验收装置**（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序；`stack`/`app`/`smoke`/`stop`/`status`）
+- [`../tools/probes/px4_link_smoke.md`](../tools/probes/px4_link_smoke.md)：PX4 串口冒烟/SITL 分级测试（G1~G3、G4 台架）
+- [`../tools/probes/PX4_SITL分级测试.md`](../tools/probes/PX4_SITL分级测试.md)：分级测试实测记录
 
 ### 历史/归档
 
@@ -102,7 +102,7 @@
 | `src/config/` | `config/config.json` 注释、[`部署与打包.md`](部署与打包.md)、[`开发进度.md`](开发进度.md) |
 | `src/application/` | [`项目总览与数据流.md`](项目总览与数据流.md)、[`开发进度.md`](开发进度.md) |
 | `tests/` 用例数变化 | 本文件「当前基线」+ [`开发进度.md`](开发进度.md)「当前验证基线」 |
-| `tools/` | 对应 `tools/*.md`；涉及部署/接入时加 [`部署与打包.md`](部署与打包.md)、[`新增设备接入指南.md`](新增设备接入指南.md) |
+| `tools/` | [`../tools/README.md`](../tools/README.md) 及对应工具文档（`tools/**/*.md`）；涉及部署/接入时加 [`部署与打包.md`](部署与打包.md)、[`新增设备接入指南.md`](新增设备接入指南.md) |
 
 **里程碑/行为变化**：更新 [`开发进度.md`](开发进度.md) 的当前状态，并在
 [`开发历史.md`](开发历史.md) 顶部追加一条带日期的记录。历史文件只追加，不重排。

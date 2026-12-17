@@ -152,11 +152,11 @@ cd tools/web平台 && npm run dev
 
 常用验证与诊断工具：
 
-- [`tools/sitl_harness.sh`](tools/sitl_harness.md)：SITL 验收装置（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序，子命令 `stack`/`app`/`smoke`/`stop`/`status`）
-- [`px4_link_smoke`](tools/px4_link_smoke.md)：PX4 串口冒烟 / SITL 分级测试（G4 拆桨台架 `--bench-stage4-controller --bench-ack-props-off`）
-- `video_latency_probe`：视频链路延迟探针
-- `tools/visual_log_report.py`：视觉与控制律遥测 CSV（`*_visual.csv`）离线分析脚本
-- `tools/*.py`：地面站 TIMESYNC / 目标发送测试、`assignment_sitl.py` 任务分配验收
+- [`tools/sitl/sitl_harness.sh`](tools/sitl/sitl_harness.md)：SITL 验收装置（PX4 SITL + PTY 桥 + GCS 心跳 + 生产程序，子命令 `stack`/`app`/`smoke`/`webgcs`/`stop`/`status`）
+- [`px4_link_smoke`](tools/probes/px4_link_smoke.md)：PX4 串口冒烟 / SITL 分级测试（G4 拆桨台架 `--bench-stage4-controller --bench-ack-props-off`）
+- `video_latency_probe`：视频链路延迟探针（文档见 [`tools/probes/video_latency_probe.md`](tools/probes/video_latency_probe.md)）
+- `tools/analysis/visual_log_report.py`：视觉与控制律遥测 CSV（`*_visual.csv`）离线分析脚本
+- [`tools/README.md`](tools/README.md)：完整工具索引（`probes/`、`sitl/`、`gcs/`、`analysis/`、`evidence/`、`camera_calibration/`）
 
 ## 文档入口
 

@@ -2,8 +2,8 @@
 """视觉与控制律遥测 CSV 离线分析脚本（纯 stdlib）。
 
 用法：
-  python3 tools/visual_log_report.py logs/0013_20261204_114248_visual.csv
-  python3 tools/visual_log_report.py logs/0013_20261204_114248_visual.csv --window 5
+  python3 tools/analysis/visual_log_report.py logs/0013_20261204_114248_visual.csv
+  python3 tools/analysis/visual_log_report.py logs/0013_20261204_114248_visual.csv --window 5
 """
 from __future__ import annotations
 

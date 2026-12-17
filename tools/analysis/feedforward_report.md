@@ -23,7 +23,7 @@
 ./build/px4_link_smoke --config config/px4_sitl.json --duration 90 \
   --sitl-stage4-feedforward --feedforward --tune-csv logs/ff_on.csv
 
-python3 tools/feedforward_report.py logs/ff_off.csv logs/ff_on.csv
+python3 tools/analysis/feedforward_report.py logs/ff_off.csv logs/ff_on.csv
 ```
 
 **每次运行前必须重启 PX4 SITL（干净会话）**：目标坐标为 Home 相对绝对坐标，

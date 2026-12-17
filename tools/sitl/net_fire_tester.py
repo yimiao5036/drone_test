@@ -3,14 +3,14 @@
 
 用法示例（SITL/台架；带桨绝对禁止）：
   # 正常发射：落地且未解锁时受理，观察 65017 ACCEPTED → COMPLETED
-  python3 tools/net_fire_tester.py --connection udpin:0.0.0.0:14550 \
+  python3 tools/sitl/net_fire_tester.py --connection udpin:0.0.0.0:14550 \
       --aircraft-system 1 --aircraft-component 25 --command-id 1
 
   # 负向测试：不置确认位（预期 REJECTED/CONFIRMATION_MISSING）
-  python3 tools/net_fire_tester.py ... --no-confirm
+  python3 tools/sitl/net_fire_tester.py ... --no-confirm
 
   # 重复帧幂等测试：同一 command_id 连发 3 次（预期仅首次受理）
-  python3 tools/net_fire_tester.py ... --repeat 3 --repeat-interval 0.5
+  python3 tools/sitl/net_fire_tester.py ... --repeat 3 --repeat-interval 0.5
 
 协议（V2_EXTENSION 短帧，payload 55 字节，地址 50/51 双字段必须匹配目标飞机）：
   65016 NET_FIRE：0=version(u8) 1=command_id(u32 LE) 5=flags(u8) 50=sys 51=comp 54=marker(1)

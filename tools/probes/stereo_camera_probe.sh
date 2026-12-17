@@ -9,7 +9,7 @@
 #   5) 目标档位抓帧存图（SBS 判读 + 画质检查）
 #
 # 依赖：v4l-utils 与 usbutils（sudo apt install -y v4l-utils usbutils）；python3 或 ffmpeg 可选（用于拆分抓帧）
-# 用法：bash tools/stereo_camera_probe.sh [输出根目录=.]
+# 用法：bash tools/probes/stereo_camera_probe.sh [输出根目录=.]
 #       可用 DEV=/dev/videoN 环境变量指定探测节点（默认取第一个采集节点）
 # 注意：运行期间确保没有其他进程占用相机节点；脚本每步失败仅记录不中断。
 #

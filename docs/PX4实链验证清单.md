@@ -24,7 +24,7 @@
 | 2 | 权限：当前用户在 `dialout` 组 | `groups \| grep dialout` | |
 | 3 | 串口未被系统控制台占用 | `sudo lsof /dev/ttyS1`；`systemctl status serial-getty@ttyS1` | |
 | 4 | 配置：`px4.serial.device=/dev/ttyS1`、**921600**（2026-11-17 起，原 115200；PX4 侧对应串口须同步）、`firmware_version` 与实际一致 | `config/config.json` | |
-| 5 | 硬件安全：**拆螺旋桨**、TTL 电平兼容、共地 | 见 `tools/px4_link_smoke.md` §4.3 | |
+| 5 | 硬件安全：**拆螺旋桨**、TTL 电平兼容、共地 | 见 `tools/probes/px4_link_smoke.md` §4.3 | |
 | 6 | PX4 上电（USB 或电池），GPS 天线接好 | PX4 指示灯正常 | |
 
 ## 1. 第 1 步：纯链路冒烟（独立于主程序，推荐先做）
@@ -34,7 +34,7 @@
 echo "退出码=$?"
 ```
 
-判读（完整列表见 `tools/px4_link_smoke.md` §5）：
+判读（完整列表见 `tools/probes/px4_link_smoke.md` §5）：
 
 | 项 | 期望 |
 |---|---|
@@ -44,7 +44,7 @@ echo "退出码=$?"
 | `[PASS] AUTOPILOT_VERSION 收到` | 固件版本可读 |
 | 其他遥测（ATTITUDE 等） | 缺项只记 WARN，不判基础链路失败 |
 
-不通过 → `tools/px4_link_smoke.md` §7 排查要点 + `docs/故障排查手册.md` 第 10 节。
+不通过 → `tools/probes/px4_link_smoke.md` §7 排查要点 + `docs/故障排查手册.md` 第 10 节。
 
 ## 2. 第 2 步：主程序实链（只读，逐条对照启动日志与摘要）
 
@@ -128,7 +128,7 @@ echo "退出码=$?"
 | 现象 | 去处 |
 |---|---|
 | 串口打不开/被占用 | `docs/故障排查手册.md` 第 10.1/10.2 节 |
-| 打开但无心跳 | 同上 10.3 + `tools/px4_link_smoke.md` §7 |
+| 打开但无心跳 | 同上 10.3 + `tools/probes/px4_link_smoke.md` §7 |
 | 心跳超时告警 | `docs/故障排查手册.md` 第 14 节 |
 | 状态机停留自检 | `docs/故障排查手册.md` 第 13 节 + §4 判定表 |
 | 目标估计等待 EKF 锚点 | `docs/故障排查手册.md` 第 12 节 |
@@ -151,23 +151,23 @@ echo "退出码=$?"
 | 门禁 | 命令（构建目录内） | 通过标准 | 状态 |
 |---|---|---|---|
 | G1 回归 | 第 0~3D 分阶段原样复跑（`--sitl-zero-velocity` … `--sitl-offboard-loss`） | 全部 PASS（退出码 0） | ✅ 2026-10-14（WSL2，七级全 PASS） |
-| G2 执行层 | `./px4_link_smoke --config config/px4_sitl.json --duration 90 --sitl-stage4-controller` | 报告全 PASS（零速漂移/阶跃斜率/停发刹车/退出时延/降落上锁） | ✅ 2026-10-14（WSL2，全 PASS；实测值回填 `tools/PX4_SITL分级测试.md` §12.1）。**2026-10-22 新 ACK 时序回归 PASS**：零速漂移 0.0507m、斜率 2m/s²、稳态 1.87575m/s、COAST 过零 1600ms、IDLE→退出 Offboard 1799ms；证据 `tools/sitl_evidence/stage4_controller_20261022.log` |
-| G3 全链 | `./px4_link_smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-mission` | 报告全 PASS（迁移序列 S5→S6→S7→回退、交接连续、备份接管、围栏钳制、模式停发 ≤200ms） | ✅ 2026-10-14（WSL2，全 PASS；环境前置条件见 `tools/px4_link_smoke.md` §2.2）。**2026-10-22 新 ACK 时序回归 PASS**：迁移 0→1→2→5→6→7→5、交接缝 201ms、切非 Offboard 停发 21ms；证据 `tools/sitl_evidence/stage4_mission_20261022.log`。**2026-10-28 复测 PASS（干净起始）**：迁移 `0→1→2→5→6→7→5`、报告结论「stage4-mission 全链门禁通过」。同日另一次复跑（上一段 SITL 会话未 `stop` 直接接续）出现悬停窗口/包线假失败（相对高度 1.347m、`[FAIL] 飞行未触发高度/漂移安全回收`），`stop` 后复跑即 PASS；**场景之间必须 `stop`**，判为会话卫生问题而非回归；证据 `tools/sitl_evidence/g5_prep_20261028/` |
+| G2 执行层 | `./px4_link_smoke --config config/px4_sitl.json --duration 90 --sitl-stage4-controller` | 报告全 PASS（零速漂移/阶跃斜率/停发刹车/退出时延/降落上锁） | ✅ 2026-10-14（WSL2，全 PASS；实测值回填 `tools/probes/PX4_SITL分级测试.md` §12.1）。**2026-10-22 新 ACK 时序回归 PASS**：零速漂移 0.0507m、斜率 2m/s²、稳态 1.87575m/s、COAST 过零 1600ms、IDLE→退出 Offboard 1799ms；证据 `tools/evidence/sitl/stage4_controller_20261022.log` |
+| G3 全链 | `./px4_link_smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-mission` | 报告全 PASS（迁移序列 S5→S6→S7→回退、交接连续、备份接管、围栏钳制、模式停发 ≤200ms） | ✅ 2026-10-14（WSL2，全 PASS；环境前置条件见 `tools/probes/px4_link_smoke.md` §2.2）。**2026-10-22 新 ACK 时序回归 PASS**：迁移 0→1→2→5→6→7→5、交接缝 201ms、切非 Offboard 停发 21ms；证据 `tools/evidence/sitl/stage4_mission_20261022.log`。**2026-10-28 复测 PASS（干净起始）**：迁移 `0→1→2→5→6→7→5`、报告结论「stage4-mission 全链门禁通过」。同日另一次复跑（上一段 SITL 会话未 `stop` 直接接续）出现悬停窗口/包线假失败（相对高度 1.347m、`[FAIL] 飞行未触发高度/漂移安全回收`），`stop` 后复跑即 PASS；**场景之间必须 `stop`**，判为会话卫生问题而非回归；证据 `tools/evidence/sitl/g5_prep_20261028/` |
 | P3 前馈专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 90 --sitl-stage4-feedforward [--feedforward]` | 前馈到达 PX4、S5 稳态滞后 A/B、包线/回收链安全 | ✅ 2026-10-19（WSL2）：FF off 滞后均值 1.391m / p95 1.492m；FF on 0.321m / 0.400m，p95 降低 73.2%；G3 以 FF=false 同步复跑全 PASS |
-| S11~S14 返航专项（非门禁） | `./px4_link_smoke --config config/px4_sitl_return.json --duration 120 --sitl-stage4-return` | S9/S10 入口→发射→S12 返航 Home→S13 AUTO.LAND→S14 DISARM；包线/回收链安全 | ✅ 2026-10-19（WSL2 全 PASS）：状态机迁移 11 次/错误 0；最大相对高度 4.99m、北向 28.93m；S12 起始射程约 11.6m；证据 `tools/return_evidence/stage4_return_20261019.csv`。**2026-10-21 新 ACK 时序复跑 PASS**：187 触发 ACK 24ms → 保持 1.585s → 复位 → 复位 ACK 10ms；迁移 11 次/错误 0，无 S16；证据 `tools/return_evidence/stage4_return_20261021.csv`。**2026-10-22 报告自动断言 PASS**：触发/复位 ACK accepted，间隔 1596ms（reset_delay 1500ms，容差 500ms），无超时/多余；证据 `tools/return_evidence/stage4_return_20261022.csv`、`stage4_return_20261022_ack.log`。**2026-10-28 复测 PASS（干净起始，2 次）**：迁移 11 次/错误 0、187 触发与复位 ACK accepted、间隔 1607ms（与 10-22 的 1596ms 一致）。同日一次复跑（上一段会话未 `stop` 直接接续）未进入 S9/S10：逐拍日志显示 S7 启动后回退 S5、`射程=16.1185` 恒定在 `interception.max_range_m=8.0` 窗口外故不发 187，迁移 9 次；干净起始复跑即 PASS，判为**会话卫生问题、非代码回退**；证据 `tools/sitl_evidence/g5_prep_20261028/`（含失败用例与判读 README） |
-| 65020 主动返航专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-command` | S7 锁定后下发 65020 → 65021 `result=0`；不经 S9/S10；S12 位置设定值带 `USE_YAW` 且指向 Home；S12→S13→S14 | ✅ 2026-10-28（WSL2 全 PASS）：`command_id=1` → 65021 `result=0 reason=0 state=12`；返航航向样本 276 个（指向 Home）、迁移 8 次/错误 0；`65015 cancelled_by_gcs` 本场景按设计不发（无 65014 分配时 `PublishTakeoffAbortAck` 直接返回，该路径由单测覆盖）；证据 `tools/sitl_evidence/command_fence_20261028/` |
+| S11~S14 返航专项（非门禁） | `./px4_link_smoke --config config/px4_sitl_return.json --duration 120 --sitl-stage4-return` | S9/S10 入口→发射→S12 返航 Home→S13 AUTO.LAND→S14 DISARM；包线/回收链安全 | ✅ 2026-10-19（WSL2 全 PASS）：状态机迁移 11 次/错误 0；最大相对高度 4.99m、北向 28.93m；S12 起始射程约 11.6m；证据 `tools/evidence/return/stage4_return_20261019.csv`。**2026-10-21 新 ACK 时序复跑 PASS**：187 触发 ACK 24ms → 保持 1.585s → 复位 → 复位 ACK 10ms；迁移 11 次/错误 0，无 S16；证据 `tools/evidence/return/stage4_return_20261021.csv`。**2026-10-22 报告自动断言 PASS**：触发/复位 ACK accepted，间隔 1596ms（reset_delay 1500ms，容差 500ms），无超时/多余；证据 `tools/evidence/return/stage4_return_20261022.csv`、`stage4_return_20261022_ack.log`。**2026-10-28 复测 PASS（干净起始，2 次）**：迁移 11 次/错误 0、187 触发与复位 ACK accepted、间隔 1607ms（与 10-22 的 1596ms 一致）。同日一次复跑（上一段会话未 `stop` 直接接续）未进入 S9/S10：逐拍日志显示 S7 启动后回退 S5、`射程=16.1185` 恒定在 `interception.max_range_m=8.0` 窗口外故不发 187，迁移 9 次；干净起始复跑即 PASS，判为**会话卫生问题、非代码回退**；证据 `tools/evidence/sitl/g5_prep_20261028/`（含失败用例与判读 README） |
+| 65020 主动返航专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-command` | S7 锁定后下发 65020 → 65021 `result=0`；不经 S9/S10；S12 位置设定值带 `USE_YAW` 且指向 Home；S12→S13→S14 | ✅ 2026-10-28（WSL2 全 PASS）：`command_id=1` → 65021 `result=0 reason=0 state=12`；返航航向样本 276 个（指向 Home）、迁移 8 次/错误 0；`65015 cancelled_by_gcs` 本场景按设计不发（无 65014 分配时 `PublishTakeoffAbortAck` 直接返回，该路径由单测覆盖）；证据 `tools/evidence/sitl/command_fence_20261028/` |
 | 65018 围栏专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 120 --sitl-stage4-fence` | 注入方形区域 → 65019 上报 `VIOLATED`；位置设定值被钳在区域半径内；S12→S13→S14 | ✅ 2026-10-28（WSL2 全 PASS）：区域 `zone=21/1` 半径 20m、注入时局部 N=22.31m，65019 `VIOLATED` 距边界 −3.88m 持续 901ms；最大设定值模长 18.98m ≤ 20m；迁移 8 次/错误 0；证据同上目录 |
-| 65014+65020 中止回执专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-command-assigned` | 预置「已接受分配」后下发 65020 → 65021 `result=0` **且 65015 `reason=12 cancelled_by_gcs` 必发**；S12→S13→S14；不经 S9/S10 | ✅ 2026-10-28（WSL2 全 PASS）：`command_id=1`，65021 接受=是、65015 cancelled=是，迁移 8 次/错误 0；证据 `tools/sitl_evidence/command_fence_20261028/stage4_command_assigned_20261028_pass.log` |
-| 65018 land 降落专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-land` | 注入 action=land 区域 → 65019 `VIOLATED` 后**直接进 S13**（不得经过 S12）→ S14 上锁 | ✅ 2026-10-28（WSL2 PASS）：首次越界 `距边界=-3.97m`，状态机 `7→13→14` 无 S12 停留，迁移 7 次/错误 0；证据 `tools/sitl_evidence/command_fence_20261028/stage4_fence_land_20261028_pass.log` |
-| 65018 高度带专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-altitude` | 水平距边界 76m（在区内）+ 相对高度 1.0m 低于下界 2m → 65019 `VIOLATED` → S12→S13→S14 | ✅ 2026-10-28（WSL2 PASS）：首次越界 `距边界=76.38m`、`高度=1.04m<2m`，爬升 5.02m 后顺利完成返航，迁移 8 次/错误 0；证据 `tools/sitl_evidence/command_fence_20261028/stage4_fence_altitude_20261028_pass.log` |
+| 65014+65020 中止回执专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-command-assigned` | 预置「已接受分配」后下发 65020 → 65021 `result=0` **且 65015 `reason=12 cancelled_by_gcs` 必发**；S12→S13→S14；不经 S9/S10 | ✅ 2026-10-28（WSL2 全 PASS）：`command_id=1`，65021 接受=是、65015 cancelled=是，迁移 8 次/错误 0；证据 `tools/evidence/sitl/command_fence_20261028/stage4_command_assigned_20261028_pass.log` |
+| 65018 land 降落专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-land` | 注入 action=land 区域 → 65019 `VIOLATED` 后**直接进 S13**（不得经过 S12）→ S14 上锁 | ✅ 2026-10-28（WSL2 PASS）：首次越界 `距边界=-3.97m`，状态机 `7→13→14` 无 S12 停留，迁移 7 次/错误 0；证据 `tools/evidence/sitl/command_fence_20261028/stage4_fence_land_20261028_pass.log` |
+| 65018 高度带专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-altitude` | 水平距边界 76m（在区内）+ 相对高度 1.0m 低于下界 2m → 65019 `VIOLATED` → S12→S13→S14 | ✅ 2026-10-28（WSL2 PASS）：首次越界 `距边界=76.38m`、`高度=1.04m<2m`，爬升 5.02m 后顺利完成返航，迁移 8 次/错误 0；证据 `tools/evidence/sitl/command_fence_20261028/stage4_fence_altitude_20261028_pass.log` |
 | 65018 hold 保持专项（非门禁） | `./px4_link_smoke --config config/px4_sitl.json --duration 150 --sitl-stage4-fence-hold` | 注入 action=hold 区域 → 65019 `VIOLATED` 后**观察窗内不中止**、设定点停在区内且不追目标；随后 65020 收尾走 S12→S13→S14 | ✅ 2026-10-28（WSL2 全 PASS）：观察窗 2500ms 内 `state=7`，hold 区内设定点 38 帧、离目标最近 21.03m、最大设定值模长 18.97m；诊断偏差 6.88m（控制器按 margin 回拉，属正常）；证据同目录 |
 
 SITL 门禁运行环境（2026-10-14 建立）：本机 WSL2 Ubuntu 24.04（`~/PX4-Autopilot`
 v1.17.0 + Gazebo Harmonic 8.15 + `~/drone_test` 构建）；启动命令与前置条件见
-`tools/px4_link_smoke.md` §2.2 末节。仿真机（192.168.31.209，v1.18-beta 主线 +
+`tools/probes/px4_link_smoke.md` §2.2 末节。仿真机（192.168.31.209，v1.18-beta 主线 +
 老 CPU 达不到实时）已弃用——EKF2 卡假位置/无航向参考系算力不足所致。
 
-判读与排查见 `tools/px4_link_smoke.md` §2.1/§2.2/§7；失败处置纪律：G2 起任一级出现
+判读与排查见 `tools/probes/px4_link_smoke.md` §2.1/§2.2/§7；失败处置纪律：G2 起任一级出现
 非预期位移、非预期 armed、PX4 failsafe 触发，按缺陷处理（systematic-debugging），
 禁止调参掩盖。
 
@@ -177,7 +177,7 @@ v1.17.0 + Gazebo Harmonic 8.15 + `~/drone_test` 构建）；启动命令与前�
 |---|---|---|---|
 | 1 | G0~G4 全部通过 | 本文件 §7.1/§7.3 + `docs/开发进度.md` | ✅ 2026-10-28（G0 单测 604/604；G1~G3 SITL 全 PASS；G4-1~G4-5 全绿） |
 | 2 | 双目测距卷尺级精度验收 + fxB 绝对精度对齐 | 独立测试工程结论回填 | 🟡 调试期非阻塞（**2026-10-29 维护者裁决**：双目现在可用，不需要很高精度）。现状：室外 <8m 近距有效占比 99.2%（2026-10-20）；卷尺级/fxB 对齐未做，误差会让 S7 的 `d_exp=6m` 实际落在 5~7m 量级、S9 射程判据同量级偏差。**转正式打靶前必须复核** |
-| 3 | 控制律参数整定完成（非占位值：heading.gain / vertical.vz_gain / distance PID） | SITL/回放整定记录 | ✅ 2026-10-14（SITL `--sitl-stage4-tune` 五轮整定，全指标达标；终值 heading.gain=0.9、vz_gain=0.1、distance 0.5/0.05/0.1；证据见 `tools/tune_evidence/`；`d_exp` 已于 2026-11-30 定为 4.0m） |
+| 3 | 控制律参数整定完成（非占位值：heading.gain / vertical.vz_gain / distance PID） | SITL/回放整定记录 | ✅ 2026-10-14（SITL `--sitl-stage4-tune` 五轮整定，全指标达标；终值 heading.gain=0.9、vz_gain=0.1、distance 0.5/0.05/0.1；证据见 `tools/evidence/tune/`；`d_exp` 已于 2026-11-30 定为 4.0m） |
 | 4 | 相机安装外参标定（消除全 0 准直假设，`target_estimator.visual.mount_*`） | 标定参数入库 | 🟡 调试期非阻塞（**2026-10-29 维护者裁决**：双目非固定安装、正在调试，平视向前即满足）。当前 `mount_*` 全 0 = 光轴与机体 +X 重合；双目架改动后若出现系统性左右偏，再补标定 |
 | 5 | 围栏参数按试飞场地冻结（`controller.max_radius_m/max_altitude_m`） | **改为场次操作** | 🟡 已由地面站接管（2026-10-29 维护者裁决）：每场起飞前在 Web「共享区域」划多边形 → `65018` 下发 → 机载 `config/zone.json` 缓存并自治执行；**同日傍晚圆形兜底围栏（100m/30m）已按维护者要求删除**，围栏只有多边形一种，无区域时不做几何钳制（靠 65019 `no_zone` 观测 + PX4 侧参数兜底），`fence.enabled` 默认改为开启 |
 | 6 | 室外实链只读验证通过（状态机越自检、NED 观测正常） | 本文件 §4/§6 回填 | ✅ 2026-10-15（SELF_CHECK→READY 两会话复现；目标 UPDATE→估计器出 NED→GPS_APPROACH；Home 漂移对照坐实 PX4/GNSS 侧行为；链路余量无超时。双目 0% 已于 2026-10-20 定位为超出 ≈7.95m 量程，<8m 近距有效占比 99.2%；卷尺级精度仍待验收。Web 地图视野修复待复核） |
@@ -198,9 +198,9 @@ v1.17.0 + Gazebo Harmonic 8.15 + `~/drone_test` 构建）；启动命令与前�
 | 序 | 项 | 环境 | 通过标准 | 状态 |
 |---|---|---|---|---|
 | G4-1 | ARM/Offboard 流程（真实 PX4 + 机体，卸桨） | 台架 | 模式/上锁序列与 SITL 一致，电机仅怠速级响应 | ✅ 2026-10-21（自动序列通过；现场确认电机仅怠速） |
-| G4-2 | 电机输出方向（位置/速度意图小量激励） | 台架 | 方向正确、无反转 | ✅ 2026-10-28（维护者确认：**遥控器成功飞行**，电机转向/位置正确、无反转；2026-10-21 台架四向设定值方向全部正确）。判读方法见 `tools/px4_link_smoke.md` §2.5 |
+| G4-2 | 电机输出方向（位置/速度意图小量激励） | 台架 | 方向正确、无反转 | ✅ 2026-10-28（维护者确认：**遥控器成功飞行**，电机转向/位置正确、无反转；2026-10-21 台架四向设定值方向全部正确）。判读方法见 `tools/probes/px4_link_smoke.md` §2.5 |
 | G4-3 | 捕网 PWM 行程/方向与 ACK/保持时序（DO_SET_ACTUATOR 触发/复位） | 台架 | 机构到位、方向正确；PX4 侧通道/功能/映射已确认（2026-10-21：MAIN5 = `Peripheral via Actuator Set 1`，`PWM_MAIN_MIN5=1000` / `PWM_MAIN_MAX5=2000` / `PWM_MAIN_DIS5=1500`、`Rev Range=off`（2026-10-28 实测校准）；机载 `net_channel=1`，只发归一化 -0.7/0.0）；**时序**：187 触发 ACK accepted → 保持 `reset_delay`（**2026-10-23 冻结 1.5s**）→ 自动发复位行程 → 复位 ACK accepted → `reset_settle` 后回 Ready；ACK 超时/断连时执行器进入故障（日志 ERROR、状态机 S16/bit4、取消待发命令、不补发复位） | ✅ 2026-10-23 机制与参数冻结（维护者裁决：舵机式机构、纯 PWM 驱动，行程由归一化量→PWM 映射决定，无需专项台架；发射方向与机头一致，有效射程 = 双目测距极限 ≤8m，`interception.max_range_m=8.0`）。**实物发射有效性**转为 G5 前实机观察项，不阻塞控制门禁；自动模式仍不得触发（`interception.enabled=false`）。**2026-10-28 拆桨台架实测**：MAIN5 参数 `Minimum=1000 / Maximum=2000 / Disarmed=1500 / Rev Range=off`，地面站发 65016 后 `actuator_outputs` 实测 **1500→1150（保持 1.5s）→1500µs**、舵机行程到位；此前误配 `Minimum=1500 / Maximum=1150`（顺序反且非 1000/2000）时待机落 **1325**、触发只到 **1448**（约 15% 行程），机构不动 |
-| G4-5 | 地面站直控捕网发射（65016/65017）：本地副本 `gcs_fire_enabled=true` 启动正式程序，用 `tools/net_fire_tester.py` 发 65016 | 台架（**拆桨**） | 落地且未解锁时回 65017 `ACCEPTED→COMPLETED`；解锁/未落地/无确认位分别回 `ARMED`/`NOT_LANDED`/`CONFIRMATION_MISSING`；同一 `command_id` 重发只受理一次；舵机行程正常 | ✅ 2026-10-28 拆桨台架实跑通过：地面站发 65016（落地、未解锁）→ 65017 `ACCEPTED` → 187 触发 `norm=-0.70` → 保持 1.5s → 复位 `norm=0.00` → `COMPLETED`；`actuator_outputs` 实测 1500→1150→1500、舵机到位。负向用例（`ARMED`/`NOT_LANDED`/`CONFIRMATION_MISSING`/`DUPLICATE`/`NO_REMAINING_SHOTS`/`FLIGHT_STATE_STALE`）待补录。**证据日志 `0068_20261028_144754.log`**：65016 收帧 14:48:23.114 → 187 触发 ACK 14:48:23.141（27ms）→ 复位入队 14:48:24.651 → 复位 ACK 14:48:24.664 → `发射周期完成` 14:48:24.671（保持 1.510s）；会话 `accepted=1 rejected=0`，同日志 `飞行控制器停止: setpoint_count=0 rejected_intent_count=0` 证明全程零飞行控制输出（观测） |
+| G4-5 | 地面站直控捕网发射（65016/65017）：本地副本 `gcs_fire_enabled=true` 启动正式程序，用 `tools/sitl/net_fire_tester.py` 发 65016 | 台架（**拆桨**） | 落地且未解锁时回 65017 `ACCEPTED→COMPLETED`；解锁/未落地/无确认位分别回 `ARMED`/`NOT_LANDED`/`CONFIRMATION_MISSING`；同一 `command_id` 重发只受理一次；舵机行程正常 | ✅ 2026-10-28 拆桨台架实跑通过：地面站发 65016（落地、未解锁）→ 65017 `ACCEPTED` → 187 触发 `norm=-0.70` → 保持 1.5s → 复位 `norm=0.00` → `COMPLETED`；`actuator_outputs` 实测 1500→1150→1500、舵机到位。负向用例（`ARMED`/`NOT_LANDED`/`CONFIRMATION_MISSING`/`DUPLICATE`/`NO_REMAINING_SHOTS`/`FLIGHT_STATE_STALE`）待补录。**证据日志 `0068_20261028_144754.log`**：65016 收帧 14:48:23.114 → 187 触发 ACK 14:48:23.141（27ms）→ 复位入队 14:48:24.651 → 复位 ACK 14:48:24.664 → `发射周期完成` 14:48:24.671（保持 1.510s）；会话 `accepted=1 rejected=0`，同日志 `飞行控制器停止: setpoint_count=0 rejected_intent_count=0` 证明全程零飞行控制输出（观测） |
 | G4-4 | 断链失控保护（拔串口/停 setpoint） | 台架 | 停发/上锁符合预期（机载侧：停意图/关串口/心跳停止/刷盘；PX4 failsafe 归飞控配置） | ✅ 2026-10-21 机载侧：停 setpoint 分支（COAST/IDLE、退出 Offboard 1972ms、DISARM）+ 拔串口分支（停意图/关串口/心跳停止/刷盘/退出码4）；PX4 failsafe 不在机载软件判定范围 |
 | G5-1 | 室外飞行科目（低空低速、RC 兜底） | 室外 | 科目与前置条件见 **§7.5**（P1~P7 前置 + G5-1a~1i 科目；a~d+f+g 全绿即通过） | 🟡 2026-10-28 清单冻结；**实机已飞多个场次**（10-28 遥控 / 10-30 自动起飞 / 11-17 完整架次），尚无全绿判定记录 |
 
@@ -232,7 +232,7 @@ echo "退出码=$?"
   ACK 超时应看到执行器故障日志与状态机 S16（bit4），且不再补发复位；
 - 安全：预检必须 landed+disarmed；离地硬判据为 `landed=false` 持续 1s 且本地
   上升 >0.25m；本地位置漂移只作诊断（GNSS/EKF 游走可达米级）；
-- 详细步骤、报告字段与退出码见 `tools/px4_link_smoke.md` §2.5。
+- 详细步骤、报告字段与退出码见 `tools/probes/px4_link_smoke.md` §2.5。
 
 **2026-10-21 台架尝试记录**：
 
@@ -284,12 +284,12 @@ echo "退出码=$?"
 | 4 | 176 超时/ACK 拒绝、400 超时/ACK 拒绝 | 中止、保持地面/上锁、65015 aborted | ✅ 2026-10-22（176 超时、400 超时、400 ACK 拒绝、PX4 GCS 丢失外部失效；176 ACK 拒绝无法单点注入，单测覆盖） |
 | 5 | bootstrap 超时 | 控制器停流回 IDLE、状态机中止 | ⚠️ 结构性不可达：配置校验要求 `bootstrap_timeout > lead+mode+arm`，S3 模式/解锁超时总是先触发；S3 中止后控制器 BOOTSTRAP→IDLE 已在 4a/4b 观测 |
 | 6 | 起飞前取消 / 起飞后取消 | 前者回 READY；后者 S12→S13→S14 | ✅ 2026-10-22（起飞前取消补齐 DISARM 竞态） |
-| 7 | 目标等待超时 / 目标丢失超时 | 目标失效期间**原地保持**（65013 bit5、PX4 不退出 Offboard），10s 看门狗 → 65015 aborted → S12 由机载位置返航（不再由 PX4 RTL 抢先） | ✅ 2026-10-22 新语义复跑：7b 保持 10009ms→`target_lost`→S12 爬 5m→返航→S13/S14；7a 保持 10009ms→`target_wait_timeout`→S12；保持期间无 COAST、PX4 无 RTL；证据 `tools/sitl_evidence/assignment_hold_20261022/` |
+| 7 | 目标等待超时 / 目标丢失超时 | 目标失效期间**原地保持**（65013 bit5、PX4 不退出 Offboard），10s 看门狗 → 65015 aborted → S12 由机载位置返航（不再由 PX4 RTL 抢先） | ✅ 2026-10-22 新语义复跑：7b 保持 10009ms→`target_lost`→S12 爬 5m→返航→S13/S14；7a 保持 10009ms→`target_wait_timeout`→S12；保持期间无 COAST、PX4 无 RTL；证据 `tools/evidence/sitl/assignment_hold_20261022/` |
 | 8 | 低电 / 电池遥测失效 | S12，不走 PX4 RTL；遥测失效立即中止 | ✅ 2026-10-22（修复 BAT_LOW_THR 量纲） |
 | 9 | 中止后清理 | 无残留 setpoint、无重试、无重复 ARM | ✅ 2026-10-22 |
-| 10 | 回归 | G2/G3/stage4-return 仍 PASS | ✅ 2026-10-22（stage4-return 工具侧已修 S5 入口）。**保持改造后复跑**：G3 迁移 0→1→2→5→6→7→5、S5 引导 `reason=7`、交接缝 201ms；stage4-return 187 间隔 1609ms、迁移 11 次/错误 0；证据 `tools/sitl_evidence/assignment_hold_20261022/regression_*` |
+| 10 | 回归 | G2/G3/stage4-return 仍 PASS | ✅ 2026-10-22（stage4-return 工具侧已修 S5 入口）。**保持改造后复跑**：G3 迁移 0→1→2→5→6→7→5、S5 引导 `reason=7`、交接缝 201ms；stage4-return 187 间隔 1609ms、迁移 11 次/错误 0；证据 `tools/evidence/sitl/assignment_hold_20261022/regression_*` |
 
-**证据**：`tools/sitl_evidence/assignment_20261022/`（场景→日志映射、运行步骤、
+**证据**：`tools/evidence/sitl/assignment_20261022/`（场景→日志映射、运行步骤、
 发现与修复见该目录 `README.md`）。
 
 **2026-10-22 设计决策：S5 目标失效原地保持（替代“停发交 PX4”）**：专项实跑
@@ -301,7 +301,7 @@ PX4 当前局部位置、无前馈、10Hz、原因码 9、65013 bit5；累计上
 `takeoff.target_hold_max_ms` 默认 60s），使 PX4 全程留在 Offboard，看门狗
 到点后由 S12 接管返航。**2026-10-22 同日按新语义复跑通过**（7a/7b：保持
 10009ms、期间无 COAST、PX4 无 RTL、S12 机载 5m 返航后 S13/S14；证据
-`tools/sitl_evidence/assignment_hold_20261022/`）。单测覆盖保持目标/无前馈/
+`tools/evidence/sitl/assignment_hold_20261022/`）。单测覆盖保持目标/无前馈/
 10Hz 续流、3 拍恢复迟滞、只读运行不保持、局部位置无效回落、累计上限两条回执路径
 与“引导期间不因累计中止”。
 
@@ -332,21 +332,21 @@ PX4 当前局部位置、无前馈、10Hz、原因码 9、65013 bit5；累计上
 
 ```bash
 # SITL 全流程（WSL2；一次干净启动）：
-python3 tools/sitl_pty_bridge.py          # 终端1：PTY 桥，保持运行
-bash tools/sitl_restart.sh                # 终端2：PX4 SITL + GCS 心跳 + 机载
-python3 tools/assignment_sitl.py --connection /tmp/gcs_test \
+python3 tools/sitl/sitl_pty_bridge.py          # 终端1：PTY 桥，保持运行
+bash tools/sitl/sitl_restart.sh                # 终端2：PX4 SITL + GCS 心跳 + 机载
+python3 tools/sitl/assignment_sitl.py --connection /tmp/gcs_test \
   --aircraft-system 1 --aircraft-component 25 \
   --assignment-id 1 --target-id 7 --interceptor-type 25 \
   --send-target --target-latitude <Home+20m 纬度> --target-longitude <Home 经度> \
   --target-altitude-m 2.0 --duration 45
 
 # 取消 / 不授权（负向）
-python3 tools/assignment_sitl.py --assignment-id 1 --cancel
-python3 tools/assignment_sitl.py --assignment-id 1 --no-grant
+python3 tools/sitl/assignment_sitl.py --assignment-id 1 --cancel
+python3 tools/sitl/assignment_sitl.py --assignment-id 1 --no-grant
 # 定时取消（起飞前/后）：800ms 或 15000ms 后切 flags.bit1
-python3 tools/assignment_sitl.py ... --cancel-after-ms 15000
+python3 tools/sitl/assignment_sitl.py ... --cancel-after-ms 15000
 # 目标丢失：先发 65010，15s 后停止
-python3 tools/assignment_sitl.py ... --send-target --stop-target-after-ms 15000
+python3 tools/sitl/assignment_sitl.py ... --send-target --stop-target-after-ms 15000
 ```
 
 `sitl_restart.sh` 启动的机载使用 `config/px4_sitl_assignment.json`
@@ -382,7 +382,7 @@ G5 原定是**第一次真机室外飞行**，已于 2026-10-28（遥控）/ 10-
 | P4 | PX4 | `SDLOG_MODE=2`（启动即记到关机）；`COM_DISARM_PRFLT` 默认 10s；PX4 自带栅栏不启用（由机载多边形围栏接管） |
 | P5 | 环境 | 净空半径 ≥50m、无人群/电线；风速 ≤5 m/s、无降水；GPS `fix=3D` 且卫星 ≥12、`eph ≤1.0m` |
 | P6 | 兜底 | 遥控器全程手持：模式开关可切 Position/Stabilized，Kill 开关可用；地面站与机载链路心跳正常 |
-| P7 | 证据 | 机载日志（`build/logs/`）、PX4 ulog、地面站事件日志三方时间对齐；每科目单独归档到 `tools/sitl_evidence/g5_<日期>/` |
+| P7 | 证据 | 机载日志（`build/logs/`）、PX4 ulog、地面站事件日志三方时间对齐；每科目单独归档到 `tools/evidence/sitl/g5_<日期>/` |
 
 **A. 必做科目**（判定线：**a + b + c + d + f + g 全绿**即「复飞通过」；能起飞、能听懂指令、能自己回来、能守区域）
 
@@ -431,7 +431,7 @@ S9 射程窗口、187 发射。需 `interception.enabled=true` + `interception_d
 **安全红线**（与 §7.3 一致，复飞同样适用）：无桨不测；地面站看不到信号不起飞；
 RC 不在手不起飞；围栏未生效不起飞；第一场次必须低空（≤5m）且有人在旁可随时接管。
 
-**记录模板**（每科目一行，归档到 `tools/sitl_evidence/g5_<日期>/README.md`）：
+**记录模板**（每科目一行，归档到 `tools/evidence/sitl/g5_<日期>/README.md`）：
 
 ```text
 | 科目 | 时间 | 结果 | 关键证据（日志行/数值） | 备注 |

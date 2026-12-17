@@ -93,7 +93,7 @@ CHANGED_RULES = [
     ]),
     ("tests/", ["docs/README.md（当前基线）", "docs/开发进度.md"]),
     ("config/", ["docs/部署与打包.md", "docs/开发进度.md"]),
-    ("tools/", ["对应 tools/*.md", "docs/部署与打包.md", "docs/新增设备接入指南.md"]),
+    ("tools/", ["tools/README.md", "对应工具文档（tools/**/*.md）", "docs/部署与打包.md", "docs/新增设备接入指南.md"]),
 ]
 
 
@@ -129,8 +129,9 @@ def check_baseline(baseline: str) -> list[str]:
 
 
 def discover_link_targets() -> list[str]:
-    """自动发现全部当前有效文档（含根 README/AGENTS、docs/*.md、目录索引与 tools/*.md）。
-    docs/archive/ 下历史归档正文已冻结，仅检查 docs/archive/README.md。
+    """自动发现全部当前有效文档（含根 README/AGENTS、docs/*.md、目录索引与 tools 下有效文档）。
+    docs/archive/ 下历史归档正文已冻结，仅检查 docs/archive/README.md；
+    tools/ 下跳过本地未入库目录（web平台、camera_test_ok）与冻结的历史证据目录（evidence）。
     """
     targets: list[str] = ["README.md", "AGENTS.md"]
     docs_dir = ROOT / "docs"
@@ -142,7 +143,11 @@ def discover_link_targets() -> list[str]:
             targets.append(extra)
     tools_dir = ROOT / "tools"
     if tools_dir.exists():
-        for md in sorted(tools_dir.glob("*.md")):
+        skip_top = {"web平台", "camera_test_ok", "evidence"}
+        for md in sorted(tools_dir.rglob("*.md")):
+            rel = md.relative_to(tools_dir)
+            if rel.parts and rel.parts[0] in skip_top:
+                continue
             targets.append(md.relative_to(ROOT).as_posix())
     return targets
 

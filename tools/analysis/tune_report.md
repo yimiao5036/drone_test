@@ -6,7 +6,7 @@
 ## 用法
 
 ```bash
-python3 tools/tune_report.py logs/stage4_tune_<时间戳>.csv
+python3 tools/analysis/tune_report.py logs/stage4_tune_<时间戳>.csv
 # 退出码 0 = 全部指标达标；1 = 存在不达标项/数据缺失
 ```
 

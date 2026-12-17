@@ -3,9 +3,9 @@
 统计前馈样本与 S5 运动段最后 5s 的北向稳态滞后。纯 stdlib。
 
 用法：
-    python3 tools/feedforward_report.py <ff_off.csv> [ff_on.csv]
+    python3 tools/analysis/feedforward_report.py <ff_off.csv> [ff_on.csv]
 
-指标口径（与 tools/px4_link_smoke.md 的 P3 专项一致）：
+指标口径（与 tools/probes/px4_link_smoke.md 的 P3 专项一致）：
 - 只取 phase=feedforward_run 的行；
 - FF 样本：setpoint_ff_valid_mask 的 bit0（N 轴）置位的逐拍行；
 - 稳态滞后：运动段最后 5s 的 lag_north_m（目标北向 − 自机北向），
