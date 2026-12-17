@@ -45,6 +45,9 @@ struct CompositorConfig {
     std::vector<std::string> class_names{"UAV", "OBS"};
     /// 当前解码帧比最近检测帧领先超过该数量时清除旧框；25fps 下默认约 400ms。
     std::uint64_t max_detection_frame_lag = 10;
+    /// 绑定主目标距离标签独立时效（毫秒）：超过后即使帧序号仍相同，也按 D-- 展示，
+    /// 不让停更的旧有效距离在画面上继续显示成绿色已绑定。默认与 distance_stale=500ms 对齐。
+    std::uint64_t bound_distance_stale_ms = 500;
     bool collect_detailed_latency = true;  ///< 中间阶段延迟统计；false=只留ingress→标注输出链（探针首尾模式）
 };
 
@@ -75,9 +78,13 @@ public:
     /// 绑定检测结果输入主题（IYoloDetector::DetectionOutput()）。
     void SetDetectionInput(common::Topic<common::DetectionResult>& detection);
     /// 绑定追踪器平滑状态输入主题（VisualTargetMonitor::StatusOutput()，可选）。
-    /// 绑定且主目标处于 ACQUIRING/LOCKED（含 Coast 预测）时，优先绘制卡尔曼平滑框
-    /// 并按帧序差做轻度线性外推以消除图传异步跳步抖动；未锁定/未绑定时回退原始检测框。
+    /// 绑定且主目标处于 ACQUIRING/LOCKED（含 Coast 预测）时，绘制卡尔曼平滑主轨迹框
+    /// （实测红色：未绑定距离；实测绿色：同帧同框已绑定有效距离；预测洋红）。
+    /// 原始全部候选框以黄色 RAW 框保留，便于区分“检测到了但没被跟踪器选为主目标”。
     void SetVisualStatusInput(common::Topic<common::VisualTargetStatus>& status);
+    /// 绑定主目标距离输入主题（PrimaryTargetRangeBinder::BoundDistanceOutput()，可选）。
+    /// 仅在距离有效且与当前主轨迹同 track_id、同实测帧时，主框叠加已采用的 D 值并变绿。
+    void SetBoundDistanceInput(common::Topic<common::StereoTargetDistance>& distance);
 
     // ---- 输出 ----
     /// 标注帧输出主题：video::FrameHandle（NV12，叠加检测框/文字后）。

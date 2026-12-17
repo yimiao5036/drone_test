@@ -252,7 +252,8 @@ TEST_F(FrameCompositorTest, NewDetectionFrameReplacesHistoricalBoxes) {
     const std::size_t old_position = 30u * annotated.Info().hor_stride + 4u;
     const std::size_t new_position = 30u * annotated.Info().hor_stride + 40u;
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[old_position]), 128u);
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[new_position]), 82u);
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[new_position]), 173u)
+        << "原始候选框使用黄色 RAW 标识";
     configured_compositor.Stop();
 }
 
@@ -399,7 +400,8 @@ TEST_F(FrameCompositorTest,
 
     // 原始 YOLO 框放在左上 (4,4) 10x10；平滑主目标框在 (30,30) 10x10，
     // 速度 vx=+4 px/frame，帧序号=1。当前解码帧序号=3（领先 2 帧）→
-    // 外推中心应移至 (38,30)，框左上角在 (33,25)，原始 (4,4) 处不被绘制。
+    // 外推中心应移至 (38,30)，框左上角在 (33,25)；原始候选仍以黄框保留，
+    // 主轨迹以红框绘制，二者可区分。
     auto frame1 = source_pool_->Acquire();  // sequence=1
     auto frame2 = source_pool_->Acquire();  // sequence=2
     auto frame3 = source_pool_->Acquire();  // sequence=3
@@ -435,8 +437,8 @@ TEST_F(FrameCompositorTest,
     const auto& annotated = **msg;
     const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
     const std::size_t smooth_px = 25u * annotated.Info().hor_stride + 33u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
-        << "锁定平滑框有效时不应再画抖动的原始裸框";
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 173u)
+        << "原始候选框应保留并标为黄色 RAW，与主轨迹框区分";
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[smooth_px]), 82u)
         << "应绘制经卡尔曼平滑并按帧序差外推后的主目标框";
     compositor.Stop();
@@ -488,8 +490,8 @@ TEST_F(FrameCompositorTest,
     const auto& ann1 = **msg1;
     const std::size_t coast_box_px = 25u * ann1.Info().hor_stride + 25u;
     const std::size_t double_extrap_px = 25u * ann1.Info().hor_stride + 38u;
-    EXPECT_EQ(std::to_integer<unsigned char>(ann1.Data()[coast_box_px]), 82u)
-        << "Coast 框应直接绘制 KF 预测位置 (25,25)";
+    EXPECT_EQ(std::to_integer<unsigned char>(ann1.Data()[coast_box_px]), 200u)
+        << "Coast 预测框应以洋红绘制在 KF 预测位置 (25,25)";
     EXPECT_EQ(std::to_integer<unsigned char>(ann1.Data()[double_extrap_px]), 128u)
         << "Coast 期间不得再次按帧序差二次外推";
 
@@ -537,6 +539,137 @@ TEST_F(FrameCompositorTest,
     const auto& ann3 = **msg3;
     EXPECT_EQ(std::to_integer<unsigned char>(ann3.Data()[strided_box_px]), 128u)
         << "Stop/Start 重启后旧平滑框状态必须清空";
+    compositor.Stop();
+}
+
+TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndKeepsRawYellow) {
+    constexpr std::uint8_t kRawYellowY = 173u;
+    constexpr std::uint8_t kTrackGreenY = 145u;
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::DetectionResult> detections;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    common::Topic<common::StereoTargetDistance> bound_distance;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetDetectionInput(detections);
+    compositor.SetVisualStatusInput(visual_status);
+    compositor.SetBoundDistanceInput(bound_distance);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    auto frame = source_pool_->Acquire();
+    ASSERT_TRUE(frame.Valid());
+    const std::uint64_t seq = frame.Info().sequence;
+    std::memset(frame.Data(), 128, source_pool_->SlotSize());
+
+    common::DetectionResult raw;
+    raw.frame_sequence = seq;
+    raw.confidence = 0.7f;
+    raw.bbox_x = 4.f;
+    raw.bbox_y = 4.f;
+    raw.bbox_w = 10.f;
+    raw.bbox_h = 10.f;
+    (void)detections.Emplace(raw);
+
+    common::VisualTargetStatus st;
+    st.state = common::VisualTargetState::kLocked;
+    st.valid = true;
+    st.track_id = 3;
+    st.frame_sequence = seq;
+    st.observation_frame_sequence = seq;
+    st.center_pixel_x = 30.f;
+    st.center_pixel_y = 30.f;
+    st.bbox_w = 10.f;
+    st.bbox_h = 10.f;
+    st.confidence = 0.8f;
+    (void)visual_status.Emplace(st);
+
+    common::StereoTargetDistance dist;
+    dist.frame_sequence = seq;
+    dist.track_id = 3;
+    dist.valid = true;
+    dist.forward_distance_m = 2.4f;
+    dist.header.receive_time_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    (void)bound_distance.Emplace(dist);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame));
+    auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg.has_value());
+    const auto& annotated = **msg;
+    const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
+    const std::size_t primary_px = 25u * annotated.Info().hor_stride + 25u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), kRawYellowY);
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[primary_px]),
+              kTrackGreenY)
+        << "已绑定同帧同轨有效距离的主轨迹框应为绿色";
+    compositor.Stop();
+}
+
+TEST_F(FrameCompositorTest, StaleBoundDistanceDoesNotKeepTrackBoxGreen) {
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    config.bound_distance_stale_ms = 20;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    common::Topic<common::StereoTargetDistance> bound_distance;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetVisualStatusInput(visual_status);
+    compositor.SetBoundDistanceInput(bound_distance);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    auto frame = source_pool_->Acquire();
+    ASSERT_TRUE(frame.Valid());
+    const std::uint64_t seq = frame.Info().sequence;
+    std::memset(frame.Data(), 128, source_pool_->SlotSize());
+
+    common::VisualTargetStatus st;
+    st.state = common::VisualTargetState::kLocked;
+    st.valid = true;
+    st.track_id = 5;
+    st.frame_sequence = seq;
+    st.observation_frame_sequence = seq;
+    st.center_pixel_x = 30.f;
+    st.center_pixel_y = 30.f;
+    st.bbox_w = 10.f;
+    st.bbox_h = 10.f;
+    st.confidence = 0.8f;
+    (void)visual_status.Emplace(st);
+
+    common::StereoTargetDistance dist;
+    dist.frame_sequence = seq;
+    dist.track_id = 5;
+    dist.valid = true;
+    dist.forward_distance_m = 2.4f;
+    const auto stale_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count()) -
+        200u;
+    dist.header.receive_time_ms = stale_ms;
+    (void)bound_distance.Emplace(dist);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame));
+    auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg.has_value());
+    const auto& annotated = **msg;
+    const std::size_t primary_px = 25u * annotated.Info().hor_stride + 25u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[primary_px]), 82u)
+        << "绑定距离停更超龄后，主轨迹应退回红色未绑定显示，不能继续绿色";
     compositor.Stop();
 }
 

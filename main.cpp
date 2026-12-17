@@ -147,6 +147,8 @@ int main(int argc, char** argv) {
         drone::common::InitializeAsyncLogger(resolved_log_dir, log_level);
         drone::common::InitializeVisualTelemetryCsv(
             resolved_log_dir, config.log.visual_csv_enabled);
+        drone::common::InitializeVisualDebugCsv(
+            resolved_log_dir, config.log.visual_csv_enabled);
         SPDLOG_INFO("正式主程序加载配置: path={} log_level={}", config_path,
                     spdlog::level::to_string_view(log_level));
 

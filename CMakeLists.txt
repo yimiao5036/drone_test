@@ -104,7 +104,8 @@ set(PERCEPTION_SOURCES
     src/perception/kalman_box_filter.cpp
     src/perception/tracklet.cpp
     src/perception/target_tracker.cpp
-    src/perception/visual_target_monitor.cpp)
+    src/perception/visual_target_monitor.cpp
+    src/perception/primary_target_range_binder.cpp)
 if(DRONE_HAVE_RKNN)
     find_library(DRONE_RKNN_LIBRARY NAMES rknnrt)
     if(NOT DRONE_RKNN_LIBRARY)
@@ -773,6 +774,20 @@ if(BUILD_TESTING)
 
         include(GoogleTest)
         gtest_discover_tests(visual_target_monitor_test)
+
+        # 主目标视觉轨迹与双目测距同帧同框绑定：多候选/换轨/预测复用/时效
+        add_executable(primary_target_range_binder_test
+            tests/perception/primary_target_range_binder_test.cpp)
+        target_link_libraries(primary_target_range_binder_test PRIVATE
+            drone_common drone_perception spdlog::spdlog GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(primary_target_range_binder_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(primary_target_range_binder_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        include(GoogleTest)
+        gtest_discover_tests(primary_target_range_binder_test)
 
         # 双目测距纯算法核心：StereoRangerConfig 校验 + 贪心匹配器
         add_executable(stereo_ranger_core_test

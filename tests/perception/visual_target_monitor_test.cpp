@@ -474,6 +474,11 @@ TEST_F(VisualTargetMonitorTest,
     EXPECT_EQ(status.state, common::VisualTargetState::kLocked);
     EXPECT_EQ(status.track_id, locked_id);
     EXPECT_FALSE(status.is_predicted);
+    EXPECT_TRUE(status.raw_match_valid);
+    EXPECT_FLOAT_EQ(status.raw_bbox_x, 90.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_y, 90.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_w, 20.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_h, 20.f);
     EXPECT_NEAR(status.center_pixel_x, 100.f, 5.f);
     EXPECT_NEAR(status.center_pixel_y, 100.f, 5.f);
 }
@@ -491,6 +496,9 @@ TEST_F(VisualTargetMonitorTest,
                monitor_->LastStatus().frame_sequence == 3u;
     }));
     EXPECT_FALSE(monitor_->LastStatus().is_predicted);
+    EXPECT_TRUE(monitor_->LastStatus().raw_match_valid);
+    EXPECT_FLOAT_EQ(monitor_->LastStatus().raw_bbox_x, 130.f);
+    EXPECT_FLOAT_EQ(monitor_->LastStatus().raw_bbox_y, 190.f);
     EXPECT_GT(monitor_->LastStatus().velocity_pixel_x, 5.f);
 
     // 第 4 帧空检测 → 保持 LOCKED 且进入 Coast（is_predicted=true），中心继续向右外推。
@@ -502,6 +510,8 @@ TEST_F(VisualTargetMonitorTest,
     const auto coast = monitor_->LastStatus();
     EXPECT_EQ(coast.state, common::VisualTargetState::kLocked);
     EXPECT_TRUE(coast.is_predicted);
+    EXPECT_FALSE(coast.raw_match_valid)
+        << "预测帧没有本帧实测原始框，不得把平滑/外推框当原始框交给测距绑定";
     EXPECT_GT(coast.center_pixel_x, 140.f);
     EXPECT_GT(coast.velocity_pixel_x, 5.f);
     EXPECT_EQ(coast.observation_frame_sequence, 4u);

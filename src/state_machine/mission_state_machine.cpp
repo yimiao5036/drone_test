@@ -1255,13 +1255,63 @@ private:
             latest_estimated_ = **message;
         }
         while (auto message = visual_status_subscription_.TryTake()) {
+            // 主目标测距绑定（0035 复盘）：测距输入已由 PrimaryTargetRangeBinder
+            // 按主目标实测框筛选；此处再按视觉状态约束缓存，换轨时立即作废旧目标的
+            // 距离快照与最近有效距离，避免交接/重捕获沿用旧轨迹距离。非 LOCKED
+            // 的短时闪断保留最近有效缓存至 distance_stale，由绑定器发无效占位驱动计时。
+            if ((*message)->state == common::VisualTargetState::kLocked &&
+                (*message)->track_id >= 0 &&
+                ((last_valid_distance_.has_value() &&
+                  last_valid_distance_->track_id !=
+                      static_cast<uint32_t>((*message)->track_id)) ||
+                 (latest_distance_.has_value() &&
+                  latest_distance_->track_id !=
+                      static_cast<uint32_t>((*message)->track_id)))) {
+                // 换轨：旧目标距离快照与最近有效缓存都必须清空。
+                latest_distance_.reset();
+                last_valid_distance_.reset();
+            }
             latest_visual_status_ = **message;
             UpdateVisualHysteresis(**message);
         }
         while (auto message = distance_subscription_.TryTake()) {
-            latest_distance_ = **message;
-            if ((*message)->valid && (*message)->header.receive_time_ms > 0) {
-                last_valid_distance_ = **message;
+            // 绑定器输出按轨迹顺序发布，但本循环先排空视觉队列再排空距离队列；
+            // 若视觉已切到新轨道/非 LOCKED，而距离队列里仍有旧轨道的晚到有效
+            // 消息，必须在入缓存前复核当前主目标身份，避免旧距离被重新填回。
+            bool belongs_to_current_primary = true;
+            if (latest_visual_status_.has_value()) {
+                if (latest_visual_status_->state !=
+                    common::VisualTargetState::kLocked) {
+                    belongs_to_current_primary = false;
+                } else if (latest_visual_status_->track_id >= 0 &&
+                           (*message)->track_id !=
+                               static_cast<uint32_t>(
+                                   latest_visual_status_->track_id)) {
+                    belongs_to_current_primary = false;
+                }
+            }
+            if (belongs_to_current_primary) {
+                latest_distance_ = **message;
+                if ((*message)->valid &&
+                    (*message)->header.receive_time_ms > 0) {
+                    last_valid_distance_ = **message;
+                }
+            } else {
+                // 旧轨道/无主目标的有效样本不得成为 latest 有效快照；
+                // 保留无效占位以驱动 S7 测距失效计时，不污染最近有效缓存。
+                common::StereoTargetDistance rejected = **message;
+                rejected.valid = false;
+                rejected.forward_distance_m =
+                    std::numeric_limits<float>::quiet_NaN();
+                latest_distance_ = std::move(rejected);
+                if (last_valid_distance_.has_value() &&
+                    latest_visual_status_.has_value() &&
+                    latest_visual_status_->track_id >= 0 &&
+                    last_valid_distance_->track_id !=
+                        static_cast<uint32_t>(
+                            latest_visual_status_->track_id)) {
+                    last_valid_distance_.reset();
+                }
             }
         }
         // 任务分配（65014）：队列里只保留最新一条，由 EvaluateAssignmentEntry

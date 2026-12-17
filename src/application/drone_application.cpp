@@ -1,5 +1,6 @@
 #include "application/drone_application.h"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "control/visual_control_law.h"
 #include "control/visual_tracking_shadow.h"
 #include "perception/detection_backend.h"
+#include "perception/primary_target_range_binder.h"
 #include "perception/stereo_ranger.h"
 #include "perception/target_estimator.h"
 #include "perception/visual_target_monitor.h"
@@ -85,7 +87,12 @@ void DroneApplication::BuildComponents() {
             stereo_ranger_ = std::make_unique<perception::StereoRanger>(
                 config_.stereo_ranger, config_.stereo_rectify);
         }
-        compositor_ = std::make_unique<video::FrameCompositor>(config_.compositor);
+        auto compositor_config = config_.compositor;
+        compositor_config.bound_distance_stale_ms = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(
+                0, config_.visual_tracking.control.distance_stale_ms));
+        compositor_ =
+            std::make_unique<video::FrameCompositor>(compositor_config);
         video_sender_ =
             std::make_unique<video_transmission::VideoSender>(config_.video_sender);
     }
@@ -94,6 +101,19 @@ void DroneApplication::BuildComponents() {
     if (config_.runtime.enable_visual_monitor && detector_ != nullptr) {
         visual_monitor_ = std::make_unique<perception::VisualTargetMonitor>(
             config_.visual_monitor);
+    }
+    // 主目标视觉-测距绑定：必须在双目测距与视觉稳定性均装配时创建。
+    // 下游（状态机/S7、目标估计器视觉融合、跟踪影子）只消费绑定后的距离，
+    // 原始 StereoRanger 输出仅供绑定器与诊断记录使用。
+    if (stereo_ranger_ != nullptr && visual_monitor_ != nullptr) {
+        perception::PrimaryTargetRangeBinderConfig binder_config;
+        const auto stale_ms =
+            config_.visual_tracking.control.distance_stale_ms;
+        binder_config.reuse_stale = std::chrono::milliseconds(stale_ms);
+        binder_config.retention = std::chrono::milliseconds(
+            std::max<std::int64_t>(1000, stale_ms * 2));
+        range_binder_ =
+            std::make_unique<perception::PrimaryTargetRangeBinder>(binder_config);
     }
 
     // 视觉跟踪控制律影子：消费视觉稳定性状态（+ PX4 姿态，可选）发布影子
@@ -286,11 +306,16 @@ void DroneApplication::BindTopics() {
                 stereo_ranger_->SetDetectionInput(detector_->DetectionOutput());
                 stereo_ranger_->SetLeftFrameInput(stereo_splitter_->LeftOutput());
                 stereo_ranger_->SetRightFrameInput(stereo_splitter_->RightOutput());
-                // 距离输出只接视觉跟踪影子（影子，无真实控制）；视觉跟踪未装配时
-                // （如探针裁剪配置）距离通道仅由测距组件统计，不允许空指针解引用。
+                // 距离输出经主目标绑定器后再接视觉跟踪影子；未装配绑定器时保留
+                // 原始直连（影子，无真实控制），不允许空指针解引用。
                 if (visual_tracking_shadow_ != nullptr) {
-                    visual_tracking_shadow_->SetDistanceInput(
-                        stereo_ranger_->DistanceOutput());
+                    if (range_binder_ != nullptr) {
+                        visual_tracking_shadow_->SetDistanceInput(
+                            range_binder_->BoundDistanceOutput());
+                    } else {
+                        visual_tracking_shadow_->SetDistanceInput(
+                            stereo_ranger_->DistanceOutput());
+                    }
                 }
             }
         } else {
@@ -306,6 +331,14 @@ void DroneApplication::BindTopics() {
     }
     if (visual_monitor_ != nullptr && compositor_ != nullptr) {
         compositor_->SetVisualStatusInput(visual_monitor_->StatusOutput());
+    }
+    if (range_binder_ != nullptr) {
+        range_binder_->SetVisualInput(visual_monitor_->StatusOutput());
+        range_binder_->SetDistanceInput(stereo_ranger_->DistanceOutput());
+        if (compositor_ != nullptr) {
+            compositor_->SetBoundDistanceInput(
+                range_binder_->BoundDistanceOutput());
+        }
     }
 
     if (visual_tracking_shadow_ != nullptr && visual_monitor_ != nullptr) {
@@ -335,8 +368,13 @@ void DroneApplication::BindTopics() {
         // 开关关闭或未装配测距时不接线，估计器行为与第一阶段一致。
         if (config_.runtime.enable_visual_position_fusion &&
             stereo_ranger_ != nullptr) {
-            target_estimator_->SetVisualDistanceInput(
-                stereo_ranger_->DistanceOutput());
+            if (range_binder_ != nullptr) {
+                target_estimator_->SetVisualDistanceInput(
+                    range_binder_->BoundDistanceOutput());
+            } else {
+                target_estimator_->SetVisualDistanceInput(
+                    stereo_ranger_->DistanceOutput());
+            }
         }
     }
 
@@ -415,9 +453,13 @@ void DroneApplication::BindTopics() {
     // 缺一不绑定（状态机不发布 S5 意图，不会假装执行自动任务）。
     if (mission_state_machine_ != nullptr && target_estimator_ != nullptr &&
         visual_monitor_ != nullptr && stereo_ranger_ != nullptr) {
+        auto& bound_distance =
+            range_binder_ != nullptr
+                ? range_binder_->BoundDistanceOutput()
+                : stereo_ranger_->DistanceOutput();
         mission_state_machine_->SetEstimationInputs(
             target_estimator_->EstimatedOutput(), visual_monitor_->StatusOutput(),
-            stereo_ranger_->DistanceOutput());
+            bound_distance);
         control_assembly_.estimation_inputs_bound = true;
     }
 
@@ -477,6 +519,17 @@ bool DroneApplication::Start() {
         if (!visual_monitor_->Start()) {
             degraded = true;
             SPDLOG_ERROR("主程序视觉稳定性判定启动失败，视觉影子状态不可用");
+        } else {
+            any_started = true;
+        }
+    }
+
+    // 主目标测距绑定器位于视觉/双目生产者与下游消费者之间；先于消费者启动，
+    // 使首批状态/距离进入绑定流程后再供状态机与跟踪影子使用。
+    if (range_binder_ != nullptr) {
+        if (!range_binder_->Start()) {
+            degraded = true;
+            SPDLOG_ERROR("主程序主目标测距绑定启动失败，视觉距离链路不可用");
         } else {
             any_started = true;
         }
@@ -777,6 +830,9 @@ void DroneApplication::Stop() {
     // 视频生产者已停止，再停止其观测消费者。
     if (visual_monitor_ != nullptr) {
         visual_monitor_->Stop();
+    }
+    if (range_binder_ != nullptr) {
+        range_binder_->Stop();
     }
 
     StopHealthReporter();

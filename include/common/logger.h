@@ -46,6 +46,21 @@ inline constexpr char kVisualTelemetryCsvHeader[] =
     "overexposed_pct,e2e_latency_ms,beta_rel_deg,alpha_deg,roll_deg,pitch_deg,"
     "yaw_deg,self_vx,self_vy,self_vz";
 
+/// 视觉-测距关联诊断 CSV logger 名称。与主视觉遥测同编号/同时间戳，
+/// 文件后缀 `_vision_debug.csv`；记录全部原始候选测距、主目标状态与绑定结果。
+inline constexpr char kVisualDebugCsvLoggerName[] = "drone_visual_debug_csv";
+
+/// 视觉-测距关联诊断 CSV 表头（18 列）。
+/// t_ms：原始样本用接收时刻，主目标状态用状态新鲜度时间，绑定结果用决策时刻。
+/// source：raw_range=双目对原始候选框的测距；primary_status=视觉主目标状态
+/// （raw_valid=1 时 bbox 为主目标实测原始框，否则为平滑/预测框）；
+/// bound_select=绑定器发布的主目标距离选择（match 给出 matched_valid/
+/// matched_invalid/wait_timeout/predicted_reuse/predicted_expired/no_primary）。
+inline constexpr char kVisualDebugCsvHeader[] =
+    "t_ms,source,frame_seq,obs_frame_seq,state,track_id,is_predicted,conf,"
+    "bbox_x,bbox_y,bbox_w,bbox_h,raw_valid,dist_frame_seq,dist_valid,dist_m,"
+    "dist_age_ms,match";
+
 /// 初始化与主日志同编号/同前缀的视觉遥测异步 CSV 文件（<编号>_<时间>_visual.csv）。
 /// 复用 spdlog 全局异步线程池，仅写入纯 CSV 行（无时间/级别前缀），热路径零阻塞。
 /// @param log_dir 日志输出目录（与 InitializeAsyncLogger 一致）
@@ -53,6 +68,11 @@ inline constexpr char kVisualTelemetryCsvHeader[] =
 std::shared_ptr<spdlog::logger> InitializeVisualTelemetryCsv(
     const std::string& log_dir = "logs/",
     bool enabled = true);
+
+/// 初始化视觉-测距关联诊断 CSV（<编号>_<时间>_vision_debug.csv）。
+/// 与主视觉遥测共用 log.visual_csv_enabled 开关；未初始化时绑定器跳过诊断写盘。
+std::shared_ptr<spdlog::logger> InitializeVisualDebugCsv(
+    const std::string& log_dir = "logs/", bool enabled = true);
 
 }  // namespace drone::common
 

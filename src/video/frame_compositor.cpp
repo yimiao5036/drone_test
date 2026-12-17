@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -86,6 +88,12 @@ struct Nv12Color {
 
 /// 高饱和红色（limited-range YUV 近似值）：用于检测框与标签实心底栏。
 constexpr Nv12Color kBoxRed{82, 90, 240};
+/// 原始候选检测框（未选为主目标）用亮黄色，与控制用主轨迹框区分。
+constexpr Nv12Color kBoxRawYellow{173, 42, 26};
+/// 主轨迹实测框且已绑定同帧同框有效测距：绿色。
+constexpr Nv12Color kBoxTrackGreen{145, 52, 34};
+/// 主轨迹纯预测（Coast，无本帧实测框）：洋红。
+constexpr Nv12Color kBoxTrackPredicted{200, 192, 210};
 /// 高亮纯白（纯亮度、中性色度）：画在红色底栏上，避免 NV12 4:2:0 色度模糊。
 constexpr Nv12Color kTextWhite{235, 128, 128};
 
@@ -241,7 +249,8 @@ void DrawLabelBadge(Nv12Surface& s, std::uint32_t frame_w, float bx, float by,
 }
 
 /// 绘制 NV12 矩形框。
-void DrawBox(Nv12Surface& s, float bx, float by, float bw, float bh, int thick) {
+void DrawBox(Nv12Surface& s, float bx, float by, float bw, float bh, int thick,
+             Nv12Color color = kBoxRed) {
     if (thick <= 0) {
         thick = 1;
     }
@@ -259,15 +268,15 @@ void DrawBox(Nv12Surface& s, float bx, float by, float bw, float bh, int thick) 
         for (int x = x0; x <= x1; ++x) {
             int yy0 = y0 + t;
             int yy1 = y1 - t;
-            if (yy0 >= 0 && yy0 < static_cast<int>(h)) PlotPixel(s, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(yy0));
-            if (yy1 >= 0 && yy1 < static_cast<int>(h) && yy1 != yy0) PlotPixel(s, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(yy1));
+                if (yy0 >= 0 && yy0 < static_cast<int>(h)) PlotPixel(s, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(yy0), color);
+                if (yy1 >= 0 && yy1 < static_cast<int>(h) && yy1 != yy0) PlotPixel(s, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(yy1), color);
         }
         // 左右竖边
         for (int y = y0; y <= y1; ++y) {
             int xx0 = x0 + t;
             int xx1 = x1 - t;
-            if (xx0 >= 0 && xx0 < static_cast<int>(w)) PlotPixel(s, static_cast<std::uint32_t>(xx0), static_cast<std::uint32_t>(y));
-            if (xx1 >= 0 && xx1 < static_cast<int>(w) && xx1 != xx0) PlotPixel(s, static_cast<std::uint32_t>(xx1), static_cast<std::uint32_t>(y));
+                if (xx0 >= 0 && xx0 < static_cast<int>(w)) PlotPixel(s, static_cast<std::uint32_t>(xx0), static_cast<std::uint32_t>(y), color);
+                if (xx1 >= 0 && xx1 < static_cast<int>(w) && xx1 != xx0) PlotPixel(s, static_cast<std::uint32_t>(xx1), static_cast<std::uint32_t>(y), color);
         }
     }
 }
@@ -321,12 +330,14 @@ struct FrameCompositor::Impl {
     common::Topic<FrameHandle>::Subscription decoded_sub;
     common::Topic<common::DetectionResult>::Subscription detection_sub;
     common::Topic<common::VisualTargetStatus>::Subscription visual_status_sub;
+    common::Topic<common::StereoTargetDistance>::Subscription bound_distance_sub;
     common::Topic<FrameHandle> annotated_output;
 
     // 主题指针：Stop 会 Reset 订阅，重启时据此重新订阅（幂等）
     common::Topic<FrameHandle>* decoded_topic = nullptr;
     common::Topic<common::DetectionResult>* detection_topic = nullptr;
     common::Topic<common::VisualTargetStatus>* visual_status_topic = nullptr;
+    common::Topic<common::StereoTargetDistance>* bound_distance_topic = nullptr;
 
     // 检测结果跨线程暂存：检测订阅在消费线程读取，无需锁（单独线程）。
     // 但 SetDetectionInput 与等待循环同线程，这里存放"取帧时尚未处理的最新结果"。
@@ -337,6 +348,9 @@ struct FrameCompositor::Impl {
     // 追踪器平滑状态缓存（可选）：存在且主目标活跃时优先绘制平滑/外推框。
     common::VisualTargetStatus latest_visual_status;
     bool has_visual_status = false;
+    // 绑定器输出的主目标距离（含无效占位）；仅同 track_id、同实测帧且有效时显示 D。
+    common::StereoTargetDistance latest_bound_distance;
+    bool has_bound_distance = false;
 
     std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（懒建）
     std::atomic<uint64_t> annotated_count{0};
@@ -401,6 +415,13 @@ struct FrameCompositor::Impl {
         while (auto msg = visual_status_sub.TryTake()) {
             latest_visual_status = **msg;
             has_visual_status = true;
+        }
+    }
+
+    void DrainBoundDistance() {
+        while (auto msg = bound_distance_sub.TryTake()) {
+            latest_bound_distance = **msg;
+            has_bound_distance = true;
         }
     }
 
@@ -475,6 +496,7 @@ struct FrameCompositor::Impl {
         while (!stop_requested.load()) {
             DrainDetections();
             DrainVisualStatus();
+            DrainBoundDistance();
             auto message = decoded_sub.WaitTakeFor(std::chrono::milliseconds(100));
             if (!message) {
                 continue;  // 超时或主题关闭；循环顶检查停止标志
@@ -493,25 +515,25 @@ struct FrameCompositor::Impl {
             // 期间到达的新检测在本帧立即生效，而不是延迟到下一帧。
             DrainDetections();
             DrainVisualStatus();
+            DrainBoundDistance();
             ExpireStaleDetections(in_handle.Info().sequence);
             if (config.collect_detailed_latency && in_handle.Info().timestamp_ms > 0) {
                 input_queue_latency.Add(static_cast<double>(
                     MonotonicUs() / 1000 - in_handle.Info().timestamp_ms));
             }
             common::DetectionResult tracked_det;
-            if (TryBuildTrackedOverlay(in_handle.Info().sequence, tracked_det)) {
-                std::vector<common::DetectionResult> overlay{tracked_det};
-                Compose(in_handle, overlay);
-            } else {
-                Compose(in_handle, pending_detections);
-            }
+            const bool has_primary =
+                TryBuildTrackedOverlay(in_handle.Info().sequence, tracked_det);
+            Compose(in_handle, pending_detections,
+                    has_primary ? &tracked_det : nullptr);
         }
     }
 
     /// 拷贝输入帧 → 新池帧 → 叠加 → 发布。
     // 先复制 Y/UV 两个平面，再在副本上绘制框和文字，确保输出帧可独立归还。
     void Compose(const FrameHandle& in,
-                 const std::vector<common::DetectionResult>& dets) {
+                 const std::vector<common::DetectionResult>& raw_dets,
+                 const common::DetectionResult* primary) {
         const std::int64_t compose_start_us = MonotonicUs();
         const VideoFrameInfo& src = in.Info();
         const std::uint32_t w = src.width;
@@ -558,16 +580,66 @@ struct FrameCompositor::Impl {
             }
         }
 
-        // 叠加检测框 + 文字；每个检测结果独立绘制，同帧多目标不会互相覆盖状态。
+        // 先画全部原始候选（黄 RAW），再画控制使用的主轨迹框（红/绿/洋红），
+        // 颜色与标签不同，便于区分“没检到”“检到但未选中”“已绑定主目标距离”。
         Nv12Surface surface{out.Data(), out_stride, h};
-        for (const auto& d : dets) {
+        for (const auto& d : raw_dets) {
             DrawBox(surface, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
-                    config.box_line_thickness);
+                    config.box_line_thickness, kBoxRawYellow);
             if (config.draw_text) {
                 const int conf_pct = static_cast<int>(d.confidence * 100 + 0.5f);
-                std::string text = ClassToken(config.class_names, d.class_id) + " " +
-                                   std::to_string(conf_pct) + "%";
+                std::string text = ClassToken(config.class_names, d.class_id) +
+                                   " RAW " + std::to_string(conf_pct) + "%";
                 DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
+                               config.box_line_thickness, text,
+                               config.text_scale);
+            }
+        }
+        if (primary != nullptr) {
+            const bool predicted =
+                has_visual_status && latest_visual_status.is_predicted;
+            const std::int64_t now_ms = MonotonicUs() / 1000;
+            const std::int64_t bound_receive_ms =
+                static_cast<std::int64_t>(
+                    latest_bound_distance.header.receive_time_ms);
+            const bool bound_fresh =
+                latest_bound_distance.header.receive_time_ms > 0 &&
+                now_ms >= bound_receive_ms &&
+                static_cast<std::uint64_t>(now_ms - bound_receive_ms) <=
+                    config.bound_distance_stale_ms;
+            const bool bound_valid =
+                has_bound_distance && latest_bound_distance.valid &&
+                bound_fresh &&
+                std::isfinite(latest_bound_distance.forward_distance_m) &&
+                latest_bound_distance.forward_distance_m > 0.f &&
+                has_visual_status && latest_visual_status.track_id >= 0 &&
+                latest_bound_distance.track_id ==
+                    static_cast<std::uint32_t>(latest_visual_status.track_id) &&
+                latest_bound_distance.frame_sequence ==
+                    latest_visual_status.frame_sequence;
+            const Nv12Color color =
+                predicted ? kBoxTrackPredicted
+                          : (bound_valid ? kBoxTrackGreen : kBoxRed);
+            DrawBox(surface, primary->bbox_x, primary->bbox_y,
+                    primary->bbox_w, primary->bbox_h,
+                    config.box_line_thickness, color);
+            if (config.draw_text) {
+                char distance_buf[24];
+                if (bound_valid) {
+                    std::snprintf(distance_buf, sizeof(distance_buf), "%.2fM",
+                                  static_cast<double>(
+                                      latest_bound_distance.forward_distance_m));
+                } else {
+                    std::snprintf(distance_buf, sizeof(distance_buf), "D--");
+                }
+                const int track_id =
+                    has_visual_status && latest_visual_status.track_id >= 0
+                        ? latest_visual_status.track_id
+                        : 0;
+                const std::string text =
+                    "T" + std::to_string(track_id) + " " +
+                    (predicted ? "PRED " : "") + distance_buf;
+                DrawLabelBadge(surface, w, primary->bbox_x, primary->bbox_y,
                                config.box_line_thickness, text,
                                config.text_scale);
             }
@@ -599,11 +671,14 @@ struct FrameCompositor::Impl {
         thread.join();
         detection_sub.Reset();
         visual_status_sub.Reset();
+        bound_distance_sub.Reset();
         pending_detections.clear();
         latest_detection_frame_sequence = 0;
         has_detection_frame_sequence = false;
         latest_visual_status = common::VisualTargetStatus{};
         has_visual_status = false;
+        latest_bound_distance = common::StereoTargetDistance{};
+        has_bound_distance = false;
     }
 };
 
@@ -637,6 +712,10 @@ bool FrameCompositor::Start() {
         impl_->visual_status_topic != nullptr) {
         impl_->visual_status_sub = impl_->visual_status_topic->Subscribe(4);
     }
+    if (!impl_->bound_distance_sub.IsOpen() &&
+        impl_->bound_distance_topic != nullptr) {
+        impl_->bound_distance_sub = impl_->bound_distance_topic->Subscribe(16);
+    }
     impl_->thread = std::thread(&Impl::Run, impl_.get());
     SPDLOG_INFO("叠加器启动");
     return true;
@@ -666,6 +745,12 @@ void FrameCompositor::SetVisualStatusInput(
     common::Topic<common::VisualTargetStatus>& status) {
     impl_->visual_status_topic = &status;
     impl_->visual_status_sub = status.Subscribe(4);  // 丢最旧，仅需最新平滑状态
+}
+
+void FrameCompositor::SetBoundDistanceInput(
+    common::Topic<common::StereoTargetDistance>& distance) {
+    impl_->bound_distance_topic = &distance;
+    impl_->bound_distance_sub = distance.Subscribe(16);
 }
 
 common::Topic<FrameHandle>& FrameCompositor::AnnotatedOutput() {

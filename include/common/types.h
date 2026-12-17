@@ -145,6 +145,14 @@ struct VisualTargetStatus {
     float velocity_pixel_y = 0.f;       ///< 卡尔曼估计的目标中心像素速度 vy（像素/帧）
     float bbox_w = 0.f;                 ///< 平滑后目标框宽（像素，供图传稳框叠加）
     float bbox_h = 0.f;                 ///< 平滑后目标框高（像素，供图传稳框叠加）
+    /// 主目标本次实测匹配到的原始检测框（左目像素坐标，与双目测距输入同源）。
+    /// 仅在主目标本帧有真实检测匹配（非预测）时有效，用于把测距绑定到同一目标；
+    /// 预测/丢失期间必须为 false，避免把平滑外推框当作本帧实测框参与匹配。
+    bool raw_match_valid = false;
+    float raw_bbox_x = 0.f;             ///< 实测原始框左上角 x（像素）
+    float raw_bbox_y = 0.f;             ///< 实测原始框左上角 y（像素）
+    float raw_bbox_w = 0.f;             ///< 实测原始框宽（像素）
+    float raw_bbox_h = 0.f;             ///< 实测原始框高（像素）
     uint64_t observation_frame_sequence = 0;  ///< 最近一次完成推理的帧序号（含 Coast 空帧；frame_sequence 仅实测推进）
     uint64_t last_observation_ms = 0;         ///< 最近一次视觉观测到达时刻（链路存活时间；Coast 期间继续推进）
     uint32_t class_id = 0;                    ///< 主目标类别 ID（透传给图传叠加，不再硬编码 0）

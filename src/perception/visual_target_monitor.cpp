@@ -156,6 +156,12 @@ struct VisualTargetMonitor::Impl {
     bool is_predicted = false;
     int32_t track_id = -1;
     uint32_t class_id = 0;
+    // 主目标本帧实测匹配到的原始框（非预测）；供下游把测距绑定到同一目标。
+    bool raw_match_valid = false;
+    float raw_bbox_x = 0.f;
+    float raw_bbox_y = 0.f;
+    float raw_bbox_w = 0.f;
+    float raw_bbox_h = 0.f;
     double velocity_x = 0.0;
     double velocity_y = 0.0;
     uint64_t last_seen_ms = 0;             // 最近一次 detected=true 的时刻
@@ -217,6 +223,11 @@ struct VisualTargetMonitor::Impl {
             is_predicted = false;
             track_id = -1;
             class_id = 0;
+            raw_match_valid = false;
+            raw_bbox_x = 0.f;
+            raw_bbox_y = 0.f;
+            raw_bbox_w = 0.f;
+            raw_bbox_h = 0.f;
             velocity_x = 0.0;
             velocity_y = 0.0;
         }
@@ -246,6 +257,11 @@ struct VisualTargetMonitor::Impl {
         is_predicted = false;
         track_id = -1;
         class_id = 0;
+        raw_match_valid = false;
+        raw_bbox_x = 0.f;
+        raw_bbox_y = 0.f;
+        raw_bbox_w = 0.f;
+        raw_bbox_h = 0.f;
         velocity_x = 0.0;
         velocity_y = 0.0;
         last_seen_ms = 0;
@@ -342,6 +358,19 @@ struct VisualTargetMonitor::Impl {
             is_predicted = false;
             track_id = tr.primary_id.value_or(-1);
             class_id = static_cast<uint32_t>(std::max(0, tr.class_id));
+            if (tr.raw.has_value()) {
+                raw_match_valid = true;
+                raw_bbox_x = static_cast<float>(tr.raw->x1);
+                raw_bbox_y = static_cast<float>(tr.raw->y1);
+                raw_bbox_w = static_cast<float>(tr.raw->x2 - tr.raw->x1);
+                raw_bbox_h = static_cast<float>(tr.raw->y2 - tr.raw->y1);
+            } else {
+                raw_match_valid = false;
+                raw_bbox_x = 0.f;
+                raw_bbox_y = 0.f;
+                raw_bbox_w = 0.f;
+                raw_bbox_h = 0.f;
+            }
             velocity_x = tr.velocity.first;
             velocity_y = tr.velocity.second;
             if (tr.box.has_value()) {
@@ -388,6 +417,12 @@ struct VisualTargetMonitor::Impl {
         has_last_raw_center = false;  // 跨丢失不做位移计算
         consecutive_detected = 0;
         consecutive_missed += 1;
+        // 预测期间没有本帧实测原始框；不得把平滑/外推框当原始框交给测距绑定。
+        raw_match_valid = false;
+        raw_bbox_x = 0.f;
+        raw_bbox_y = 0.f;
+        raw_bbox_w = 0.f;
+        raw_bbox_h = 0.f;
         if (tr.tracked && tr.is_predicted &&
             state == common::VisualTargetState::kLocked) {
             // 锁定宽限期内采用卡尔曼 Coast 外推位置与速度，不推进 frame_sequence/last_seen_ms。
@@ -463,6 +498,11 @@ struct VisualTargetMonitor::Impl {
         status.velocity_pixel_y = static_cast<float>(velocity_y);
         status.bbox_w = static_cast<float>(last_bbox_w);
         status.bbox_h = static_cast<float>(last_bbox_h);
+        status.raw_match_valid = raw_match_valid;
+        status.raw_bbox_x = raw_bbox_x;
+        status.raw_bbox_y = raw_bbox_y;
+        status.raw_bbox_w = raw_bbox_w;
+        status.raw_bbox_h = raw_bbox_h;
         status.observation_frame_sequence = observation_frame_sequence;
         status.last_observation_ms = last_observation_ms;
         status.class_id = class_id;

@@ -198,4 +198,37 @@ std::shared_ptr<spdlog::logger> InitializeVisualTelemetryCsv(
     return csv_logger;
 }
 
+std::shared_ptr<spdlog::logger> InitializeVisualDebugCsv(
+    const std::string& log_dir, bool enabled) {
+    if (!enabled) {
+        return nullptr;
+    }
+    if (const auto existing = spdlog::get(kVisualDebugCsvLoggerName)) {
+        return existing;
+    }
+    const std::filesystem::path dir(log_dir);
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        SPDLOG_WARN("创建视觉关联诊断 CSV 目录失败: {} ({})", log_dir,
+                    error.message());
+        return nullptr;
+    }
+    std::string stem = g_current_run_stem;
+    if (stem.empty()) {
+        stem = BuildLogFilePath(log_dir).stem().string();
+    }
+    const auto csv_path = dir / (stem + "_vision_debug.csv");
+    if (!spdlog::thread_pool()) {
+        spdlog::init_thread_pool(kAsyncQueueSize, kAsyncThreadCount);
+    }
+    auto csv_logger = spdlog::create_async<spdlog::sinks::basic_file_sink_mt>(
+        kVisualDebugCsvLoggerName, csv_path.string(), false);
+    csv_logger->set_pattern("%v");
+    csv_logger->set_level(spdlog::level::info);
+    csv_logger->info(kVisualDebugCsvHeader);
+    SPDLOG_INFO("视觉-测距关联诊断异步 CSV 已初始化: {}", csv_path.string());
+    return csv_logger;
+}
+
 }  // namespace drone::common
