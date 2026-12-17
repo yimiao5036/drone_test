@@ -68,7 +68,11 @@
     "target_estimator": {
         "visual": {
             "min_confidence": 0.4,
-            "max_innovation_m": 6.0
+            "max_innovation_m": 6.0,
+            "_comment": "左目相机相对飞控/IMU 的安装外参（机体系前x/右y/下z，单位m；仅 S5 TargetEstimator 融合使用，不影响视觉锁定与 S7 控制律）。双目中点对中机体中心线，左目光心在左侧半基线处：y=-0.030（基线约0.060m）；摄像头高于飞控约3.5cm：z=-0.035；x=0（前后未量）；光轴基本水平，mount_*_deg 保持0。",
+            "mount_x_m": 0.0,
+            "mount_y_m": -0.03,
+            "mount_z_m": -0.035
         }
     },
     "controller": {
