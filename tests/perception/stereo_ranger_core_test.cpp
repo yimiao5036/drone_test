@@ -44,7 +44,8 @@ StereoRangerConfig TestConfig() {
     cfg.coarse_stride = 2;
     cfg.fine_halfwidth = 6;
     cfg.warmup_frames = 0;
-    cfg.smooth_alpha = 0.0;  // 默认关闭 EMA，EMA 用例单独开
+    cfg.smooth_alpha = 0.0;  // 默认关闭 EMA，EMA/中值用例单独开
+    cfg.median_window = 1;
     return cfg;
 }
 
@@ -735,6 +736,88 @@ TEST(StereoRangerCoreTest, EmaExpiresAfterConfiguredFrameGapAndDoesNotPolluteNew
     EXPECT_GT(fresh[0].z_m, blended_if_not_expired + 0.2)
         << "过期 EMA 格点不得污染新目标测距结果";
     EXPECT_NEAR(fresh[0].z_m, expected_far, 0.05);
+}
+
+// ---------------------------------------------------------------------------
+// 时序中值滤波：5 帧滑窗 + EMA 彻底抑制单帧/连续双帧野值尖峰，且跟踪真实变化
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, MedianWindowRejectsSingleAndDoubleFrameSpikes) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.smooth_alpha = 0.4;
+    cfg.median_window = 5;
+    const auto ref = MakeRefImage();
+    const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 12));  // z = fxb / 12 = 5.0m
+    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 30));   // z = fxb / 30 = 2.0m（误匹配野值）
+    StereoRangerCore core(cfg, IdentityMatrices());
+    core.SetKeypointsOverride(GridKeypoints());
+    const auto box = MakeBox(20, 20, kSynthW - 15, 230);
+    const double z_normal = IdentityMatrices().fxb_m_px / 12.0;
+    const double z_spike = IdentityMatrices().fxb_m_px / 30.0;
+
+    // 1. 先稳定 3 帧正常距离 5.0m
+    for (int i = 0; i < 3; ++i) {
+        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
+        ASSERT_TRUE(res[0].available);
+        EXPECT_NEAR(res[0].z_m, z_normal, 0.05);
+    }
+
+    // 2. 插入连续 2 帧野值尖峰（2.0m）：5 帧窗口内仍以 3 个 5.0m 占优，输出应纹丝不动
+    for (int i = 0; i < 2; ++i) {
+        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box});
+        ASSERT_TRUE(res[0].available);
+        EXPECT_NEAR(res[0].z_m, z_normal, 0.05)
+            << "5 帧中值滤波应完全滤除单帧与连续双帧野值尖峰";
+    }
+
+    // 3. 若连续第 3 帧仍是近距（代表目标真实逼近而非孤立野值），中值切到近距后由 EMA 平滑收敛
+    const auto real_move = core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box});
+    ASSERT_TRUE(real_move[0].available);
+    EXPECT_NEAR(real_move[0].z_m, 0.4 * z_spike + 0.6 * z_normal, 0.03);
+    EXPECT_LT(real_move[0].z_m, z_normal);
+    EXPECT_GT(real_move[0].z_m, z_spike);
+}
+
+// ---------------------------------------------------------------------------
+// 时序近邻关联：目标框平移跨过 40px 网格边界仍持续命中同一滤波槽，不断链
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, TemporalAssociationTracksMovingBoxAcrossGridBoundary) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.smooth_alpha = 0.4;
+    cfg.median_window = 5;
+    cfg.temporal_assoc_radius_px = 80.0;
+    const auto ref = MakeRefImage();
+    const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 30));
+    StereoRangerCore core(cfg, IdentityMatrices());
+    const double z_normal = IdentityMatrices().fxb_m_px / 12.0;
+
+    // 每帧向右平移 30px（3 帧跨过多个 40px 粗格），第 4 帧插入野值仍应被同一轨迹槽滤除
+    for (int i = 0; i < 3; ++i) {
+        const double x0 = 300.0 + i * 30.0;
+        const auto res = core.Process(
+            ViewSynth(ref), ViewSynth(aux_normal), {MakeBox(x0, 80, x0 + 80, 160)});
+        ASSERT_TRUE(res[0].available);
+        EXPECT_NEAR(res[0].z_m, z_normal, 0.08);
+    }
+    const auto spike_res = core.Process(
+        ViewSynth(ref), ViewSynth(aux_spike), {MakeBox(390.0, 80, 470.0, 160)});
+    ASSERT_TRUE(spike_res[0].available);
+    EXPECT_NEAR(spike_res[0].z_m, z_normal, 0.08)
+        << "跨 40px 网格平移后应由近邻关联保持滤波连续，单帧野值不得穿透";
+}
+
+TEST(StereoRangerCoreTest, RejectsInvalidMedianWindowOrAssocRadius) {
+    StereoRangerConfig bad_even = TestConfig();
+    bad_even.median_window = 4;
+    EXPECT_THROW(bad_even.Validate(), std::invalid_argument);
+
+    StereoRangerConfig bad_zero = TestConfig();
+    bad_zero.median_window = 0;
+    EXPECT_THROW(bad_zero.Validate(), std::invalid_argument);
+
+    StereoRangerConfig bad_radius = TestConfig();
+    bad_radius.temporal_assoc_radius_px = -1.0;
+    EXPECT_THROW(bad_radius.Validate(), std::invalid_argument);
 }
 
 }  // namespace

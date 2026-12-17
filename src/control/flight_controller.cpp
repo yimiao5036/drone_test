@@ -1039,15 +1039,15 @@ private:
                     guide_valid_ = false;
                 }
             }
-            // 引导点水平追赶（2026-12-10，仅作用于水平 XY）：机身已越过引导点时，
-            // 把引导点沿 guide→target 方向前移到机身在该线段上的投影（并钳制到
-            // [guide, target] 线段内），随后再按本拍速率推进。
+            // 引导点追赶（水平 XY：2026-12-10；垂直 Z 对称补齐：2026-12-17）：
+            // 机身沿航迹/垂向已越过引导点时，先把引导点沿 guide→target 方向前移到
+            // 机身投影位置（并钳制在 [guide, target] 线段内），随后再按本拍速率推进。
             // 三条约束保证不改变限速语义：
-            //   1) 只沿原航线前移，不做横向平移（引导点仍落在 guide→target 线上）；
+            //   1) 水平只沿原航线前移、不做横向平移；垂直沿 Z 轴单向前移；
             //   2) 投影抵达或超出 target（机身贴近或小幅过冲目标）时直接贴齐 target，
-            //      绝不越过目标，也不因跳过追赶而把引导点遗留在机身背后倒拽；
-            //   3) 前移量不超过机身自身沿航线的超前量，本拍推进步长仍受 horiz_rate×dt
-            //      （含 cap 与无前馈时的 √(2·a·d) 制动曲线）严格约束。
+            //      绝不越过目标，也不把引导点遗留在机身背后/头顶倒拽（如实飞 0022 水平倒拉、
+            //      实飞 0035 S13a 降落时 guide_z_ 滞留高空反拉上升 1.4m）；
+            //   3) 前移量不超过机身自身超前量，本拍推进步长仍受限速与制动曲线严格约束。
             if (state.local_position_valid) {
                 const double catch_x = target_x - guide_x_;
                 const double catch_y = target_y - guide_y_;
@@ -1075,6 +1075,31 @@ private:
                                 "前移={:.2f}m 剩余={:.2f}m 累计={}",
                                 guide_reason, advance, catch_span - advance,
                                 count);
+                        }
+                    }
+                }
+                const double catch_z = target_z - guide_z_;
+                const double catch_z_span = std::fabs(catch_z);
+                if (catch_z_span > kGuideCatchUpMinSpanM) {
+                    const double uz = catch_z > 0.0 ? 1.0 : -1.0;
+                    const double ahead_z =
+                        (static_cast<double>(state.local_z_m) - guide_z_) * uz;
+                    if (ahead_z > kGuideCatchUpDeadbandM) {
+                        const double advance_z =
+                            std::min(ahead_z, catch_z_span);
+                        if (advance_z >= catch_z_span) {
+                            // 机身已抵达或越过垂直目标：直接贴齐 target_z，消除浮点尾差。
+                            guide_z_ = target_z;
+                        } else {
+                            guide_z_ += uz * advance_z;
+                        }
+                        const uint64_t count = ++guide_z_catch_up_count_;
+                        if (ShouldLogThrottled(count)) {
+                            SPDLOG_WARN(
+                                "垂直位置引导点前移(机身已超过引导点): reason={} "
+                                "前移={:.2f}m 剩余={:.2f}m 累计={}",
+                                guide_reason, advance_z,
+                                catch_z_span - advance_z, count);
                         }
                     }
                 }
@@ -1293,6 +1318,7 @@ private:
     uint64_t last_guide_ms_ = 0;
     /// 引导点"机身超前后前移"累计次数（仅周期线程写，节流日志用）。
     uint64_t guide_catch_up_count_ = 0;
+    uint64_t guide_z_catch_up_count_ = 0;
     uint64_t setpoint_sequence_ = 0;
     bool state_machine_requested_ = false;  ///< 状态机显式请求锁存（reason_code bit31）
     uint64_t coast_since_ms_ = 0;           ///< 本次 COAST 进入时刻

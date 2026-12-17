@@ -205,6 +205,9 @@ constexpr double kLandingRadarAcquireMaxM = 7.5;
 constexpr double kLandingRadarImmediateLockM = 5.0;
 constexpr uint32_t kLandingRadarAcquireFrames = 5;
 constexpr uint32_t kLandingRadarReleaseFrames = 5;
+/// S13a 过冲判定容差（m，冻结值）：高度低于交段目标超过该值且水平/地速安
+/// 全时直接交 PX4 AUTO.LAND，不再向上修正回 1.2m（2026-12-17，实飞 0035 降落反弹）。
+constexpr double kLandingOvershootEpsilonM = 0.05;
 
 /// S13a 分段线性下降速度剖面（纯函数，单调连续、绝不返回 <= 0）：
 ///   [slow_zone + 1.5, +∞)          → descend_speed_mps（默认 0.80 m/s）
@@ -7799,7 +7802,25 @@ private:
                 return;
             }
         }
-        // 5) 发布下降意图：目标相对高度 = descend_target_ag_m；
+        // 5) 过冲保护（2026-12-17，实飞 0035 降落反弹）：高度已低于交段目标超过
+        //    容差且水平/地速安全时，直接交 PX4 AUTO.LAND，绝不拉回 1.2m 再降一次。
+        const bool landing_overshoot =
+            geo->relative_alt_m <=
+                landing_.descend_target_ag_m - kLandingOvershootEpsilonM &&
+            geo->horizontal_m <= landing_.handover_horizontal_m &&
+            geo->ground_speed_mps <= kLandingLowAltitudeDriftSpeedMps;
+        if (landing_overshoot) {
+            SPDLOG_WARN(
+                "S13a 高度过冲（高度={:.2f}m@{} 目标={:.2f}m 水平={:.2f}m "
+                "地速={:.2f}m/s），不再向上修正，直接交 PX4 AUTO.LAND",
+                geo->relative_alt_m,
+                common::HeightSourceText(geo->height_source),
+                landing_.descend_target_ag_m, geo->horizontal_m,
+                geo->ground_speed_mps);
+            EnterLandingHandover();
+            return;
+        }
+        // 5.1) 发布下降意图：目标相对高度 = descend_target_ag_m；
         // 推进速度走分段线性剖面（5.0→3.5m 线性过渡到低速档，1.8→1.2m 线性减速到 0.05m/s）。
         // 2026-12-03 P1-04：当高度源为测距雷达 AGL 时，
         // 以实测 AGL 与目标 AGL 的差值换算至 PX4 local_z 坐标系，
@@ -7807,11 +7828,17 @@ private:
         const bool low_zone = geo->relative_alt_m <= landing_.descend_slow_zone_m;
         const double speed_limit =
             ComputeLandingDescentSpeed(geo->relative_alt_m, landing_);
-        const double descent_target_z =
+        double descent_target_z =
             (geo->height_source == common::HeightSource::kEkf)
                 ? (geo->base_z - landing_.descend_target_ag_m)
                 : (static_cast<double>(flight.local_z_m) +
                    (geo->relative_alt_m - landing_.descend_target_ag_m));
+        // 5.2) 只降不升（2026-12-17，实飞 0035 降落反弹）：S13a 是受控下降段，
+        // 任何高度源都不允许把位置目标点往当前高度上方抬（NED z 越小越高）。
+        // 当高度已到目标附近或 EKF/雷达出现负偏差时保持当前高度，由正常交段
+        // 保持或上面的过冲保护交 AUTO.LAND，避免引导点留在高空把机身反拉上升。
+        descent_target_z = std::max(
+            descent_target_z, static_cast<double>(flight.local_z_m));
         PublishLandingIntent(*geo, descent_target_z, speed_limit, now_ms);
         landing_intent_unusable_streak_ = 0;
 

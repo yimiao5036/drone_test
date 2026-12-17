@@ -2055,6 +2055,10 @@ AppConfig LoadAppConfig(const std::string& path,
         stereo_ranger.value("near_tol_px", config.stereo_ranger.near_tol_px);
     config.stereo_ranger.smooth_alpha =
         stereo_ranger.value("smooth_alpha", config.stereo_ranger.smooth_alpha);
+    config.stereo_ranger.median_window =
+        stereo_ranger.value("median_window", config.stereo_ranger.median_window);
+    config.stereo_ranger.temporal_assoc_radius_px = stereo_ranger.value(
+        "temporal_assoc_radius_px", config.stereo_ranger.temporal_assoc_radius_px);
     // 诊断开关默认 false，不在生产热路径留诊断调用（同 yolo.collect_* 约定）
     config.stereo_ranger.collect_detailed_latency = stereo_ranger.value(
         "collect_detailed_latency", config.stereo_ranger.collect_detailed_latency);

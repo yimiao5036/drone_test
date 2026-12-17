@@ -5,9 +5,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -630,6 +630,12 @@ void StereoRangerConfig::Validate() const {
     require(near_tol_px >= 0.0, "near_tol_px", "不得为负");
     require(smooth_alpha >= 0.0 && smooth_alpha <= 1.0, "smooth_alpha",
             "取值 [0,1]");
+    require(median_window >= 1 && median_window <= 15 &&
+                (median_window % 2) == 1,
+            "median_window", "必须为 [1,15] 内的奇数");
+    require(std::isfinite(temporal_assoc_radius_px) &&
+                temporal_assoc_radius_px >= 0.0,
+            "temporal_assoc_radius_px", "必须为非负有限数");
     require(input_queue_capacity >= 1, "input_queue_capacity", "必须 ≥1");
     require(detection_queue_capacity >= 1, "detection_queue_capacity", "必须 ≥1");
     require(frame_buffer_depth >= 2, "frame_buffer_depth", "必须 ≥2");
@@ -652,13 +658,19 @@ struct StereoRangerCore::Impl {
     std::vector<float> map_aux_x;
     std::vector<float> map_aux_y;
 
-    // EMA 状态（键：类别 + 原始框 40px 粗格；带时间戳与帧号用于过期清理，2026-12-03 P1-02）
-    struct EmaEntry {
-        double value = 0.0;
+    // 时序滤波状态：按近邻像素中心（或 40px 网格兜底）关联目标，
+    // 先做滑动窗口中值滤除单/双帧误匹配尖峰，再做 EMA 平滑；按时长/帧距过期清理。
+    struct TemporalTrack {
+        std::uint32_t class_id = 0;
+        double cx = 0.0;
+        double cy = 0.0;
+        double ema_value = 0.0;
+        std::deque<double> raw_window;
         std::chrono::steady_clock::time_point updated_at{};
         std::uint64_t frame_index = 0;
+        std::uint64_t last_claimed_frame = 0;
     };
-    std::unordered_map<std::uint64_t, EmaEntry> ema;
+    std::vector<TemporalTrack> temporal_tracks;
 
     // 测试注入关键点（校正图坐标；非空时跳过 Shi-Tomasi）
     std::vector<std::pair<float, float>> keypoints_override;
@@ -805,7 +817,7 @@ StereoStageLatency StereoRangerCore::StageLatency() const {
 }
 
 void StereoRangerCore::Reset() {
-    impl_->ema.clear();
+    impl_->temporal_tracks.clear();
     impl_->last_match_ms = 0.0;
     impl_->last_total_ms = 0.0;
 }
@@ -1513,11 +1525,11 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const double iqr = PercentileSorted(cluster, 75.0) -
                            PercentileSorted(cluster, 25.0);
 
-        // EMA（键：类别 + 原始框中心 cx/cy 的 40px 粗格，抗 YOLO 框尺寸抖动；
-        // 2026-12-03 P1-02：按时长/帧距过期清理，防跨架次或旧目标残影污染新目标）
+        // 时序滤波：近邻中心关联（避免跨 40px 网格断链）→ 滑窗中值抗野值尖峰 → EMA 平滑；
+        // 按时长/帧距过期清理，防跨架次或旧目标残影污染新目标。
         double z = z_raw;
-        if (cfg.smooth_alpha > 0.0) {
-            const auto is_ema_expired = [&](const Impl::EmaEntry& entry) {
+        if (cfg.smooth_alpha > 0.0 || cfg.median_window > 1) {
+            const auto is_track_expired = [&](const Impl::TemporalTrack& entry) {
                 if (cfg.ema_max_age_ms > 0 &&
                     (t_total0 - entry.updated_at) >
                         std::chrono::milliseconds(cfg.ema_max_age_ms)) {
@@ -1531,35 +1543,91 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                 }
                 return false;
             };
+            impl_->temporal_tracks.erase(
+                std::remove_if(impl_->temporal_tracks.begin(),
+                               impl_->temporal_tracks.end(), is_track_expired),
+                impl_->temporal_tracks.end());
+
             const double raw_cx = static_cast<double>(boxes[bi].bbox_x) +
                                   0.5 * static_cast<double>(boxes[bi].bbox_w);
             const double raw_cy = static_cast<double>(boxes[bi].bbox_y) +
                                   0.5 * static_cast<double>(boxes[bi].bbox_h);
-            const int gx = static_cast<int>(raw_cx) / 40;
-            const int gy = static_cast<int>(raw_cy) / 40;
-            const std::uint64_t key =
-                (static_cast<std::uint64_t>(boxes[bi].class_id & 0xFFu) << 40) ^
-                (static_cast<std::uint64_t>(gx & 0xFFFFF) << 20) ^
-                static_cast<std::uint64_t>(gy & 0xFFFFF);
-            auto it = impl_->ema.find(key);
-            if (it == impl_->ema.end() || is_ema_expired(it->second)) {
-                impl_->ema[key] =
-                    Impl::EmaEntry{z_raw, t_total0, impl_->processed_frames};
-            } else {
-                z = cfg.smooth_alpha * z_raw +
-                    (1.0 - cfg.smooth_alpha) * it->second.value;
-                it->second =
-                    Impl::EmaEntry{z, t_total0, impl_->processed_frames};
-            }
-            if (impl_->ema.size() > 64 || (impl_->processed_frames % 30U) == 0U) {
-                for (auto clean_it = impl_->ema.begin();
-                     clean_it != impl_->ema.end();) {
-                    if (is_ema_expired(clean_it->second)) {
-                        clean_it = impl_->ema.erase(clean_it);
-                    } else {
-                        ++clean_it;
+            const std::uint32_t cls = boxes[bi].class_id;
+
+            Impl::TemporalTrack* matched = nullptr;
+            double best_dist = std::numeric_limits<double>::infinity();
+            for (auto& track : impl_->temporal_tracks) {
+                if (track.class_id != cls ||
+                    track.last_claimed_frame == impl_->processed_frames) {
+                    continue;
+                }
+                if (cfg.temporal_assoc_radius_px > 0.0) {
+                    const double dist =
+                        std::hypot(raw_cx - track.cx, raw_cy - track.cy);
+                    if (dist <= cfg.temporal_assoc_radius_px && dist < best_dist) {
+                        best_dist = dist;
+                        matched = &track;
+                    }
+                } else {
+                    const int gx = static_cast<int>(raw_cx) / 40;
+                    const int gy = static_cast<int>(raw_cy) / 40;
+                    const int tx = static_cast<int>(track.cx) / 40;
+                    const int ty = static_cast<int>(track.cy) / 40;
+                    if (gx == tx && gy == ty) {
+                        matched = &track;
+                        break;
                     }
                 }
+            }
+
+            if (matched == nullptr) {
+                if (impl_->temporal_tracks.size() >= 64U) {
+                    auto oldest = std::min_element(
+                        impl_->temporal_tracks.begin(),
+                        impl_->temporal_tracks.end(),
+                        [](const Impl::TemporalTrack& a,
+                           const Impl::TemporalTrack& b) {
+                            return a.frame_index < b.frame_index;
+                        });
+                    impl_->temporal_tracks.erase(oldest);
+                }
+                Impl::TemporalTrack entry;
+                entry.class_id = cls;
+                entry.cx = raw_cx;
+                entry.cy = raw_cy;
+                entry.ema_value = z_raw;
+                entry.raw_window.push_back(z_raw);
+                entry.updated_at = t_total0;
+                entry.frame_index = impl_->processed_frames;
+                entry.last_claimed_frame = impl_->processed_frames;
+                impl_->temporal_tracks.push_back(std::move(entry));
+            } else {
+                matched->cx = raw_cx;
+                matched->cy = raw_cy;
+                matched->updated_at = t_total0;
+                matched->frame_index = impl_->processed_frames;
+                matched->last_claimed_frame = impl_->processed_frames;
+                matched->raw_window.push_back(z_raw);
+                while (static_cast<int>(matched->raw_window.size()) >
+                       cfg.median_window) {
+                    matched->raw_window.pop_front();
+                }
+
+                // 窗口满 3 帧起取中值，滤除单/双帧误匹配野值；前两帧直通以保持低启动延迟。
+                double z_med = z_raw;
+                if (cfg.median_window >= 3 && matched->raw_window.size() >= 3U) {
+                    std::vector<double> sorted_win(matched->raw_window.begin(),
+                                                   matched->raw_window.end());
+                    std::sort(sorted_win.begin(), sorted_win.end());
+                    z_med = MedianSorted(sorted_win);
+                }
+                if (cfg.smooth_alpha > 0.0) {
+                    z = cfg.smooth_alpha * z_med +
+                        (1.0 - cfg.smooth_alpha) * matched->ema_value;
+                } else {
+                    z = z_med;
+                }
+                matched->ema_value = z;
             }
         }
         const double scale = z_raw > 0.0 ? z / z_raw : 1.0;

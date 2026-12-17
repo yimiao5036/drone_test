@@ -89,6 +89,10 @@
         "min_range_m": 2.0,
         "max_range_m": 8.0
     },
+    "handover": {
+        "_comment": "S5 接近保持距离 standoff = arrival_radius_m - 0.1 = 2.0m，与 S7 d_exp_m=2.0m 对齐，避免交接瞬间倒飞。",
+        "arrival_radius_m": 2.1
+    },
     "takeoff": {
         "height_m": 2.0,
         "climb_rate_mps": 0.5
@@ -131,11 +135,11 @@
             "integral_separation_deg": 3.0
         },
         "distance": {
-            "d_exp_m": 4.0,
+            "d_exp_m": 2.0,
             "kp": 1.0,
             "ki": 0.25,
             "kd": 0.1,
-            "integral_limit": 4.0,
+            "integral_limit": 6.0,
             "derivative_filter_coef": 0.6,
             "integral_separation_m": 1.0,
             "approach_velocity_limit_mps": 10.0

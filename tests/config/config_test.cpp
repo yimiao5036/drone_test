@@ -839,6 +839,8 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.return_home.altitude_m, 5.0);
     EXPECT_DOUBLE_EQ(config.return_home.arrival_radius_m, 2.0);
     EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(1000));
+    EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 2.1);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
     EXPECT_EQ(config.handover.exit_lost_frames, 30u);
     EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
@@ -990,6 +992,7 @@ TEST(ConfigTest, ParsesInterceptionAndReturnHomeConfig) {
     value["interception"]["enter_s9_lock_frames"] = 7;
     value["interception"]["min_range_m"] = 3.5;
     value["interception"]["max_range_m"] = 14.0;
+    value["visual_tracking"]["distance"]["d_exp_m"] = 4.0;
     value["interception"]["min_battery_percent"] = 35.0;
     value["interception"]["authorization_timeout_ms"] = 1500;
     value["return_home"]["enabled"] = true;
@@ -2115,7 +2118,7 @@ TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
     EXPECT_EQ(sitl_return.px4.transport, "udp");
     EXPECT_TRUE(sitl_return.interception.enabled);
     EXPECT_NEAR(sitl_return.visual_tracking.camera.cx_px, 674.76, 0.01);
-    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.distance.d_exp_m, 4.0);
+    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_DOUBLE_EQ(sitl_return.controller.max_speed_mps, 10.0);
 }
 

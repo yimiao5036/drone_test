@@ -1745,6 +1745,141 @@ TEST(FlightControllerPositionGuideCatchUpTest,
     }
 }
 
+// 回归（2026-12-17，实飞 0035 S13a 降落反拉）：
+// 垂直位置引导点 Z 轴与水平 XY 对称追赶：
+//   - 下降时落后或死区内不触发跳跃；
+//   - 下降时机身超前于 guide_z_（如低空档限速骤降）必须前移贴齐机身再推进；
+//   - 下降时机身越过 target_z 直接贴齐 target_z，绝不滞留高空把机身反拉上升；
+//   - 爬升方向（target_z < guide_z_）同样对称生效。
+TEST(FlightControllerP1Test, VerticalPositionGuideCatchesUpWhenBodyLeadsOrOvershoots) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.position_guide_speed_mps = 10.0;
+    config.position_guide_vz_mps = 1.5;
+
+    auto make_vertical_intent = [](float target_z, float max_speed,
+                                   uint64_t valid_until_ms) {
+        common::ControlIntent intent;
+        intent.type = common::ControlIntentType::kPositionGuide;
+        intent.control_source = 1;
+        intent.reason_code = 0x8000000CU;  // S13a 降落引导
+        intent.valid_until_ms = valid_until_ms;
+        intent.target_x = 0.0f;
+        intent.target_y = 0.0f;
+        intent.target_z = target_z;
+        intent.max_speed_mps = max_speed;
+        return intent;
+    };
+
+    // 场景 A：下降方向（NED z 增大：-5.0 → -1.2），步长 0.20 * 0.05 = 0.01m
+    {
+        common::Topic<common::ControlIntent> intents;
+        MockPx4Link px4_link;
+        FlightController controller(config);
+        controller.SetInput(intents);
+        controller.SetPx4LinkSource(&px4_link);
+        auto output = controller.SetpointOutput().Subscribe(64);
+
+        uint64_t now_ms = 1000;
+        common::FlightStateSnapshot snapshot = MakeOffboardSnapshot();
+        snapshot.local_x_m = 0.0f;
+        snapshot.local_y_m = 0.0f;
+        snapshot.local_z_m = -5.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-1.2f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg1 = output.TryTake();
+        ASSERT_TRUE(msg1.has_value());
+        const float z_after_t1 = (*msg1)->z;  // -4.99
+
+        // A1) 机身落后于引导点（在上方 -5.5m）：正常按限速下移，不回拉
+        now_ms += 50;
+        snapshot.local_z_m = -5.5f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-1.2f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg2 = output.TryTake();
+        ASSERT_TRUE(msg2.has_value());
+        EXPECT_NEAR((*msg2)->z, z_after_t1 + 0.01f, 1e-4f);
+
+        // A2) 机身超前 0.03m（<= 0.05m 死区）：不触发追赶
+        const float z_after_t2 = (*msg2)->z;
+        now_ms += 50;
+        snapshot.local_z_m = z_after_t2 + 0.03f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-1.2f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg3 = output.TryTake();
+        ASSERT_TRUE(msg3.has_value());
+        EXPECT_NEAR((*msg3)->z, z_after_t2 + 0.01f, 1e-4f);
+
+        // A3) 机身急降至 -3.0m（明显超前于引导点 -4.97m）：guide_z_ 应前移至 -3.0 再推 0.01m
+        now_ms += 50;
+        snapshot.local_z_m = -3.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-1.2f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg4 = output.TryTake();
+        ASSERT_TRUE(msg4.has_value());
+        EXPECT_NEAR((*msg4)->z, -3.0f + 0.01f, 1e-3f)
+            << "下降超前时垂直引导点必须前移贴齐机身，不得滞留高空倒拽";
+
+        // A4) 机身惯性冲过目标 -1.2m 到达 -0.9m：guide_z_ 必须直接贴齐目标 -1.2m，不得留在 -2.99m
+        now_ms += 50;
+        snapshot.local_z_m = -0.9f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-1.2f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto msg5 = output.TryTake();
+        ASSERT_TRUE(msg5.has_value());
+        EXPECT_NEAR((*msg5)->z, -1.2f, 1e-5f)
+            << "机身越过垂直目标后，引导点必须直接贴齐目标而非滞留高空反拉";
+    }
+
+    // 场景 B：爬升方向（NED z 减小：-1.0 → -5.0），机身超前冲到 -3.5m 应同样对称前移
+    {
+        common::Topic<common::ControlIntent> intents;
+        MockPx4Link px4_link;
+        FlightController controller(config);
+        controller.SetInput(intents);
+        controller.SetPx4LinkSource(&px4_link);
+        auto output = controller.SetpointOutput().Subscribe(64);
+
+        uint64_t now_ms = 2000;
+        common::FlightStateSnapshot snapshot = MakeOffboardSnapshot();
+        snapshot.local_z_m = -1.0f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-5.0f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        ASSERT_TRUE(output.TryTake().has_value());
+
+        now_ms += 50;
+        snapshot.local_z_m = -3.5f;
+        px4_link.SetState(snapshot);
+        ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                        make_vertical_intent(-5.0f, 0.20f, now_ms + 300)))
+                        .accepted);
+        controller.TestTick(now_ms);
+        auto climb_msg = output.TryTake();
+        ASSERT_TRUE(climb_msg.has_value());
+        EXPECT_NEAR((*climb_msg)->z, -3.5f - 0.01f, 1e-3f)
+            << "爬升方向超前时垂直引导点同样应对称前移";
+    }
+}
+
 // 回归（P1-12）：
 // 1) 垂直前馈受 min(max_feedforward_mps, position_guide_vz_mps) 约束（不误用 10m/s 水平上限）；
 // 2) yaw 与 yaw_rate 同置时显式裁决互斥，不导致 Px4Link 整帧拒发；

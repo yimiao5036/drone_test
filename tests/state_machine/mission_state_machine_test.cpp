@@ -8915,6 +8915,98 @@ TEST(MissionStateMachineTest, Radar_DescentHandoverUsesRadarAglNotEkf) {
     machine.Stop();
 }
 
+// A1. 只降不升（2026-12-17，实飞 0035 降落反弹）：雷达 1.18m 略低于目标 1.2m
+// 但尚未过冲超容差，EKF 滞后在 2.5m；原始公式会算出 target_z=-2.52m（比当前
+// local_z=-2.5m 更负=向上拉 2cm）。修复后必须钳到当前高度 -2.50m，绝不向上抬。
+TEST(MissionStateMachineTest, Radar_NearTargetNeverCommandsUpwardWhenEkfLags) {
+    auto config = MakeLandingDescentTestConfig();
+    config.radar.enabled = true;
+    config.landing.handover_hold = 5000ms;  // 防止 500ms 正常交段掩盖只降不升断言
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_subscription = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto snapshot = MakeRadarLandingFlight(-2.5f, 1.18f);
+    SetBaroAgl(snapshot, 1.18f);
+    ASSERT_TRUE(PublishFlight(flight_topic, snapshot));
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    // 雷达高度源需保持快照新鲜（stale=200ms），循环发布并等待钳位后的下降意图。
+    std::optional<common::ControlIntent> intent;
+    const auto deadline = std::chrono::steady_clock::now() + 2000ms;
+    while (std::chrono::steady_clock::now() < deadline && !intent.has_value()) {
+        auto fresh = MakeRadarLandingFlight(-2.5f, 1.18f);
+        SetBaroAgl(fresh, 1.18f);
+        ASSERT_TRUE(PublishFlight(flight_topic, fresh));
+        const auto got = WaitForLandingIntentIf(
+            intent_subscription,
+            [](const common::ControlIntent& value) {
+                return std::fabs(value.target_z - (-2.5f)) < 0.005f;
+            },
+            120ms);
+        if (got.has_value()) {
+            intent = got;
+        }
+    }
+    ASSERT_TRUE(intent.has_value())
+        << "高度略低于目标时下降意图必须钳到当前 local_z=-2.50m，不得给出 -2.52m 向上拉";
+    EXPECT_GE(intent->target_z, -2.505f)
+        << "S13a 只降不升：target_z（NED）不得小于当前 local_z";
+    EXPECT_NEAR(intent->max_speed_mps, 0.05f, 0.01f);
+    machine.Stop();
+}
+
+// A2. 过冲直接交 AUTO.LAND（2026-12-17，实飞 0035）：雷达 1.10m 已低于交段目标
+// 1.2m 超过 0.05m 容差且水平/地速安全时，必须立即交 PX4，而不是先保持或拉回 1.2m。
+// 把 handover_hold 设成 5000ms，若走正常 500ms 保持判据本用例会在 1s 内看不到 176。
+TEST(MissionStateMachineTest, Radar_OvershootHandsOverDirectlyWithoutClimb) {
+    auto config = MakeLandingDescentTestConfig();
+    config.radar.enabled = true;
+    config.landing.handover_hold = 5000ms;
+    common::Topic<common::GroundStationTarget> ground_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    FakeCommandSender sender;
+    state_machine::MissionStateMachine machine(config);
+    machine.SetInputs(ground_topic, flight_topic, health_topic);
+    machine.SetCommandSender(&sender);
+    auto intent_subscription = machine.IntentOutput().Subscribe(64);
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(WaitForSelfCheck(machine));
+
+    auto snapshot = MakeRadarLandingFlight(-2.4f, 1.10f);
+    SetBaroAgl(snapshot, 1.10f);
+    ASSERT_TRUE(PublishFlight(flight_topic, snapshot));
+    std::this_thread::sleep_for(150ms);
+    machine.ForceStateForTest(common::MissionState::kLanding);
+
+    const auto start = std::chrono::steady_clock::now();
+    bool handover = false;
+    while (std::chrono::steady_clock::now() - start < 1500ms) {
+        auto fresh = MakeRadarLandingFlight(-2.4f, 1.10f);
+        SetBaroAgl(fresh, 1.10f);
+        ASSERT_TRUE(PublishFlight(flight_topic, fresh));
+        std::this_thread::sleep_for(50ms);
+        if (CountCommands(sender, 176U) > 0U) {
+            handover = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(handover)
+        << "雷达高度 1.10m 低于目标 1.20m 超容差且水平/地速安全，必须直接交 AUTO.LAND";
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 1200ms)
+        << "过冲交段应是直接触发，而非等 handover_hold=5000ms 正常保持";
+    machine.Stop();
+}
+
 // B. 雷达过期（超量程时 PX4 的 TFmini 驱动干脆不发布，所以"过期"就是
 // 超量程在机载侧的主要表现）→ 高度出口退到 EKF 差分，并继续发布下降意图。
 // 刻意给裸气压 AGL=8.0m、EKF=5.0m：旧实现会取气压算 target_z=-0.2m，新实现
