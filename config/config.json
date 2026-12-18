@@ -125,7 +125,7 @@
         "default_alt_max_m": 30.0
     },
     "visual_tracking": {
-        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。",
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。",
         "heading": {
             "gain": 0.9,
             "integral_gain": 0.0,
@@ -140,7 +140,7 @@
         },
         "distance": {
             "d_exp_m": 2.0,
-            "kp": 1.0,
+            "kp": 1.8,
             "ki": 0.25,
             "kd": 0.1,
             "integral_limit": 6.0,

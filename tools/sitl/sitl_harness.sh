@@ -71,6 +71,7 @@ SMOKE_BIN="$REPO/build/px4_link_smoke"
 BRIDGE_PY="$REPO/tools/sitl/sitl_pty_bridge.py"
 GCS_PY="$REPO/tools/sitl/sitl_gcs.py"
 WEB_GCS_PY="$REPO/tools/sitl/sitl_web_gcs.py"
+TRACK3D_BRIDGE_PY="$REPO/tools/sitl/track3d_target_bridge.py"
 DEFAULT_APP_CONFIG="$REPO/config/px4_sitl_assignment.json"
 
 PX4_LOG="$LOG_DIR/px4.log"
@@ -92,6 +93,7 @@ kill_processes() {
     pkill -f "[s]itl_pty_bridge" 2>/dev/null
     pkill -f "^python3 .*sitl_gcs\.py" 2>/dev/null
     pkill -f "^python3 .*sitl_web_gcs\.py" 2>/dev/null
+    pkill -f "^python3 .*track3d_target_bridge\.py" 2>/dev/null
 }
 
 kill_sessions() {
@@ -100,12 +102,22 @@ kill_sessions() {
     tmux kill-session -t px4 2>/dev/null
     tmux kill-session -t bridge 2>/dev/null
     tmux kill-session -t webgcs 2>/dev/null
+    tmux kill-session -t track3d_bridge 2>/dev/null
 }
 
 stop_all() {
     kill_sessions
     kill_processes
     sleep 2
+    # pkill 的 TERM 是异步的：GUI 模式的 Gazebo 退出可能需要数秒。立即重启下一场
+    # 时若旧实例还占着渲染/端口，会被误判为“PX4 SITL 启动失败”。最多再等 8 秒。
+    local wait_i
+    for wait_i in $(seq 1 16); do
+        if ! pgrep -f "[p]x4_sitl_default|[g]z sim|[s]itl_pty_bridge|[t]rack3d_target_bridge|[d]rone_control" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5
+    done
     info "已停止 SITL 会话与进程"
 }
 
@@ -295,13 +307,40 @@ cmd_smoke() {
     case "$cfg" in /*) ;; *) cfg="$REPO/$cfg" ;; esac
     require_file "$cfg"
     require_file "$SMOKE_BIN"
+    # 先判断是否 3D 演示：其控制/限速与生产配置同源（controller.max_speed_mps=10），
+    # 不能沿用整定/门禁场景的 MPC_XY_VEL_MAX=2.0 把生产控制包络偷偷压窄。
+    local track3d_mode=0
+    local arg
+    for arg in "$@"; do
+        if [ "$arg" = "track3d" ]; then
+            track3d_mode=1
+        fi
+    done
     mkdir -p "$LOG_DIR"
     stop_all
     start_px4
     set_lidar_params
-    px4_param MPC_XY_VEL_MAX 2.0
+    if [ "$track3d_mode" = "1" ]; then
+        px4_param MPC_XY_VEL_MAX 10.0
+    else
+        px4_param MPC_XY_VEL_MAX 2.0
+    fi
     set_common_params
     start_gcs
+    # SITL 3D 可见目标跟踪演示（仅 --tune-script track3d 且 SITL_GUI=1）：额外起
+    # Gazebo 目标机可视化桥。它只接收工具发来的目标真值并驱动 Gazebo 展示模型，
+    # 不向 PX4/机载发送任何控制消息。无界面自检只验证控制/状态机链，不起展示桥。
+    if [ "$track3d_mode" = "1" ] && [ "${SITL_GUI:-0}" = "1" ]; then
+        require_file "$TRACK3D_BRIDGE_PY"
+        local track3d_trace="${SITL_TRACK3D_TRACE_CSV:-$LOG_DIR/track3d_gazebo_pose.csv}"
+        tmux kill-session -t track3d_bridge 2>/dev/null
+        tmux new-session -d -s track3d_bridge \
+            "python3 -u $TRACK3D_BRIDGE_PY --trace-csv $track3d_trace --focus-camera 2>&1 | tee $LOG_DIR/track3d_bridge.log"
+        info "3D 演示目标机桥已启动（红色目标机 track3d_target；位姿回读 $track3d_trace）"
+        info "Gazebo 总览相机自动取景已启用（两机同框）"
+    elif [ "$track3d_mode" = "1" ]; then
+        info "SITL_GUI!=1：无界面只回归控制/状态机链，不启动 Gazebo 展示桥/不产出3D证据"
+    fi
     local smoke_log="$LOG_DIR/smoke_$(date +%Y%m%d_%H%M%S).log"
     info "运行 px4_link_smoke --config $cfg $* （日志 $smoke_log）"
     ( cd "$REPO/build" && ./px4_link_smoke --config "$cfg" "$@" ) 2>&1 | tee "$smoke_log"

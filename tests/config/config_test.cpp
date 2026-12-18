@@ -2198,6 +2198,16 @@ TEST(ConfigTest, RejectsNarrowCastWrapAroundAndNegativeUnsignedFields) {
 
 // 2026-12-03 视觉距离通道 PID 整定护栏（配合 config.json 参数调整）。
 // 目标：把"靠经验和嘴说"的三条约束变成回归断言，防止以后随手调参把接近段调成危险值。
+// 2026-12-18：生产同源 SITL 整定将 distance.kp 1.0→1.8。旧断言要求“纯 P 在
+// 整个测距有效域都不超过 sqrt(2·ax·e)”，只适用于 kp≤sqrt(2·ax/e_max) 的旧参数；
+// kp=1.8 时大误差段由 TrackingControlLaw 已有的 forward_cap/retreat_cap 包络
+// 硬钳位接管。这里只做配置层权限核算：
+//   ① 纯 P 不被包络截断的线性区 e_linear=2·ax/kp² 必须覆盖积分分离带，
+//      否则积分带内 P 已失真，下面的积分权限没有意义；
+//   ② 积分满幅与接近速度上限按线性区上界核算；
+//   ③ 最大测距误差处的包络速度不得超过 approach_velocity_limit。
+// 运行期是否真的按包络钳位由 TrackingControlLawTest 的生产参数行为测试验证，
+// 本测试不重复同义反复的公式断言；禁止删除②③或放宽行为测试。
 TEST(ConfigTest, VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority) {
     const auto config =
         drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
@@ -2214,21 +2224,31 @@ TEST(ConfigTest, VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority) {
     const double e_max = range_max_m - distance.d_exp_m;
     ASSERT_GT(e_max, 0.0) << "保持距离超过双目有效域，距离通道永远吃不到误差";
 
-    // ① 制动包络（纯 P 自限性）：v = kp·e 时 v²/(2a) ≤ e ⟺ kp²·e ≤ 2a。
-    //    违反后 kp 越大越刹不住——实机表现为冲过保持距离、随后 D 项急刹振荡。
-    EXPECT_LE(distance.kp * distance.kp * e_max, 2.0 * accel)
-        << "kp=" << distance.kp << " 在最大误差 " << e_max
-        << "m 下超出加速度制动包络（ax=" << accel << " m/s²）";
+    // ① 纯 P 线性区上界：P 速度 kp·e 不超过运行期制动包络 sqrt(2a·e) 的最大误差
+    //    e_linear = 2a/kp²（封顶 e_max）。要求它覆盖积分分离门限：门限内允许
+    //    PID 累积，此区必须在线性区，避免"包络截断 P 后仍把误差归因于积分"。
+    const double e_linear =
+        std::min(e_max, 2.0 * accel / (distance.kp * distance.kp));
+    ASSERT_GT(e_linear, 0.0);
+    EXPECT_GE(e_linear, distance.integral_separation_m)
+        << "kp=" << distance.kp << " 的纯P线性区上界 " << e_linear
+        << "m 小于积分分离门限 " << distance.integral_separation_m
+        << "m：积分带内 P 已被运行期包络截断，积分权限核算失真";
+    // 最大误差处包络速度必须被前向速度上限覆盖；否则实际限速会早于包络
+    // 截断远距接近，配置名不副实。也保证运行期包络始终是有效上限。
+    const double envelope_full_mps = std::sqrt(2.0 * accel * e_max);
+    EXPECT_LE(envelope_full_mps, distance.approach_velocity_limit_mps + 1e-9)
+        << "最大误差处制动包络速度超过 approach_velocity_limit";
 
-    // ② 积分必须真能起作用：ki·integral_limit 就是积分项满幅。
+    // ② 积分必须在线性区内真能起作用：ki·integral_limit 就是积分项满幅。
     //    低于 P 满幅的 25% 时积分只是噪声量级，ki/integral_limit 两个键等于摆设。
-    const double p_full = distance.kp * e_max;
+    const double p_full = distance.kp * e_linear;
     const double i_full = distance.ki * distance.integral_limit;
     EXPECT_GE(i_full, 0.25 * p_full)
         << "积分项满幅 " << i_full << " m/s 过低（P 满幅 " << p_full
         << " m/s），积分无法消除稳态误差";
 
-    // ③ 接近速度上限必须高于 P+I 满幅，否则上限才是实际主导，"配置名不副实"。
+    // ③ 接近速度上限必须高于线性区内 P+I 满幅，否则限速在包络接管前就截断指令。
     EXPECT_GE(distance.approach_velocity_limit_mps, p_full + i_full)
         << "approach_velocity_limit_mps="
         << distance.approach_velocity_limit_mps

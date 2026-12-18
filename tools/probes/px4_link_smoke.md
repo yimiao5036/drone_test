@@ -544,6 +544,107 @@ S12 → S13 两段降落 → S14 DISARMED），**在 S14 之后再加两段**，
 - **非门禁**：与 stage4-command 同性质，不替代 G2/G3；恢复段未覆盖前不得据此
   认为真机重启已验证。
 
+### 2.3.10 SITL 生产同源 3D 近距目标跟踪演示（`--sitl-stage4-tune --tune-script track3d`，2026-12-18，方案 A，非门禁）
+
+**定位**：复用 `stage4-tune` 的三路注入装配与真实 PX4/状态机/控制器闭环，新增
+`track3d` 剧本和一个独立 Gazebo 可视化桥，让“S5 真实接近到约2m→S7 按生产
+`d_exp=2.0m` 跟踪三轴变速机动目标”能在 3D 窗口中直接看到。**仅仿真演示，不是实飞
+门禁，也不是像素在环视觉**：视觉/测距由目标真值经姿态/相机几何反算注入，Gazebo
+红黄靶机只按同一真值移动作展示，摄像头画面没有接入 YOLO/双目。
+**2026-12-18 修正**：演示改用独立 `config/px4_sitl_track3d.json`，直接继承生产
+`config.json`，只覆盖 SITL 的PX4 UDP与关闭实物雷达/门禁；S5 standoff2.0m、
+S7 d_exp2.0m、heading Ki0、vertical Ki0、distance参数、controller限幅全同生产。
+此前用 `config/px4_sitl.json`（d_exp10、积分0.25/0.05）且提前注入，与生产不一致，
+该证据仅作历史，3D 不再使用该整定配置。
+
+```bash
+# 推荐：一键脚本（GUI/无界面/截图/停止见 tools/sitl/sitl_harness.md §4.3）
+bash tools/sitl/sitl_track3d.sh
+SITL_GUI=0 SITL_TRACK3D_DURATION=150 SITL_TRACK3D_OUT_DIR=/tmp/sitl_harness/track3d_headless \
+  bash tools/sitl/sitl_track3d.sh
+
+# 或直接运行工具（需先起 PX4 SITL 与目标机桥；桥细节见 harness 文档）
+./build/px4_link_smoke --config config/px4_sitl_track3d.json --duration 170 \
+  --sitl-stage4-tune --tune-script track3d --tune-csv /tmp/track3d_tune.csv
+```
+
+`--tune-script` 新增合法值 `track3d`；时长仍受整定场景 ≥120s 校验。工具离线自检
+`--selftest` 覆盖剧本名解析与该轨迹纯函数的初始/三轴周期节点、三轴同动拍数、
+E/N/Up行程、合速度包线（0.377~0.928m/s≤1.0上界）与位置连续性。
+
+**剧本**（专用 `config/px4_sitl_track3d.json` 继承生产：S5 standoff2.0m /
+arrival2.1m、S7 `d_exp=2.0m`；工具启动校验两者对齐，不一致拒绝开跑）：
+
+```text
+工具引导 Offboard/ARM/起飞悬停1m → ForceStateForTest(S5)
+→ 注入主目标 N=10m,E=+0.8m,up=1m（起始观察水平距约10m，工具不提前注入视觉）
+→ S5 按生产 standoff2.0m 真实收口至 arrival_radius2.1m 内（实测注入时水平间隙2.0007m）
+→ 地面站目标10Hz + SEARCHING 500ms → LOCKED 视觉/模拟测距20Hz → S6 → S7
+→ [track3d 阶段 44s，A 方案注入 + Gazebo 目标机同真值；生产同源控制参数]
+   0~2s    目标悬停 N=10m,E=+0.8m,Up=1m，S7 由约2m初始间距收敛
+   2~38s   三轴同时机动 36s（τ=相对2s起点秒数，余弦相位起止平滑；近距视场内包线）：
+             E  = 0.8·cos(2πτ/12)        m   东西 ±0.8m往返，摆幅1.6m，12s周期（峰值约0.42m/s）
+             N  = 10 + 0.42τ + 0.78·(1-cos(2πτ/12)) m
+                                             变速推进：瞬时约0.01~0.83m/s，近停后前冲，净推进15.12m
+             Up = 1.0 + 0.35·(1-cos(2πτ/6)) m
+                                             垂直 1.0↔1.7m，6s周期（峰值约0.37m/s）
+              三轴合速度约 0.38~0.93m/s；E/Up含正反方向，N始终向前但速度近70倍变化
+   38~44s  目标停稳在 N=25.12m,E=+0.8m,Up=1.0m，本机收敛跟随
+→ 停止视觉注入 + 注入 65020 主动返航 command_id=1
+→ 状态机 S12 返航 Home → S13 两段降落 → S14 DISARMED；工具报告通过/失败
+```
+
+**真值、可视化与参照物**：`EvaluateTrack3dTargetSample(t)` 为纯函数（Home 相对
+NED，up 为正高）。每拍 `AdvanceTrack3d` 用它 `SetTargetNed` 并发布注入；工具同时
+按 20Hz 通过本机 UDP（默认 `127.0.0.1:47635`，`SITL_TRACK3D_PORT` 可改）向后
+`Up` 三列发给 [track3d_target_bridge.py](../sitl/track3d_target_bridge.py)。
+桥非阻塞排空到最新真值（Gazebo请求偶发阻塞不会积压旧轨迹），按 PX4 `GZBridge`
+的 ENU↔NED 约定 `GZ=(E,N,Up)` 在 Gazebo 生成/更新红黄靶机 `track3d_target`；
+同时生成地面参照 `track3d_reference_field`：42块8m深海军蓝/浅灰蓝棋盘格 +
+西侧绿/东侧青各7根灯柱（高2.8m、间隔8m），共56个visual，高对比且不拖慢WSLg。
+GUI 模式用 `/gui/move_to/pose` 把相机放到两机侧上方俯视（`distance=0.92·span+2.2`），
+随中点移动保持两机同框。桥以 pose/info 回读认定模型已生成（create应答偶发超时但
+模型实际已存在），静止位姿不重复刷请求。桥只写 Gazebo 展示，不向 PX4/机载发控制
+消息；UDP无接收方不影响控制闭环（只是没有 3D 展示目标）。
+
+**硬判据**（除通用“剧本走通/CSV可写/无安全回收/控制器零异常/landed+DISARM”外）：
+
+1. 整个 `track3d` 阶段（含悬停、三轴机动、停稳）任务状态始终 `kVisualTracking`（S7），
+   未掉出；运动段样本 ≥100；
+2. 距离环真实反馈（注入双目前向距离 `distance_m`）按配置 `d_exp` 判：均值偏离
+   `|mean−d_exp|≤0.30m`、标准差 ≤0.60m、最小值 ≥0.4·d_exp、最大值 ≤1.6·d_exp；
+3. 目标三轴同时机动：东西总摆幅 ≥1.59m（设计1.6m）、南北推进 ≥15m（设计15.12m）、
+   升降 ≥0.69m（设计0.7m）；
+4. 我方三轴都有实际跟随：北向位移 ≥6m、东西摆幅 ≥0.8m、垂直升降 ≥0.35m；
+5. 目标投影像素全程在相机画幅内：`0≤x≤1280、0≤y≤720`（否则注入 LOCKED 不代表真实可见）。
+   已知边界：注入器仍以理想真值几何替代真实检测/测距，不做 YOLO/双目退化建模。
+
+**2026-12-18 生产同源版参考实测**（最终一键脚本 WSLg GUI，工具/脚本退出码0/0，全部PASS；
+运行产物留在本地，不入库）：
+S5 由约10m真实收到水平间隙**2.0007m**才开始注入；S7 运动段1944拍（约50Hz内部样本），
+前向距离（距离环反馈）mean=**2.02394m**、std=**0.463312m**、min=**1.12873m**、
+max=**2.7855m**，均值偏差+0.024m；真实三维斜距mean=**2.05427m**、std=0.46841m、
+范围1.16677~2.8274m。目标E行程**1.6m**、N推进**15.109m**、Up升降**0.7m**；
+我方实际北向位移**15.484m**、东西摆幅**1.478m**、升降**0.812m**，航向−38.3°~+27.7°。
+CSV（20Hz `phase=track3d` 719行、43.93s）复算前向均值2.0202m、std0.4627m、RMSE0.4632m；
+目标真值中心差分合速度0.377~0.929m/s。目标像素 x∈[350.0,1021.3]、y∈[408.9,642.2]，
+全程在1280×720画幅。全程S7保持；65020受理/完成回执齐全，S12→S13→S14落地主动上锁；
+脚本退出后确认无px4/gz/ruby/桥残留、3D窗口关闭。Gazebo独立位姿回读：靶机
+x∈[−0.8,0.8]、y10→25.12、z1→1.7m，与真值范围一致（全时段位姿偏差均值1.18cm、
+中位0；运动中软件渲染瞬时卡顿使更新滞后均值4.6cm/P95 23cm/最大84cm，仅影响展示）。
+录制31帧制成900×900约5.4倍速GIF与3张代表帧。**结论边界**：这只证明方案 A 下
+生产同源控制/交接参数在近距视场包线内的真实三轴跟随与距离响应，不证明 YOLO 小目标
+检测、双目测距或真实空中追踪精度达标；瞬时距离1σ≈0.46m、约±0.8m波动是当前生产
+参数对该强机动目标的真实响应，未改生产整定值。
+
+CSV 仍为 `TuneCsvLogger` 原有列；track3d 阶段重点看 `phase=track3d`、
+`mission_state=7`、`target_*`/`self_*`（E/N/Up三轴位置）、`pixel_x/y`（注入视线像素）、
+`distance_m`（模拟双目前向距离，距离环反馈）、`range_true_m`（真实三维斜距）、`intent_vx/vy/vz_mps`
+与 setpoint。中文六联图：
+`python3 tools/analysis/track3d_report.py <track3d_tune.csv> --out <png>`（3D轨迹/距离/
+东西+航向/南北/高度/目标速度变化）。`sitl_track3d.sh` 默认跑完自动关闭仿真与窗口，
+只有 `SITL_TRACK3D_KEEP_RUNNING=1` 才保留现场。
+
 ### 2.4 消息流可用性只读探针（`--probe-message-interval <消息ID>`，2026-10-16）
 
 ```bash

@@ -26,3 +26,7 @@ tools/camera_test_ok
 # 运行时围栏区域缓存（机载自动生成 / 地面站下发后落盘），不入库
 config/zone.json
 build/config/zone.json
+
+# SITL 3D 演示/PID 整定的运行产物（日志、CSV、截图、GIF、临时配置）留在本地，不入库
+tools/evidence/sitl/track3d_*/
+tools/evidence/sitl/pid_tune_*/

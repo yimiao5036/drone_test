@@ -9,6 +9,7 @@
 //   机体系→NED 输出旋转（A4）。
 // =============================================================================
 
+#include <algorithm>
 #include <cmath>
 
 #include <gtest/gtest.h>
@@ -687,6 +688,91 @@ TEST(TrackingControlLawTest, DistanceEnvelopeDoesNotBypassSlewNearZero) {
     out = law.Update(snap, now);
     EXPECT_GE(out.vx_mps, prev_vx - 0.3 - 1e-6)
         << "近零点制动包络不得在 vx_limiter_ 之后二次钳位绕过加速度限幅";
+}
+
+// 生产参数行为护栏（2026-12-18，配合 config.json distance.kp=1.8）。
+// 配置层已不能要求纯P在全测距域不超包络；这里直接驱动真实 TrackingControlLaw，
+// 验证线性区外运行期包络确实钳住前向/后退指令，而不是靠配置测试的公式同义反复。
+TEST(TrackingControlLawTest, ProductionDistanceParametersRespectBrakingEnvelope) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.distance.d_exp_m = 2.0;
+    cfg.distance.kp = 1.8;
+    cfg.distance.ki = 0.25;
+    cfg.distance.kd = 0.1;
+    cfg.distance.integral_limit = 6.0;
+    cfg.distance.derivative_filter_coef = 0.6;
+    cfg.distance.integral_separation_m = 1.0;
+    cfg.distance.approach_velocity_limit_mps = 10.0;
+    cfg.distance.retreat_velocity_limit_mps = 1.0;
+    cfg.accel_limit.ax_mps2 = 3.0;
+    constexpr double kDtS = 0.05;
+    constexpr int kMaxSteps = 240;  // 12s；足以让加速度限幅器收敛到包络边界
+
+    // 目标偏远：前向速度必须始终 ≤ min(approach_limit, sqrt(2·ax·|Δd|))。
+    // 1.0/1.5/1.85 在线性区附近，2.0/3.0/5.0/6.0 属于运行期包络接管区。
+    const double forward_errors_m[] = {1.0, 1.5, 1.85, 2.0, 3.0, 5.0, 6.0};
+    for (const double error_m : forward_errors_m) {
+        TrackingControlLaw law(cfg);
+        std::int64_t now_ms = 1000;
+        double max_forward_mps = 0.0;
+        const double envelope_mps = std::sqrt(2.0 * cfg.accel_limit.ax_mps2 * error_m);
+        const double allowed_mps =
+            std::min(cfg.distance.approach_velocity_limit_mps, envelope_mps);
+        for (int step = 0; step < kMaxSteps; ++step) {
+            now_ms += static_cast<std::int64_t>(kDtS * 1000.0);
+            ControlSnapshot snap = MakeSnapshot(now_ms);
+            snap.distance_valid = true;
+            snap.target_distance_m = cfg.distance.d_exp_m + error_m;
+            snap.distance_time_ms = now_ms;
+            const ControlOutput out = law.Update(snap, now_ms);
+            ASSERT_TRUE(out.valid);
+            ASSERT_EQ(out.mode, ControlMode::kVelocityHeading);
+            EXPECT_LE(out.vx_mps, allowed_mps + 1e-6)
+                << "error=+" << error_m << "m step=" << step
+                << " vx=" << out.vx_mps << " 超过制动包络 " << allowed_mps;
+            max_forward_mps = std::max(max_forward_mps, out.vx_mps);
+        }
+        // 至少应达到 min(纯P稳态, 包络上限)。积分分离带外积分冻结，此时纯 P 是
+        // 2.7m/s 等低于包络的正常工作点，不应强行逼近包络。
+        const double p_steady_mps = cfg.distance.kp * error_m;
+        EXPECT_GE(max_forward_mps, std::min(allowed_mps, p_steady_mps) - 0.02)
+            << "error=+" << error_m
+            << "m 前向速度低于纯P/包络预期（P或slew未生效）";
+        if (p_steady_mps > allowed_mps + 0.02) {
+            EXPECT_NEAR(max_forward_mps, allowed_mps, 0.02)
+                << "error=+" << error_m
+                << "m 纯P超过包络时必须由运行期包络钳到 " << allowed_mps;
+        }
+    }
+
+    // 目标偏近：后退速度必须始终 ≥ −min(retreat_limit, sqrt(2·ax·|Δd|))。
+    // 目标距离必须保持为正（d_exp=2m 时最大负误差小于2m，否则测距通道判无效，
+    // 走 no_distance_action 而不是距离PID）。
+    const double close_errors_m[] = {0.5, 1.0, 1.5, 1.9};
+    for (const double error_m : close_errors_m) {
+        TrackingControlLaw law(cfg);
+        std::int64_t now_ms = 1000;
+        double min_forward_mps = 0.0;
+        const double envelope_mps = std::sqrt(2.0 * cfg.accel_limit.ax_mps2 * error_m);
+        const double allowed_retreat_mps =
+            std::min(cfg.distance.retreat_velocity_limit_mps, envelope_mps);
+        for (int step = 0; step < kMaxSteps; ++step) {
+            now_ms += static_cast<std::int64_t>(kDtS * 1000.0);
+            ControlSnapshot snap = MakeSnapshot(now_ms);
+            snap.distance_valid = true;
+            snap.target_distance_m = cfg.distance.d_exp_m - error_m;
+            snap.distance_time_ms = now_ms;
+            const ControlOutput out = law.Update(snap, now_ms);
+            ASSERT_TRUE(out.valid);
+            ASSERT_EQ(out.mode, ControlMode::kVelocityHeading);
+            EXPECT_GE(out.vx_mps, -allowed_retreat_mps - 1e-6)
+                << "error=-" << error_m << "m step=" << step
+                << " vx=" << out.vx_mps << " 超过后退制动包络 " << allowed_retreat_mps;
+            min_forward_mps = std::min(min_forward_mps, out.vx_mps);
+        }
+        EXPECT_NEAR(min_forward_mps, -allowed_retreat_mps, 0.02)
+            << "error=-" << error_m << "m 后退指令未收敛到包络/后退限幅边界";
+    }
 }
 
 TEST(TrackingControlLawTest, PredictionLeadExtrapolatesPixelCenter) {

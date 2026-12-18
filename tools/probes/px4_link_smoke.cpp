@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iostream>
@@ -16,6 +18,9 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -432,12 +437,13 @@ Options ParseOptions(int argc, char** argv) {
             options.tune_script != "return_command_assigned" &&
             options.tune_script != "fence_land" &&
             options.tune_script != "fence_altitude" &&
-            options.tune_script != "reset_reboot") {
+            options.tune_script != "reset_reboot" &&
+            options.tune_script != "track3d") {
             throw std::invalid_argument(
                 "--tune-script 只支持 static|heading|distance|vertical|full|"
                 "feedforward|intercept_return|return_command|fence_violation|"
                 "fence_hold|return_command_assigned|fence_land|fence_altitude|"
-                "reset_reboot");
+                "reset_reboot|track3d");
         }
         if (options.sitl_stage4_feedforward || options.sitl_stage4_return ||
             options.sitl_stage4_command || options.sitl_stage4_fence ||
@@ -4677,6 +4683,11 @@ enum class TuneScript : uint8_t {
     kFenceLand,      ///< 65018(land)：越界后直接降落（不经 S12）
     kFenceAltitude,  ///< 65018 高度带：仅高度越界即中止返航
     kResetReboot,    ///< 65020 type=2：S14 后重置任务状态并重启 PX4（SITL 验回退）
+    /// 3D 可见目标跟踪演示（非门禁、非整定）：目标机在 Gazebo 中由独立桥接
+    /// 按同一真值移动，本工具注入地面站目标 + 模拟视觉/测距，走真实状态机与
+    /// 飞控闭环；目标初始约 10m，先悬停再同时做北向前冲、东西往返与升降的
+    /// 三维复合机动，期望距离 d_exp=10m（仅演示，不改生产控制律/配置）。
+    kTrack3d,
 };
 
 /// 解析 --tune-script 取值（无效值返回 false）。
@@ -4709,6 +4720,8 @@ bool ParseTuneScript(const std::string& text, TuneScript* out) {
         *out = TuneScript::kFenceAltitude;
     } else if (text == "reset_reboot") {
         *out = TuneScript::kResetReboot;
+    } else if (text == "track3d") {
+        *out = TuneScript::kTrack3d;
     } else {
         return false;
     }
@@ -4768,6 +4781,88 @@ constexpr float kTuneMinHeightM = 0.3f;   // 升空后下限
 constexpr double kTuneMaxRadiusM = 90.0;
 constexpr double kTuneBaseTargetNorthM = 40.0;  // 主目标北向（Home 相对）
 constexpr double kTuneBaseTargetUpM = 1.0;      // 主目标高度（与悬停同高）
+
+// ---- SITL 3D 可见目标跟踪演示（2026-12-17，方案 A，仅演示）-----------------
+// 只由 --sitl-stage4-tune --tune-script track3d 使用。目标真值同时驱动：
+//   ① 注入的地面站目标（10Hz）与模拟视觉/测距（20Hz）；
+//   ② 经 UDP 发给 tools/sitl/track3d_target_bridge.py，在 Gazebo 中移动红色目标机。
+// 这是“注入视觉几何驱动的控制闭环 + 3D 可视化”，不是相机成像/YOLO/双目在环。
+// 2026-12-18 生产同源升级：演示配置继承生产 config.json，S5 standoff 与 S7 d_exp
+// 都为2.0m；必须由 S5 真实收到交接窗口后才注入视觉。目标初始约10m只用于观察
+// S5 接近；进入 S7 时两机已相距约2m。近距2m下复合机动改为“相机视场内可跟”的
+// 振幅/角速度（照搬远距±3m会在2m处形成>50°视线角，真实视觉早已出框，测的不是跟踪）：
+//   * 横向 E：从东侧极值 +0.8m 起左右对称往返 ±0.8m（总摆幅1.6m，12s周期）；
+//   * 纵向 N：0.42m/s推进叠加12s快慢节奏（瞬时约0.01~0.83m/s前向，几乎停顿后前冲，36s净推进15.12m）；
+//   * 垂直 Up：从1.0m平滑升到1.7m再回1.0m（6s周期，垂直速度0~约0.37m/s）；
+// 三轴同时连续变化，合速度约0.38~0.93m/s，横向/垂直含正反方向，全部余弦
+// 相位自然过零。目标在画面中的角摆幅与运动速度仍清晰可见，且不超出相机视场。
+constexpr double kTrack3dStartNorthM = 10.0;    // 目标初始北向（Home 相对）
+constexpr double kTrack3dStartEastM = 0.8;      // 目标初始在东侧极值（横向摆动中心 0）
+constexpr double kTrack3dHoverLeadS = 2.0;      // 先悬停 2s，随后立即进入复合机动
+constexpr double kTrack3dMotionS = 36.0;        // 复合机动 36s（横向 3 个整周期）
+constexpr double kTrack3dSettleS = 6.0;         // 目标停稳后再观察 6s
+constexpr double kTrack3dWeaveAmpM = 0.8;       // 横向摆幅 ±0.8m（总行程1.6m）
+constexpr double kTrack3dWeavePeriodS = 12.0;   // 横向周期12s（峰值横移约0.42m/s）
+constexpr double kTrack3dForwardMps = 0.42;     // 北向基础推进速度（36s净推进15.12m）
+constexpr double kTrack3dSurgeAmpM = 0.78;      // 北向前冲节奏附加行程（12s周期）
+constexpr double kTrack3dSurgePeriodS = 12.0;   // 瞬时前向约0.01~0.83m/s（快慢近70倍）
+constexpr double kTrack3dUpBaseM = 1.0;         // 垂直机动起点/低点（Home 相对 1m）
+constexpr double kTrack3dUpAmpM = 0.35;         // 升降低点1.0m、高点1.7m（幅度0.7m）
+constexpr double kTrack3dUpPeriodS = 6.0;       // 垂直周期6s（峰值升降约0.37m/s）
+constexpr double kTrack3dMaxSpeedMps = 1.0;     // 合成速度自检上界（设计峰值约0.93m/s）
+constexpr int kTrack3dDefaultUdpPort = 47635;   // C++ 真值 → Python Gazebo 桥
+
+/// 3D 演示目标真值样本（NED，Home 相对；up 为正高）。
+/// 纯函数，由相对阶段起点的耗时唯一决定，不读取真实飞机状态：
+/// 注入、Gazebo 目标机位姿、CSV 记录三方共用这一个事实源。
+struct Track3dTargetSample {
+    double north_m = kTrack3dStartNorthM;
+    double east_m = kTrack3dStartEastM;
+    double up_m = kTrack3dUpBaseM;
+    double velocity_north_mps = 0.0;
+    double velocity_east_mps = 0.0;
+    double velocity_up_mps = 0.0;
+    const char* stage = "hover";
+};
+
+inline Track3dTargetSample EvaluateTrack3dTargetSample(double elapsed_s) {
+    if (!(elapsed_s > kTrack3dHoverLeadS)) {
+        return Track3dTargetSample{};
+    }
+    const double motion_s = elapsed_s - kTrack3dHoverLeadS;
+    Track3dTargetSample sample;
+    if (motion_s <= kTrack3dMotionS) {
+        // 三轴同时机动：横向余弦（两端速度为零）、前向带 9s 周期的快慢冲击、
+        // 垂直升余弦（低点/高点速度为零）。周期都能整除 36s，终点仍平滑归位。
+        const double omega_e = 2.0 * M_PI / kTrack3dWeavePeriodS;
+        const double omega_n = 2.0 * M_PI / kTrack3dSurgePeriodS;
+        const double omega_z = 2.0 * M_PI / kTrack3dUpPeriodS;
+        sample.east_m = kTrack3dWeaveAmpM * std::cos(omega_e * motion_s);
+        sample.velocity_east_mps = -kTrack3dWeaveAmpM * omega_e * std::sin(omega_e * motion_s);
+        sample.north_m = kTrack3dStartNorthM + kTrack3dForwardMps * motion_s +
+                         kTrack3dSurgeAmpM * (1.0 - std::cos(omega_n * motion_s));
+        sample.velocity_north_mps =
+            kTrack3dForwardMps + kTrack3dSurgeAmpM * omega_n * std::sin(omega_n * motion_s);
+        sample.up_m = kTrack3dUpBaseM + kTrack3dUpAmpM * (1.0 - std::cos(omega_z * motion_s));
+        sample.velocity_up_mps = kTrack3dUpAmpM * omega_z * std::sin(omega_z * motion_s);
+        sample.stage = "maneuver3d";
+        return sample;
+    }
+    // 36s 为横向 3、纵向快慢 4、垂直 6 个完整周期：终点回到 (E=+3, Up=1.0)，
+    // 横向/垂直速度回到 0（前向仍为 0.45m/s，随后一起停稳让本机收敛），
+    // 再交给状态机主动返航收尾。
+    // 保持与运动末帧相同的解析式取值（避免 cos(6π) 等舍入误差造成毫米级跳变）。
+    sample.north_m = kTrack3dStartNorthM + kTrack3dForwardMps * kTrack3dMotionS +
+                     kTrack3dSurgeAmpM *
+                         (1.0 - std::cos(2.0 * M_PI * kTrack3dMotionS / kTrack3dSurgePeriodS));
+    sample.east_m = kTrack3dWeaveAmpM *
+                    std::cos(2.0 * M_PI * kTrack3dMotionS / kTrack3dWeavePeriodS);
+    sample.up_m = kTrack3dUpBaseM +
+                  kTrack3dUpAmpM *
+                      (1.0 - std::cos(2.0 * M_PI * kTrack3dMotionS / kTrack3dUpPeriodS));
+    sample.stage = "settle";
+    return sample;
+}
 
 // P3 前馈专项（2026-10-19）：15m 外起始的匀速北向目标。目标速度 1.0m/s
 // （SITL MPC_XY_VEL_MAX=2.0 下本机可追上）；25s 运动段末尾取 5s 稳态窗口。
@@ -4919,6 +5014,7 @@ enum class TunePhase : uint8_t {
     kFenceLandRun,     ///< 65018(land)：越界后直接 S13 降落→S14
     kFenceAltitudeRun, ///< 65018 高度带：仅高度越界→S12→S13→S14
     kResetRun,         ///< 65020 type=2：S14 后重置→S1→回退 S2→再注入验幂等
+    kTrack3d,          ///< 3D 可见目标跟踪演示：约 10m 三轴复合机动 + 曲线记录
     kDone,
 };
 
@@ -4943,6 +5039,7 @@ const char* TunePhaseName(TunePhase phase) {
         case TunePhase::kFenceLandRun: return "fence_land_run";
         case TunePhase::kFenceAltitudeRun: return "fence_altitude_run";
         case TunePhase::kResetRun: return "reset_run";
+        case TunePhase::kTrack3d: return "track3d";
         case TunePhase::kDone: return "done";
     }
     return "unknown";
@@ -4975,6 +5072,7 @@ public:
           static_dwell_ms_(static_dwell_s * 1000),
           dwell_ms_(dwell_s * 1000),
           approach_until_m_(approach_until_m),
+          handover_arrival_radius_m_(app_config.handover.arrival_radius_m),
           reset_reboot_timeout_ms_(
               static_cast<uint64_t>(app_config.mission.reboot_timeout.count())),
           duration_ms_(static_cast<uint64_t>(duration.count()) * 1000),
@@ -5002,8 +5100,16 @@ public:
         if (script_ == TuneScript::kFeedforward) {
             rig_.SetTargetNed(kFeedforwardStartNorthM, 0.0, kTuneBaseTargetUpM);
             rig_.SetTargetVelocityNed(kFeedforwardTargetSpeedMps, 0.0, 0.0);
+        } else if (script_ == TuneScript::kTrack3d) {
+            rig_.SetTargetNed(kTrack3dStartNorthM, kTrack3dStartEastM, kTrack3dUpBaseM);
+            OpenTrack3dTargetLink();
         } else {
             rig_.SetTargetNed(kTuneBaseTargetNorthM, 0.0, kTuneBaseTargetUpM);
+        }
+    }
+    ~Stage4TuneRun() {
+        if (track3d_udp_fd_ >= 0) {
+            (void)::close(track3d_udp_fd_);
         }
     }
 
@@ -5074,6 +5180,8 @@ public:
                 }
             }
             const uint64_t now_ms = MonotonicMs();
+            // 3D 演示：把与注入共用的目标真值持续送给 Gazebo 目标机桥（20Hz）。
+            PublishTrack3dTargetPose(now_ms);
             DrainOutputs();
             if (ekf_warning_injected_) {
                 const auto severity = machine_.EstimatorGuardSeverity();
@@ -5259,14 +5367,86 @@ public:
             (ekf_warning_injected_ && saw_l1_warning_after_injection_ &&
              !saw_fault_after_warning_ && !saw_bit14_after_warning_ &&
              !saw_hold_mode_after_warning_ && !radar_enabled_ && command_ok);
+        // 3D 演示：目标在 Gazebo 中可见只是展示层；这里用真实飞控遥测与注入真值
+        // 检验“看得到”的背后确实是 S7 在持续跟踪：不掉出 S7、按生产期望距离
+        // （d_exp 从加载配置读取，track3d 专用配置与生产同为2.0m）跟随、
+        // 目标三轴同时机动、我方三轴都有跟随位移，不能只在单一平面/单方向上动。
+        const bool track3d_scenario = script_ == TuneScript::kTrack3d;
+        const double track3d_mean_range_m =
+            track3d_motion_samples_ > 0
+                ? track3d_range_sum_m_ / static_cast<double>(track3d_motion_samples_)
+                : 0.0;
+        const double track3d_range_variance =
+            track3d_motion_samples_ > 0
+                ? std::max(0.0, track3d_range_sq_sum_m2_ /
+                                        static_cast<double>(track3d_motion_samples_) -
+                                    track3d_mean_range_m * track3d_mean_range_m)
+                : 0.0;
+        const double track3d_range_std_m = std::sqrt(track3d_range_variance);
+        const double track3d_forward_mean_m =
+            track3d_forward_samples_ > 0
+                ? track3d_forward_sum_m_ / static_cast<double>(track3d_forward_samples_)
+                : 0.0;
+        const double track3d_forward_variance =
+            track3d_forward_samples_ > 0
+                ? std::max(0.0, track3d_forward_sq_sum_m2_ /
+                                        static_cast<double>(track3d_forward_samples_) -
+                                    track3d_forward_mean_m * track3d_forward_mean_m)
+                : 0.0;
+        const double track3d_forward_std_m = std::sqrt(track3d_forward_variance);
+        const double track3d_target_north_travel_m =
+            track3d_target_north_max_m_ - track3d_target_north_min_m_;
+        const double track3d_target_east_span_m =
+            track3d_target_east_max_m_ - track3d_target_east_min_m_;
+        const double track3d_target_up_span_m =
+            track3d_target_up_max_m_ - track3d_target_up_min_m_;
+        const double track3d_self_north_travel_m =
+            track3d_self_north_max_m_ - track3d_self_north_min_m_;
+        const double track3d_self_east_span_m =
+            track3d_self_east_max_m_ - track3d_self_east_min_m_;
+        const double track3d_self_up_span_m =
+            track3d_self_up_max_m_ - track3d_self_up_min_m_;
+        const bool track3d_s7_held = !track3d_left_s7_;
+        const bool track3d_range_hold_ok =
+            track3d_forward_samples_ >= 100 &&
+            std::fabs(track3d_forward_mean_m - tracking_.distance.d_exp_m) <= 0.30 &&
+            track3d_forward_std_m <= 0.60 &&
+            track3d_forward_min_m_ >= tracking_.distance.d_exp_m * 0.4 &&
+            track3d_forward_max_m_ <= tracking_.distance.d_exp_m * 1.6;
+        // 近距2m生产包线（相机视场内）的机动：东西摆幅1.6m、北向净推进15.12m、
+        // 升降0.7m。距离环验收口径：均值偏离 d_exp ≤0.30m、标准差 ≤0.60m、
+        // 范围约0.4~1.6倍d_exp；实测统计与误差曲线在报告里如实展示，不粉饰。
+        // 我方门槛只要求“三轴都有可见跟随”：纵向≥6m、横向≥0.8m、垂向≥0.35m。
+        const bool track3d_target_motion_ok =
+            track3d_target_east_span_m >= 1.59 &&
+            track3d_target_north_travel_m >= 15.0 &&
+            track3d_target_up_span_m >= 0.69;
+        const bool track3d_follow_ok =
+            track3d_self_north_travel_m >= 6.0 && track3d_self_east_span_m >= 0.8 &&
+            track3d_self_up_span_m >= 0.35;
+        const bool track3d_motion_ok = track3d_target_motion_ok && track3d_follow_ok;
+        const bool track3d_in_frame_ok =
+            track3d_pixel_valid_ && track3d_pixel_x_min_ >= 0.0 &&
+            track3d_pixel_x_max_ <= static_cast<double>(tracking_.camera.image_width) &&
+            track3d_pixel_y_min_ >= 0.0 &&
+            track3d_pixel_y_max_ <= static_cast<double>(tracking_.camera.image_height);
+        const bool track3d_ok =
+            !track3d_scenario ||
+            (track3d_motion_samples_ >= 100 && track3d_s7_held &&
+             track3d_range_hold_ok && track3d_motion_ok && track3d_in_frame_ok);
         const bool passed = phase_ == TunePhase::kDone && csv_.ok() && !aborted_ &&
                             !safety_violation_ && controller_.ErrorCount() == 0 &&
                             landed_after_flight_ && disarmed_confirmed_ &&
                             ff_ok && return_ok && command_ok && fence_ok &&
                             fence_hold_ok && assigned_ok && fence_land_ok &&
-                            fence_altitude_ok && reset_ok && warning_injection_ok;
+                            fence_altitude_ok && reset_ok && warning_injection_ok &&
+                            track3d_ok;
         const char* report_title = "\n========== stage4-tune 整定场景报告 ==========";
-        if (feedforward_scenario) {
+        if (track3d_scenario) {
+            report_title =
+                "\n========== SITL 3D 可见目标跟踪演示报告（方案 A：真值注入视觉几何，"
+                "非像素在环）==========";
+        } else if (feedforward_scenario) {
             report_title =
                 "\n========== stage4-feedforward P3 专项报告（非门禁）==========";
         } else if (assigned_scenario) {
@@ -5301,7 +5481,9 @@ public:
                 "\n========== stage4-return S9~S14 返航专项报告（非门禁）==========";
         }
         std::cout << report_title << std::endl;
-        PrintCheck("剧本走通（含过期停发链）", phase_ == TunePhase::kDone, true);
+        PrintCheck(track3d_scenario ? "剧本走通（S7 跟踪→65020 返航→S13 降落→S14 上锁）"
+                                     : "剧本走通（含过期停发链）",
+                   phase_ == TunePhase::kDone, true);
         PrintCheck("CSV 记录可写", csv_.ok(), true);
         PrintCheck("飞行未触发安全回收", !safety_violation_, true);
         PrintCheck("控制器无异常计数", controller_.ErrorCount() == 0, true);
@@ -5549,6 +5731,60 @@ public:
                       << steady_lag_samples_ << "），运动结束水平间隙 "
                       << final_horizontal_gap_m_ << " m" << std::endl;
         }
+        if (track3d_scenario) {
+            PrintCheck("演示期间保持在 S7（未掉出视觉跟踪）", track3d_s7_held, true);
+            PrintCheck("运动段样本充足（≥100 拍）", track3d_motion_samples_ >= 100, true);
+            PrintCheck("按生产 d_exp 跟随（均值偏离 ≤0.30m、标准差 ≤0.60m、范围约 0.4~1.6 倍 d_exp）",
+                       track3d_range_hold_ok, true);
+            PrintCheck("目标三轴同时机动（东西摆幅 ≥1.59m、北向推进 ≥15m、升降 ≥0.69m）",
+                       track3d_target_motion_ok, true);
+            PrintCheck("我方三轴实际跟随（北向 ≥6m、东西 ≥0.8m、垂直 ≥0.35m）",
+                       track3d_follow_ok, true);
+            PrintCheck("目标全程留在相机画幅内（注入像素 x∈[0,W]、y∈[0,H]）",
+                       track3d_in_frame_ok, true);
+            std::cout << "3D 跟踪实测: 运动段 " << track3d_motion_samples_
+                      << " 拍；S7 距离环反馈（前向距离） mean="
+                      << track3d_forward_mean_m << "m std=" << track3d_forward_std_m
+                      << "m min=" << track3d_forward_min_m_ << "m max="
+                      << track3d_forward_max_m_ << "m（d_exp="
+                      << tracking_.distance.d_exp_m << "m）；真实三维斜距 mean="
+                      << track3d_mean_range_m << "m std=" << track3d_range_std_m
+                      << "m min=" << track3d_range_min_m_ << "m max="
+                      << track3d_range_max_m_ << "m" << std::endl;
+            std::cout << "  有效追踪配置: d_exp=" << tracking_.distance.d_exp_m
+                      << "m arrival_radius=" << handover_arrival_radius_m_
+                      << "m standoff=" << (handover_arrival_radius_m_ - 0.1)
+                      << "m；heading.Kp=" << tracking_.heading.gain
+                      << " Ki=" << tracking_.heading.integral_gain
+                      << "；vertical.Kp=" << tracking_.vertical.vz_gain_mps_per_deg
+                      << " Ki=" << tracking_.vertical.integral_gain
+                      << "；distance.Kp=" << tracking_.distance.kp
+                      << " Ki=" << tracking_.distance.ki << " Kd=" << tracking_.distance.kd
+                      << std::endl;
+            std::cout << "  视觉几何: 目标投影像素 x∈[" << track3d_pixel_x_min_ << ","
+                      << track3d_pixel_x_max_ << "] y∈[" << track3d_pixel_y_min_ << ","
+                      << track3d_pixel_y_max_ << "]（画幅 "
+                      << tracking_.camera.image_width << "x"
+                      << tracking_.camera.image_height << "）" << std::endl;
+            std::cout << "  目标机动行程: 北向 " << track3d_target_north_min_m_ << "→"
+                      << track3d_target_north_max_m_ << "m（推进 "
+                      << track3d_target_north_travel_m << "m）；东西 "
+                      << track3d_target_east_min_m_ << "→" << track3d_target_east_max_m_
+                      << "m（行程 " << track3d_target_east_span_m << "m）；高度 "
+                      << track3d_target_up_min_m_ << "→" << track3d_target_up_max_m_
+                      << "m（升降 " << track3d_target_up_span_m << "m）" << std::endl;
+            std::cout << "  我方实际跟随: 北向 " << track3d_self_north_min_m_ << "→"
+                      << track3d_self_north_max_m_ << "m（位移 "
+                      << track3d_self_north_travel_m << "m）；东西 "
+                      << track3d_self_east_min_m_ << "→" << track3d_self_east_max_m_
+                      << "m（摆幅 " << track3d_self_east_span_m << "m）；高度 "
+                      << track3d_self_up_min_m_ << "→" << track3d_self_up_max_m_
+                      << "m（升降 " << track3d_self_up_span_m << "m）" << std::endl;
+            std::cout << "3D 说明: 上述为【生产同源控制/追踪/交接参数】下的注入真值几何+真实 PX4/状态机/控制器闭环；"
+                         "Gazebo 红色目标机由同一真值驱动，仅作 3D 可视化，"
+                         "不代表 YOLO/双目像素识别。"
+                      << std::endl;
+        }
         std::cout << "包线: 最大相对高度 " << max_ascent_m_ << " m，最大北向 "
                   << max_north_m_ << " m，最大东西 " << max_east_m_
                   << " m；状态机迁移 " << machine_.TransitionCount() << " 次，错误 "
@@ -5557,7 +5793,10 @@ public:
             std::cout << "[信息] 脚本中断原因: " << abort_reason_ << std::endl;
         }
         const char* result_text = "结果: 整定场景完成";
-        if (feedforward_scenario) {
+        if (track3d_scenario) {
+            result_text = passed ? "结果: SITL 3D 可见目标跟踪演示通过"
+                                 : "结果: SITL 3D 可见目标跟踪演示未通过";
+        } else if (feedforward_scenario) {
             result_text = passed ? "结果: P3 前馈专项通过"
                                  : "结果: P3 前馈专项未通过";
         } else if (assigned_scenario) {
@@ -5593,6 +5832,56 @@ public:
     }
 
 private:
+    /// 3D 演示：打开向本机回环 UDP 发送真值的套接字（仅 track3d 剧本）。
+    /// 桥未启动或尚未就绪时 UDP 丢包无妨：真值按 20Hz 持续重发，桥收到首包后
+    /// 生成目标模型并跟随；发送失败不进入控制路径，也不影响状态机/飞控安全。
+    void OpenTrack3dTargetLink() {
+        int port = kTrack3dDefaultUdpPort;
+        if (const char* env = std::getenv("SITL_TRACK3D_PORT")) {
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0' && parsed > 0 && parsed <= 65535) {
+                port = static_cast<int>(parsed);
+            } else {
+                std::cout << "[SITL][警告] SITL_TRACK3D_PORT 非法（" << env
+                          << "），仍用默认端口 " << port << std::endl;
+            }
+        }
+        track3d_udp_fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (track3d_udp_fd_ < 0) {
+            std::cout << "[SITL][警告] 3D 目标可视化 UDP 套接字创建失败（errno="
+                      << errno << "），控制闭环照常运行但 Gazebo 目标机不会被驱动"
+                      << std::endl;
+            return;
+        }
+        std::memset(&track3d_udp_addr_, 0, sizeof(track3d_udp_addr_));
+        track3d_udp_addr_.sin_family = AF_INET;
+        track3d_udp_addr_.sin_port = htons(static_cast<uint16_t>(port));
+        (void)::inet_pton(AF_INET, "127.0.0.1", &track3d_udp_addr_.sin_addr);
+        std::cout << "[SITL] 3D 目标真值 UDP → 127.0.0.1:" << port
+                  << "（Gazebo 目标机桥；未启动桥时仅无 3D 目标，不影响飞行控制）"
+                  << std::endl;
+    }
+
+    void PublishTrack3dTargetPose(uint64_t now_ms) {
+        if (script_ != TuneScript::kTrack3d || track3d_udp_fd_ < 0 ||
+            now_ms < next_track3d_pose_ms_) {
+            return;
+        }
+        char payload[128];
+        // 只发目标真值位置（NED，Home 相对，m）；桥据此映射到 Gazebo ENU 位姿。
+        const int length = std::snprintf(payload, sizeof(payload), "%.4f %.4f %.4f\n",
+                                         rig_.target_north_m(), rig_.target_east_m(),
+                                         rig_.target_up_m());
+        if (length <= 0) {
+            return;
+        }
+        (void)::sendto(track3d_udp_fd_, payload, static_cast<size_t>(length), 0,
+                       reinterpret_cast<const struct sockaddr*>(&track3d_udp_addr_),
+                       sizeof(track3d_udp_addr_));
+        next_track3d_pose_ms_ = now_ms + 20;
+    }
+
     void Abort(const std::string& reason) {
         if (aborted_) {
             return;
@@ -5832,7 +6121,8 @@ private:
                script_ == TuneScript::kReturnCommandAssigned ||
                script_ == TuneScript::kFenceLand ||
                script_ == TuneScript::kFenceAltitude ||
-               script_ == TuneScript::kResetReboot;
+               script_ == TuneScript::kResetReboot ||
+               script_ == TuneScript::kTrack3d;
     }
 
     /// 角度归一化到 (-180, 180]。
@@ -6057,8 +6347,14 @@ private:
                 motion_start_ms_ = now_ms;
                 return;
             }
-            std::cout << "[SITL] 悬停稳定完成，注入主目标（北向 " << kTuneBaseTargetNorthM
-                      << "m），S5 位置引导接近至 " << approach_until_m_ << "m 内"
+            const double vision_inject_gap_m =
+                script_ == TuneScript::kTrack3d ? handover_arrival_radius_m_
+                                                : approach_until_m_;
+            std::cout << "[SITL] 悬停稳定完成，注入主目标（北向 " << rig_.target_north_m()
+                      << "m），S5 位置引导接近至 " << vision_inject_gap_m << "m 内"
+                      << (script_ == TuneScript::kTrack3d
+                              ? "（track3d 使用生产交接半径，先让 S5 真实收口）"
+                              : "")
                       << std::endl;
             phase_ = TunePhase::kApproach;
             phase_start_ms_ = now_ms;
@@ -6085,7 +6381,13 @@ private:
                 rig_.target_north_m() - static_cast<double>(latest_.local_x_m);
             const double east_gap =
                 rig_.target_east_m() - static_cast<double>(latest_.local_y_m);
-            if (std::hypot(north_gap, east_gap) <= approach_until_m_) {
+            // track3d 严格按生产交接窗口触发，不再沿用整定场景的 20m 提前注入：
+            // 必须由 S5 按 standoff=arrival_radius-0.1 收到 arrival_radius 内，
+            // 随后才注入 SEARCHING→LOCKED，让 S6/S7 在真实交接点接管。
+            const double inject_gap_m =
+                script_ == TuneScript::kTrack3d ? handover_arrival_radius_m_
+                                                : approach_until_m_;
+            if (std::hypot(north_gap, east_gap) <= inject_gap_m) {
                 std::cout << "[SITL] 已进入射程（水平间隙 "
                           << std::hypot(north_gap, east_gap)
                           << "m），开始注入模拟视觉观测（SEARCHING → LOCKED）" << std::endl;
@@ -6201,6 +6503,16 @@ private:
                                           SnapshotOrNull());
         if (mission_state_ == common::MissionState::kVisualTracking &&
             servo_intent_seen_) {
+            if (script_ == TuneScript::kTrack3d) {
+                std::cout << "[SITL] S7 视觉伺服已启动（生产同源配置：d_exp="
+                          << tracking_.distance.d_exp_m << "m，交接 arrival_radius="
+                          << handover_arrival_radius_m_ << "m，实测前向距离="
+                          << rig_.last_cam_z_m() << "m），进入 3D 可见目标跟踪演示"
+                          << std::endl;
+                phase_ = TunePhase::kTrack3d;
+                phase_start_ms_ = now_ms;
+                return;
+            }
             if (script_ == TuneScript::kInterceptReturn) {
                 std::cout << "[SITL] S7 已启动，等待 S9/S10 自动拦截"
                              "（interception.enabled）→ 返航/降落" << std::endl;
@@ -6574,6 +6886,109 @@ private:
                   << std::endl;
     }
 
+    /// 3D 可见目标跟踪演示（非门禁）：持续注入 LOCKED 视觉/测距与地面站目标，
+    /// 目标真值按 EvaluateTrack3dTargetSample 演进；同一真值由 Execute 发给
+    /// Gazebo 目标机桥，因此 3D 画面里移动的红色目标机就是注入几何中的那个点。
+    /// 采集运动段内的真实斜距、双方位移与是否一直留在 S7，供演示报告与曲线使用。
+    void AdvanceTrack3d(uint64_t now_ms) {
+        const double elapsed_s =
+            static_cast<double>(now_ms - phase_start_ms_) / 1000.0;
+        const Track3dTargetSample sample = EvaluateTrack3dTargetSample(elapsed_s);
+        rig_.SetTargetNed(sample.north_m, sample.east_m, sample.up_m);
+        (void)rig_.PublishGroundTarget(kMissionTargetIdMain, now_ms, SnapshotOrNull());
+        (void)rig_.PublishSimulatedVision(common::VisualTargetState::kLocked, now_ms,
+                                          SnapshotOrNull());
+        current_tracked_ = true;
+        // 追踪应在演示全程保持 LOCKED→S7；一旦中途掉出 S7，判为演示未保持跟踪。
+        if (mission_state_ != common::MissionState::kVisualTracking) {
+            track3d_left_s7_ = true;
+        }
+        const bool in_motion =
+            elapsed_s > kTrack3dHoverLeadS &&
+            elapsed_s <= kTrack3dHoverLeadS + kTrack3dMotionS;
+        if (in_motion && have_snapshot_ && latest_.local_position_valid) {
+            const double north_gap = sample.north_m - static_cast<double>(latest_.local_x_m);
+            const double east_gap = sample.east_m - static_cast<double>(latest_.local_y_m);
+            const double down_gap = -sample.up_m - static_cast<double>(latest_.local_z_m);
+            const double range_m =
+                std::sqrt(north_gap * north_gap + east_gap * east_gap + down_gap * down_gap);
+            const double forward_m = rig_.last_cam_z_m();  // S7 距离环实际反馈量
+            const double self_north = static_cast<double>(latest_.local_x_m);
+            const double self_east = static_cast<double>(latest_.local_y_m);
+            const double self_up = -static_cast<double>(latest_.local_z_m);
+            if (track3d_motion_samples_ == 0) {
+                track3d_range_min_m_ = range_m;
+                track3d_range_max_m_ = range_m;
+                track3d_forward_min_m_ = forward_m;
+                track3d_forward_max_m_ = forward_m;
+                track3d_target_north_min_m_ = sample.north_m;
+                track3d_target_north_max_m_ = sample.north_m;
+                track3d_target_east_min_m_ = sample.east_m;
+                track3d_target_east_max_m_ = sample.east_m;
+                track3d_target_up_min_m_ = sample.up_m;
+                track3d_target_up_max_m_ = sample.up_m;
+                track3d_self_north_min_m_ = self_north;
+                track3d_self_north_max_m_ = self_north;
+                track3d_self_east_min_m_ = self_east;
+                track3d_self_east_max_m_ = self_east;
+                track3d_self_up_min_m_ = self_up;
+                track3d_self_up_max_m_ = self_up;
+            }
+            ++track3d_motion_samples_;
+            track3d_range_sum_m_ += range_m;
+            track3d_range_sq_sum_m2_ += range_m * range_m;
+            track3d_range_min_m_ = std::min(track3d_range_min_m_, range_m);
+            track3d_range_max_m_ = std::max(track3d_range_max_m_, range_m);
+            if (std::isfinite(forward_m) && forward_m > 0.0) {
+                track3d_forward_sum_m_ += forward_m;
+                track3d_forward_sq_sum_m2_ += forward_m * forward_m;
+                track3d_forward_min_m_ = std::min(track3d_forward_min_m_, forward_m);
+                track3d_forward_max_m_ = std::max(track3d_forward_max_m_, forward_m);
+                ++track3d_forward_samples_;
+            }
+            // 真值目标必须留在注入相机画幅内：否则“始终 LOCKED”只是注入器没模拟
+            // 出框丢检，不能算有效视觉跟踪。记录投影像素范围并纳入判据。
+            if (std::isfinite(rig_.last_pixel_x()) && std::isfinite(rig_.last_pixel_y())) {
+                if (!track3d_pixel_valid_) {
+                    track3d_pixel_x_min_ = track3d_pixel_x_max_ = rig_.last_pixel_x();
+                    track3d_pixel_y_min_ = track3d_pixel_y_max_ = rig_.last_pixel_y();
+                    track3d_pixel_valid_ = true;
+                } else {
+                    track3d_pixel_x_min_ = std::min(track3d_pixel_x_min_, rig_.last_pixel_x());
+                    track3d_pixel_x_max_ = std::max(track3d_pixel_x_max_, rig_.last_pixel_x());
+                    track3d_pixel_y_min_ = std::min(track3d_pixel_y_min_, rig_.last_pixel_y());
+                    track3d_pixel_y_max_ = std::max(track3d_pixel_y_max_, rig_.last_pixel_y());
+                }
+            }
+            track3d_target_north_min_m_ = std::min(track3d_target_north_min_m_, sample.north_m);
+            track3d_target_north_max_m_ = std::max(track3d_target_north_max_m_, sample.north_m);
+            track3d_target_east_min_m_ = std::min(track3d_target_east_min_m_, sample.east_m);
+            track3d_target_east_max_m_ = std::max(track3d_target_east_max_m_, sample.east_m);
+            track3d_target_up_min_m_ = std::min(track3d_target_up_min_m_, sample.up_m);
+            track3d_target_up_max_m_ = std::max(track3d_target_up_max_m_, sample.up_m);
+            track3d_self_north_min_m_ = std::min(track3d_self_north_min_m_, self_north);
+            track3d_self_north_max_m_ = std::max(track3d_self_north_max_m_, self_north);
+            track3d_self_east_min_m_ = std::min(track3d_self_east_min_m_, self_east);
+            track3d_self_east_max_m_ = std::max(track3d_self_east_max_m_, self_east);
+            track3d_self_up_min_m_ = std::min(track3d_self_up_min_m_, self_up);
+            track3d_self_up_max_m_ = std::max(track3d_self_up_max_m_, self_up);
+        }
+        if (elapsed_s >= kTrack3dHoverLeadS + kTrack3dMotionS + kTrack3dSettleS) {
+            std::cout << "[SITL] 3D 目标跟踪演示段完成，停止视觉注入并下发 65020 主动返航"
+                         "（由状态机 S12→S13→S14 自主收尾）"
+                      << std::endl;
+            rig_.SetVisionEnabled(false);
+            current_tracked_ = false;
+            // 演示结束不走“停目标等 S5 看门狗超时再返航”的兜底链：直接注入
+            // 65020 主动返航，由状态机执行 S12 返航→S13 两段降落→S14 上锁。
+            // 与既有 --tune-script return_command 同一收尾路径，只是触发时刻改为
+            // 跟踪演示完成后；不改变任何生产代码或控制律。
+            SendReturnHomeCommand(now_ms);
+            phase_ = TunePhase::kMissionCommandRun;
+            phase_start_ms_ = now_ms;
+        }
+    }
+
     /// 静态驻留 + 阶跃段的公共节拍：持续注入 LOCKED 并按时刻推进目标换位。
     void AdvanceServoDwell(uint64_t now_ms) {
         (void)rig_.PublishGroundTarget(kMissionTargetIdMain, now_ms, SnapshotOrNull());
@@ -6796,6 +7211,9 @@ private:
             case TunePhase::kResetRun:
                 AdvanceResetRun(now_ms);
                 return;
+            case TunePhase::kTrack3d:
+                AdvanceTrack3d(now_ms);
+                return;
             case TunePhase::kMissionCommandRun:
             case TunePhase::kFenceZoneRun:
             case TunePhase::kFenceLandRun:
@@ -6973,6 +7391,9 @@ private:
     const uint64_t static_dwell_ms_;
     const uint64_t dwell_ms_;
     const double approach_until_m_;
+    /// 生产 handover.arrival_radius_m：track3d 必须先等 S5 按生产 standoff 收口到
+    /// 该交接窗口内再注入视觉，与 S7 的 d_exp 同源对照，不能再提前在 10m 注入。
+    const double handover_arrival_radius_m_ = 2.1;
     /// mission.reboot_timeout：重置后 S1→S2 回退必须在此之前到达。
     const uint64_t reset_reboot_timeout_ms_;
     uint64_t duration_ms_ = 0;
@@ -7167,6 +7588,39 @@ private:
     float max_ascent_m_ = 0.f;
     float max_north_m_ = 0.f;
     float max_east_m_ = 0.f;
+
+    // ---- 3D 可见目标跟踪演示（--tune-script track3d）----
+    int track3d_udp_fd_ = -1;
+    struct sockaddr_in track3d_udp_addr_ {};
+    uint64_t next_track3d_pose_ms_ = 0;
+    bool track3d_left_s7_ = false;
+    uint64_t track3d_motion_samples_ = 0;
+    double track3d_range_sum_m_ = 0.0;
+    double track3d_range_sq_sum_m2_ = 0.0;
+    double track3d_range_min_m_ = 0.0;
+    double track3d_range_max_m_ = 0.0;
+    bool track3d_pixel_valid_ = false;
+    double track3d_pixel_x_min_ = 0.0;
+    double track3d_pixel_x_max_ = 0.0;
+    double track3d_pixel_y_min_ = 0.0;
+    double track3d_pixel_y_max_ = 0.0;
+    uint64_t track3d_forward_samples_ = 0;
+    double track3d_forward_sum_m_ = 0.0;
+    double track3d_forward_sq_sum_m2_ = 0.0;
+    double track3d_forward_min_m_ = 0.0;
+    double track3d_forward_max_m_ = 0.0;
+    double track3d_target_north_min_m_ = 0.0;
+    double track3d_target_north_max_m_ = 0.0;
+    double track3d_target_east_min_m_ = 0.0;
+    double track3d_target_east_max_m_ = 0.0;
+    double track3d_target_up_min_m_ = 0.0;
+    double track3d_target_up_max_m_ = 0.0;
+    double track3d_self_north_min_m_ = 0.0;
+    double track3d_self_north_max_m_ = 0.0;
+    double track3d_self_east_min_m_ = 0.0;
+    double track3d_self_east_max_m_ = 0.0;
+    double track3d_self_up_min_m_ = 0.0;
+    double track3d_self_up_max_m_ = 0.0;
 };
 
 /// stage4-tune 入口：装配与 G3 同构，运行整定剧本并落 CSV。
@@ -7180,6 +7634,29 @@ int RunStage4Tune(drone::communication::Px4Link& link, const std::string& config
     }
     TuneScript tune_script = TuneScript::kFull;
     (void)ParseTuneScript(options.tune_script, &tune_script);  // ParseOptions 已校验
+    if (tune_script == TuneScript::kTrack3d) {
+        // 3D 演示必须验证“配置自洽”，不再允许 S5 2m / S7 10m 的静默错配：
+        // 生产装配由 arrival_radius_m−0.1 推导 S5 standoff，必须与 S7 d_exp 对齐。
+        const double standoff_m = app.handover.arrival_radius_m - 0.1;
+        const double d_exp_m = app.visual_tracking.distance.d_exp_m;
+        std::cout << "  3D 配置: " << config_path << "；S5 standoff=" << standoff_m
+                  << "m（arrival_radius=" << app.handover.arrival_radius_m
+                  << "m） S7 d_exp=" << d_exp_m
+                  << "m；heading.Kp=" << app.visual_tracking.heading.gain
+                  << " Ki=" << app.visual_tracking.heading.integral_gain
+                  << "；vertical.Kp=" << app.visual_tracking.vertical.vz_gain_mps_per_deg
+                  << " Ki=" << app.visual_tracking.vertical.integral_gain
+                  << "；distance Kp=" << app.visual_tracking.distance.kp
+                  << " Ki=" << app.visual_tracking.distance.ki
+                  << " Kd=" << app.visual_tracking.distance.kd << std::endl;
+        if (!(standoff_m > 0.1) || std::fabs(standoff_m - d_exp_m) > 0.02) {
+            std::cerr << "[FAIL] track3d 配置不一致：S5 standoff=" << standoff_m
+                      << "m 与 S7 d_exp=" << d_exp_m
+                      << "m 未对齐，会制造交接倒飞；请使用与生产对齐的配置"
+                      << std::endl;
+            return 1;
+        }
+    }
     std::string csv_path = options.tune_csv_path;
     if (csv_path.empty()) {
         char name[64];
@@ -7216,6 +7693,14 @@ int RunStage4Tune(drone::communication::Px4Link& link, const std::string& config
     mission_config.intent_valid_for = app.controller.intent_timeout;
     mission_config.handover = app.handover;
     mission_config.tracking = app.visual_tracking;
+    if (tune_script == TuneScript::kTrack3d) {
+        // 与 DroneApplication 的生产装配保持同一真源：S5 控制间距不是结构体默认
+        // 2.9m，也不是可独立乱配的 JSON 键，而是 handover.arrival_radius_m−0.1。
+        // 本工具此前漏了这一步，导致 S5 实际停在2.9m、与 S7 d_exp 无法同源对照。
+        const double derived_standoff = app.handover.arrival_radius_m - 0.1;
+        mission_config.approach.speed_law.standoff_m =
+            derived_standoff > 0.1 ? derived_standoff : 0.1;
+    }
     mission_config.visual_stale = std::chrono::milliseconds(
         app.visual_tracking.control.visual_stale_ms);
     mission_config.distance_stale = std::chrono::milliseconds(
@@ -7482,6 +7967,102 @@ int RunToolSelfTest() {
         std::cout << ((feedforward_ok && invalid_ok) ? "[PASS] " : "[FAIL] ")
                   << "P3 剧本解析: feedforward / 非法值拒绝" << std::endl;
         passed = passed && feedforward_ok && invalid_ok;
+    }
+    // SITL 3D 演示：track3d 剧本名 + 三轴复合机动真值轨迹（初始约 10.4m、先悬停，
+    // 再 E 往返 / N 变速前冲 / Up 升降同时进行，速度有峰值也有慢点、限速内、连续）。
+    // 轨迹纯函数没有外部依赖，离线自检可挡住符号/周期/单轴退化错误。
+    {
+        TuneScript parsed = TuneScript::kFull;
+        bool track3d_ok = ParseTuneScript("track3d", &parsed) &&
+                          parsed == TuneScript::kTrack3d;
+        const Track3dTargetSample hover = EvaluateTrack3dTargetSample(1.0);
+        track3d_ok = track3d_ok && hover.stage == std::string("hover") &&
+                     hover.north_m == kTrack3dStartNorthM &&
+                     hover.east_m == kTrack3dStartEastM &&
+                     hover.up_m == kTrack3dUpBaseM && hover.velocity_north_mps == 0.0 &&
+                     hover.velocity_east_mps == 0.0 && hover.velocity_up_mps == 0.0;
+        const Track3dTargetSample quarter =
+            EvaluateTrack3dTargetSample(kTrack3dHoverLeadS + kTrack3dWeavePeriodS / 4.0);
+        const double lateral_peak_speed =
+            kTrack3dWeaveAmpM * 2.0 * M_PI / kTrack3dWeavePeriodS;
+        track3d_ok = track3d_ok && quarter.stage == std::string("maneuver3d") &&
+                     std::fabs(quarter.east_m) < 1e-9 &&
+                     std::fabs(quarter.velocity_east_mps + lateral_peak_speed) < 1e-9 &&
+                     quarter.north_m > kTrack3dStartNorthM;
+        const Track3dTargetSample climbing =
+            EvaluateTrack3dTargetSample(kTrack3dHoverLeadS + kTrack3dUpPeriodS / 4.0);
+        track3d_ok = track3d_ok && climbing.stage == std::string("maneuver3d") &&
+                     std::fabs(climbing.up_m - (kTrack3dUpBaseM + kTrack3dUpAmpM)) < 1e-9 &&
+                     climbing.velocity_up_mps > 0.25 &&
+                     std::fabs(climbing.velocity_east_mps) > 0.2 &&
+                     climbing.velocity_north_mps > 0.2;
+        const Track3dTargetSample end_maneuver =
+            EvaluateTrack3dTargetSample(kTrack3dHoverLeadS + kTrack3dMotionS);
+        const double final_north =
+            kTrack3dStartNorthM + kTrack3dForwardMps * kTrack3dMotionS;
+        track3d_ok = track3d_ok && end_maneuver.stage == std::string("maneuver3d") &&
+                     std::fabs(end_maneuver.north_m - final_north) < 1e-9 &&
+                     std::fabs(end_maneuver.east_m - kTrack3dStartEastM) < 1e-9 &&
+                     std::fabs(end_maneuver.up_m - kTrack3dUpBaseM) < 1e-9;
+        const Track3dTargetSample settle =
+            EvaluateTrack3dTargetSample(kTrack3dHoverLeadS + kTrack3dMotionS + 1.0);
+        track3d_ok = track3d_ok && settle.stage == std::string("settle") &&
+                     std::fabs(settle.north_m - final_north) < 1e-9 &&
+                     std::fabs(settle.east_m - kTrack3dStartEastM) < 1e-9 &&
+                     std::fabs(settle.up_m - kTrack3dUpBaseM) < 1e-9 &&
+                     settle.velocity_north_mps == 0.0 &&
+                     settle.velocity_east_mps == 0.0 && settle.velocity_up_mps == 0.0;
+        double prev_north = EvaluateTrack3dTargetSample(0.0).north_m;
+        double max_speed = 0.0;
+        double min_speed = std::numeric_limits<double>::infinity();
+        double east_min = std::numeric_limits<double>::infinity();
+        double east_max = -std::numeric_limits<double>::infinity();
+        double up_min = std::numeric_limits<double>::infinity();
+        double up_max = -std::numeric_limits<double>::infinity();
+        int simultaneous_3axis = 0;
+        bool saw_climb = false;
+        bool saw_descent = false;
+        for (int i = 0; i <= 5000; ++i) {
+            const double t_s = static_cast<double>(i) * 0.01;
+            const Track3dTargetSample s = EvaluateTrack3dTargetSample(t_s);
+            const double speed = std::sqrt(s.velocity_north_mps * s.velocity_north_mps +
+                                           s.velocity_east_mps * s.velocity_east_mps +
+                                           s.velocity_up_mps * s.velocity_up_mps);
+            const bool maneuver = s.stage == std::string("maneuver3d");
+            track3d_ok = track3d_ok && std::isfinite(s.north_m) &&
+                         std::isfinite(s.east_m) && std::isfinite(s.up_m) &&
+                         std::fabs(s.east_m) <= kTrack3dWeaveAmpM + 1e-9 &&
+                         s.up_m >= kTrack3dUpBaseM - 1e-9 &&
+                         s.up_m <= kTrack3dUpBaseM + 2.0 * kTrack3dUpAmpM + 1e-9 &&
+                         speed <= kTrack3dMaxSpeedMps + 1e-9 &&
+                         s.north_m >= prev_north - 1e-9;
+            if (maneuver) {
+                max_speed = std::max(max_speed, speed);
+                min_speed = std::min(min_speed, speed);
+                east_min = std::min(east_min, s.east_m);
+                east_max = std::max(east_max, s.east_m);
+                up_min = std::min(up_min, s.up_m);
+                up_max = std::max(up_max, s.up_m);
+                saw_climb = saw_climb || s.velocity_up_mps > 0.25;
+                saw_descent = saw_descent || s.velocity_up_mps < -0.25;
+                if (std::fabs(s.velocity_east_mps) > 0.3 &&
+                    std::fabs(s.velocity_up_mps) > 0.2 &&
+                    s.velocity_north_mps > 0.2) {
+                    ++simultaneous_3axis;
+                }
+            }
+            prev_north = s.north_m;
+        }
+        track3d_ok = track3d_ok && max_speed >= 0.9 && min_speed <= 0.40 &&
+                     east_max - east_min >= 1.59 && up_max - up_min >= 0.69 &&
+                     saw_climb && saw_descent && simultaneous_3axis >= 300;
+        std::cout << (track3d_ok ? "[PASS] " : "[FAIL] ")
+                  << "3D 演示轨迹与剧本解析: 初始 N=10/E=+0.8/Up=1 悬停 → 同时 E 往返 "
+                  << (east_max - east_min) << "m、N 推进 " << (final_north - kTrack3dStartNorthM)
+                  << "m、Up 升降 " << (up_max - up_min) << "m；三轴同动 " << simultaneous_3axis
+                  << " 拍；速度 " << min_speed << "~" << max_speed << " m/s（上界 "
+                  << kTrack3dMaxSpeedMps << "），位置连续" << std::endl;
+        passed = passed && track3d_ok;
     }
     // G4 串口台架：四向脉冲必须覆盖 N/E/S/W、单轴且不超过固定幅值；
     // 包线函数必须在 0.30m 上升/0.50m 水平处翻转，防止误放宽台架限制。
