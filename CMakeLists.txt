@@ -175,6 +175,7 @@ target_link_libraries(drone_communication PRIVATE spdlog::spdlog)
 add_library(drone_state_machine STATIC
     src/state_machine/battery_guard.cpp
     src/state_machine/estimator_guard.cpp
+    src/state_machine/fence_guard.cpp
     src/state_machine/gcs_net_fire.cpp
     src/state_machine/interception_device.cpp
     src/state_machine/mission_assignment.cpp
@@ -690,6 +691,22 @@ if(BUILD_TESTING)
         endif()
 
         drone_discover_gtest(preflight_battery_guard_test state_machine pbt fast)
+
+        # 多边形围栏守护与目标出区保持独立单元测试 + Stateful PBT（0ms 无线程）
+        add_executable(fence_guard_test
+            tests/state_machine/fence_guard_test.cpp)
+        target_link_libraries(fence_guard_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(fence_guard_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(fence_guard_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(fence_guard_test state_machine pbt fast)
 
         # 串口测试：使用 Linux 伪终端验证 poll 超时、双向收发与重启，不依赖真实硬件
         add_executable(serial_port_test tests/communication/serial_port_test.cpp)

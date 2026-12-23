@@ -54,6 +54,7 @@
 #include "perception/target_estimator.h"
 #include "state_machine/battery_guard.h"
 #include "state_machine/estimator_guard.h"
+#include "state_machine/fence_guard.h"
 #include "state_machine/preflight_gate.h"
 #include "state_machine/handover_wait.h"
 #include "state_machine/interception_device.h"
@@ -570,6 +571,7 @@ public:
           preflight_gate_(config.preflight_gate, config.radar),
           radar_(config.radar),
           fence_(config.fence),
+          fence_guard_(config.fence),
           takeoff_(config.takeoff),
           battery_guard_(config.takeoff.battery_low_debounce),
           approach_(config.approach),
@@ -788,22 +790,8 @@ public:
             return false;
         }
 
-        // 围栏区域缓存装载（2026-10-29）：断链/重启后仍按地面站上次下发的
-        // 区域自治执行；版本号用于 65014 一致性预检（不一致拒绝起飞）。
-        if (fence_.enabled && !fence_.zone_cache_path.empty()) {
-            const auto cached = config::ZoneStore::Load(fence_.zone_cache_path);
-            if (cached.has_value()) {
-                fence_zone_ = *cached;
-                fence_dirty_ = true;
-                SPDLOG_INFO("围栏区域缓存已装载: path={} zone={}/{} 顶点={}",
-                            fence_.zone_cache_path, cached->zone_id,
-                            cached->version, cached->vertices.size());
-            } else {
-                SPDLOG_WARN(
-                    "围栏区域缓存不可用: path={}（收到 65018 之前按 no_zone 处理）",
-                    fence_.zone_cache_path);
-            }
-        }
+        // 围栏区域缓存装载（委托独立模块 FenceGuard）。
+        fence_guard_.LoadCachedZone();
 
         const uint64_t now_ms = MonotonicMs();
         {
@@ -874,9 +862,8 @@ public:
         battery_guard_.Reset();
         // 目标等待/丢失看门狗与地面站取消（Task 10）复位。
         mission_abort_latched_ = false;
-        // 围栏越界中止锁存：重置后重新允许一次越界中止；高度带迟滞状态同清。
-        fence_abort_latched_ = false;
-        fence_altitude_ok_ = true;
+        // 围栏越界中止锁存与高度带迟滞复位（委托 FenceGuard）。
+        fence_guard_.ResetSortie();
         target_wait_started_ms_ = 0;
         assigned_target_acquired_ = false;
         target_lost_since_ms_.reset();
@@ -1102,8 +1089,7 @@ public:
 
     /// 围栏多边形只读快照（FlightController 位置意图钳制用；线程安全）。
     common::FencePolygonNed LatestFencePolygon() const {
-        std::lock_guard<std::mutex> lock(fence_mutex_);
-        return fence_polygon_;
+        return fence_guard_.LatestPolygon();
     }
 
     /// 注入目标估计器诊断接口（交接创新门限的数据来源）。必须在Start前调用；
@@ -1477,7 +1463,8 @@ private:
         // `S5→S6→S7→S5` 状态振荡，65013 状态报文随之抖动、返航段被反复打断。
         // 出区保持的语义是"冻结追击、不推进任务"，交接/拦截判定必须一起冻结。
         const bool target_outside_hold =
-            target_outside_hold_active_ && TargetOutsideHoldStateActive();
+            fence_guard_.TargetOutsideHoldActive() &&
+            FenceGuard::IsTargetOutsideHoldState(CurrentState());
         if (!target_outside_hold) {
             // 交接评估先于意图发布：S5→S6→S7 迁移当拍即改变位置/视觉意图分支
             // （S5 位置引导 → S6 冻结续发 → S7 视觉伺服，见各函数的当拍收口）。
@@ -1510,7 +1497,7 @@ private:
             EvaluateVisualServoIntent(now_ms);
             // 围栏"保持"动作（区域动作=hold）：越界未中止时，位置意图改为原地
             // 保持（原因码 10），并压过同拍的 S5 引导与 S7 伺服输出。
-            if (fence_hold_active_) {
+            if (fence_guard_.HoldActive()) {
                 PublishFenceHoldIntent(now_ms);
             }
         } else {
@@ -1544,7 +1531,8 @@ private:
         if (fence_predicted_breach_) {
             warnings |= kWarningPredictedFenceBreach;
         }
-        if (target_outside_hold_active_ && TargetOutsideHoldStateActive()) {
+        if (fence_guard_.TargetOutsideHoldActive() &&
+            FenceGuard::IsTargetOutsideHoldState(CurrentState())) {
             warnings |= kWarningTargetOutsideFence;
         }
         SetWarnings(warnings);
@@ -2556,16 +2544,10 @@ private:
         if (assignment.interceptor_type != expected_interceptor_type_) {
             return common::MissionAssignmentReason::kUnsupportedInterceptorType;
         }
-        // 围栏区域一致性（2026-10-29）：分配携带 zone_id/version 时必须与机载缓存
-        // 的同一区域快照一致，否则拒绝起飞——不允许按旧/未知区域进入任务。
-        // 未填（zone_id=0）的旧地面站按"未声明区域"放行，仅依赖机载缓存；
-        // 未启用围栏时不做该检查（回退 Home 圆形围栏语义）。
-        if (fence_.enabled && assignment.zone_id != 0U) {
-            if (!fence_zone_.has_value() ||
-                assignment.zone_id != fence_zone_->zone_id ||
-                assignment.zone_version != fence_zone_->version) {
-                return common::MissionAssignmentReason::kZoneMismatch;
-            }
+        // 围栏区域一致性（2026-10-29）：委托 FenceGuard 校验。
+        if (!fence_guard_.MatchesAssignmentZone(assignment.zone_id,
+                                                assignment.zone_version)) {
+            return common::MissionAssignmentReason::kZoneMismatch;
         }
         // 分配有效期：按本机收到时刻 + valid_for_ms 判定；0 或已过期均非法。
         if (assignment.valid_for_ms == 0U || assignment.received_ms == 0U ||
@@ -2696,7 +2678,7 @@ private:
                 mission_abort_latched_ = false;
                 // 围栏中止锁存同样按任务复位：上一任务的越界中止不得让新区域
                 // 在新任务中失去效力（A-09）。
-                fence_abort_latched_ = false;
+                fence_guard_.ClearAbortLatched();
                 target_wait_started_ms_ = 0;
                 assigned_target_acquired_ = false;
                 target_lost_since_ms_.reset();
@@ -2746,7 +2728,7 @@ private:
                     static_cast<double>(assignment_tracker_.OriginZ()));
         // 2026-12-03 P0-10：新任务受理时清空 S2 地面累计的围栏越界防抖计时，
         // 避免地面已累计的时长在进入 S3 首拍瞬间触发越界中止。
-        fence_violation_since_ms_.reset();
+        fence_guard_.ResetViolationTimer();
         TransitionTo(common::MissionState::kArming, "接受任务分配");
     }
 
@@ -3192,41 +3174,9 @@ private:
     /// 只抬告警位，不改变任何动作：越界处置仍由 EvaluateFenceGuard
     /// （按飞机自身位置 + 深度容差）决定。
     bool EvaluateGuideOutsideFence() {
-        const auto state = CurrentState();
-        const bool tracking = state == common::MissionState::kGpsApproach ||
-                              state == common::MissionState::kVisualHandover ||
-                              state == common::MissionState::kVisualTracking;
-        if (mission_abort_latched_ || !tracking) {
-            // 中止/离开跟踪链（S12、S13、S3/S4 等）时清掉贴边保持：它只描述
-            // "本段 S5 制导"，残留会让下一次任务的进入/解除判据沿用旧滞回
-            //（先按 release 而不是 margin 判定）——2026-11-12 复审。
-            guide_edge_hold_ = false;
-            guide_outside_fence_ = false;
-            return false;
-        }
-        if (guide_edge_hold_) {
-            guide_outside_fence_ = true;
-            return true;
-        }
-        if (!guide_point_valid_) {
-            guide_outside_fence_ = false;
-            return false;
-        }
-        const common::FencePolygonNed polygon = LatestFencePolygon();
-        if (!polygon.valid()) {
-            guide_outside_fence_ = false;
-            return false;
-        }
-        const bool outside =
-            !control::fence::PointInPolygon(polygon.vertices, guide_point_);
-        if (outside && !guide_outside_fence_) {
-            SPDLOG_WARN("引导点越出围栏: 引导=({:.2f},{:.2f}) zone={} v{} "
-                        "—— 控制器会把设定值钳到边界，飞机将贴边悬停",
-                        guide_point_.north_m, guide_point_.east_m,
-                        polygon.zone_id, polygon.version);
-        }
-        guide_outside_fence_ = outside;
-        return outside;
+        return fence_guard_.EvaluateGuideOutside(
+            CurrentState(), mission_abort_latched_, guide_point_valid_,
+            guide_point_, &guide_edge_hold_);
     }
 
     /// 视觉是否已锁定：状态为 LOCKED 且视觉状态消息未超龄（与 S6 进入判据
@@ -3764,409 +3714,32 @@ private:
         PublishTakeoffAbortAck(reason);
     }
 
-    /// 地面站围栏区域更新（65018）：校验 + 快照 + 落盘缓存。
-    /// 区域是"一群飞机共享的快照"，不做逐条回执；只有内容变化才写缓存与日志。
+    /// 地面站围栏区域更新（65018）：委托独立模块 FenceGuard 校验与落盘。
     void ApplyFenceZone(const common::FenceZone& zone) {
-        // 退化/自交几何与非法高度带会让越界判定"恒真/恒假"，必须在接受当拍
-        // 拒绝并保留上一份可用区域（2026-10-30 审查 A-03）。
-        std::string invalid_reason;
-        if (!control::fence::ValidateZone(zone, &invalid_reason)) {
-            const uint64_t count = ++fence_invalid_count_;
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN(
-                    "围栏区域非法已忽略: zone={}/{} 顶点={} 原因={} count={}",
-                    zone.zone_id, zone.version, zone.vertices.size(),
-                    invalid_reason, count);
-            }
-            return;
-        }
-        // 内容比较不能只看 id/version：同 id/version 但几何/动作/高度带变化的
-        // 区域也必须落盘并重置越界计时，否则重启后回滚到旧区域（A-02）。
-        const bool changed =
-            !fence_zone_.has_value() || FenceZoneContentChanged(*fence_zone_, zone);
-        fence_zone_ = zone;
-        fence_dirty_ = true;
-        fence_report_pending_ = true;
-        if (!changed) {
-            return;
-        }
-        SPDLOG_INFO(
-            "围栏区域已更新: zone={}/{} 顶点={} 动作={} 高度带=[{:.1f},{:.1f}]m "
-            "基准={}",
-            zone.zone_id, zone.version, zone.vertices.size(),
-            static_cast<int>(zone.action), zone.alt_min_m, zone.alt_max_m,
-            static_cast<int>(zone.altitude_reference));
-        // 落盘缓存（断链/重启后仍按同一区域自治执行）。
-        if (!fence_.zone_cache_path.empty() &&
-            !config::ZoneStore::Save(fence_.zone_cache_path, zone)) {
-            RecordError("围栏区域缓存写入失败: " + fence_.zone_cache_path);
-        }
-        // 越界计时按新区域重新起算（区域刚切换时不得沿用旧判定）。
-        // 深度迟滞状态一并清零：否则旧区域的"已越界"状态会让新区域按缓回
-        // 阈值（−depth+hysteresis）而不是进入阈值（−depth）判定，把本应在
-        // 容差内、不构成越界的点持续判越界（2026-11-12 复审）。
-        fence_violation_since_ms_.reset();
-        fence_depth_violated_ = false;
-    }
-
-    /// 65018 区域内容是否变化：id/version 之外还要比较几何（顶点位置，容差
-    /// 0.5m 吸收地面站量化误差）、越界动作、高度基准与高度带。
-    static bool FenceZoneContentChanged(const common::FenceZone& lhs,
-                                        const common::FenceZone& rhs) {
-        constexpr double kVertexToleranceM = 0.5;
-        constexpr double kMetersPerDegreeLat = 111320.0;
-        constexpr double kDegToRad = 0.017453292519943295;
-        if (lhs.zone_id != rhs.zone_id || lhs.version != rhs.version ||
-            lhs.type != rhs.type || lhs.action != rhs.action ||
-            lhs.altitude_reference != rhs.altitude_reference ||
-            std::abs(lhs.alt_min_m - rhs.alt_min_m) > 1e-6 ||
-            std::abs(lhs.alt_max_m - rhs.alt_max_m) > 1e-6 ||
-            lhs.vertices.size() != rhs.vertices.size()) {
-            return true;
-        }
-        for (std::size_t i = 0; i < lhs.vertices.size(); ++i) {
-            const double mean_lat_deg =
-                0.5 * (lhs.vertices[i].latitude_deg + rhs.vertices[i].latitude_deg);
-            const double dn = (lhs.vertices[i].latitude_deg -
-                               rhs.vertices[i].latitude_deg) *
-                              kMetersPerDegreeLat;
-            const double de = (lhs.vertices[i].longitude_deg -
-                               rhs.vertices[i].longitude_deg) *
-                              kMetersPerDegreeLat * std::cos(mean_lat_deg * kDegToRad);
-            if (std::hypot(dn, de) > kVertexToleranceM) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// 围栏守卫/动作允许的状态：起飞/任务/拦截链（含 S11 收口拍）。地面 S0~S2、
-    /// 返航降落链 S12/S13/S14 与故障态不在此列——那些阶段由各自链路收口。
-    static bool FenceActionActiveState(common::MissionState state) {
-        switch (state) {
-            case common::MissionState::kArming:
-            case common::MissionState::kTakeoff:
-            case common::MissionState::kGpsApproach:
-            case common::MissionState::kVisualHandover:
-            case common::MissionState::kVisualTracking:
-            case common::MissionState::kObstacleHold:
-            case common::MissionState::kInterceptReady:
-            case common::MissionState::kInterceptExecuting:
-            case common::MissionState::kPostIntercept:
-                return true;
-            default:
-                return false;
+        if (const auto err = fence_guard_.ApplyZone(zone); err.has_value()) {
+            RecordError(*err);
         }
     }
 
-    /// 多边形围栏守卫（2026-10-29）：地面站划定区域，机载自治执行。
-    /// 只在 fence.enabled 时工作；区域来源为 65018 更新或启动时的本地缓存
-    /// （config/zone.json）。越界（多边形外或高度带外）持续 violation_debounce
-    /// 后按区域动作处置：hold=原地保持（不中止任务）、return=中止到 S12 返航、
-    /// land=转 S13 降落。每拍在电池守卫之后、目标看门狗之前评估；动作只在地面/
-    /// 空中任务态生效（见 FenceActionActiveState），65019 状态始终上报。
-    /// 高度带判据使用的高度（米）；基准不可用返回 nullopt，调用方只判水平。
-    /// - altitude_reference=0：AMSL = EKF 锚点高度 + 相对锚点高度(−local_z)
-    /// - altitude_reference=1：相对起飞点 = 解锁瞬间 local_z − 当前 local_z
-    /// **不能用 `AMSL − HOME_POSITION.alt` 当“相对 Home”**：Home 高度是 GNSS
-    /// 绝对海拔，0083/0084 现场 25 分钟内从 341.775m 漂到 248.159m（窗口
-    /// 38.81m），把相对高度整体抬到 19.3m，起飞 4.83m 就撞上 20m 上限被判越界
-    /// 并中止返航（见 docs/故障排查手册.md §17.9.1）。EKF 差分在地面恒为 0，
-    /// 只受 IMU 漂移影响，与 Home 何时重设、锚点比地形高多少都无关。
-    /// **也不能用 −local_z 兜底**：EKF 锚点常比地面高数米（现场地面静止时
-    /// local_z≈+6.2m），兜底会让地面静止就判越界；宁可只判水平。
-    static std::optional<double> AltitudeForFence(
-        uint8_t altitude_reference,
-        const common::FlightStateSnapshot& flight) {
-        if (!flight.local_position_valid) {
-            return std::nullopt;
-        }
-        if (altitude_reference != 0U) {
-            // 基准优先 HOME_POSITION.z（PX4 重设 Home 时随之平移，EKF 重置自愈），
-            // 退化到解锁瞬间快照；都不可用则只判水平。
-            const auto base_z = common::RelativeAltitudeBaseZ(flight);
-            if (!base_z.has_value()) {
-                return std::nullopt;
-            }
-            return *base_z - static_cast<double>(flight.local_z_m);
-        }
-        if (!flight.ned_ref_valid) {
-            return std::nullopt;
-        }
-        return static_cast<double>(flight.ned_ref_alt_mm) * 1e-3 -
-               static_cast<double>(flight.local_z_m);
-    }
-
-    /// 高度带下限的有效值（米；<=0 表示不判下限）。
-    /// - 相对起飞点（altitude_reference=1）：从地面起算，下限恒按 0（不判）。
-    ///   否则起飞必须穿过 0→alt_min，而 S3/S4 都在围栏动作生效态、防抖只有 1.5s，
-    ///   正常起飞会被自家围栏判越界（2026-10-30 现场日志 0078 实证：地面静止
-    ///   state=2“越界 19.51m”，实际水平仍在区域内 19.5m，越界的是高度带下限）。
-    /// - AMSL（altitude_reference=0）：绝对海拔下限对跨海拔场地仍有意义，保留；
-    ///   但起飞/爬升阶段（S0~S4）不判下限，避免起飞过程被误判。
-    static double FenceEffectiveAltMin(const common::FenceZone& zone,
-                                       common::MissionState state) {
-        if (zone.altitude_reference != 0U) {
-            return 0.0;
-        }
-        switch (state) {
-            case common::MissionState::kBoot:
-            case common::MissionState::kSelfCheck:
-            case common::MissionState::kReady:
-            case common::MissionState::kArming:
-            case common::MissionState::kTakeoff:
-                return 0.0;
-            default:
-                return zone.alt_min_m;
-        }
-    }
-
-    // 无缓存、也还没收到 65018 时，用 Home 生成默认方形区域并落盘（只做一次）。
-    // 目的：避免"无区域 = 不限制"的空窗；区域随项目部署走，地面站可随时覆盖。
-    void EnsureDefaultFenceZone(uint64_t now_ms) {
-        // 只在围栏启用时生成：默认关闭时不应凭空写盘（也会干扰单元测试的
-        // 工作目录），且"未启用"本身就是地面站需要看到的信号。
-        if (!fence_.enabled || fence_zone_.has_value() || !latest_flight_.has_value()) {
-            return;
-        }
-        const auto& flight = *latest_flight_;
-        if (!flight.home_valid || fence_.default_half_side_m <= 0.0 ||
-            fence_.default_zone_id == 0U || fence_.default_version == 0U) {
-            return;
-        }
-        const double lat0 = static_cast<double>(flight.home_lat_1e7) * 1e-7;
-        const double lon0 = static_cast<double>(flight.home_lon_1e7) * 1e-7;
-        if (lat0 == 0.0 && lon0 == 0.0) {
-            return;
-        }
-        const double dlat = fence_.default_half_side_m / 111320.0;
-        const double dlon =
-            fence_.default_half_side_m /
-            (111320.0 * std::max(0.1, std::cos(lat0 * 0.017453292519943295)));
-        common::FenceZone zone;
-        zone.header.sequence = 0;
-        zone.header.receive_time_ms = now_ms;
-        zone.header.valid_for_ms = 0;  // 持久快照
-        zone.header.source_id = 0;     // 0=机载默认区域（非地面站下发）
-        zone.header.health = 1;
-        zone.protocol_version = 1;
-        zone.zone_id = fence_.default_zone_id;
-        zone.version = fence_.default_version;
-        zone.type = common::FenceZoneType::kPolygon;
-        zone.action = fence_.default_action;
-        zone.altitude_reference = 1;  // 相对 Home：默认区域跟随起飞点
-        zone.alt_min_m = fence_.default_alt_min_m;
-        zone.alt_max_m = fence_.default_alt_max_m;
-        zone.ref_lat_1e7 = flight.home_lat_1e7;
-        zone.ref_lon_1e7 = flight.home_lon_1e7;
-        zone.vertices = {{lat0 - dlat, lon0 - dlon},
-                         {lat0 - dlat, lon0 + dlon},
-                         {lat0 + dlat, lon0 + dlon},
-                         {lat0 + dlat, lon0 - dlon}};
-        zone.received_ms = now_ms;
-        SPDLOG_INFO(
-            "围栏默认区域已生成: zone={}/{} 半边长={:.1f}m 高度带=[{:.1f},{:.1f}]m "
-            "动作={}（地面站可覆盖）",
-            zone.zone_id, zone.version, fence_.default_half_side_m, zone.alt_min_m,
-            zone.alt_max_m, static_cast<int>(zone.action));
-        ApplyFenceZone(zone);
-    }
-
-    // 65022 区域回读：新区域立即发一次，其后按 fence.report_period 周期重发，
-    // 使地面站刷新/重连后无需额外请求即可恢复图层与一致性比对。
-    void PublishFenceZoneReport(uint64_t now_ms) {
-        if (!fence_zone_.has_value()) {
-            return;
-        }
-        const uint64_t period_ms =
-            static_cast<uint64_t>(fence_.report_period.count());
-        const bool due =
-            fence_report_pending_ || fence_report_last_ms_ == 0 ||
-            (period_ms > 0U && now_ms - fence_report_last_ms_ >= period_ms);
-        if (!due) {
-            return;
-        }
-        (void)fence_zone_report_output_.Publish(
-            std::make_shared<const common::FenceZone>(*fence_zone_));
-        fence_report_pending_ = false;
-        fence_report_last_ms_ = now_ms;
-    }
-
+    /// 多边形围栏每拍评估（委托 FenceGuard 判定，状态机只负责发布与中止迁移）。
     void EvaluateFenceGuard(uint64_t now_ms) {
-        EnsureDefaultFenceZone(now_ms);
-        PublishFenceZoneReport(now_ms);
-        // 判定与动作分离：即使 fence.enabled=false（默认配置），也照常计算状态并
-        // 每拍上报 65019，让地面站能确认“区域是否已装载、形状与高度带是否合理”，
-        // 否则地面站只能看到 state=3(no_zone) 而无从判断。越界**动作**（保持/返航/
-        // 降落）仍受 enabled 门控，默认配置下不会产生任何中止或降落。
-        // 区域/锚点变化后重建 NED 多边形（锚点未就绪时降级 no_zone，不盲算）。
-        if (fence_dirty_) {
-            // 只有重建**成功**才清脏标记：锚点（ned_ref）在起飞早期可能尚未
-            // 就绪，若此时清标记，多边形会一直为空、控制器永不钳制
-            // （2026-10-29 SITL 实测：首版就是这样让"围栏钳制"偶发失效）。
-            fence_dirty_ = !RebuildFencePolygon();
+        std::optional<common::TargetState> fresh_target;
+        if (HasFreshEstimate(now_ms) && latest_estimated_.has_value()) {
+            fresh_target = latest_estimated_;
         }
-        const common::FencePolygonNed polygon = LatestFencePolygon();
-        const bool zone_present = fence_zone_.has_value();
-        const bool have_position =
-            latest_flight_.has_value() && latest_flight_->local_position_valid;
-
-        common::FenceState state = common::FenceState::kNoZone;
-        double distance_m = 0.0;
-        bool violated = false;
-        if (zone_present && !polygon.valid()) {
-            // 区域已收到但锚点/顶点尚不可换算：暂按无效区域处理（不中止）。
-            state = common::FenceState::kZoneInvalid;
-        } else if (polygon.valid() && have_position) {
-            const auto& flight = *latest_flight_;
-            const common::Vec2Ned point{static_cast<double>(flight.local_x_m),
-                                        static_cast<double>(flight.local_y_m)};
-            distance_m =
-                control::fence::SignedDistanceToBoundary(polygon.vertices, point);
-            // 水平越界判定（2026-11-12）：带**深度容差 + 回界滞回**。
-            // 零容差会把位置环被顶出边界 1~3m 又拉回的瞬时穿透判成越界中止
-            // （0119/0120 现场：目标贴边 → 飞机在边界两侧波动两下 → 第三次
-            // 出去凑满 1.5s 防抖 → 直接返航）。判定改为：
-            //   进入越界：distance_m < −violation_depth_m（越出超过深度容差）；
-            //   清除越界：distance_m > −violation_depth_m + violation_hysteresis_m
-            //             （回到"越界阈值的容差侧"即清除）。
-            // **滞回必须落在容差带内，不能放到边界内侧**：否则飞机停在边界外
-            // 但仍在容差内的位置（如 −0.9m）会一直判越界并持续累计时长，防抖
-            // 凑满后照样中止——那等于容差没生效。
-            // 深度容差/滞回都为 0 时退化为历史零容差语义（−0 与 +0 相接）。
-            const double depth = fence_.violation_depth_m;
-            const double hysteresis = fence_.violation_hysteresis_m;
-            const double clear_threshold = -depth + hysteresis;
-            const bool horizontally_violated =
-                fence_depth_violated_ ? (distance_m < clear_threshold)
-                                      : (distance_m < -depth);
-            fence_depth_violated_ = horizontally_violated;
-            // 高度带：altitude_reference=1 相对起飞点（EKF 差分）、0 相对 EKF
-            // 锚点 AMSL。上限 0 表示不限制。
-            // 下限按有效下限（相对起飞点从地面起算、AMSL 保留绝对下限，见
-            // FenceEffectiveAltMin）；未起飞/爬升阶段一律不判下限。
-            const double alt_min_m =
-                FenceEffectiveAltMin(*fence_zone_, CurrentState());
-            bool altitude_ok = true;
-            if (polygon.alt_max_m > 0.0 || alt_min_m > 0.0) {
-                const auto altitude =
-                    AltitudeForFence(fence_zone_->altitude_reference, flight);
-                if (!altitude.has_value()) {
-                    // 基准不可用（未解锁过/断连后失效/无锚点）：只判水平。
-                    // 不用 GNSS 绝对海拔兜底——那正是 §17.9.1 的误判来源。
-                    altitude_ok = true;
-                } else {
-                    // 迟滞：进入越界按带边界（超过 alt_max 即算），已越界后要回到
-                    // 带内 kFenceAltitudeHysteresisM 才算恢复，避免边界抖动反复触发。
-                    const double margin_m =
-                        fence_altitude_ok_ ? 0.0 : kFenceAltitudeHysteresisM;
-                    altitude_ok =
-                        (polygon.alt_max_m <= 0.0 ||
-                         *altitude <= polygon.alt_max_m - margin_m) &&
-                        (alt_min_m <= 0.0 || *altitude >= alt_min_m + margin_m);
-                }
-            }
-            fence_altitude_ok_ = altitude_ok;
-            // 水平只用深度容差判定（horizontally_violated，见上），高度沿用
-            // 原有带边界 + 1.5m 迟滞。65019 的"接近边界"提示改用带符号距离
-            // distance_m（界内为正），不再单独调用 PointInPolygon。
-            violated = horizontally_violated || !altitude_ok;
-            if (violated) {
-                state = common::FenceState::kViolated;
-            } else {
-                state = distance_m <= fence_.boundary_warn_m
-                            ? common::FenceState::kNearBoundary
-                            : common::FenceState::kNormal;
-            }
+        const FenceGuardDecision decision = fence_guard_.Update(
+            CurrentState(), latest_flight_, fresh_target, now_ms);
+        if (decision.cache_write_error.has_value()) {
+            RecordError(*decision.cache_write_error);
         }
-        // 越界防抖：持续成立 violation_debounce 才动作（边界抖动不当场中止）。
-        if (violated) {
-            if (!fence_violation_since_ms_.has_value()) {
-                fence_violation_since_ms_ = now_ms;
-            }
-        } else {
-            fence_violation_since_ms_.reset();
+        if (decision.zone_to_report.has_value()) {
+            (void)fence_zone_report_output_.Publish(
+                std::make_shared<const common::FenceZone>(
+                    *decision.zone_to_report));
         }
-        const uint32_t violation_ms =
-            fence_violation_since_ms_.has_value()
-                ? static_cast<uint32_t>(ElapsedMs(now_ms, *fence_violation_since_ms_))
-                : 0U;
-        fence_state_ = state;
-        fence_distance_m_ = distance_m;
-        fence_violation_ms_ = violation_ms;
-        fence_hold_active_ = false;
-        // 2026-12-03 P2-2：「围栏保持」日志只在进入/解除两拍打。此前 kHold 分支
-        // 每拍无条件 SPDLOG_WARN，越界持续一分钟就刷 600 行 WARN（10Hz），
-        // 真正的状态变化被淹没。这里在"越界消失/围栏关闭/离开可动作状态"时
-        // 统一解除锁存并补一条解除日志。
-        if (fence_hold_logged_ &&
-            (!violated || !fence_.enabled ||
-             !FenceActionActiveState(CurrentState()) || fence_abort_latched_)) {
-            fence_hold_logged_ = false;
-            SPDLOG_INFO("围栏越界保持解除: 距边界={:.2f}m", distance_m);
-        }
-
-        // 目标出区保持 supervisor（2026-11-13）：每拍更新；下面的动作块据此
-        // 决定是否抑制 return/land（判定与 65019 上报不变）。
-        UpdateTargetOutsideHold(now_ms, polygon);
-
-        if (!fence_.enabled) {
-            // 判定照常上报（见函数开头），但默认配置不执行任何越界动作。
-            return;
-        }
-        if (!violated || fence_abort_latched_) {
-            return;
-        }
-        // 只在地面/空中任务态动作：S0~S2 在地面（起飞前区域越界不该触发中止→
-        // 返航链），S12 之后交返航/降落链自己收口，S16 等故障态不重复处置。
-        if (!FenceActionActiveState(CurrentState())) {
-            return;
-        }
-        if (violation_ms <
-            static_cast<uint64_t>(fence_.violation_debounce.count())) {
-            return;
-        }
-        if (target_outside_hold_active_) {
-            // 目标在区外：由"目标出区保持"接管（区内保持/区外飞回），
-            // 不执行 return/land；65019/65013 照常上报（维护者裁决：
-            // 不做超时兜底，飞不回来交 PX4 failsafe）。
-            return;
-        }
-        const common::FenceAction action =
-            fence_.follow_zone_action ? polygon.action : fence_.violation_action;
-        const auto current_state = CurrentState();
-        // 2026-12-03 P0-10 修复：S3/S4 起飞阶段不允许叠加围栏 kHold（会破坏 bootstrap），
-        // 也不允许未离地直接切 S12 拉起爬升，所有动作统一走 AbortForFence → AbortTakeoff 分流。
-        if (current_state == common::MissionState::kArming ||
-            current_state == common::MissionState::kTakeoff) {
-            AbortForFence(polygon, distance_m, violation_ms, action);
-            return;
-        }
-        switch (action) {
-            case common::FenceAction::kHold:
-                // 原地保持：不中止任务，位置意图改由本拍末尾的保持意图接管。
-                fence_hold_active_ = true;
-                if (!fence_hold_logged_) {
-                    fence_hold_logged_ = true;
-                    SPDLOG_WARN(
-                        "围栏越界保持: zone={}/{} 距边界={:.2f}m 持续={}ms"
-                        "（开始原地保持，不做 return/land）",
-                        polygon.zone_id, polygon.version, distance_m,
-                        violation_ms);
-                }
-                return;
-            case common::FenceAction::kLand:
-                // 降落与返航同一中止入口（2026-10-30 审查修复）：停发位置
-                // 引导、tracker AbortAirborne、65015 aborted、中止锁存。
-                // S13 若由 S9/S10 转入，会因"未见过 Offboard"立即转 S14 →
-                // S15，不会卡在 S13 反复发送 Offboard 降落。
-                AbortForFence(polygon, distance_m, violation_ms,
-                              common::FenceAction::kLand);
-                return;
-            case common::FenceAction::kReturn:
-            default:
-                AbortForFence(polygon, distance_m, violation_ms);
-                return;
+        if (decision.should_abort) {
+            AbortForFence(decision.abort_polygon, decision.distance_m,
+                          decision.violation_ms, decision.abort_action);
         }
     }
 
@@ -4187,11 +3760,11 @@ private:
                          "起飞段围栏越界");
             return;
         }
-        if (mission_abort_latched_ || fence_abort_latched_) {
+        if (mission_abort_latched_ || fence_guard_.AbortLatched()) {
             return;
         }
         mission_abort_latched_ = true;
-        fence_abort_latched_ = true;
+        fence_guard_.MarkAbortLatched();
         StopPositionIntent("围栏越界中止任务");
         ResetTargetHold();
         assignment_tracker_.AbortAirborne();
@@ -4209,120 +3782,16 @@ private:
         PublishTakeoffAbortAck(common::MissionAssignmentReason::kFenceViolation);
     }
 
-    /// 目标出区保持只在 S5/S6/S7 生效（S9/S10 拦截段不打断；S12 之后由
-    /// 返航/降落链接管）。发布/告警时同样按当拍状态复核，避免当拍迁移到
-    /// S12 后仍发保持意图。
-    static bool IsTargetOutsideHoldState(common::MissionState state) {
-        return state == common::MissionState::kGpsApproach ||
-               state == common::MissionState::kVisualHandover ||
-               state == common::MissionState::kVisualTracking;
-    }
-
-    bool TargetOutsideHoldStateActive() const {
-        return IsTargetOutsideHoldState(CurrentState());
-    }
-
-    /// 目标出区保持 supervisor（2026-11-13，维护者裁决）：
-    /// 目标 NED 位置在围栏外 → 立即停止追击、位置保持。飞机在区内保持进入点；
-    /// 在区外则钳回边界内、低速飞回后悬停。只在 S5/S6/S7 生效（S9/S10 拦截段
-    /// 不打断）；不改任务状态、不执行 return/land、无超时兜底。
-    /// 解除：目标距边界 ≥ `target_outside_release_m` 且持续
-    /// `target_outside_release_hold`，**并且飞机自身已回到区内**。
-    void UpdateTargetOutsideHold(uint64_t now_ms,
-                                 const common::FencePolygonNed& polygon) {
-        const bool active_state = TargetOutsideHoldStateActive();
-        if (!active_state || !polygon.valid() || !latest_flight_.has_value() ||
-            !latest_flight_->local_position_valid) {
-            ResetTargetOutsideHold();
-            return;
-        }
-        const auto& flight = *latest_flight_;
-        const common::Vec2Ned own{static_cast<double>(flight.local_x_m),
-                                  static_cast<double>(flight.local_y_m)};
-        const double own_distance =
-            control::fence::SignedDistanceToBoundary(polygon.vertices, own);
-        // 目标位置不可用：保持现状、暂停解除计时（不凭旧数据解除）。
-        if (!HasFreshEstimate(now_ms)) {
-            target_outside_release_since_ms_ = 0;
-            return;
-        }
-        const auto& target = *latest_estimated_;
-        if (!target.valid || target.header.frame_id != kFrameLocalNed ||
-            !std::isfinite(target.pos_x_m) || !std::isfinite(target.pos_y_m)) {
-            target_outside_release_since_ms_ = 0;
-            return;
-        }
-        const common::Vec2Ned target_point{
-            static_cast<double>(target.pos_x_m),
-            static_cast<double>(target.pos_y_m)};
-        const double target_distance = control::fence::SignedDistanceToBoundary(
-            polygon.vertices, target_point);
-        if (!target_outside_hold_active_) {
-            if (target_distance >= 0.0) {
-                return;  // 目标仍在区内，不进入保持
-            }
-            target_outside_hold_active_ = true;
-            target_outside_hold_point_valid_ = true;
-            if (own_distance >= 0.0) {
-                // 飞机还在区内：减速到哪就悬停在哪（冻结进入点）。
-                target_outside_hold_point_ = own;
-            } else {
-                // 已越界（只可能是减速没减完）：钳回边界内，飞回后悬停。
-                target_outside_hold_point_ = control::fence::ClampIntoPolygon(
-                    polygon.vertices, own,
-                    std::max(0.0, fence_.boundary_margin_m));
-            }
-            target_outside_hold_z_m_ = flight.local_z_m;
-            target_outside_release_since_ms_ = 0;
-            SPDLOG_WARN(
-                "目标出区保持: 目标=({:.2f},{:.2f}) 距边界={:.2f}m "
-                "自机距边界={:.2f}m 保持点=({:.2f},{:.2f}) "
-                "—— 停止追击、位置保持，不中止任务",
-                static_cast<double>(target.pos_x_m),
-                static_cast<double>(target.pos_y_m), target_distance,
-                own_distance, target_outside_hold_point_.north_m,
-                target_outside_hold_point_.east_m);
-            return;
-        }
-        // 保持中：解除需要"目标足够深入区内 + 持续时长 + 飞机自身在区内"。
-        if (target_distance < fence_.target_outside_release_m) {
-            target_outside_release_since_ms_ = 0;
-            return;
-        }
-        if (target_outside_release_since_ms_ == 0) {
-            target_outside_release_since_ms_ = now_ms;
-        }
-        if (own_distance < 0.0) {
-            return;  // 飞机还没回到区内，继续保持
-        }
-        const uint64_t hold_ms = static_cast<uint64_t>(
-            fence_.target_outside_release_hold.count());
-        if (ElapsedMs(now_ms, target_outside_release_since_ms_) < hold_ms) {
-            return;
-        }
-        target_outside_hold_active_ = false;
-        target_outside_hold_point_valid_ = false;
-        target_outside_release_since_ms_ = 0;
-        SPDLOG_INFO("目标出区保持解除: 目标距边界={:.2f}m 自机距边界={:.2f}m"
-                    " —— 恢复跟随",
-                    target_distance, own_distance);
-    }
-
-    void ResetTargetOutsideHold() {
-        target_outside_hold_active_ = false;
-        target_outside_hold_point_valid_ = false;
-        target_outside_release_since_ms_ = 0;
-    }
-
     /// 目标出区保持意图：固定保持点 + 进入时高度，无前馈/无限速（0=直通）。
     void PublishTargetOutsideHoldIntent(uint64_t now_ms) {
-        if (!target_outside_hold_point_valid_) {
+        if (!fence_guard_.TargetOutsideHoldPointValid()) {
             return;
         }
+        const common::Vec2Ned hold_pt = fence_guard_.TargetOutsideHoldPoint();
         PositionIntentTarget target;
-        target.x = static_cast<float>(target_outside_hold_point_.north_m);
-        target.y = static_cast<float>(target_outside_hold_point_.east_m);
-        target.z = target_outside_hold_z_m_;
+        target.x = static_cast<float>(hold_pt.north_m);
+        target.y = static_cast<float>(hold_pt.east_m);
+        target.z = fence_guard_.TargetOutsideHoldZM();
         target.frame_id = kFrameLocalNed;
         PublishPositionIntent(target, now_ms, kReasonTargetOutsideFence);
         position_intent_source_ = PositionIntentSource::kTargetOutsideHold;
@@ -4343,46 +3812,6 @@ private:
         PublishPositionIntent(target, now_ms, kReasonFenceViolation);
         // 2026-12-03 P2-2：独立的来源标记，不污染 S5 目标失效保持的簿记与告警位。
         position_intent_source_ = PositionIntentSource::kFenceHold;
-    }
-
-    /// 区域→NED 多边形重建（锚点取 EKF 参考点，与 HomeLocalNed 同源）。
-    /// 顶点经纬度到锚点的平面换算复用 perception::GeodeticToLocalNed。
-    bool RebuildFencePolygon() {
-        common::FencePolygonNed polygon;
-        bool ok = false;
-        if (fence_zone_.has_value() && fence_zone_->vertices.size() >= 3U &&
-            latest_flight_.has_value() && latest_flight_->ned_ref_valid) {
-            const auto& flight = *latest_flight_;
-            const perception::GeodeticCoordinate anchor{
-                static_cast<double>(flight.ned_ref_lat_1e7) * 1e-7,
-                static_cast<double>(flight.ned_ref_lon_1e7) * 1e-7,
-                static_cast<double>(flight.ned_ref_alt_mm) * 1e-3};
-            polygon.zone_id = fence_zone_->zone_id;
-            polygon.version = fence_zone_->version;
-            polygon.action = fence_zone_->action;
-            polygon.altitude_reference = fence_zone_->altitude_reference;
-            polygon.alt_min_m = fence_zone_->alt_min_m;
-            polygon.alt_max_m = fence_zone_->alt_max_m;
-            polygon.vertices.reserve(fence_zone_->vertices.size());
-            for (const auto& vertex : fence_zone_->vertices) {
-                const perception::GeodeticCoordinate point{vertex.latitude_deg,
-                                                           vertex.longitude_deg,
-                                                           0.0};
-                const auto ned = perception::GeodeticToLocalNed(anchor, point);
-                if (!ned.has_value()) {
-                    ok = false;
-                    break;
-                }
-                polygon.vertices.push_back(
-                    common::Vec2Ned{ned->north_m, ned->east_m});
-            }
-            ok = polygon.valid();
-        }
-        {
-            std::lock_guard<std::mutex> lock(fence_mutex_);
-            fence_polygon_ = ok ? polygon : common::FencePolygonNed{};
-        }
-        return ok;
     }
 
     /// 控制线程只读快照（FlightController 位置意图钳制用）。
@@ -6652,10 +6081,9 @@ private:
     /// `arrival_vertical_m`，S12 会永远判不到"到达"，表现就是一直返航不降落。
     double ReturnAltitudeM() const {
         double altitude_m = return_home_.altitude_m;
-        if (fence_zone_.has_value() && fence_zone_->altitude_reference != 0U &&
-            fence_zone_->alt_max_m > 0.0) {
-            const double capped =
-                fence_zone_->alt_max_m - kReturnAltitudeMarginM;
+        if (const auto rel_max = fence_guard_.RelativeAltMaxM();
+            rel_max.has_value()) {
+            const double capped = *rel_max - kReturnAltitudeMarginM;
             if (capped > 0.0 && altitude_m > capped) {
                 altitude_m = capped;
             }
@@ -7944,11 +7372,7 @@ private:
             status.availability = ComputeAvailabilityLocked();
         }
         // 65013 v3（2026-10-29）：围栏区域与状态。影子/未启用时为 0/no_zone。
-        status.zone_id = fence_zone_.has_value() ? fence_zone_->zone_id : 0U;
-        status.zone_version = fence_zone_.has_value() ? fence_zone_->version : 0U;
-        status.fence_state =
-            static_cast<uint8_t>(fence_.enabled ? fence_state_
-                                                : common::FenceState::kNoZone);
+        fence_guard_.FillMissionStatus(status);
         status.header.source_time_ms = now_ms;
         status.header.receive_time_ms = now_ms;
         status.header.valid_for_ms = kStatusValidForMs;
@@ -8022,27 +7446,9 @@ private:
              now_ms - last_fence_status_publish_ms_ < period_ms)) {
             return;
         }
-        common::FenceStatus status;
-        status.header.sequence = ++fence_status_sequence_;
-        status.header.source_time_ms = now_ms;
-        status.header.receive_time_ms = now_ms;
-        status.header.valid_for_ms = kStatusValidForMs;
-        status.header.source_id = 1;
-        status.header.health = 1;
-        status.zone_id = fence_zone_.has_value() ? fence_zone_->zone_id : 0U;
-        status.version = fence_zone_.has_value() ? fence_zone_->version : 0U;
-        // 状态始终上报真实判定结果（enabled=false 时动作被门控，但几何状态仍要可见：
-        // 否则地面站只能看到 no_zone，无法判断区域是否装载、形状是否合理）。
-        status.state = fence_state_;
-        status.distance_to_boundary_m = fence_distance_m_;
-        status.violation_duration_ms = fence_violation_ms_;
-        status.action_pending = fence_hold_active_ || fence_abort_latched_ ||
-                                target_outside_hold_active_;
-        if (latest_flight_.has_value() && latest_flight_->local_position_valid) {
-            status.local_north_m = latest_flight_->local_x_m;
-            status.local_east_m = latest_flight_->local_y_m;
-            status.local_down_m = latest_flight_->local_z_m;
-        }
+        const common::FenceStatus status = fence_guard_.BuildStatus(
+            now_ms, static_cast<uint32_t>(++fence_status_sequence_),
+            kStatusValidForMs, latest_flight_);
         (void)fence_status_output_.Publish(
             std::make_shared<const common::FenceStatus>(status));
         last_fence_status_publish_ms_ = now_ms;
@@ -8112,30 +7518,9 @@ private:
     /// 已接受的分配副本（Task 5）：S3/S4 中止时 latest_assignment_ 已清空，
     /// 65015 aborted 必须用这份 id/target。下一次接受时覆盖。
     std::optional<common::MissionAssignment> accepted_assignment_;
-    // ---- 多边形围栏（2026-10-29）----
-    /// 配置（fence 节同源注入）。
+    // ---- 多边形围栏（委托独立模块 FenceGuard）----
     const config::FenceConfig fence_;
-    /// 最新区域（决策线程独占；几何快照另见 fence_polygon_）。
-    std::optional<common::FenceZone> fence_zone_;
-    /// 区域→NED 多边形快照（控制线程只读，fence_mutex_ 保护）。
-    mutable std::mutex fence_mutex_;
-    common::FencePolygonNed fence_polygon_;
-    bool fence_dirty_ = true;              ///< 区域/锚点变化后需重建多边形
-    std::optional<uint64_t> fence_violation_since_ms_;  ///< 越界持续起点
-    bool fence_abort_latched_ = false;     ///< 越界中止已执行（一次任务一次）
-    bool fence_hold_active_ = false;       ///< 本拍按"保持"动作接管位置意图
-    /// 围栏保持日志锁存（2026-12-03 P2-2）：进入保持打一次 WARN、解除打一次
-    /// INFO，避免 10Hz 每拍刷屏。
-    bool fence_hold_logged_ = false;
-    /// 围栏高度带迟滞（米）：进入越界按带边界判定，已越界后要回到带内该距离
-    /// 才算恢复，避免高度贴边抖动导致越界/恢复反复切换。
-    static constexpr double kFenceAltitudeHysteresisM = 1.5;
-    /// 上一拍高度带是否正常（迟滞状态；基准不可用时置 true = 只判水平）。
-    bool fence_altitude_ok_ = true;
-    common::FenceState fence_state_ = common::FenceState::kNoZone;
-    double fence_distance_m_ = 0.0;        ///< 距边界带符号距离（内正外负）
-    uint32_t fence_violation_ms_ = 0;      ///< 越界已持续时长（65019）
-    uint64_t fence_invalid_count_ = 0;     ///< 非法区域帧累计（节流日志用）
+    FenceGuard fence_guard_;
     uint64_t mission_command_ack_count_ = 0;  ///< 65021 回执累计（节流日志用）
     // 返航航向（S12 机头朝飞行方向）：二阶限幅状态。
     double return_heading_cmd_deg_ = 0.0;
@@ -8145,19 +7530,10 @@ private:
     control::ReturnSpeedState return_speed_state_;
     uint64_t return_speed_last_ms_ = 0;
     control::ReturnSpeedPhase return_speed_phase_ = control::ReturnSpeedPhase::kIdle;
-    /// 围栏越界判定的"深层越界"状态（2026-11-12，violation_depth_m 容差）：
-    /// true 表示当前已判定越界（超过深度容差），回界需越过滞回才清除。
-    bool fence_depth_violated_ = false;
     /// 贴边保持（2026-11-12）：目标跑出区域后，S5/S6 引导点被围栏挡住时，
     /// 改为"贴边保持 + 告警"，不中止任务；目标回到区域内足够远才解除。
     bool guide_edge_hold_ = false;
     uint64_t guide_edge_hold_count_ = 0;  ///< 进入贴边保持的累计次数（节流日志）
-    /// 目标出区保持（2026-11-13）：目标 NED 在围栏外时立即位置保持。
-    bool target_outside_hold_active_ = false;
-    bool target_outside_hold_point_valid_ = false;
-    common::Vec2Ned target_outside_hold_point_{};
-    float target_outside_hold_z_m_ = 0.f;
-    uint64_t target_outside_release_since_ms_ = 0;
     /// 本拍围栏停止点预测是否已介入（S5/S6/S7 任一路径置位；bit8）。
     bool fence_predicted_breach_ = false;
     uint64_t fence_predict_count_ = 0;  ///< 预测限速日志节流计数
@@ -8181,8 +7557,6 @@ private:
     /// PublishPositionIntent 每拍刷新；非局部 NED 或坐标非有限时置无效。
     common::Vec2Ned guide_point_{};
     bool guide_point_valid_ = false;
-    /// 上一拍是否已判定"引导点越界"——用于只在跃变时打一次日志。
-    bool guide_outside_fence_ = false;
     uint64_t target_receive_count_ = 0;
     uint64_t target_stale_count_ = 0;
     uint64_t assignment_receive_count_ = 0;
@@ -8521,8 +7895,6 @@ private:
     common::Topic<common::MissionAssignmentAck> assignment_ack_output_;
     common::Topic<common::FenceStatus> fence_status_output_;
     common::Topic<common::FenceZone> fence_zone_report_output_;
-    uint64_t fence_report_last_ms_ = 0;
-    bool fence_report_pending_ = false;
     uint64_t fence_status_sequence_ = 0;
     uint64_t last_fence_status_publish_ms_ = 0;
 };
