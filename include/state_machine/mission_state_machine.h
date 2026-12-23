@@ -331,6 +331,21 @@ public:
     /// 否则记 ERROR 并拒绝，不改变任何状态。
     void SeedAcceptedAssignmentForTest(const common::MissionAssignment& assignment);
 
+    /// 可注入单调时钟源（仅测试入口使用；返回单调递增毫秒，未注入时走 steady_clock）。
+    using ClockSource = std::function<uint64_t()>;
+
+    /// 注入单调时钟（Start/StartManualForTest 前调用；要求 `test_hooks_enabled=true`）。
+    void SetClockForTest(ClockSource clock);
+
+    /// 无线程单步测试启动：完成与 Start() 完全一致的订阅、围栏加载、架次复位与
+    /// BOOT→SELF_CHECK 初始化，但不启动后台工作线程，供 `StepOnceForTest` 按虚拟
+    /// 时钟以 0ms 驱动整机状态机。要求 `test_hooks_enabled=true`。
+    bool StartManualForTest(uint64_t initial_now_ms);
+
+    /// 在无线程单步模式下推进一拍（DrainInputs + Evaluate），虚拟时钟同步置为 now_ms。
+    /// 要求 `test_hooks_enabled=true` 且已调用 `StartManualForTest`。
+    void StepOnceForTest(uint64_t now_ms);
+
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;

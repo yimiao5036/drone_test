@@ -405,6 +405,16 @@ Px4RebootStepDecision ManualCommandRouter::StepPx4RebootWait(
 
     if (!input.px4_connected) {
         px4_reboot_offline_seen_ = true;
+    } else if (input.px4_armed || !input.px4_on_ground) {
+        // 空中/解锁安全互锁：等待 246 重启期间若飞控被解锁或离地（例如首包丢包后飞手切遥控起飞），
+        // 严禁继续重发 246 重启命令，立即中止重启等待并恢复常规监控。
+        px4_reboot_pending_.store(false, std::memory_order_release);
+        last_px4_reboot_ms_ = 0;
+        SPDLOG_ERROR(
+            "PX4 重启安全互锁触发: 等待期间检测到飞控已解锁或离地"
+            "（armed={} on_ground={}），立即取消 246 重发并退出重启等待",
+            input.px4_armed ? 1 : 0, input.px4_on_ground ? 1 : 0);
+        return decision;
     }
     // ① ACK 观察：只认本次重启之后的 ACK。
     if (!px4_reboot_ack_seen_ && input.command_sender != nullptr) {

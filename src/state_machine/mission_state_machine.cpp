@@ -484,6 +484,70 @@ public:
         if (running_.load(std::memory_order_acquire)) {
             return true;
         }
+        if (manual_stepping_) {
+            RecordError("任务状态机已处于无线程单步测试模式，禁止同时 Start()");
+            return false;
+        }
+        const uint64_t now_ms = NowMs();
+        if (!InitializeSubscriptionsAndState(now_ms)) {
+            return false;
+        }
+        running_.store(true, std::memory_order_release);
+        worker_ = std::thread([this] { WorkerLoop(); });
+        SPDLOG_INFO("任务状态机启动");
+        return true;
+    }
+
+    /// 无线程单步测试启动：复用同一初始化路径但不启动工作线程（需 test_hooks_enabled=true）。
+    bool StartManualForTest(uint64_t initial_now_ms) {
+        if (!test_hooks_enabled_) {
+            RecordError(
+                "未启用测试钩子（MissionStateMachineConfig::test_hooks_enabled=false）："
+                "拒绝启动无线程单步模式");
+            return false;
+        }
+        if (running_.load(std::memory_order_acquire) || manual_stepping_) {
+            return true;
+        }
+        manual_stepping_ = true;
+        step_clock_ms_ = initial_now_ms;
+        if (!InitializeSubscriptionsAndState(initial_now_ms)) {
+            manual_stepping_ = false;
+            return false;
+        }
+        TransitionTo(common::MissionState::kSelfCheck, "初始化完成");
+        return true;
+    }
+
+    /// 注入自定义单调时钟（需 test_hooks_enabled=true，运行前调用）。
+    void SetClockForTest(MissionStateMachine::ClockSource clock) {
+        if (!test_hooks_enabled_) {
+            RecordError(
+                "未启用测试钩子（MissionStateMachineConfig::test_hooks_enabled=false）："
+                "拒绝注入时钟");
+            return;
+        }
+        if (running_.load(std::memory_order_acquire) || manual_stepping_) {
+            RecordError("运行中禁止修改时钟源");
+            return;
+        }
+        clock_source_ = std::move(clock);
+    }
+
+    /// 无线程单步推进一拍（DrainInputs + Evaluate，所有内部时钟读数同步为 now_ms）。
+    void StepOnceForTest(uint64_t now_ms) {
+        if (!test_hooks_enabled_ || !manual_stepping_ ||
+            running_.load(std::memory_order_acquire)) {
+            RecordError("StepOnceForTest 仅允许在 StartManualForTest 模式下调用");
+            return;
+        }
+        step_clock_ms_ = now_ms;
+        DrainInputs();
+        Evaluate(now_ms);
+    }
+
+    /// 启动与无线程单步测试共用的订阅绑定、围栏装载与架次复位逻辑。
+    bool InitializeSubscriptionsAndState(uint64_t now_ms) {
         if (ground_target_topic_ == nullptr || flight_topic_ == nullptr ||
             health_topic_ == nullptr) {
             RecordError("任务状态机启动失败: 输入Topic未绑定");
@@ -541,7 +605,6 @@ public:
         // 围栏区域缓存装载（委托独立模块 FenceGuard）。
         fence_guard_.LoadCachedZone();
 
-        const uint64_t now_ms = MonotonicMs();
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             state_ = common::MissionState::kBoot;
@@ -554,10 +617,6 @@ public:
         ResetSortieState();
         manual_command_router_.ResetForStart();
         PublishStatus(now_ms);
-
-        running_.store(true, std::memory_order_release);
-        worker_ = std::thread([this] { WorkerLoop(); });
-        SPDLOG_INFO("任务状态机启动");
         return true;
     }
 
@@ -618,7 +677,10 @@ public:
 
     /// 停止工作线程并释放订阅。幂等，不关闭输出Topic，便于主程序按统一顺序停机。
     void Stop() {
-        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+        const bool was_manual = manual_stepping_;
+        manual_stepping_ = false;
+        if (!was_running && !was_manual) {
             return;
         }
         ground_target_subscription_.Reset();
@@ -633,7 +695,9 @@ public:
         if (worker_.joinable()) {
             worker_.join();
         }
-        SPDLOG_INFO("任务状态机停止");
+        if (was_running) {
+            SPDLOG_INFO("任务状态机停止");
+        }
     }
 
     bool IsRunning() const { return running_.load(std::memory_order_acquire); }
@@ -812,7 +876,7 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (!assignment_tracker_.Accept(assignment, MonotonicMs())) {
+        if (!assignment_tracker_.Accept(assignment, NowMs())) {
             RecordError("预置任务分配被 tracker 拒绝（已存在有效分配）");
             return;
         }
@@ -824,7 +888,7 @@ public:
         if (latest_flight_.has_value()) {
             const auto& flight = *latest_flight_;
             assignment_tracker_.BeginTakeoff(flight.local_x_m, flight.local_y_m,
-                                            flight.local_z_m, MonotonicMs());
+                                            flight.local_z_m, NowMs());
             RememberTakeoffOrigin(flight);
         }
         SPDLOG_INFO("测试钩子：已预置任务分配 id={} target={}（仅用于验证 65015 链路）",
@@ -847,13 +911,24 @@ public:
     }
 
 private:
+    /// 当前单调时间戳（ms）：无线程单步测试返回步进时钟，否则优先自定义时钟，默认 steady_clock。
+    uint64_t NowMs() const {
+        if (manual_stepping_) {
+            return step_clock_ms_;
+        }
+        if (clock_source_) {
+            return clock_source_();
+        }
+        return MonotonicMs();
+    }
+
     /// 状态机主循环：先进入SELF_CHECK，再按周期抽取最新输入并执行影子状态推进。
     // 工作线程启动后先离开 BOOT 进入 SELF_CHECK；随后每个周期使用最新输入做一次决策。
     void WorkerLoop() {
         TransitionTo(common::MissionState::kSelfCheck, "初始化完成");
         while (running_.load(std::memory_order_acquire)) {
             DrainInputs();
-            Evaluate(MonotonicMs());
+            Evaluate(NowMs());
             std::this_thread::sleep_for(kDecisionPeriod);
         }
     }
@@ -1367,6 +1442,18 @@ private:
         input.px4_connected =
             latest_flight_.has_value() && latest_flight_->connected;
         input.has_navigation_for_gps = HasNavigationForGps();
+        if (latest_flight_.has_value()) {
+            const auto& flight = *latest_flight_;
+            input.px4_armed = flight.armed;
+            if (flight.landed_state_valid) {
+                input.px4_on_ground = flight.landed;
+            } else if (const auto agl = RelativeAltitudeAgl(flight);
+                       agl.has_value()) {
+                input.px4_on_ground = *agl <= kManualCommandResetGroundAltM;
+            } else {
+                input.px4_on_ground = false;
+            }
+        }
         input.command_sender = command_sender_;
         input.now_ms = now_ms;
         const Px4RebootStepDecision decision =
@@ -2263,7 +2350,7 @@ private:
                                          decision.ack_reason);
                 return;
             case ManualCommandAction::kResetStateAndRebootPx4: {
-                const uint64_t reset_now_ms = MonotonicMs();
+                const uint64_t reset_now_ms = NowMs();
                 ResetSortieState();
                 TransitionTo(common::MissionState::kSelfCheck,
                              "地面站重置任务状态，重启 PX4");
@@ -2278,7 +2365,7 @@ private:
                 return;
             }
             case ManualCommandAction::kResetStateOnly: {
-                const uint64_t reset_now_ms = MonotonicMs();
+                const uint64_t reset_now_ms = NowMs();
                 ResetSortieState();
                 manual_command_router_.MarkResetWithoutReboot(reset_now_ms);
                 TransitionTo(
@@ -2317,7 +2404,7 @@ private:
         const uint64_t count = ++mission_command_ack_count_;
         ack.header.sequence = count;
         ack.header.source_time_ms = command.received_ms;
-        ack.header.receive_time_ms = MonotonicMs();
+        ack.header.receive_time_ms = NowMs();
         ack.header.source_id = 1;
         ack.header.valid_for_ms = kStatusValidForMs;
         ack.protocol_version = kManualCommandProtocolVersion;
@@ -2740,7 +2827,7 @@ private:
     void PublishAssignmentAck(const common::MissionAssignment& assignment,
                               common::MissionAssignmentResult result,
                               common::MissionAssignmentReason reason) {
-        const uint64_t now_ms = MonotonicMs();
+        const uint64_t now_ms = NowMs();
         common::MissionAssignmentAck ack;
         ack.header.sequence = ++assignment_ack_sequence_;
         ack.header.source_time_ms = now_ms;
@@ -3083,7 +3170,7 @@ private:
         }
         if (position_intent_source_ == PositionIntentSource::kHold) {
             // 保持被其它路径（中止/切段）打断：走统一的保持退出日志与簿记复位。
-            ReleaseHoldIfActive(reason, MonotonicMs());
+            ReleaseHoldIfActive(reason, NowMs());
             return;
         }
         position_intent_source_ = PositionIntentSource::kNone;
@@ -3905,7 +3992,7 @@ private:
 
     /// 执行状态转移并立即发布状态。所有转移统一经过此函数，便于计数和日志审计。
     void TransitionTo(common::MissionState next_state, const char* reason) {
-        const uint64_t now_ms = MonotonicMs();
+        const uint64_t now_ms = NowMs();
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (state_ == next_state) {
@@ -4266,8 +4353,12 @@ private:
     bool hold_logged_ = false;                 ///< 本次保持已打印（进入日志一次）
     /// 最近一次执行的取消动作时刻（500ms 内不重复下发命令）。
     std::optional<uint64_t> last_cancel_action_ms_;
-    /// 测试钩子开关（构造注入，默认 false）：门控 ForceStateForTest。
+    /// 测试钩子开关（构造注入，默认 false）：门控 ForceStateForTest / StepOnceForTest。
     const bool test_hooks_enabled_;
+    /// 可选自定义单调时钟与无线程单步测试状态（仅测试入口使用，默认走 steady_clock）。
+    MissionStateMachine::ClockSource clock_source_;
+    bool manual_stepping_ = false;
+    uint64_t step_clock_ms_ = 0;
     /// 任务故障（S16 FAILSAFE）：拦截设备 ACK 超时/非 ACCEPTED/PX4 断连/
     /// 入队超时。置位后本拍只维护告警与状态发布，停发一切控制意图；
     /// 故障为终态（需人工/维护处置），Start() 复位。
@@ -4389,6 +4480,15 @@ void MissionStateMachine::ForceStateForTest(common::MissionState state) {
 void MissionStateMachine::SeedAcceptedAssignmentForTest(
     const common::MissionAssignment& assignment) {
     impl_->SeedAcceptedAssignmentForTest(assignment);
+}
+void MissionStateMachine::SetClockForTest(ClockSource clock) {
+    impl_->SetClockForTest(std::move(clock));
+}
+bool MissionStateMachine::StartManualForTest(uint64_t initial_now_ms) {
+    return impl_->StartManualForTest(initial_now_ms);
+}
+void MissionStateMachine::StepOnceForTest(uint64_t now_ms) {
+    impl_->StepOnceForTest(now_ms);
 }
 
 MissionStateMachineStub::MissionStateMachineStub() {

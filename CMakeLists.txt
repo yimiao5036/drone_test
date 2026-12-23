@@ -810,6 +810,22 @@ if(BUILD_TESTING)
 
         drone_discover_gtest(visual_handover_coordinator_test state_machine pbt fast)
 
+        # 整机 S0~S16 状态机跨模块联动 0ms Stateful PBT（基于 StepOnceForTest）
+        add_executable(state_machine_full_pbt_test
+            tests/state_machine/state_machine_full_pbt_test.cpp)
+        target_link_libraries(state_machine_full_pbt_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(state_machine_full_pbt_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(state_machine_full_pbt_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(state_machine_full_pbt_test state_machine pbt fast)
+
         # 串口测试：使用 Linux 伪终端验证 poll 超时、双向收发与重启，不依赖真实硬件
         add_executable(serial_port_test tests/communication/serial_port_test.cpp)
         target_link_libraries(serial_port_test PRIVATE

@@ -95,6 +95,9 @@ struct Px4RebootStepInput {
     bool has_navigation_for_gps = false;
     communication::IPx4CommandSender* command_sender = nullptr;
     uint64_t now_ms = 0;
+    /// 安全互锁：若等待重启期间飞控已解锁或离地，立即取消 246 重发并退出等待。
+    bool px4_armed = false;
+    bool px4_on_ground = true;
 };
 
 /// PX4 246 重启等待单拍决策。
