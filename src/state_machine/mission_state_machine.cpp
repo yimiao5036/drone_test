@@ -56,6 +56,7 @@
 #include "state_machine/estimator_recovery.h"
 #include "state_machine/fence_guard.h"
 #include "state_machine/landing_supervisor.h"
+#include "state_machine/manual_command_router.h"
 #include "state_machine/preflight_gate.h"
 #include "state_machine/return_home_guidance.h"
 #include "state_machine/takeoff_supervisor.h"
@@ -168,8 +169,6 @@ constexpr uint32_t kReasonLandingDescent = 12;
 constexpr uint32_t kReasonEstimatorRecover = 13;
 /// `height_mismatch_m == 0` 仅观测模式下，空中解锁态真气压 AGL 与 EKF 相对高度偏差告警阈值（m）。
 constexpr double kBaroMismatchObsThresholdM = 3.0;
-/// 地面站任务指令（65020）协议版本（与 GroundStationLink 同源约定）。
-constexpr uint8_t kMissionCommandProtocolVersion = 1;
 /// 目标恢复迟滞：连续 N 个决策拍看到新鲜估计才退出保持（防抖动来回切换；
 /// 100ms 决策周期下 N=3 即 300ms，与控制器的意图超龄门限同量级）。
 constexpr uint32_t kHoldReleaseFreshFrames = 3;
@@ -192,18 +191,6 @@ constexpr uint64_t kEstimatorModeMaxAttempts = 3;
 /// 降级冻结期间的存活摘要周期：冻结后日志会安静下来，现场需要能确认
 /// "机载还活着、仍在等飞手接管"，又不至于刷屏。
 constexpr uint64_t kEstimatorFreezeDiagIntervalMs = 10000;
-/// MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN（246，2026-11-17 P4b）：重置任务状态时
-/// 重启 PX4。编号取自 `third_party/c_library_v2-master/common/common.xml`
-/// （`<entry value="246" name="MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN">`），
-/// param1 用 `REBOOT_SHUTDOWN_ACTION_REBOOT = 1`（重启组件）。
-/// param2~7 全 0：**本版 PX4 只读 param1**（`Commander.cpp` 的
-/// `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN` 分支只判 param1 与 armed），param6 的
-/// "安全互锁/强制"枚举在当前固件里没有生效，所以真正的落地互锁由我们这边的准入判据
-/// 保证（`ExecuteResetStateCommand`）。
-constexpr uint16_t kMavCmdPreflightRebootShutdown = 246;
-constexpr float kRebootShutdownActionReboot = 1.0F;
-/// 246 的重发间隔（设计 §6.3：1 s 重试，最多 `mission.reboot_retry` 次）。
-constexpr uint64_t kRebootRetryIntervalMs = 1000;
 /// 65013 告警位 bit10：PX4 重启超时（`mission.reboot_timeout` 内飞控没回来）。
 /// 位 0~9 已被围栏/目标/执行器/伺服等占用，本项是 2026-11-17 P4b 新增。
 /// 仅机载侧在重启等待期间置位，回到 S2 后自然清除。
@@ -216,19 +203,6 @@ constexpr uint32_t kWarningPx4RebootTimeout = 1U << 10U;
 /// **看不出是估计器降级**，操作员会误判成飞机没收到指令。
 /// 只在本机已注入命令接口且 `estimator_degraded_` 锁存时置位（只读运行不置）。
 constexpr uint32_t kWarningEstimatorDegraded = 1U << 14U;
-/// 重置准入的"已落地"近似判据（设计 §6.1）：PX4 `landed` 证据缺失时，相对高度
-/// ≤ 该值视为在地面。**只在 landed_state_valid=false 时使用**——它是兜底，
-/// 不能替代 PX4 的 land detector。
-constexpr double kResetGroundAltM = 0.5;
-/// MAV_RESULT_*（COMMAND_ACK.result，只列判断用到的）。**SITL 的 PX4 未编入
-/// `CONFIG_BOARDCTL_RESET`（`boards/px4/sitl/default.px4board` 无该项，
-/// `Commander.cpp` 里 param1=1 的重启分支整段被编译掉），因此 SITL 对 246 恒回
-/// `DENIED(2)`；只有 NuttX 真机固件才会真的重启。这条差异必须体现在处置里：
-/// 拒绝是"明确答复"，不该重发，也不该在 S1 干等到超时。
-constexpr uint8_t kMavResultAccepted = 0;     // MAV_RESULT_ACCEPTED
-constexpr uint8_t kMavResultDenied = 2;       // MAV_RESULT_DENIED
-constexpr uint8_t kMavResultUnsupported = 3;  // MAV_RESULT_UNSUPPORTED
-constexpr uint8_t kMavResultFailed = 4;       // MAV_RESULT_FAILED
 constexpr uint8_t kPx4FlightMainModeOffboard = 6;
 constexpr uint8_t kPx4FlightSubModeOffboard = 0;
 constexpr uint8_t kPx4FlightMainModeAuto = 4;
@@ -487,6 +461,7 @@ public:
                               config.takeoff.bootstrap_lead,
                               config.return_home.command_retry),
           mission_(config.mission),
+          manual_command_router_(config.mission),
           preflight_gate_(config.preflight_gate, config.radar),
           radar_(config.radar),
           fence_(config.fence),
@@ -724,8 +699,7 @@ public:
         // 单次任务状态复位（per-sortie）：启动与 65020「重置任务状态」指令共用
         // 同一份清单，避免两处漂移（只清一半锁存会导致重置后仍拒绝分配）。
         ResetSortieState();
-        pending_host_lifecycle_action_.store(common::HostLifecycleAction::kNone,
-                                             std::memory_order_release);
+        manual_command_router_.ResetForStart();
         PublishStatus(now_ms);
 
         running_.store(true, std::memory_order_release);
@@ -783,20 +757,8 @@ public:
         mission_end_logged_ = false;
         // 估计器保护与悬停自愈协调器统一复位（委托 EstimatorRecovery）。
         estimator_recovery_.Reset();
-        // PX4 重启等待（2026-11-17 P4b）：清零。调用方（ExecuteResetStateCommand）
-        // 在清理完成后才置 pending 并发 246，避免自己把自己清掉。
-        px4_reboot_pending_ = false;
-        px4_reboot_started_ms_ = 0;
-        px4_reboot_command_ms_ = 0;
-        px4_reboot_send_count_ = 0;
-        px4_reboot_ack_seen_ = false;
-        px4_reboot_offline_seen_ = false;
-        px4_reboot_timeout_logged_ = false;
-        px4_reboot_retry_exhausted_logged_ = false;
-        last_px4_reboot_ms_ = 0;
-        // 延迟终态回执（§11.6 E 项）：重置/新一轮任务不继承上一轮的待补回执，
-        // 否则会在新任务的 S14 补一条属于旧 command_id 的 65021。
-        deferred_return_ack_.reset();
+        // 65020 延迟终态回执与 PX4 246 重启等待状态统一复位（委托 ManualCommandRouter）。
+        manual_command_router_.ResetSortie();
         // 起飞前门禁（H 项 / P5 雷达门禁）：锁存与计时统一按任务复位。
         preflight_gate_.Reset();
     }
@@ -825,7 +787,7 @@ public:
 
     /// PX4 重启等待是否进行中（线程安全读取；供外层转发与测试/SITL 断言）。
     bool Px4RebootPending() const {
-        return px4_reboot_pending_.load(std::memory_order_acquire);
+        return manual_command_router_.Px4RebootPending();
     }
 
     /// 最近一拍 S7 距离通道 PID 三项分解（2026-12-04；整定/排查用）。
@@ -937,7 +899,7 @@ public:
     }
 
     common::HostLifecycleAction PendingHostLifecycleAction() const {
-        return pending_host_lifecycle_action_.load(std::memory_order_acquire);
+        return manual_command_router_.PendingHostLifecycleAction();
     }
 
     /// 围栏多边形只读快照（FlightController 位置意图钳制用；线程安全）。
@@ -1162,14 +1124,14 @@ private:
         // 意图与命令**（246 重发除外），也不推进任何任务逻辑；只维护 65013 与
         // 等待判据。放在最前面：飞控正在重启时，任何 setpoint 都可能被正在初始化的
         // PX4 当成有效输入（COM_OF_LOSS/Offboard 兜底语义此时不可预测）。
-        if (px4_reboot_pending_) {
+        if (manual_command_router_.Px4RebootPending()) {
             EvaluatePx4RebootWait(now_ms);
             // 重启期间仍然逐条回 65021（否则地面站会以为丢包而狂重发）：此时
             // 重置类指令走"已在 S1 → kCompleted"，返航类走"未起飞 → kNotAirborne"，
             // 都不会发出任何命令。
             EvaluateMissionCommand(now_ms);
             uint32_t reboot_warnings = 0;
-            if (px4_reboot_timeout_logged_) {
+            if (manual_command_router_.Px4RebootTimeoutActive()) {
                 reboot_warnings |= kWarningPx4RebootTimeout;
             }
             if (!HasNavigationForGps()) {
@@ -1597,118 +1559,20 @@ private:
         }
     }
 
-    /// PX4 重启等待（2026-11-17 P4b，设计 §6.2/§6.3）。
-    ///
-    /// 受理 65020 `type=2` 后状态机停在 S1 SELF_CHECK，只做三件事：
-    ///   ① 246 重发：未收到 ACK 且未用满 `mission.reboot_retry` 次时，每 1 s 一次；
-    ///   ② 等飞控回来：**必须先看到一次断连**（真重启一定会掉链路，这一条同时挡住
-    ///      "PX4 只 ACK 但没重启"时把旧心跳当成已恢复），再出现
-    ///      `connected && HasNavigationForGps()`（心跳 + 3D fix + 全局位置 + Home）；
-    ///   ③ 超时 `mission.reboot_timeout` → ERROR 一次 + 65013 bit10，保持 S1。
-    ///
-    /// 不自动重启机载程序、不无限重发：重启治标不治本，飞控没回来就是链路/飞控
-    /// 问题，交人工。
+    /// PX4 重启等待（委托独立模块 ManualCommandRouter）。
     void EvaluatePx4RebootWait(uint64_t now_ms) {
-        const bool connected =
+        Px4RebootStepInput input;
+        input.px4_connected =
             latest_flight_.has_value() && latest_flight_->connected;
-        if (!connected) {
-            px4_reboot_offline_seen_ = true;
+        input.has_navigation_for_gps = HasNavigationForGps();
+        input.command_sender = command_sender_;
+        input.now_ms = now_ms;
+        const Px4RebootStepDecision decision =
+            manual_command_router_.StepPx4RebootWait(input);
+        if (decision.transition_to_ready) {
+            TransitionTo(common::MissionState::kReady,
+                         decision.transition_reason);
         }
-        // ① ACK 观察：只认本次重启之后的 ACK（避免用上一轮落地的旧 ACK）。
-        if (!px4_reboot_ack_seen_ && command_sender_ != nullptr) {
-            const common::CommandAckStatus ack = command_sender_->AckStatus();
-            if (ack.last_command == kMavCmdPreflightRebootShutdown &&
-                ack.last_time_ms >= px4_reboot_started_ms_) {
-                if (ack.last_result == kMavResultAccepted) {
-                    px4_reboot_ack_seen_ = true;
-                    SPDLOG_INFO(
-                        "PX4 重启命令已确认（246 ACK accepted），等待飞控重新上线");
-                } else if (ack.last_result == kMavResultDenied ||
-                           ack.last_result == kMavResultUnsupported ||
-                           ack.last_result == kMavResultFailed) {
-                    // 明确拒绝/不支持/失败：**不重发**（再发也是同样的答复），也不在
-                    // S1 干等到超时——我们的状态已经清干净，回 S2 与 2026-11-04 的
-                    // 旧语义等价。SITL 的 PX4 恒走这条（未编入板级 reset 能力）。
-                    px4_reboot_pending_.store(false, std::memory_order_release);
-                    last_px4_reboot_ms_ = 0;  // 没真的重启，不占用最小间隔
-                    SPDLOG_WARN(
-                        "PX4 拒绝重启（246 ACK result={}，2=DENIED 3=UNSUPPORTED "
-                        "4=FAILED）：已清空任务状态，但飞控未重启，回 S2 READY。"
-                        "原因多为固件未编入板级 reset 能力（**SITL 即如此**）或"
-                        "解锁竞态；需要真重启请人工断电/重启飞控",
-                        ack.last_result);
-                    TransitionTo(common::MissionState::kReady,
-                                 "PX4 未执行重启（降级为只清状态）");
-                    return;
-                }
-                // 其余结果（如 1=TEMPORARILY_REJECTED）按"未确认"继续重试。
-            }
-        }
-        // ② 246 重发（未 ACK 且未用满次数）。
-        const uint64_t retry_limit =
-            static_cast<uint64_t>(mission_.reboot_retry);
-        if (!px4_reboot_ack_seen_ && px4_reboot_send_count_ < retry_limit &&
-            now_ms - px4_reboot_command_ms_ >= kRebootRetryIntervalMs) {
-            SendPx4RebootCommand(now_ms);
-        }
-        if (!px4_reboot_ack_seen_ && !px4_reboot_retry_exhausted_logged_ &&
-            px4_reboot_send_count_ >= retry_limit &&
-            now_ms - px4_reboot_command_ms_ >= kRebootRetryIntervalMs) {
-            px4_reboot_retry_exhausted_logged_ = true;
-            SPDLOG_WARN(
-                "PX4 重启命令未收到 ACK（已发 {} 次，reboot_retry={}）：不再重发，"
-                "继续等心跳",
-                px4_reboot_send_count_, mission_.reboot_retry);
-        }
-        // ③ 完成判据：断连 + 恢复。
-        if (connected && px4_reboot_offline_seen_ && HasNavigationForGps()) {
-            px4_reboot_pending_ = false;
-            SPDLOG_INFO(
-                "PX4 重启完成: 断连已确认、心跳/3D fix/全局位置/Home 全部恢复，"
-                "耗时 {:.1f}s（246 发送 {} 次 ACK={}），本拍起回到常规 S1→S2 判据",
-                (now_ms - px4_reboot_started_ms_) / 1000.0,
-                px4_reboot_send_count_,
-                px4_reboot_ack_seen_ ? "已确认" : "未确认");
-            return;
-        }
-        // ④ 超时：保持 S1，只报一次。
-        if (!px4_reboot_timeout_logged_ &&
-            now_ms - px4_reboot_started_ms_ >=
-                static_cast<uint64_t>(mission_.reboot_timeout.count())) {
-            px4_reboot_timeout_logged_ = true;
-            SPDLOG_ERROR(
-                "PX4 重启超时: {}ms 内未恢复遥测（connected={} 断连已见={} "
-                "246 发送 {} 次 ACK={}），保持 S1 并置 65013 bit10。"
-                "重启不修复硬件（罗盘/振动会复发），请人工检查飞控与链路",
-                mission_.reboot_timeout.count(), connected ? 1 : 0,
-                px4_reboot_offline_seen_ ? 1 : 0, px4_reboot_send_count_,
-                px4_reboot_ack_seen_ ? "已确认" : "未确认");
-        }
-    }
-
-    /// 发一次 246（`param1=1` 重启飞控，其余参数 0）。
-    /// 每次调用都计入 `px4_reboot_send_count_`，入队失败也计数——上限是"尝试次数"，
-    /// 不是"成功次数"，避免链路一直失败时无限重发。
-    bool SendPx4RebootCommand(uint64_t now_ms) {
-        if (command_sender_ == nullptr) {
-            return false;
-        }
-        ++px4_reboot_send_count_;
-        px4_reboot_command_ms_ = now_ms;
-        const bool queued = command_sender_->SendCommand(
-            kMavCmdPreflightRebootShutdown, kRebootShutdownActionReboot, 0.f, 0.f,
-            0.f, 0.f, 0.f, 0.f);
-        if (queued) {
-            SPDLOG_INFO("PX4 重启命令已入队（246 param1=1，第 {} 次）",
-                        px4_reboot_send_count_);
-        } else {
-            const uint64_t count = ++px4_reboot_fail_count_;
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN("PX4 重启命令入队失败（第 {} 次，按 1s 重试）累计={}",
-                            px4_reboot_send_count_, count);
-            }
-        }
-        return queued;
     }
 
     /// 相对高度（相对起飞点/Home 基准，向上为正）。不可用时返回 nullopt——
@@ -2478,437 +2342,167 @@ private:
         }
     }
 
-    /// 登记"延迟终态回执"（§11.6 E 项，2026-11-17）：65020 返航受理时只能回
-    /// `kAccepted`（"已开始执行"），真正的收口在 S14（落地 disarm）或 S16（故障）。
-    /// 不补这条回执，地面站界面会永远停在"已受理"——这正是 2026-11-17 现场
-    /// "点了返航没反应"的直接原因（飞机其实完成了返航+降落，界面没变）。
-    /// 补发的是**同一 command_id 的第二条 65021**，地面站按 command_id 更新记录。
-    void RememberDeferredReturnAck(const common::MissionCommand& command) {
-        deferred_return_ack_ = command;
-    }
-
-    /// 在 S14/S16 收口时补发延迟的终态回执（无待补回执时什么都不做）。
+    /// 在 S14/S16 收口时补发延迟的终态回执（委托 ManualCommandRouter）。
     void FlushDeferredMissionCommandAck(common::MissionCommandResult result,
                                         common::MissionCommandReason reason) {
-        if (!deferred_return_ack_.has_value()) {
+        const auto deferred = manual_command_router_.TakeDeferredReturnAck();
+        if (!deferred.has_value()) {
             return;
         }
-        const common::MissionCommand command = *deferred_return_ack_;
-        deferred_return_ack_.reset();
         SPDLOG_INFO(
             "任务指令收口: 补发 65021 type={} command_id={} result={} reason={}",
-            static_cast<int>(command.type), command.command_id,
+            static_cast<int>(deferred->type), deferred->command_id,
             static_cast<int>(result), static_cast<int>(reason));
-        PublishMissionCommandAck(command, result, reason);
+        PublishMissionCommandAck(*deferred, result, reason);
     }
 
-    /// 地面站任务指令（65020，2026-10-29）：当前只支持"主动返航"。
-    ///
-    /// 与自动通道的关系：到点判据超时返航、围栏越界返航、低电返航、目标丢失
-    /// 返航都是**自动策略**；本指令是**人工即时指令**。两者共用同一个中止入口
-    /// 语义（停位置流 → tracker AbortAirborne → 65015 aborted → S12），因此不
-    /// 重复：谁先触发谁生效，后续守卫看到状态已离开任务态自然跳过。
-    ///
-    /// 只对空中任务态（S3~S11）生效；地面与终态回拒绝，已在返航/降落回"已完成"。
-    /// 每条指令至少一条 65021（含拒绝与重复），同 command_id 重发不重复执行；
-    /// **`type=1` 受理成功后会再多一条终态回执**（S14 `kCompleted` / S16
-    /// `kRejected/kMissionFault`，2026-11-17 §11.6 E 项，见 FlushDeferredMissionCommandAck）。
+    /// 地面站任务指令（65020）统一路由与处置（委托独立模块 ManualCommandRouter）。
     void EvaluateMissionCommand(uint64_t now_ms) {
         if (!latest_mission_command_.has_value()) {
             return;
         }
         const common::MissionCommand command = *latest_mission_command_;
         latest_mission_command_.reset();
-        (void)now_ms;
-
-        // 同一条指令重发（地面站重试/链路重复）：只回执，不重复执行。
-        if (command.command_id != 0U &&
-            command.command_id == last_mission_command_id_) {
-            SPDLOG_INFO("任务指令重复已忽略: command_id={} state={}",
-                        command.command_id, static_cast<int>(CurrentState()));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kDuplicateCommand);
-            return;
-        }
-        if (command.protocol_version != kMissionCommandProtocolVersion) {
-            SPDLOG_WARN("任务指令协议版本不支持: version={}（期望 {}）",
-                        command.protocol_version, kMissionCommandProtocolVersion);
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kUnsupportedVersion);
-            return;
-        }
-        // 指令分派：返航沿用既有路径；重置任务状态、整机关机、重启机载程序各走独立分支。
-        if (command.type == common::MissionCommandType::kResetState) {
-            ExecuteResetStateCommand(command);
-            return;
-        }
-        if (command.type == common::MissionCommandType::kShutdownHost ||
-            command.type == common::MissionCommandType::kRestartApp) {
-            ExecuteHostLifecycleCommand(command);
-            return;
-        }
-        if (command.type != common::MissionCommandType::kReturnHome) {
-            SPDLOG_WARN("任务指令类型不支持: type={}",
-                        static_cast<int>(command.type));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kUnsupportedCommand);
-            return;
-        }
-        // 幂等槽位不在此登记：后面还有状态守卫可能拒绝本条指令，被拒绝的 id 若
-        // 占槽会让地面站修正后在同一 id 下重发被误判 duplicate。登记只发生在真正
-        // 执行动作的分支里（RecordExecutedMissionCommandId）。
 
         const common::MissionState state = CurrentState();
-        if (mission_faulted_) {
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kMissionFault);
-            return;
+        ManualCommandInput input;
+        input.command = command;
+        input.state = state;
+        input.now_ms = now_ms;
+        input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
+        if (latest_flight_.has_value()) {
+            input.relative_alt_agl_m = RelativeAltitudeAgl(*latest_flight_);
         }
-        // 估计器保护冻结（2026-12-02 实飞日志 0006 暴露）：L2 已切 HOLD 并停发一切控制意图，
-        // 机载不再执行自动返航；必须显式拒绝 65020 type=1，避免假受理并切 S12 误导地面站。
-        // 恢复只能人工接管落地后走 65020 type=2（kResetState，前面已独立分派）。
-        if (EstimatorFreezeActive()) {
-            // 悬停复核已通过且处于待地面站确认态（auto_recover_return=false）：
-            // 允许地面站下发 65020 主动返航触发重进 Offboard 并按起飞点 WGS84 重投影返航。
-            EstimatorRecoveryDecision gcs_decision;
-            if (latest_flight_.has_value() &&
-                estimator_recovery_.BeginGcsTriggeredOffboard(
-                    now_ms, *latest_flight_, &gcs_decision)) {
-                RecordExecutedMissionCommandId(command.command_id);
-                RememberDeferredReturnAck(command);
-                SPDLOG_WARN(
-                    "任务指令（主动返航）已受理（估计器悬停复核已通过，开始重进 Offboard 返航）"
-                    " command_id={} state={}",
-                    command.command_id, static_cast<int>(state));
-                PublishMissionCommandAck(command,
-                                         common::MissionCommandResult::kAccepted,
-                                         common::MissionCommandReason::kNone);
-                if (gcs_decision.publish_reentry_hold_intent) {
-                    PublishEstimatorRecoverHoldIntent(
-                        now_ms, gcs_decision.hold_x_m, gcs_decision.hold_y_m,
-                        gcs_decision.hold_z_m);
+        input.mission_faulted = mission_faulted_;
+        input.estimator_degraded = EstimatorDegraded();
+        input.estimator_freeze_active = EstimatorFreezeActive();
+        input.estimator_freeze_stage = estimator_recovery_.FreezeStage();
+        input.takeoff_unavailable_latched = takeoff_unavailable_latched_;
+        input.has_active_assignment = assignment_tracker_.HasActiveAssignment();
+        input.consumed_airborne_mission =
+            assignment_tracker_.ConsumedAirborneMission();
+        input.assignment_terminal =
+            assignment_tracker_.Phase() == AssignmentPhase::kTerminal;
+        input.command_sender_bound = command_sender_ != nullptr;
+        input.host_lifecycle_bound = static_cast<bool>(host_lifecycle_callback_);
+
+        const ManualCommandDecision decision =
+            manual_command_router_.RouteCommand(input);
+
+        switch (decision.action) {
+            case ManualCommandAction::kReplyAckOnly:
+                if (decision.publish_ack) {
+                    PublishMissionCommandAck(command, decision.ack_result,
+                                             decision.ack_reason);
                 }
                 return;
-            }
-            const auto freeze_stage = estimator_recovery_.FreezeStage();
-            SPDLOG_WARN(
-                "任务指令（主动返航）已拒绝: 估计器保护冻结中（{}）"
-                " command_id={} state={}",
-                freeze_stage == EstimatorFreezeStage::kVerifying
-                    ? "悬停复核中"
-                    : (freeze_stage == EstimatorFreezeStage::kReenteringOffboard
-                           ? "正在重进Offboard"
-                           : "永久锁死，不返航请人工接管"),
-                command.command_id, static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kMissionFault);
-            return;
-        }
-        // 已在返航：不重复中止、不重启爬升，但把它当成“继续返航”——重置停滞
-        // 诊断计时并回执受理（2026-11-04：S12 已取消总时长超时，操作员仍需要
-        // 一个明确的“我在等你回来”入口；旧行为是回 kCompleted，Web 提示
-        // “目标状态已达成”，容易被误读为已到达）。
-        if (state == common::MissionState::kReturnHome) {
-            RecordExecutedMissionCommandId(command.command_id);
-            RememberDeferredReturnAck(command);
-            return_home_guidance_.ResetStallWatch();
-            SPDLOG_INFO("任务指令（主动返航）: 已在返航，按继续返航处理 command_id={}",
+            case ManualCommandAction::kTryEstimatorGcsRecover: {
+                EstimatorRecoveryDecision gcs_decision;
+                if (latest_flight_.has_value() &&
+                    estimator_recovery_.BeginGcsTriggeredOffboard(
+                        now_ms, *latest_flight_, &gcs_decision)) {
+                    manual_command_router_.RecordExecutedCommandId(
                         command.command_id);
-            PublishMissionCommandAck(command,
-                                     common::MissionCommandResult::kAccepted,
-                                     common::MissionCommandReason::kNone);
-            return;
-        }
-        // 已在降落：不可撤销，回执“目标状态已达成”。
-        if (state == common::MissionState::kLanding) {
-            SPDLOG_INFO("任务指令（主动返航）: 已在降落流程，回执完成 state={}",
-                        static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kCompleted,
-                                     common::MissionCommandReason::kAlreadyReturning);
-            return;
-        }
-        // S3/S4：复用起飞中止（已离地→S12；仍在地面→停流回 READY 并拒执）。
-        if (state == common::MissionState::kArming ||
-            state == common::MissionState::kTakeoff) {
-            RecordExecutedMissionCommandId(command.command_id);
-            AbortTakeoff(common::MissionAssignmentReason::kCancelledByGcs,
-                         "地面站主动返航指令");
-            const bool returning = CurrentState() == common::MissionState::kReturnHome;
-            if (returning) {
-                RememberDeferredReturnAck(command);
-            }
-            SPDLOG_WARN("任务指令（主动返航）: 起飞阶段中止 returning={} command_id={}",
-                        returning, command.command_id);
-            PublishMissionCommandAck(
-                command,
-                returning ? common::MissionCommandResult::kAccepted
-                          : common::MissionCommandResult::kRejected,
-                returning ? common::MissionCommandReason::kNone
-                          : common::MissionCommandReason::kNotAirborne);
-            return;
-        }
-        // 空中任务态（S5~S11）：中止任务并进入 S12 返航。
-        if (MissionCommandAirborneState(state)) {
-            RecordExecutedMissionCommandId(command.command_id);
-            mission_abort_latched_ = true;
-            StopPositionIntent("地面站主动返航指令");
-            ResetTargetHold();
-            assignment_tracker_.AbortAirborne();
-            RememberTakeoffAbort(common::MissionAssignmentReason::kCancelledByGcs);
-            SPDLOG_WARN("任务指令（主动返航）: state={} → S12 返航 command_id={}",
-                        static_cast<int>(state), command.command_id);
-            TransitionTo(common::MissionState::kReturnHome,
-                         "地面站主动返航指令，中止任务并返航");
-            PublishTakeoffAbortAck(common::MissionAssignmentReason::kCancelledByGcs);
-            RememberDeferredReturnAck(command);
-            PublishMissionCommandAck(command, common::MissionCommandResult::kAccepted,
-                                     common::MissionCommandReason::kNone);
-            return;
-        }
-        // 地面态（BOOT/SELF_CHECK/READY/DISARMED）与人工/故障态：不可执行。
-        SPDLOG_INFO("任务指令（主动返航）: 当前状态不可执行 state={}",
-                    static_cast<int>(state));
-        PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                 common::MissionCommandReason::kNotAirborne);
-    }
-
-    /// 65020 kResetState：重置任务状态（2026-11-04）。
-    /// 场景：一次任务正常/中止结束后停在 S14 DISARMED，tracker 已进 kTerminal、
-    /// 中止锁存与 65015 结果仍在，地面站只能重启机载程序才能再接任务。该指令
-    /// 清空 per-sortie 状态并回 S2 READY，清理清单与 Start 的启动复位完全一致
-    /// （共用 ResetSortieState），因此不会出现"重启能恢复、重置却漏清某项"。
-    /// **2026-11-17 P4b 起准入改成"飞控事实"**（遥测在线 + 未上锁 + 已落地 + 非故障），
-    /// 不再要求 `state == S14`；受理后默认还会重启 PX4（见下方实现与设计 §6）。
-    void ExecuteResetStateCommand(const common::MissionCommand& command) {
-        const common::MissionState state = CurrentState();
-        const uint64_t now_ms = MonotonicMs();
-        if (mission_faulted_) {
-            SPDLOG_WARN("任务指令（重置状态）: 任务故障态拒绝，需人工处置 state={}",
-                        static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kMissionFault);
-            return;
-        }
-        // 2026-12-14：重置并重启的“幂等完成”只在**不要求重启飞控**时成立
-        // （回滚开关 reset_reboot_px4=false 或命令接口未注入）。
-        // 默认配置下即使已在 S1/S2 也必须真正走硬件重启：此前这里先于准入判据
-        // 早退回 kCompleted，导致 SSH 手动启动后的地面待机/自检态点“重置并重启
-        // 飞控”不发 246、界面以为已完成；执行过一次调度离开 S1/S2 后才生效。
-        // 2026-12-03 P0-5 修复：若 S1/S2 存在估计器冻结、起飞不确定锁存、重启等待超时
-        // 或活动/已消耗分配，绝不得早退吞掉 65020 type=2，必须走完整地面重置流程。
-        const bool reset_reboot_requested =
-            mission_.reset_reboot_px4 && command_sender_ != nullptr;
-        const bool has_residual_latch =
-            EstimatorDegraded() || takeoff_unavailable_latched_ ||
-            px4_reboot_pending_ || assignment_tracker_.HasActiveAssignment() ||
-            assignment_tracker_.ConsumedAirborneMission();
-        if (!reset_reboot_requested && !has_residual_latch &&
-            (state == common::MissionState::kReady ||
-             state == common::MissionState::kSelfCheck ||
-             state == common::MissionState::kBoot)) {
-            SPDLOG_INFO("任务指令（重置状态）: 已在 S1/S2 且未要求重启飞控，回执完成 state={}",
-                        static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kCompleted,
-                                     common::MissionCommandReason::kNone);
-            return;
-        }
-        // ① 遥测在线：没有快照就无法判"能不能安全重启飞控"（重启期间也不该发命令）。
-        if (!latest_flight_.has_value() || !latest_flight_->connected) {
-            SPDLOG_WARN("任务指令（重置状态）: 飞控遥测不可用，拒绝 state={}",
-                        static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kTelemetryStale);
-            return;
-        }
-        const common::FlightStateSnapshot& flight = *latest_flight_;
-        // ② 未上锁：解锁态重启飞控等于空中断控制。
-        if (flight.armed) {
-            SPDLOG_WARN("任务指令（重置状态）: 飞控仍上锁(armed)，拒绝 state={}",
-                        static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kNotOnGround);
-            return;
-        }
-        // ③ 已落地：优先用 PX4 的 landed 判据；证据缺失时退化为"相对高度 ≤0.5m"，
-        //    两者都不可用即拒绝（"不知道高度"不等于"在地面"）。
-        bool on_ground = false;
-        if (flight.landed_state_valid) {
-            on_ground = flight.landed;
-        } else if (const auto agl = RelativeAltitudeAgl(flight);
-                   agl.has_value()) {
-            on_ground = *agl <= kResetGroundAltM;
-        }
-        if (!on_ground) {
-            SPDLOG_WARN(
-                "任务指令（重置状态）: 未确认落地，拒绝 state={} landed_valid={} "
-                "landed={}",
-                static_cast<int>(state), flight.landed_state_valid ? 1 : 0,
-                flight.landed ? 1 : 0);
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kNotOnGround);
-            return;
-        }
-        // ④ tracker 仍认为在空中（状态机/PX4 不同步）：**只告警不拒绝**（设计 §6.1）。
-        //    ResetSortieState() 本来就会清 tracker，拒绝反而把人卡死。
-        if (assignment_tracker_.ConsumedAirborneMission() &&
-            assignment_tracker_.Phase() != AssignmentPhase::kTerminal) {
-            SPDLOG_WARN(
-                "任务指令（重置状态）: tracker 仍在空中任务相（phase={}），"
-                "照常执行重置（ResetSortieState 会一并清空）",
-                static_cast<int>(assignment_tracker_.Phase()));
-        }
-        // ⑤ 重启最小间隔：刚重启过的飞控不许被再打一遍（设计 §6.3）。
-        if (mission_.reset_reboot_px4 && last_px4_reboot_ms_ != 0 &&
-            now_ms - last_px4_reboot_ms_ <
-                static_cast<uint64_t>(mission_.reboot_min_interval.count())) {
-            SPDLOG_WARN(
-                "任务指令（重置状态）: 距上次重启仅 {}ms（最小间隔 {}ms），拒绝",
-                now_ms - last_px4_reboot_ms_,
-                mission_.reboot_min_interval.count());
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kDuplicateCommand);
-            return;
-        }
-        // ⑥ 执行：清状态 +（默认）重启飞控。
-        RecordExecutedMissionCommandId(command.command_id);
-        ResetSortieState();
-        const bool reboot = reset_reboot_requested;
-        if (reboot) {
-            px4_reboot_pending_.store(true, std::memory_order_release);
-            px4_reboot_started_ms_ = now_ms;
-            last_px4_reboot_ms_ = now_ms;
-            TransitionTo(common::MissionState::kSelfCheck,
-                         "地面站重置任务状态，重启 PX4");
-            SendPx4RebootCommand(now_ms);
-            SPDLOG_WARN(
-                "任务指令（重置状态）: 已清空任务状态并请求重启 PX4（S1 等飞控回来，"
-                "期间不发任何 setpoint/命令）command_id={} 超时={}ms",
-                command.command_id, mission_.reboot_timeout.count());
-        } else {
-            last_px4_reboot_ms_ = now_ms;
-            TransitionTo(common::MissionState::kReady,
-                         !mission_.reset_reboot_px4
-                             ? "地面站重置任务状态（回滚：不重启 PX4）"
-                             : "地面站重置任务状态（命令接口未注入：只清状态）");
-            SPDLOG_WARN(
-                "任务指令（重置状态）: 已清空本次任务状态 {} → S2 READY "
-                "command_id={}（原因：{}）",
-                MissionStateName(state), command.command_id,
-                !mission_.reset_reboot_px4 ? "mission.reset_reboot_px4=false 回滚"
-                                           : "命令接口未注入");
-        }
-        PublishMissionCommandAck(command, common::MissionCommandResult::kAccepted,
-                                 common::MissionCommandReason::kNone);
-    }
-
-    /// 65020 kShutdownHost(type=3) / kRestartApp(type=4)：整机关机或重启机载程序（2026-12-14）。
-    ///
-    /// 安全准入规则（与维护者确认）：
-    /// 1) 必须已注入机载生命周期回调，未注入一律拒绝（kInternalError），绝不假受理；
-    /// 2) S16 任务故障态（mission_faulted_）与估计器保护冻结态**允许**受理（故障后需重启/关机）；
-    /// 3) 飞控遥测在线（latest_flight_ 有值且 connected=true）时，**强制要求**未解锁且已落地
-    ///    （!armed && on_ground，落地判据与 kResetState 一致），否则拒绝（kNotOnGround）；
-    /// 4) 飞控未连接或遥测不可用时**放行**（便于串口异常、飞控断电或地面排查时远程恢复/关机）；
-    /// 5) 受理后先发 65021 kAccepted 再触发回调，保证地面站收到明确确认后再停机。
-    void ExecuteHostLifecycleCommand(const common::MissionCommand& command) {
-        const common::MissionState state = CurrentState();
-        const bool is_shutdown =
-            command.type == common::MissionCommandType::kShutdownHost;
-        const char* action_name = is_shutdown ? "整机关机" : "重启机载程序";
-        const common::HostLifecycleAction action =
-            is_shutdown ? common::HostLifecycleAction::kShutdownHost
-                        : common::HostLifecycleAction::kRestartApp;
-
-        if (!host_lifecycle_callback_) {
-            SPDLOG_WARN("任务指令（{}）: 未注册生命周期执行器，拒绝 command_id={} state={}",
-                        action_name, command.command_id, static_cast<int>(state));
-            PublishMissionCommandAck(command, common::MissionCommandResult::kRejected,
-                                     common::MissionCommandReason::kInternalError);
-            return;
-        }
-
-        // 若已受理过一次关机/重启且正在停机窗口内：幂等回 kCompleted，不重复触发回调。
-        if (pending_host_lifecycle_action_.load(std::memory_order_acquire) !=
-            common::HostLifecycleAction::kNone) {
-            SPDLOG_INFO("任务指令（{}）: 生命周期动作已在执行中，回执完成 command_id={}",
-                        action_name, command.command_id);
-            PublishMissionCommandAck(command, common::MissionCommandResult::kCompleted,
-                                     common::MissionCommandReason::kNone);
-            return;
-        }
-
-        // 安全准入：飞控在线时强制检查未解锁且已落地；飞控断连/无遥测时放行。
-        const bool px4_connected =
-            latest_flight_.has_value() && latest_flight_->connected;
-        if (px4_connected) {
-            const common::FlightStateSnapshot& flight = *latest_flight_;
-            if (flight.armed) {
-                SPDLOG_WARN("任务指令（{}）: 飞控已解锁(armed)，拒绝 command_id={} state={}",
-                            action_name, command.command_id, static_cast<int>(state));
-                PublishMissionCommandAck(command,
-                                         common::MissionCommandResult::kRejected,
-                                         common::MissionCommandReason::kNotOnGround);
+                    manual_command_router_.RememberDeferredReturnAck(command);
+                    SPDLOG_WARN(
+                        "任务指令（主动返航）已受理（估计器悬停复核已通过，开始重进 Offboard 返航）"
+                        " command_id={} state={}",
+                        command.command_id, static_cast<int>(state));
+                    PublishMissionCommandAck(
+                        command, common::MissionCommandResult::kAccepted,
+                        common::MissionCommandReason::kNone);
+                    if (gcs_decision.publish_reentry_hold_intent) {
+                        PublishEstimatorRecoverHoldIntent(
+                            now_ms, gcs_decision.hold_x_m,
+                            gcs_decision.hold_y_m, gcs_decision.hold_z_m);
+                    }
+                    return;
+                }
+                PublishMissionCommandAck(
+                    command, common::MissionCommandResult::kRejected,
+                    common::MissionCommandReason::kMissionFault);
                 return;
             }
-            bool on_ground = false;
-            if (flight.landed_state_valid) {
-                on_ground = flight.landed;
-            } else if (const auto agl = RelativeAltitudeAgl(flight);
-                       agl.has_value()) {
-                on_ground = *agl <= kResetGroundAltM;
-            }
-            if (!on_ground) {
+            case ManualCommandAction::kContinueReturnHome:
+                return_home_guidance_.ResetStallWatch();
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            case ManualCommandAction::kAbortTakeoffForReturn: {
+                AbortTakeoff(common::MissionAssignmentReason::kCancelledByGcs,
+                             "地面站主动返航指令");
+                const bool returning =
+                    CurrentState() == common::MissionState::kReturnHome;
+                if (returning) {
+                    manual_command_router_.RememberDeferredReturnAck(command);
+                }
                 SPDLOG_WARN(
-                    "任务指令（{}）: 未确认落地，拒绝 command_id={} state={} "
-                    "landed_valid={} landed={}",
-                    action_name, command.command_id, static_cast<int>(state),
-                    flight.landed_state_valid ? 1 : 0, flight.landed ? 1 : 0);
-                PublishMissionCommandAck(command,
-                                         common::MissionCommandResult::kRejected,
-                                         common::MissionCommandReason::kNotOnGround);
+                    "任务指令（主动返航）: 起飞阶段中止 returning={} command_id={}",
+                    returning, command.command_id);
+                PublishMissionCommandAck(
+                    command,
+                    returning ? common::MissionCommandResult::kAccepted
+                              : common::MissionCommandResult::kRejected,
+                    returning ? common::MissionCommandReason::kNone
+                              : common::MissionCommandReason::kNotAirborne);
                 return;
             }
-        } else {
-            SPDLOG_WARN(
-                "任务指令（{}）: 飞控遥测未连接，按地面/故障恢复策略放行 "
-                "command_id={} state={}",
-                action_name, command.command_id, static_cast<int>(state));
-        }
-
-        // 先登记幂等槽位与挂起标志，再发 65021 kAccepted，最后通知上层有序停机。
-        RecordExecutedMissionCommandId(command.command_id);
-        pending_host_lifecycle_action_.store(action, std::memory_order_release);
-        SPDLOG_WARN(
-            "任务指令（{}）已受理: command_id={} state={} px4_connected={} "
-            "mission_faulted={}，回执后开始有序停机",
-            action_name, command.command_id, static_cast<int>(state),
-            px4_connected, mission_faulted_);
-        PublishMissionCommandAck(command, common::MissionCommandResult::kAccepted,
-                                 common::MissionCommandReason::kNone);
-        host_lifecycle_callback_(action);
-    }
-
-    /// 空中任务态（可被主动返航中止的状态集合）。
-    static bool MissionCommandAirborneState(common::MissionState state) {
-        switch (state) {
-            case common::MissionState::kGpsApproach:
-            case common::MissionState::kVisualHandover:
-            case common::MissionState::kVisualTracking:
-            case common::MissionState::kObstacleHold:
-            case common::MissionState::kInterceptReady:
-            case common::MissionState::kInterceptExecuting:
-            case common::MissionState::kPostIntercept:
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    /// 登记"真正执行过"的 65020 command_id：只在实际执行动作的分支调用，
-    /// 被版本/类型/状态守卫或"已在返航"早退的指令不占幂等槽位。
-    void RecordExecutedMissionCommandId(uint32_t command_id) {
-        if (command_id != 0U) {
-            last_mission_command_id_ = command_id;
+            case ManualCommandAction::kAbortAirborneToReturn:
+                mission_abort_latched_ = true;
+                StopPositionIntent("地面站主动返航指令");
+                ResetTargetHold();
+                assignment_tracker_.AbortAirborne();
+                RememberTakeoffAbort(
+                    common::MissionAssignmentReason::kCancelledByGcs);
+                TransitionTo(common::MissionState::kReturnHome,
+                             "地面站主动返航指令，中止任务并返航");
+                PublishTakeoffAbortAck(
+                    common::MissionAssignmentReason::kCancelledByGcs);
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            case ManualCommandAction::kResetStateAndRebootPx4: {
+                const uint64_t reset_now_ms = MonotonicMs();
+                ResetSortieState();
+                TransitionTo(common::MissionState::kSelfCheck,
+                             "地面站重置任务状态，重启 PX4");
+                manual_command_router_.BeginPx4Reboot(reset_now_ms,
+                                                      command_sender_);
+                SPDLOG_WARN(
+                    "任务指令（重置状态）: 已清空任务状态并请求重启 PX4（S1 等飞控回来，"
+                    "期间不发任何 setpoint/命令）command_id={} 超时={}ms",
+                    command.command_id, mission_.reboot_timeout.count());
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            }
+            case ManualCommandAction::kResetStateOnly: {
+                const uint64_t reset_now_ms = MonotonicMs();
+                ResetSortieState();
+                manual_command_router_.MarkResetWithoutReboot(reset_now_ms);
+                TransitionTo(
+                    common::MissionState::kReady,
+                    !mission_.reset_reboot_px4
+                        ? "地面站重置任务状态（回滚：不重启 PX4）"
+                        : "地面站重置任务状态（命令接口未注入：只清状态）");
+                SPDLOG_WARN(
+                    "任务指令（重置状态）: 已清空本次任务状态 {} → S2 READY "
+                    "command_id={}（原因：{}）",
+                    MissionStateName(state), command.command_id,
+                    !mission_.reset_reboot_px4
+                        ? "mission.reset_reboot_px4=false 回滚"
+                        : "命令接口未注入");
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            }
+            case ManualCommandAction::kInvokeHostLifecycle:
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                if (host_lifecycle_callback_) {
+                    host_lifecycle_callback_(decision.lifecycle_action);
+                }
+                return;
         }
     }
 
@@ -2925,7 +2519,7 @@ private:
         ack.header.receive_time_ms = MonotonicMs();
         ack.header.source_id = 1;
         ack.header.valid_for_ms = kStatusValidForMs;
-        ack.protocol_version = kMissionCommandProtocolVersion;
+        ack.protocol_version = kManualCommandProtocolVersion;
         ack.command_id = command.command_id;
         ack.type = command.type;
         ack.result = result;
@@ -5358,14 +4952,10 @@ private:
     common::Topic<common::MissionCommand>::Subscription mission_command_subscription_;
     /// 最新一条 65020（DrainInputs 写入，EvaluateMissionCommand 处理后清空）。
     std::optional<common::MissionCommand> latest_mission_command_;
-    /// 最近处理过的指令编号（去重：同 id 重发只回执不重复执行）。
-    uint32_t last_mission_command_id_ = 0;
     /// 65021 回执输出。
     common::Topic<common::MissionCommandAck> mission_command_ack_output_;
-    /// 65020 type=3/4 生命周期动作回调与挂起状态（由装配层在 Start 前注入）。
+    /// 65020 type=3/4 生命周期动作回调（由装配层在 Start 前注入）。
     MissionStateMachine::HostLifecycleCallback host_lifecycle_callback_;
-    std::atomic<common::HostLifecycleAction> pending_host_lifecycle_action_{
-        common::HostLifecycleAction::kNone};
 
     std::optional<common::GroundStationTarget> latest_ground_target_;
     std::optional<common::FlightStateSnapshot> latest_flight_;
@@ -5506,29 +5096,13 @@ private:
     uint8_t last_published_recover_count_ = 0;
     /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
     const config::MissionConfig mission_;
+    /// 65020 人工指令路由与 PX4 246 重启等待协调器。
+    ManualCommandRouter manual_command_router_;
     /// 起飞前门禁独立模块（传感器健康 / 振动 / 雷达报数防抖与锁存）。
     PreflightGate preflight_gate_;
     /// 测距雷达配置（radar 节，2026-11-18 P5；构造注入）。高度出口的判据参数由
     /// `radar_.ToGateParams()` 统一生成，避免高度出口与预检门禁各用一套阈值。
     const config::RadarConfig radar_;
-    /// PX4 重启等待锁存（原子：决策线程写，测试/SITL 线程读）。置位期间 `Evaluate()`
-    /// 早返回——不发任何控制意图与命令（246 重发除外），只维护 65013。
-    std::atomic<bool> px4_reboot_pending_{false};
-    uint64_t px4_reboot_started_ms_ = 0;   ///< 受理时刻（超时与耗时基准）
-    uint64_t px4_reboot_command_ms_ = 0;   ///< 最近一次 246 入队时刻（重发基准）
-    uint64_t px4_reboot_send_count_ = 0;   ///< 246 已尝试次数（含首次）
-    bool px4_reboot_ack_seen_ = false;     ///< 收到过 246 的 ACK(result=0)
-    /// 是否观察到过断连。**完成判据的必要条件**：真重启一定会掉链路，
-    /// 这一条同时挡住"PX4 只 ACK 但没重启时把旧心跳当成已恢复"。
-    bool px4_reboot_offline_seen_ = false;
-    bool px4_reboot_timeout_logged_ = false;         ///< 超时 ERROR 只打一次
-    bool px4_reboot_retry_exhausted_logged_ = false;  ///< 重试用尽 WARN 只打一次
-    uint64_t px4_reboot_fail_count_ = 0;   ///< 246 入队失败累计（节流告警）
-    /// 上次重启时刻（`mission.reboot_min_interval` 的最小间隔判据）。
-    uint64_t last_px4_reboot_ms_ = 0;
-    /// 待补终态回执的 65020（§11.6 E 项，2026-11-17）：返航指令受理后暂存，
-    /// S14 补 `kCompleted`、S16 补 `kRejected/kMissionFault`，随后清空。
-    std::optional<common::MissionCommand> deferred_return_ack_;
     /// 自动起飞配置（takeoff 节；Task 4 只做构造期校验与状态一致性，
     /// S3 时序/S4 爬升在 Task 5 使用）。
     const config::TakeoffConfig takeoff_;
