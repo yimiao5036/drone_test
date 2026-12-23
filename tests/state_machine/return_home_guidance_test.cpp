@@ -123,7 +123,17 @@ TEST(ReturnHomeGuidanceTest, ClimbThenLockCruiseAndArriveToLanding) {
     auto d3 = guidance.Step({&f_gust, std::nullopt, 1100});
     EXPECT_FLOAT_EQ(d3.intent.z, -6.f);
 
-    // 4. 进入到达半径内（0.5m <= 1.5m）：必须撤除水平速度前馈防 180° 震荡
+    // 4. 距 Home 进入 [arrival_radius_m(1.5), arrival_radius_m+1.5(3.0)] 过渡区：
+    //    前馈按距离线性平滑衰减（中点 2.25m 处缩放约 0.5），无硬台阶。
+    auto f_taper = MakeOffboardFlight(2.25f, 0.f, -6.f, -0.5f, 0.f, 0.f);
+    auto d_taper = guidance.Step({&f_taper, std::nullopt, 1500});
+    EXPECT_EQ(d_taper.outcome, ReturnHomeOutcome::kPublishIntent);
+    EXPECT_LT(d_taper.intent.ff_vn_mps, 0.f);
+    EXPECT_NEAR(std::fabs(d_taper.intent.ff_vn_mps),
+                d_taper.intent.max_speed_mps * 0.5f, 0.05f)
+        << "距 Home 进入 1.5m 前馈过渡带中点时，水平前馈应线性衰减至约一半";
+
+    // 5. 进入到达半径内（0.5m <= 1.5m）：必须撤除水平速度前馈防 180° 震荡
     auto f_arr = MakeOffboardFlight(0.5f, 0.f, -6.f, 0.f, 0.f, 0.f);
     auto d4 = guidance.Step({&f_arr, std::nullopt, 2000});
     EXPECT_EQ(d4.outcome, ReturnHomeOutcome::kPublishIntent);

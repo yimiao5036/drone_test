@@ -3154,7 +3154,7 @@ private:
         return control::fence::PointInPolygon(polygon.vertices, *home_xy);
     }
 
-    /// 发布 S13 降落位置意图（S13a 下降 / S13b 确认前的保持共用）。
+    /// 发布 S13 降落位置意图（S13a 锁当前 XY/航向纯垂直下降 / S13b 确认前原地保持共用）。
     void PublishLandingIntent(const LandingIntentCommand& cmd,
                               uint64_t now_ms) {
         PositionIntentTarget target;
@@ -3162,7 +3162,8 @@ private:
         target.y = static_cast<float>(cmd.home_xy.east_m);
         target.z = static_cast<float>(cmd.target_z);
         target.frame_id = kFrameLocalNed;
-        target.yaw_valid = false;
+        target.yaw_valid = cmd.yaw_valid;
+        target.yaw_deg = static_cast<float>(cmd.yaw_deg);
         target.max_speed_mps = static_cast<float>(cmd.speed_limit_mps);
         PublishPositionIntent(target, now_ms, kReasonLandingDescent);
     }

@@ -1,6 +1,6 @@
 /**
  * @file landing_supervisor.cpp
- * @brief S13 两段降落协调器实现（从 MissionStateMachine 拆出，保持既有判据与日志语义不变）
+ * @brief S13 两段降落协调器实现（2026-12-23 分层降落：锁当前 XY/航向纯垂直线性减速至 5m 内 → 切 PX4 AUTO.LAND）
  */
 #include "state_machine/landing_supervisor.h"
 
@@ -27,22 +27,13 @@ constexpr uint8_t kPx4FlightMainModeOffboard = 6;
 constexpr uint8_t kPx4FlightSubModeOffboard = 0;
 
 constexpr uint64_t kIntentRepublishIntervalMs = 100;
-constexpr double kLowAltitudeDriftM = 1.0;
-constexpr double kLowAltitudeDriftSpeedMps = 0.5;
-constexpr uint64_t kLowAltitudeDriftHoldMs = 500;
-constexpr double kPreCenterStartM = 0.8;
-constexpr double kPreCenterDoneM = 0.6;
-constexpr double kPreCenterDoneSpeedMps = 0.4;
-constexpr double kPreCenterSpeedMps = 0.5;
-constexpr uint64_t kPreCenterTimeoutMs = 10000;
 constexpr uint64_t kIntentUnusableFrames = 10;
 constexpr uint64_t kDiagIntervalMs = 1000;
-constexpr double kSlowRampWidthM = 1.5;
-constexpr double kFinalDecelWidthM = 0.6;
 constexpr double kRadarAcquireMaxM = 7.5;
 constexpr double kRadarImmediateLockM = 5.0;
 constexpr uint32_t kRadarAcquireFrames = 5;
 constexpr uint32_t kRadarReleaseFrames = 5;
+constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
 
 }  // namespace
 
@@ -63,29 +54,20 @@ double LandingSupervisor::ComputeDescentSpeed(
         std::max(kLandingMinSpeedMps, cfg.descend_speed_mps);
     const double slow_speed = std::clamp(cfg.descend_slow_speed_mps,
                                          kLandingMinSpeedMps, fast_speed);
-    const double min_speed = std::min(kLandingMinSpeedMps, slow_speed);
     const double target_alt = std::max(0.0, cfg.descend_target_ag_m);
     const double slow_zone = std::max(target_alt, cfg.descend_slow_zone_m);
 
-    if (relative_alt_m >= slow_zone + kSlowRampWidthM) {
+    if (relative_alt_m >= slow_zone) {
         return fast_speed;
     }
-    if (relative_alt_m > slow_zone) {
-        const double ratio = (relative_alt_m - slow_zone) / kSlowRampWidthM;
-        return slow_speed + (fast_speed - slow_speed) * ratio;
-    }
-
-    const double final_decel_width =
-        std::min(kFinalDecelWidthM, slow_zone - target_alt);
-    const double final_decel_top = target_alt + final_decel_width;
-    if (relative_alt_m >= final_decel_top) {
+    if (relative_alt_m <= target_alt || (slow_zone - target_alt) <= 1e-6) {
         return slow_speed;
     }
-    if (relative_alt_m <= target_alt || final_decel_width <= 1e-6) {
-        return min_speed;
-    }
-    const double ratio = (relative_alt_m - target_alt) / final_decel_width;
-    return min_speed + (slow_speed - min_speed) * ratio;
+    // 线性减速带 [target_alt, slow_zone]：从 fast_speed 连续线性减速至 slow_speed，
+    // 消除带着 1.0 m/s 垂速切换 AUTO.LAND 的垂向顿挫。
+    const double ratio =
+        (relative_alt_m - target_alt) / (slow_zone - target_alt);
+    return slow_speed + (fast_speed - slow_speed) * ratio;
 }
 
 void LandingSupervisor::Reset() {
@@ -99,15 +81,15 @@ void LandingSupervisor::Reset() {
     descent_phase_ = false;
     descent_started_ms_ = 0;
     fence_checked_ = false;
+    entry_alt_checked_ = false;
+    xy_locked_ = false;
+    locked_xy_ = common::Vec2Ned{};
+    yaw_locked_ = false;
+    locked_yaw_deg_ = 0.0;
     handover_hold_since_ms_ = 0;
     handover_confirmed_ = false;
     handover_confirmed_logged_ = false;
     intent_unusable_streak_ = 0;
-    drift_since_ms_ = 0;
-    pre_center_active_ = false;
-    pre_center_done_ = false;
-    pre_center_started_ms_ = 0;
-    pre_center_hold_z_ = 0.0;
     descent_timeout_warned_ = false;
     height_source_logged_ = false;
     radar_locked_ = false;
@@ -130,15 +112,16 @@ void LandingSupervisor::Enter(uint64_t now_ms, bool has_command_sender,
     descent_started_ms_ = descent_phase_ ? now_ms : 0;
     if (descent_phase_) {
         SPDLOG_INFO(
-            "S13a 机载受控下降开始: 交段相对高度={:.2f}m 主降速={:.2f}m/s "
-            "低速档={:.2f}m/s(≤{:.1f}m) 超时={}ms",
+            "S13a 分层纯垂直降落开始: 交接高度={:.2f}m 主降速={:.2f}m/s "
+            "线性减速带={:.1f}m→{:.1f}m({:.2f}→{:.2f}m/s) 超时={}ms",
             landing_.descend_target_ag_m, landing_.descend_speed_mps,
-            landing_.descend_slow_speed_mps, landing_.descend_slow_zone_m,
+            landing_.descend_slow_zone_m, landing_.descend_target_ag_m,
+            landing_.descend_speed_mps, landing_.descend_slow_speed_mps,
             landing_.descent_timeout.count());
     }
     SPDLOG_INFO("降落阶段: {}",
                 descent_phase_
-                    ? "S13a 机载受控下降（到交段判据后发 AUTO.LAND 4/6）"
+                    ? "S13a 高度判定（≤交接高度直切 AUTO.LAND；更高则锁 XY/航向线性减速纯垂直下降）"
                     : (takeover_
                            ? "PX4 已接管，停止发设定值并等待 landed/disarmed"
                            : "发 AUTO.LAND（4/6）"));
@@ -148,22 +131,34 @@ void LandingSupervisor::EnterHandover() {
     descent_phase_ = false;
     handover_hold_since_ms_ = 0;
     intent_unusable_streak_ = 0;
-    drift_since_ms_ = 0;
-    pre_center_active_ = false;
-    pre_center_done_ = true;
     radar_locked_ = false;
     radar_hold_valid_ = false;
     radar_acquire_streak_ = 0;
     radar_lost_streak_ = 0;
 }
 
+void LandingSupervisor::LockCurrentHorizontalAndYaw(
+    const common::FlightStateSnapshot& flight) {
+    if (!xy_locked_ && flight.local_position_valid) {
+        locked_xy_ = common::Vec2Ned{flight.local_x_m, flight.local_y_m};
+        xy_locked_ = true;
+    }
+    if (!yaw_locked_ && flight.attitude_valid && std::isfinite(flight.yaw_rad)) {
+        locked_yaw_deg_ = static_cast<double>(flight.yaw_rad) * kRadToDeg;
+        yaw_locked_ = true;
+    }
+}
+
 std::optional<LandingSupervisor::Geometry> LandingSupervisor::ComputeGeometry(
     const LandingStepInput& input) const {
     if (input.flight == nullptr || !input.flight->local_position_valid ||
-        !input.home_xy.has_value() || !input.base_z.has_value()) {
+        !input.base_z.has_value()) {
         return std::nullopt;
     }
     const auto& flight = *input.flight;
+    const common::Vec2Ned anchor_xy =
+        xy_locked_ ? locked_xy_
+                   : common::Vec2Ned{flight.local_x_m, flight.local_y_m};
     const double ekf_relative_alt =
         *input.base_z - static_cast<double>(flight.local_z_m);
     const auto height = common::AboveTakeoffM(
@@ -172,16 +167,16 @@ std::optional<LandingSupervisor::Geometry> LandingSupervisor::ComputeGeometry(
         return std::nullopt;
     }
     Geometry geo;
-    geo.home_xy = *input.home_xy;
+    geo.anchor_xy = anchor_xy;
     geo.base_z = *input.base_z;
     geo.relative_alt_m = height->agl_m;
     geo.height_source = height->source;
     geo.radar_reject = height->radar_reject;
     geo.ekf_relative_alt_m = ekf_relative_alt;
     geo.horizontal_m = std::hypot(
-        static_cast<double>(input.home_xy->north_m) -
+        static_cast<double>(anchor_xy.north_m) -
             static_cast<double>(flight.local_x_m),
-        static_cast<double>(input.home_xy->east_m) -
+        static_cast<double>(anchor_xy.east_m) -
             static_cast<double>(flight.local_y_m));
     geo.ground_speed_mps =
         std::hypot(std::isfinite(flight.vx_mps)
@@ -283,9 +278,9 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         fence_checked_ = true;
         if (!input.home_inside_fence) {
             SPDLOG_WARN(
-                "S13a 跳过: Home 水平目标不在围栏区域内（或水平目标不可用），"
-                "直接交 PX4 AUTO.LAND（避免控制器钳制把落点带偏）");
+                "S13a 跳过: 落点不在围栏区域内，直接交 PX4 AUTO.LAND");
             EnterHandover();
+            StepHandover(input, decision);
             return;
         }
     }
@@ -310,20 +305,23 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         return;
     }
 
+    // 首次有效局部位置即一次性锁存当前 XY 与航向，整个 S13a/S13b 只改 Z 不做横向拉扯。
+    LockCurrentHorizontalAndYaw(flight);
+
     auto geo = ComputeGeometry(input);
     if (!geo.has_value()) {
         ++intent_unusable_streak_;
         const uint64_t count = ++intent_fail_count_;
         if (ShouldLogThrottled(count)) {
             SPDLOG_WARN(
-                "S13a 下降意图停发: 局部位置/高度基准/Home 水平目标不可用"
-                "（连续 {} 拍）累计={}",
+                "S13a 下降意图停发: 局部位置或高度基准不可用（连续 {} 拍）累计={}",
                 intent_unusable_streak_, count);
         }
         if (intent_unusable_streak_ >= kIntentUnusableFrames) {
             SPDLOG_WARN("S13a 连续 {} 拍无法发布下降意图，提前交 PX4",
                         intent_unusable_streak_);
             EnterHandover();
+            StepHandover(input, decision);
         }
         return;
     }
@@ -347,6 +345,28 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         }
     }
 
+    const bool vz_settled =
+        std::isfinite(flight.vz_mps) &&
+        std::fabs(static_cast<double>(flight.vz_mps)) <=
+            landing_.handover_vz_mps;
+
+    // 入口高度直判（2026-12-23）：返航到位进入 S13 时若相对高度已 ≤ descend_target_ag_m(5m)
+    // 且垂速平稳，直接切 PX4 AUTO.LAND(4/6)，不进 S13a。
+    if (!entry_alt_checked_) {
+        entry_alt_checked_ = true;
+        if (geo->relative_alt_m <= landing_.descend_target_ag_m && vz_settled) {
+            SPDLOG_INFO(
+                "S13 入口相对高度 {:.2f}m@{} ≤ 交接高度 {:.2f}m（垂速={:.2f}m/s），"
+                "直接切 PX4 AUTO.LAND（4/6）",
+                geo->relative_alt_m, common::HeightSourceText(geo->height_source),
+                landing_.descend_target_ag_m,
+                static_cast<double>(flight.vz_mps));
+            EnterHandover();
+            StepHandover(input, decision);
+            return;
+        }
+    }
+
     if (!descent_timeout_warned_ && now_ms >= descent_started_ms_ &&
         now_ms - descent_started_ms_ >=
             static_cast<uint64_t>(landing_.descent_timeout.count())) {
@@ -354,100 +374,26 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         SPDLOG_WARN("S13a 下降超时（{}ms，相对高度仍有 {:.2f}m），提前交 PX4",
                     now_ms - descent_started_ms_, geo->relative_alt_m);
         EnterHandover();
+        StepHandover(input, decision);
         return;
     }
 
-    if (!pre_center_done_) {
-        if (!pre_center_active_) {
-            if (geo->relative_alt_m > landing_.descend_slow_zone_m &&
-                geo->horizontal_m > kPreCenterStartM) {
-                pre_center_active_ = true;
-                pre_center_started_ms_ = now_ms;
-                pre_center_hold_z_ = static_cast<double>(flight.local_z_m);
-                SPDLOG_INFO(
-                    "S13a 先高空水平归中: 高度={:.2f}m 水平误差={:.2f}m(>{:.1f}m)，"
-                    "保持当前高度按 {:.2f}m/s 归中至 ≤{:.1f}m 再下降",
-                    geo->relative_alt_m, geo->horizontal_m, kPreCenterStartM,
-                    kPreCenterSpeedMps, kPreCenterDoneM);
-            } else {
-                pre_center_done_ = true;
-            }
-        }
-        if (pre_center_active_) {
-            const bool centered =
-                geo->horizontal_m <= kPreCenterDoneM &&
-                geo->ground_speed_mps <= kPreCenterDoneSpeedMps;
-            const bool below_slow_zone =
-                geo->relative_alt_m <= landing_.descend_slow_zone_m;
-            const bool timed_out =
-                now_ms >= pre_center_started_ms_ &&
-                now_ms - pre_center_started_ms_ >= kPreCenterTimeoutMs;
-            if (centered || below_slow_zone || timed_out) {
-                pre_center_active_ = false;
-                pre_center_done_ = true;
-                if (timed_out) {
-                    SPDLOG_WARN(
-                        "S13a 高空水平归中超时（{}ms，水平误差={:.2f}m 地速={:.2f}m/s），"
-                        "转入受控下降",
-                        now_ms - pre_center_started_ms_, geo->horizontal_m,
-                        geo->ground_speed_mps);
-                } else {
-                    SPDLOG_INFO(
-                        "S13a 高空水平归中完成（高度={:.2f}m 水平误差={:.2f}m 地速={:.2f}m/s），"
-                        "开始受控下降",
-                        geo->relative_alt_m, geo->horizontal_m,
-                        geo->ground_speed_mps);
-                }
-            } else {
-                decision.intent = LandingIntentCommand{
-                    geo->home_xy, pre_center_hold_z_, kPreCenterSpeedMps};
-                intent_unusable_streak_ = 0;
-                drift_since_ms_ = 0;
-                return;
-            }
-        }
-    }
-
-    const bool low_alt_drifting =
-        geo->relative_alt_m <= landing_.descend_slow_zone_m &&
-        (geo->horizontal_m > kLowAltitudeDriftM ||
-         geo->ground_speed_mps > kLowAltitudeDriftSpeedMps);
-    if (!low_alt_drifting) {
-        drift_since_ms_ = 0;
-    } else {
-        if (drift_since_ms_ == 0) {
-            drift_since_ms_ = now_ms;
-        }
-        if (now_ms >= drift_since_ms_ &&
-            now_ms - drift_since_ms_ >= kLowAltitudeDriftHoldMs) {
-            SPDLOG_WARN(
-                "S13a 低空水平漂移（持续 {}ms）: 相对高度={:.2f}m 水平误差={:.2f}m "
-                "地速={:.2f}m/s（门限 {:.1f}m / {:.1f}m/s），立即交 PX4",
-                now_ms - drift_since_ms_, geo->relative_alt_m,
-                geo->horizontal_m, geo->ground_speed_mps, kLowAltitudeDriftM,
-                kLowAltitudeDriftSpeedMps);
-            EnterHandover();
-            return;
-        }
-    }
-
+    // 过冲保护：相对高度已低于交接高度且垂速收敛，不再向上拉，直接切 AUTO.LAND。
     const bool landing_overshoot =
         geo->relative_alt_m <=
             landing_.descend_target_ag_m - kLandingOvershootEpsilonM &&
-        geo->horizontal_m <= landing_.handover_horizontal_m &&
-        geo->ground_speed_mps <= kLowAltitudeDriftSpeedMps;
+        vz_settled;
     if (landing_overshoot) {
         SPDLOG_WARN(
-            "S13a 高度过冲（高度={:.2f}m@{} 目标={:.2f}m 水平={:.2f}m "
-            "地速={:.2f}m/s），不再向上修正，直接交 PX4 AUTO.LAND",
+            "S13a 高度已低于交接高度（高度={:.2f}m@{} 目标={:.2f}m 垂速={:.2f}m/s），"
+            "不向上修正，直接交 PX4 AUTO.LAND",
             geo->relative_alt_m, common::HeightSourceText(geo->height_source),
-            landing_.descend_target_ag_m, geo->horizontal_m,
-            geo->ground_speed_mps);
+            landing_.descend_target_ag_m, static_cast<double>(flight.vz_mps));
         EnterHandover();
+        StepHandover(input, decision);
         return;
     }
 
-    const bool low_zone = geo->relative_alt_m <= landing_.descend_slow_zone_m;
     const double speed_limit = ComputeDescentSpeed(geo->relative_alt_m, landing_);
     double descent_target_z =
         (geo->height_source == common::HeightSource::kEkf)
@@ -457,31 +403,40 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
     // 只降不升：任何高度源绝不允许把目标点往当前高度上方抬。
     descent_target_z =
         std::max(descent_target_z, static_cast<double>(flight.local_z_m));
-    decision.intent =
-        LandingIntentCommand{geo->home_xy, descent_target_z, speed_limit};
+
+    LandingIntentCommand cmd;
+    cmd.home_xy = geo->anchor_xy;
+    cmd.target_z = descent_target_z;
+    cmd.speed_limit_mps = speed_limit;
+    cmd.yaw_valid = yaw_locked_;
+    cmd.yaw_deg = locked_yaw_deg_;
+    decision.intent = cmd;
     intent_unusable_streak_ = 0;
 
+    // 交段判据：落入交接高度内（≤ 5.0m + 容差）、垂速已随线性斜坡收敛（≤ handover_vz_mps）
+    // 且相对锁存落点水平稳定，持续 handover_hold 后切 PX4 AUTO.LAND(4/6)。
     const bool at_target =
         geo->relative_alt_m <=
             landing_.descend_target_ag_m + landing_.handover_alt_tolerance_m &&
-        std::isfinite(flight.vz_mps) &&
-        std::fabs(static_cast<double>(flight.vz_mps)) <=
-            landing_.handover_vz_mps &&
+        vz_settled &&
         geo->horizontal_m <= landing_.handover_horizontal_m;
     if (!at_target) {
         handover_hold_since_ms_ = 0;
     } else if (handover_hold_since_ms_ == 0) {
         handover_hold_since_ms_ = now_ms;
-    } else if (now_ms >= handover_hold_since_ms_ &&
-               now_ms - handover_hold_since_ms_ >=
-                   static_cast<uint64_t>(landing_.handover_hold.count())) {
+    }
+    if (at_target && now_ms >= handover_hold_since_ms_ &&
+        now_ms - handover_hold_since_ms_ >=
+            static_cast<uint64_t>(landing_.handover_hold.count())) {
         SPDLOG_INFO(
             "S13a 交段判据满足（高度={:.2f}m@{} 垂速={:.2f}m/s "
-            "水平误差={:.2f}m 保持={}ms），发 AUTO.LAND（4/6）交 PX4",
+            "水平偏移={:.2f}m 保持={}ms），发 AUTO.LAND（4/6）交 PX4",
             geo->relative_alt_m, common::HeightSourceText(geo->height_source),
             static_cast<double>(flight.vz_mps), geo->horizontal_m,
             now_ms - handover_hold_since_ms_);
+        decision.intent.reset();
         EnterHandover();
+        StepHandover(input, decision);
         return;
     }
 
@@ -509,12 +464,12 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
             }
         }
         SPDLOG_INFO(
-            "S13a 下降摘要: 高度={:.2f}m@{}{} 目标={:.2f}m 垂速={:.2f}m/s "
-            "水平误差={:.2f}m 地速={:.2f}m/s 限速={:.2f}m/s 低空档={}",
+            "S13a 纯垂直下降摘要: 高度={:.2f}m@{}{} 目标={:.2f}m 垂速={:.2f}m/s "
+            "水平偏移={:.2f}m 地速={:.2f}m/s 线性限速={:.2f}m/s",
             geo->relative_alt_m, common::HeightSourceText(geo->height_source),
             height_cmp, landing_.descend_target_ag_m,
             static_cast<double>(flight.vz_mps), geo->horizontal_m,
-            geo->ground_speed_mps, speed_limit, low_zone ? "是" : "否");
+            geo->ground_speed_mps, speed_limit);
     }
 }
 
@@ -570,20 +525,25 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
         }
     };
 
-    // 先核对上一拍已发 AUTO.LAND 的回执：若 PX4 已 ACCEPTED，本拍立即确认交段，
-    // 不再多发一拍保持意图，也不在重试边界误覆盖 ack_baseline_matched_。
     check_ack();
 
+    // 等待 AUTO.LAND ACK 确认的极短窗口内，原地锁住当前水平位置、当前高度与当前航向，
+    // 绝不再往旧 Home 拉扯引起水平漂移。
+    LockCurrentHorizontalAndYaw(flight);
     const bool already_landed = flight.landed_state_valid && flight.landed;
-    if (landing_.enabled && !handover_confirmed_ && !already_landed) {
-        if (const auto geo = ComputeGeometry(input); geo.has_value()) {
-            if (now_ms >= hold_intent_ms_ &&
-                now_ms - hold_intent_ms_ >= kIntentRepublishIntervalMs) {
-                hold_intent_ms_ = now_ms;
-                decision.intent = LandingIntentCommand{
-                    geo->home_xy, static_cast<double>(flight.local_z_m),
-                    landing_.descend_slow_speed_mps};
-            }
+    if (landing_.enabled && !handover_confirmed_ && !already_landed &&
+        flight.local_position_valid) {
+        if (hold_intent_ms_ == 0 ||
+            (now_ms >= hold_intent_ms_ &&
+             now_ms - hold_intent_ms_ >= kIntentRepublishIntervalMs)) {
+            hold_intent_ms_ = now_ms;
+            LandingIntentCommand hold;
+            hold.home_xy = locked_xy_;
+            hold.target_z = static_cast<double>(flight.local_z_m);
+            hold.speed_limit_mps = landing_.descend_slow_speed_mps;
+            hold.yaw_valid = yaw_locked_;
+            hold.yaw_deg = locked_yaw_deg_;
+            decision.intent = hold;
         }
     }
 
@@ -608,7 +568,6 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
                 SPDLOG_WARN("AUTO.LAND 入队失败（下拍重试）累计={}", count);
             }
         }
-        // 兼容同步应答的 mock 发送器：若 SendCommand 当拍即产生 ACCEPTED，立即确认并撤除本拍保持意图。
         check_ack();
         if (handover_confirmed_) {
             decision.intent.reset();
@@ -619,7 +578,7 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
         handover_confirmed_logged_ = true;
         SPDLOG_INFO(
             "S13 交段确认: PX4 已接管降落（AUTO.LAND），{}",
-            landing_.enabled ? "停止发布 intent，只监视 landed/armed"
+            landing_.enabled ? "停止发布 intent 并即时撤控，只监视 landed/armed"
                              : "仅监视 landed/armed（回滚路径不发降落意图）");
     }
 }

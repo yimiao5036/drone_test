@@ -213,15 +213,17 @@ struct ReturnHomeConfig {
     /// 末端制动包络的规划减速度余量：巡航段按 v ≤ √(2·decel·d) 收敛即可，
     /// 该值只用于末端包络的安全系数（1.0=不加余量）。
     double brake_safety = 1.3;
-    /// 末端低速档（m/s）：距目标进入 `final_zone_m` 后巡航顶速降为该值，
-    /// 使末端平顺、到达判据（`arrival_speed_mps`）自然满足。
+    /// 末端低速档（m/s）：仅当 `final_zone_m > 0` 时启用；
+    /// 2026-12-23 默认 `final_zone_m = 0.0`（取消 10m 过早 1m/s 龟速区，由统一制动包络
+    /// 从巡航顶速平滑连续减速至到达半径，消除返航顿挫）。
     double final_speed_mps = 1.0;
-    double final_zone_m = 10.0;
-    /// 到达判据：水平半径、垂直误差、水平速度与稳定保持时长。
-    double arrival_radius_m = 2.0;
+    double final_zone_m = 0.0;
+    /// 到达判据：水平半径、垂直误差、水平速度与稳定保持时长（2026-12-23 收紧至 1.0m / 0.3m/s / 400ms，
+    /// 确保切入 S13 纯垂直降落前已精准刹停，避免带横速切降落引起水平漂移）。
+    double arrival_radius_m = 1.0;
     double arrival_vertical_m = 0.5;
-    double arrival_speed_mps = 0.5;
-    std::chrono::milliseconds arrival_hold{1000};
+    double arrival_speed_mps = 0.3;
+    std::chrono::milliseconds arrival_hold{400};
     /// 返航超时：超时后原地悬停告警（不自动转 RTL，交地面站/人工）。
     std::chrono::milliseconds timeout{60000};
     /// S10 发射命令入队超时：超时按"发射失败"结束并返航。
@@ -237,35 +239,35 @@ struct ReturnHomeConfig {
     void Validate() const;
 };
 
-/// 降落两段（landing 节，2026-11-25 重构）。
-/// - **S13a**（机载受控下降）：Offboard 位置引导，把相对高度压到 `descend_target_ag_m`
-///   （默认 1.2 m）；低空档 ≤ `descend_slow_zone_m`（默认 3.5 m，精确匹配
-///   0.7 × EKF2_RNG_A_HMAX=5.0 m）切 0.3 m/s 慢降，让 PX4 条件模式平滑接入 8 m 雷达；
-/// - **S13b**（交 PX4）：发 `DO_SET_MODE(AUTO.LAND 4/6)`，确认后停止发布 intent；
-///   **机载绝不主动发 DISARM**，上锁 100% 交由 PX4 `COM_DISARM_LAND=2.0 s` 或人工完成。
-/// 高度一致性交叉校验统一归 `EstimatorGuard`（L1/L2），本节不再重复设门禁。
+/// 降落两段（landing 节，2026-12-23 分层降落重构）。
+/// - **入口高度直判**：进入 S13 时若相对高度已 ≤ `descend_target_ag_m`（默认 5.0 m）且垂速平稳，
+///   直接切 S13b 发 `DO_SET_MODE(AUTO.LAND 4/6)` 交由 PX4 垂直着陆；
+/// - **S13a**（高空纯垂直线性减速）：高于 `descend_target_ag_m` 时一次性锁存当前水平位置与当前航向，
+///   只改 Z 纯垂直下降（根治斜降与横向漂移）；进入 `descend_slow_zone_m`（默认 7.0 m）后沿单一
+///   线性斜坡从 `descend_speed_mps`（1.0 m/s）平滑减速至 `descend_slow_speed_mps`（0.25 m/s），
+///   落入 5.0 m 内且垂速收敛至 `handover_vz_mps`（0.30 m/s）以下即转 S13b；
+/// - **S13b**（交 PX4）：发 `DO_SET_MODE(AUTO.LAND 4/6)`，确认后立即单次撤控停流；
+///   **机载绝不主动发 DISARM**，5 m 以下着陆与上锁全权交由 PX4 `AUTO.LAND` + `COM_DISARM_LAND=2.0 s`。
 /// `enabled=false` 是回滚开关：S13 直接发 AUTO.LAND。
 struct LandingConfig {
     /// 两段降落总开关（回滚开关）。false = S13 直接 AUTO.LAND。
     bool enabled = true;
-    /// 交 PX4 时的相对高度（m，经 AboveTakeoffM 优先读雷达 AGL）。
-    double descend_target_ag_m = 1.2;
-    /// 主下降速度（m/s）：作为位置引导意图的 max_speed_mps。
-    double descend_speed_mps = 0.8;
-    /// 低速档下降速度（m/s）：相对高度进入 `descend_slow_zone_m` 后使用。
-    double descend_slow_speed_mps = 0.3;
-    /// 低速档切换高度（m）：相对高度 ≤ 该值用低速档。
-    /// 2026-11-25 调整为 3.5 m，精确匹配 0.7 × EKF2_RNG_A_HMAX(5.0 m) = 3.5 m，
-    /// 让 PX4 条件模式平滑将低空高度参考切到 8 m 雷达。
-    double descend_slow_zone_m = 3.5;
+    /// 交 PX4 AUTO.LAND 的相对高度阈值（m，经 AboveTakeoffM 优先读雷达 AGL）。
+    double descend_target_ag_m = 5.0;
+    /// 高空纯垂直主下降速度（m/s，高度 ≥ `descend_slow_zone_m` 时使用）。
+    double descend_speed_mps = 1.0;
+    /// 交接高度末端下降速度（m/s）：从 `descend_slow_zone_m` 线性减速至 `descend_target_ag_m` 的终点速率。
+    double descend_slow_speed_mps = 0.25;
+    /// 线性减速起点高度（m）：相对高度进入 `[descend_target_ag_m, descend_slow_zone_m]` 线性减速。
+    double descend_slow_zone_m = 7.0;
     /// 交段判据：相对高度容差（m）→ 要求相对高度 ≤ 目标 + 容差。
     double handover_alt_tolerance_m = 0.15;
-    /// 交段判据：垂直速度上限（m/s）。
-    double handover_vz_mps = 0.2;
-    /// 交段判据：水平误差上限（m，相对 Home 水平目标）。
-    double handover_horizontal_m = 0.5;
-    /// 交段判据持续成立时长：避免"擦过 1.2 m"就交段。
-    std::chrono::milliseconds handover_hold{500};
+    /// 交段判据：垂直速度上限（m/s），防止带着高下降速度切换 AUTO.LAND。
+    double handover_vz_mps = 0.3;
+    /// 交段判据：相对锁存水平落点的最大水平偏差（m）。
+    double handover_horizontal_m = 1.0;
+    /// 交段判据持续成立时长（ms）：简短防抖，避免瞬态抖动误切。
+    std::chrono::milliseconds handover_hold{200};
     /// S13a 超时兜底：到点即交 PX4。
     std::chrono::milliseconds descent_timeout{120000};
     void Validate() const;

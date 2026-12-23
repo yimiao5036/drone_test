@@ -388,7 +388,7 @@ ReturnHomeStepDecision ReturnHomeGuidance::Step(
     float return_speed_mps = static_cast<float>(config_.climb_rate_mps);
     double home_dir_n = 0.0;
     double home_dir_e = 0.0;
-    bool use_return_ff = false;
+    double return_ff_scale = 0.0;
     if (!climb_phase_) {
         const double dx_home = static_cast<double>(home_xy->north_m) -
                                static_cast<double>(flight.local_x_m);
@@ -412,14 +412,22 @@ ReturnHomeStepDecision ReturnHomeGuidance::Step(
         return_speed_mps = UpdateReturnSpeed(
             static_cast<float>(remaining_m),
             static_cast<float>(closing_speed_mps), now_ms);
-        // 仅在到达半径之外下发朝 Home 速度前馈；进入 arrival_radius_m 后撤掉水平前馈防震荡。
-        use_return_ff = remaining_m > config_.arrival_radius_m;
+        // 2026-12-23 流畅返航：距 Home 在 [arrival_radius_m, arrival_radius_m + 1.5m] 内
+        // 线性平滑衰减水平速度前馈（1.0→0.0），消除边界前馈硬台阶；进入 arrival_radius_m 内
+        // 前馈严格为 0，防 180° 过冲震荡。
+        constexpr double kFeedforwardTaperWidthM = 1.5;
+        if (remaining_m > config_.arrival_radius_m) {
+            return_ff_scale = std::clamp(
+                (remaining_m - config_.arrival_radius_m) /
+                    kFeedforwardTaperWidthM,
+                0.0, 1.0);
+        }
     }
 
-    const float ff_vn_mps =
-        use_return_ff ? static_cast<float>(return_speed_mps * home_dir_n) : 0.f;
-    const float ff_ve_mps =
-        use_return_ff ? static_cast<float>(return_speed_mps * home_dir_e) : 0.f;
+    const float ff_vn_mps = static_cast<float>(
+        return_speed_mps * return_ff_scale * home_dir_n);
+    const float ff_ve_mps = static_cast<float>(
+        return_speed_mps * return_ff_scale * home_dir_e);
 
     decision.outcome = ReturnHomeOutcome::kPublishIntent;
     decision.has_intent = true;

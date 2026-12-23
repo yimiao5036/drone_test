@@ -164,9 +164,6 @@ EstimatorRecoveryDecision EstimatorRecovery::Step(
     const auto prev_severity = Severity();
     if (result.severity == EstimatorSeverity::kHeightWarning) {
         if (prev_severity != EstimatorSeverity::kHeightWarning) {
-            severity_.store(
-                static_cast<uint8_t>(EstimatorSeverity::kHeightWarning),
-                std::memory_order_release);
             SPDLOG_WARN(
                 "估计器异常观测 [L1可疑预警]（纯观测，不切模式、不冻结任务）: "
                 "判据={}({}) 数值={:.2f} {} {} state={}",
@@ -174,13 +171,14 @@ EstimatorRecoveryDecision EstimatorRecovery::Step(
                 HeightCompareSourceLabel(result.height_compare_source),
                 result.magnitude, FormatThreeHeights(flight, now_ms, radar_),
                 FormatEstimatorDiag(flight), input.mission_state_name);
+            severity_.store(
+                static_cast<uint8_t>(EstimatorSeverity::kHeightWarning),
+                std::memory_order_release);
         }
         return decision;
     }
 
     if (prev_severity != EstimatorSeverity::kFault) {
-        severity_.store(static_cast<uint8_t>(EstimatorSeverity::kFault),
-                        std::memory_order_release);
         SPDLOG_WARN(
             "估计器异常观测 [L2异常事件]（纯观测，已下线主动切HOLD与任务冻结，交由PX4原生保护处理）: "
             "判据={} 数值={:.2f} {} {} armed={} mode={}/{} state={}",
@@ -189,6 +187,8 @@ EstimatorRecoveryDecision EstimatorRecovery::Step(
             FormatEstimatorDiag(flight), flight.armed ? 1 : 0,
             flight.flight_mode, flight.flight_sub_mode,
             input.mission_state_name);
+        severity_.store(static_cast<uint8_t>(EstimatorSeverity::kFault),
+                        std::memory_order_release);
     }
     return decision;
 }

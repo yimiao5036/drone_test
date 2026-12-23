@@ -108,8 +108,9 @@
         "cruise_speed_mps": 4.0
     },
     "landing": {
+        "_comment": "2026-12-23 分层降落：返航到位后 ≤5m 直接切 PX4 AUTO.LAND(4/6)；>5m 锁当前 XY 与航向纯垂直下降，7m→5m 线性减速（1.0→0.25m/s）后切 AUTO.LAND。",
         "enabled": true,
-        "descend_target_ag_m": 1.2
+        "descend_target_ag_m": 5.0
     },
     "estimator_guard": {
         "_comment": "2026-12-23 分层架构重构：已下线机载主动抢控切 HOLD 与任务冻结，默认关闭；显式置 true 仅开启纯观测日志，不干预 PX4 底层。",

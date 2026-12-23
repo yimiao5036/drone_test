@@ -2360,8 +2360,8 @@ std::optional<common::ControlIntent> WaitForLandingIntentIf(
     return std::nullopt;
 }
 
-// 正常路径：≥低速档高度用主降速（0.8m/s）压向 1.2m → 进入低速档（0.3m/s）→
-// 高度/垂速/水平误差达标并保持 500ms → 发 AUTO.LAND（4/6）一次。
+// 正常路径（2026-12-23 分层降落）：高于 5m 时锁当前 XY/航向纯垂直下降，
+// ≥7m 主降速 1.0m/s → 7m→5m 线性减速到 0.25m/s → 到达 5.0m 且垂速平稳保持 200ms → 发 AUTO.LAND（4/6）。
 TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
@@ -2375,9 +2375,12 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // Home 在局部原点，相对高度 10m ≥ 低速档 3m → 主降速档。
-    ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
-                                         MakeReturnHomeFlight(0.f, 0.f, -10.f)))
+    // 相对高度 10m ≥ 7.0m 减速起点 → 主降速 1.0 m/s，锁当前 XY(0.4, -0.2) 与航向。
+    auto high_flight = MakeReturnHomeFlight(0.4f, -0.2f, -10.f);
+    high_flight.attitude_valid = true;
+    high_flight.yaw_rad = 0.5f;
+    ASSERT_TRUE(flight_topic.Publish(
+                    std::make_shared<const common::FlightStateSnapshot>(high_flight))
                     .accepted);
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
@@ -2385,35 +2388,38 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     const auto fast_intent = WaitForLandingIntentIf(
         intent_subscription,
         [](const common::ControlIntent& intent) {
-            return std::fabs(intent.max_speed_mps - 0.8f) < 0.01f;
+            return std::fabs(intent.max_speed_mps - 1.0f) < 0.02f;
         });
-    ASSERT_TRUE(fast_intent.has_value()) << "S13a 应发布主降速档下降意图";
-    EXPECT_NEAR(fast_intent->target_x, 0.f, 0.05f);              // Home 水平
-    EXPECT_NEAR(fast_intent->target_y, 0.f, 0.05f);
-    EXPECT_NEAR(fast_intent->target_z, -1.2f, 0.05f);            // base_z(0) − 1.2
+    ASSERT_TRUE(fast_intent.has_value()) << "S13a 应发布主降速档下降意图(1.0m/s)";
+    EXPECT_NEAR(fast_intent->target_x, 0.4f, 0.05f) << "应锁存进入时水平位置而非拉回旧Home";
+    EXPECT_NEAR(fast_intent->target_y, -0.2f, 0.05f);
+    EXPECT_NEAR(fast_intent->target_z, -5.0f, 0.05f);  // base_z(0) - 5.0
     EXPECT_EQ(fast_intent->feedforward_valid_mask, 0U) << "垂直下降不叠前馈";
-    EXPECT_FALSE(fast_intent->yaw_valid) << "下降不转机头";
+    EXPECT_TRUE(fast_intent->yaw_valid) << "垂直下降必须锁定当前航向";
     EXPECT_NE(fast_intent->reason_code & common::kControlIntentReasonRequestControl, 0U)
         << "下降意图必须请求控制权（授权链依赖 bit31）";
     EXPECT_EQ(CountCommands(sender, 176U), 0U) << "未到交段高度不得发 AUTO.LAND";
 
-    // 相对高度 3.2m ≤ 默认低速档 3.5m（匹配 0.7×EKF2_RNG_A_HMAX=5.0m）→ 限速降到 0.3m/s。
-    ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
-                                         MakeReturnHomeFlight(0.f, 0.f, -3.2f)))
+    // 相对高度 6.0m（7.0→5.0m 线性减速带中点）→ 限速线性降到 0.625 m/s。
+    auto mid_flight = MakeReturnHomeFlight(0.4f, -0.2f, -6.0f);
+    mid_flight.attitude_valid = true;
+    mid_flight.yaw_rad = 0.5f;
+    ASSERT_TRUE(flight_topic.Publish(
+                    std::make_shared<const common::FlightStateSnapshot>(mid_flight))
                     .accepted);
-    const auto slow_intent = WaitForLandingIntentIf(
+    const auto mid_intent = WaitForLandingIntentIf(
         intent_subscription,
         [](const common::ControlIntent& intent) {
-            return std::fabs(intent.max_speed_mps - 0.3f) < 0.01f;
+            return std::fabs(intent.max_speed_mps - 0.625f) < 0.02f;
         });
-    ASSERT_TRUE(slow_intent.has_value()) << "低空应切低速档";
-    EXPECT_NEAR(slow_intent->target_z, -1.2f, 0.05f);
+    ASSERT_TRUE(mid_intent.has_value()) << "进入 7m→5m 减速带应线性降速至 0.625m/s";
+    EXPECT_NEAR(mid_intent->target_z, -5.0f, 0.05f);
 
-    // 到达交段高度（1.2m）+ 垂速 0 + 水平误差 0.1m，保持 ≥500ms → 发 AUTO.LAND。
-    for (int round = 0; round < 12; ++round) {
+    // 到达交接高度（5.0m）+ 垂速 0 + 水平贴近锁存点，保持 ≥200ms → 发 AUTO.LAND。
+    for (int round = 0; round < 10; ++round) {
         ASSERT_TRUE(flight_topic.Publish(
             std::make_shared<const common::FlightStateSnapshot>(
-                MakeReturnHomeFlight(0.1f, 0.f, -1.2f))).accepted);
+                MakeReturnHomeFlight(0.4f, -0.2f, -5.0f))).accepted);
         std::this_thread::sleep_for(80ms);
     }
     ASSERT_TRUE(WaitForCommand(sender, 176U, 3000ms)) << "交段判据满足应发 AUTO.LAND";
@@ -2432,7 +2438,7 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
 
     // PX4 确认接管（4/6）后落地 → 落地上锁收口（S14）。
     ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
-                                         MakeReturnHomeFlight(0.f, 0.f, 0.f, 0,0,0,
+                                         MakeReturnHomeFlight(0.4f, -0.2f, 0.f, 0, 0, 0,
                                                               /*armed=*/false,
                                                               /*landed=*/true, 4, 6)))
                     .accepted);
@@ -2535,8 +2541,8 @@ TEST(MissionStateMachineTest, Landing_BaroMismatchL1WarnsOnlyAndKeepsDescending)
     machine.Stop();
 }
 
-// 保护 2：相对高度 ≤3m 时水平误差 1.2m（>1.0m）→ 立即交 PX4（不在低空画圈）。
-TEST(MissionStateMachineTest, Landing_LowAltitudeDriftSkipsToPx4) {
+// 入口直判（2026-12-23 分层降落）：进入 S13 时相对高度已 ≤5.0m 且垂速平稳 → 直接发 AUTO.LAND 交 PX4。
+TEST(MissionStateMachineTest, Landing_EntryAtOrBelowFiveMetersDirectlyHandsOverToAutoLand) {
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
     common::Topic<common::HealthStatus> health_topic;
@@ -2547,15 +2553,15 @@ TEST(MissionStateMachineTest, Landing_LowAltitudeDriftSkipsToPx4) {
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // 相对高度 2.5m（≤3m 低速档）、水平误差 1.2m（>1.0m）。
+    // 相对高度 4.5m（≤5.0m 交接高度）、垂速 0 → 进入 S13 即直接切 AUTO.LAND(4/6)。
     ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
-                                         MakeReturnHomeFlight(1.2f, 0.f, -2.5f)))
+                                         MakeReturnHomeFlight(0.3f, 0.f, -4.5f)))
                     .accepted);
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
     ASSERT_TRUE(WaitForCommand(sender, 176U, 2000ms))
-        << "低空水平漂移应立即交 PX4";
+        << "进入 S13 时相对高度 ≤5.0m 应直接交 PX4 AUTO.LAND";
     machine.Stop();
 }
 
@@ -2740,11 +2746,11 @@ TEST(MissionStateMachineTest, Landing_S13aIgnoresInFlightHomeAltitudeDrift) {
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    // 降到离起飞点 1.2m（local_z = -5.25 - 1.20 = -6.45m），保持 >=500ms → 应正常交段。
-    for (int round = 0; round < 12; ++round) {
+    // 降到离起飞点 5.0m（local_z = -5.25 - 5.00 = -10.25m），保持 >=200ms → 应正常交段。
+    for (int round = 0; round < 10; ++round) {
         ASSERT_TRUE(flight_topic.Publish(
                         std::make_shared<const common::FlightStateSnapshot>(
-                            make_drifted_flight(-6.45f)))
+                            make_drifted_flight(-10.25f)))
                         .accepted);
         std::this_thread::sleep_for(80ms);
     }
@@ -8764,10 +8770,10 @@ TEST(MissionStateMachineTest, Radar_DescentHandoverUsesRadarAglNotEkf) {
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // EKF 相对高度 5.0m，雷达 1.2m；气压也给 1.2m，避免保护 1 因"来源不一致"
-    // 提前交段，混淆本用例要断言的正常交段路径。
-    auto flight = MakeRadarLandingFlight(-5.0f, 1.2f);
-    SetBaroAgl(flight, 1.2f);
+    // EKF 相对高度 8.0m（高于 5.0m 交接高度），雷达 4.8m（≤5.0m）；
+    // 若还在吃 EKF(8.0m) 不会交段；吃雷达 AGL(4.8m) 应立即交 AUTO.LAND。
+    auto flight = MakeRadarLandingFlight(-8.0f, 4.8f);
+    SetBaroAgl(flight, 4.8f);
     ASSERT_TRUE(PublishFlight(flight_topic, flight));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
@@ -8775,14 +8781,14 @@ TEST(MissionStateMachineTest, Radar_DescentHandoverUsesRadarAglNotEkf) {
     const auto handover_start = std::chrono::steady_clock::now();
     bool handover = false;
     for (int round = 0; round < 20 && !handover; ++round) {
-        auto snapshot = MakeRadarLandingFlight(-5.0f, 1.2f);
-        SetBaroAgl(snapshot, 1.2f);
+        auto snapshot = MakeRadarLandingFlight(-8.0f, 4.8f);
+        SetBaroAgl(snapshot, 4.8f);
         ASSERT_TRUE(PublishFlight(flight_topic, snapshot));
         std::this_thread::sleep_for(80ms);
         handover = CountCommands(sender, 176U) > 0U;
     }
     ASSERT_TRUE(handover)
-        << "雷达/气压 AGL=1.2m 应满足交段判据；若还在吃 EKF(5.0m) 则永远不会交段";
+        << "雷达 AGL=4.8m 应满足 5m 交接判据；若还在吃 EKF(8.0m) 则永远不会交段";
     EXPECT_LT(std::chrono::steady_clock::now() - handover_start, 5000ms)
         << "交段必须来自高度判据（保持 500ms），不是 descent_timeout(120s)";
 
@@ -8800,13 +8806,13 @@ TEST(MissionStateMachineTest, Radar_DescentHandoverUsesRadarAglNotEkf) {
     machine.Stop();
 }
 
-// A1. 只降不升（2026-12-17，实飞 0035 降落反弹）：雷达 1.18m 略低于目标 1.2m
-// 但尚未过冲超容差，EKF 滞后在 2.5m；原始公式会算出 target_z=-2.52m（比当前
-// local_z=-2.5m 更负=向上拉 2cm）。修复后必须钳到当前高度 -2.50m，绝不向上抬。
+// A1. 只降不升（2026-12-17，实飞 0035 降落反弹）：雷达 4.98m 略低于目标 5.0m
+// 且垂速尚未收敛（vz=0.5 > 0.3），EKF 滞后在 6.5m；原始公式会算出 target_z=-6.52m
+// （向上拉 2cm）。修复后必须钳到当前高度 -6.50m，绝不向上抬。
 TEST(MissionStateMachineTest, Radar_NearTargetNeverCommandsUpwardWhenEkfLags) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = true;
-    config.landing.handover_hold = 5000ms;  // 防止 500ms 正常交段掩盖只降不升断言
+    config.landing.handover_hold = 5000ms;  // 防止正常交段掩盖只降不升断言
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
     common::Topic<common::HealthStatus> health_topic;
@@ -8818,23 +8824,24 @@ TEST(MissionStateMachineTest, Radar_NearTargetNeverCommandsUpwardWhenEkfLags) {
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    auto snapshot = MakeRadarLandingFlight(-2.5f, 1.18f);
-    SetBaroAgl(snapshot, 1.18f);
-    ASSERT_TRUE(PublishFlight(flight_topic, snapshot));
+    auto make_near = []() {
+        auto s = MakeRadarLandingFlight(-6.5f, 4.98f);
+        s.vz_mps = 0.5f;  // 垂速未收敛，保持在 S13a 检验只降不升
+        SetBaroAgl(s, 4.98f);
+        return s;
+    };
+    ASSERT_TRUE(PublishFlight(flight_topic, make_near()));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    // 雷达高度源需保持快照新鲜（stale=200ms），循环发布并等待钳位后的下降意图。
     std::optional<common::ControlIntent> intent;
     const auto deadline = std::chrono::steady_clock::now() + 2000ms;
     while (std::chrono::steady_clock::now() < deadline && !intent.has_value()) {
-        auto fresh = MakeRadarLandingFlight(-2.5f, 1.18f);
-        SetBaroAgl(fresh, 1.18f);
-        ASSERT_TRUE(PublishFlight(flight_topic, fresh));
+        ASSERT_TRUE(PublishFlight(flight_topic, make_near()));
         const auto got = WaitForLandingIntentIf(
             intent_subscription,
             [](const common::ControlIntent& value) {
-                return std::fabs(value.target_z - (-2.5f)) < 0.005f;
+                return std::fabs(value.target_z - (-6.5f)) < 0.005f;
             },
             120ms);
         if (got.has_value()) {
@@ -8842,16 +8849,15 @@ TEST(MissionStateMachineTest, Radar_NearTargetNeverCommandsUpwardWhenEkfLags) {
         }
     }
     ASSERT_TRUE(intent.has_value())
-        << "高度略低于目标时下降意图必须钳到当前 local_z=-2.50m，不得给出 -2.52m 向上拉";
-    EXPECT_GE(intent->target_z, -2.505f)
+        << "高度略低于目标时下降意图必须钳到当前 local_z=-6.50m，不得给出 -6.52m 向上拉";
+    EXPECT_GE(intent->target_z, -6.505f)
         << "S13a 只降不升：target_z（NED）不得小于当前 local_z";
-    EXPECT_NEAR(intent->max_speed_mps, 0.05f, 0.01f);
+    EXPECT_NEAR(intent->max_speed_mps, 0.25f, 0.01f);
     machine.Stop();
 }
 
-// A2. 过冲直接交 AUTO.LAND（2026-12-17，实飞 0035）：雷达 1.10m 已低于交段目标
-// 1.2m 超过 0.05m 容差且水平/地速安全时，必须立即交 PX4，而不是先保持或拉回 1.2m。
-// 把 handover_hold 设成 5000ms，若走正常 500ms 保持判据本用例会在 1s 内看不到 176。
+// A2. 过冲直接交 AUTO.LAND（2026-12-17，实飞 0035）：雷达 4.80m 已低于交接目标
+// 5.0m 超过 0.05m 容差且垂速收敛时，必须立即交 PX4，而不是先保持或拉回 5.0m。
 TEST(MissionStateMachineTest, Radar_OvershootHandsOverDirectlyWithoutClimb) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = true;
@@ -8867,17 +8873,19 @@ TEST(MissionStateMachineTest, Radar_OvershootHandsOverDirectlyWithoutClimb) {
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    auto snapshot = MakeRadarLandingFlight(-2.4f, 1.10f);
-    SetBaroAgl(snapshot, 1.10f);
-    ASSERT_TRUE(PublishFlight(flight_topic, snapshot));
+    // 先从 6.0m 进入 S13a，再落到过冲高度 4.80m
+    auto high = MakeRadarLandingFlight(-6.0f, 6.0f);
+    SetBaroAgl(high, 6.0f);
+    ASSERT_TRUE(PublishFlight(flight_topic, high));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
+    std::this_thread::sleep_for(120ms);
 
     const auto start = std::chrono::steady_clock::now();
     bool handover = false;
     while (std::chrono::steady_clock::now() - start < 1500ms) {
-        auto fresh = MakeRadarLandingFlight(-2.4f, 1.10f);
-        SetBaroAgl(fresh, 1.10f);
+        auto fresh = MakeRadarLandingFlight(-6.0f, 4.80f);
+        SetBaroAgl(fresh, 4.80f);
         ASSERT_TRUE(PublishFlight(flight_topic, fresh));
         std::this_thread::sleep_for(50ms);
         if (CountCommands(sender, 176U) > 0U) {
@@ -8886,16 +8894,14 @@ TEST(MissionStateMachineTest, Radar_OvershootHandsOverDirectlyWithoutClimb) {
         }
     }
     ASSERT_TRUE(handover)
-        << "雷达高度 1.10m 低于目标 1.20m 超容差且水平/地速安全，必须直接交 AUTO.LAND";
+        << "雷达高度 4.80m 低于目标 5.00m 超容差且垂速收敛，必须直接交 AUTO.LAND";
     EXPECT_LT(std::chrono::steady_clock::now() - start, 1200ms)
         << "过冲交段应是直接触发，而非等 handover_hold=5000ms 正常保持";
     machine.Stop();
 }
 
-// B. 雷达过期（超量程时 PX4 的 TFmini 驱动干脆不发布，所以"过期"就是
-// 超量程在机载侧的主要表现）→ 高度出口退到 EKF 差分，并继续发布下降意图。
-// 刻意给裸气压 AGL=8.0m、EKF=5.0m：旧实现会取气压算 target_z=-0.2m，新实现
-// 必须取 EKF 算 target_z=-1.2m、主降速 0.8m/s；用目标高度区分两路，防止气压回流。
+// B. 雷达过期 → 高度出口退到 EKF 差分，并继续发布下降意图。
+// 刻意给裸气压 AGL=11.0m、EKF=8.0m：必须取 EKF 算 target_z=-5.0m、主降速 1.0m/s。
 TEST(MissionStateMachineTest, Radar_OutOfRangeFallsBackToEkfDespiteDifferentBaro) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = true;
@@ -8912,32 +8918,31 @@ TEST(MissionStateMachineTest, Radar_OutOfRangeFallsBackToEkfDespiteDifferentBaro
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
     // 雷达帧停在 5s 前：distance_time_valid=true 但 age >> stale_ms(200ms)。
-    auto flight = MakeRadarLandingFlight(-5.0f, 5.0f);
-    SetBaroAgl(flight, 8.0f);
+    auto flight = MakeRadarLandingFlight(-8.0f, 8.0f);
+    SetBaroAgl(flight, 11.0f);
     flight.distance_time_ms = TestMonotonicMs() - 5000;
     ASSERT_TRUE(PublishFlight(flight_topic, flight));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
     for (int round = 0; round < 12; ++round) {
-        auto snapshot = MakeRadarLandingFlight(-5.0f, 5.0f);
-        SetBaroAgl(snapshot, 8.0f);
+        auto snapshot = MakeRadarLandingFlight(-8.0f, 8.0f);
+        SetBaroAgl(snapshot, 11.0f);
         snapshot.distance_time_ms = TestMonotonicMs() - 5000;
         ASSERT_TRUE(PublishFlight(flight_topic, snapshot));
         std::this_thread::sleep_for(80ms);
     }
     EXPECT_EQ(CountCommands(sender, 176U), 0U)
-        << "5m 高于交段高度，不得下发 AUTO.LAND";
+        << "8m 高于交接高度 5m，不得下发 AUTO.LAND";
 
-    // 位置意图：目标 z = base_z(0) - 1.2 = -1.2m；5m > 低速档 3m → 主降速 0.8m/s。
+    // 位置意图：目标 z = base_z(0) - 5.0 = -5.0m；8m ≥ 减速起点 7m → 主降速 1.0m/s。
     const auto descent = WaitForLandingIntentIf(
         intent_subscription, [](const common::ControlIntent& intent) {
-            return std::fabs(intent.max_speed_mps - 0.8f) < 0.01f;
+            return std::fabs(intent.max_speed_mps - 1.0f) < 0.02f;
         });
     ASSERT_TRUE(descent.has_value())
         << "雷达退化为 EKF 后仍必须继续发布下降意图（而不是停发/交段）";
-    EXPECT_NEAR(descent->target_z, -1.2f, 0.05f);
-    EXPECT_FALSE(descent->yaw_valid) << "下降不转机头";
+    EXPECT_NEAR(descent->target_z, -5.0f, 0.05f);
     machine.Stop();
 }
 
@@ -9822,9 +9827,9 @@ TEST(MissionStateMachineTest, FenceViolationDuringArmingAbortsOnGroundInsteadOfR
         << "S3 地面未解锁围栏越界应经 AbortTakeoff 安全中止回 S2 READY";
 }
 
-// 回归（P1-04）：启用测距雷达且地形低于起飞点（EKF=1.2m 但雷达 AGL=2.2m）时，
-// S13a 下发的目标 local_z 必须按雷达 AGL 差值下推（local_z + (2.2 - 1.2) = -0.2m），
-// 避免在 2.2m AGL 空中干悬 120s 无法达到 1.2m 交段高度。
+// 回归（P1-04）：启用测距雷达且地形低于起飞点（EKF=5.2m 但雷达 AGL=6.2m）时，
+// S13a 下发的目标 local_z 必须按雷达 AGL 差值下推（local_z + (6.2 - 5.0) = -4.0m），
+// 避免在 6.2m AGL 空中干悬 120s 无法达到 5.0m 交接高度。
 TEST(MissionStateMachineTest, Landing_S13aAlignsTargetZToRadarAglOverSlopedTerrain) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = true;
@@ -9839,36 +9844,33 @@ TEST(MissionStateMachineTest, Landing_S13aAlignsTargetZToRadarAglOverSlopedTerra
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // local_z=-1.2m（EKF 相对起飞点 1.2m），但雷达实测 AGL=2.2m（下方地形低 1.0m）。
-    auto flight = MakeRadarLandingFlight(/*local_z=*/-1.2f, /*radar_m=*/2.2f,
-                                         /*mode=*/6, /*sub_mode=*/0,
-                                         /*landed=*/false, /*armed=*/true);
-    ASSERT_TRUE(PublishFlight(flight_topic, flight));
+    // local_z=-5.2m（EKF 相对起飞点 5.2m），但雷达实测 AGL=6.2m（下方地形低 1.0m）。
+    // 连续喂满 5 拍锁定雷达（≤7.5m 边界迟滞）后，target_z 应下推至 -4.0m。
+    auto make_sloped = []() {
+        return MakeRadarLandingFlight(/*local_z=*/-5.2f, /*radar_m=*/6.2f,
+                                      /*mode=*/6, /*sub_mode=*/0,
+                                      /*landed=*/false, /*armed=*/true);
+    };
+    ASSERT_TRUE(PublishFlight(flight_topic, make_sloped()));
     std::this_thread::sleep_for(120ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
     bool saw_aligned_descent = false;
-    const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+    const auto deadline = std::chrono::steady_clock::now() + 2000ms;
     while (std::chrono::steady_clock::now() < deadline) {
-        // 雷达时效门限仅 200ms：每轮必须重发新鲜快照，否则退化为 EKF 高度源。
-        ASSERT_TRUE(PublishFlight(
-            flight_topic,
-            MakeRadarLandingFlight(/*local_z=*/-1.2f, /*radar_m=*/2.2f, 6, 0,
-                                   /*landed=*/false, /*armed=*/true)));
-        auto msg = intent_sub.WaitTakeFor(50ms);
+        ASSERT_TRUE(PublishFlight(flight_topic, make_sloped()));
+        auto msg = intent_sub.WaitTakeFor(60ms);
         if (!msg) {
             continue;
         }
         const auto& intent = **msg;
-        if ((intent.reason_code & 0xFFU) == 12U) {  // kReasonLandingDescent
-            // local_z(-1.2) + (2.2 - 1.2) = -0.2m，不再死锁在 base_z - 1.2 = -1.2m。
-            EXPECT_NEAR(intent.target_z, -0.2f, 0.1f)
-                << "雷达 AGL=2.2m 时 S13a 目标 z 应按实测 AGL 下推至 -0.2m";
+        if ((intent.reason_code & 0xFFU) == 12U &&
+            std::fabs(intent.target_z - (-4.0f)) < 0.1f) {
             saw_aligned_descent = true;
             break;
         }
     }
-    EXPECT_TRUE(saw_aligned_descent) << "应观测到 S13a 对齐雷达 AGL 的下降意图";
+    EXPECT_TRUE(saw_aligned_descent) << "雷达 AGL=6.2m 时 S13a 目标 z 应按实测 AGL 下推至 -4.0m";
     machine.Stop();
 }
 
@@ -9990,11 +9992,9 @@ TEST(MissionStateMachineTest, ReturnHome_DisablesFeedforwardInsideArrivalRadius)
     machine.Stop();
 }
 
-// 回归（2026-12-10 悬停复核自愈 + 起飞点 WGS84 重投影返航）：
-// 1) 起飞时锁定物理起飞点 WGS84；S5 触发单拍 9m 跳变 → 切 AUTO.LOITER(HOLD 4/3)；
-// 回归（2026-12-10 S13a 下降平滑）：
-// 1) 5.0→3.5m 之间从主降速 0.80 线性过渡到低速档 0.30（消除 3.5m 阶跃刹车顿挫）；
-// 2) 1.8→1.2m 之间从 0.30 线性减速到 0.05m/s（保留正下界不触发控制器“≤0 解除限速”）。
+// 回归（2026-12-23 S13a 线性减速剖面）：
+// ≥7.0m 稳速 1.0m/s → 7.0→5.0m 单一线性斜坡减速（1.0→0.25m/s），
+// 消除带着 1.0m/s 垂速直接切 AUTO.LAND 的顿挫，且垂速未收敛时绝不提前交段。
 TEST(MissionStateMachineTest,
      Landing_S13aDescentSpeedLinearRampAtSlowZoneAndHandoverTarget) {
     common::Topic<common::GroundStationTarget> ground_topic;
@@ -10008,14 +10008,13 @@ TEST(MissionStateMachineTest,
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // 先在 6.0m（≥5.0m）进入 S13a：应输出主降速 0.80m/s。
-    ASSERT_TRUE(PublishFlight(flight_topic, MakeReturnHomeFlight(0.f, 0.f, -6.0f)));
+    // 先在 9.0m（≥7.0m）进入 S13a：应输出主降速 1.00m/s。
+    ASSERT_TRUE(PublishFlight(flight_topic, MakeReturnHomeFlight(0.f, 0.f, -9.0f)));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
     auto wait_speed = [&](float alt_m, float vz_mps, float expected_speed,
                           const char* stage) {
-        // 先清空旧意图再持续推当前高度快照，避免读到上一阶段缓存。
         while (intent_sub.TryTake().has_value()) {
         }
         const auto deadline = std::chrono::steady_clock::now() + 1500ms;
@@ -10043,14 +10042,14 @@ TEST(MissionStateMachineTest,
         return false;
     };
 
-    ASSERT_TRUE(wait_speed(6.0f, 0.0f, 0.80f, "高空主降速段(6.0m)"));
-    ASSERT_TRUE(wait_speed(4.25f, 0.0f, 0.55f, "3.5m上方过渡带中点(4.25m)"));
-    ASSERT_TRUE(wait_speed(2.5f, 0.0f, 0.30f, "低速稳降段(2.5m)"));
-    ASSERT_TRUE(wait_speed(1.5f, 0.0f, 0.175f, "1.2m上方末端减速带中点(1.5m)"));
-    // 在 1.2m 处给 vz=0.25m/s（高于交段门槛 0.20m/s）保持在 S13a，校验末端正下界 0.05m/s。
-    ASSERT_TRUE(wait_speed(1.2f, 0.25f, 0.05f, "交段目标点正下界(1.2m，不得为0)"));
+    ASSERT_TRUE(wait_speed(9.0f, 0.0f, 1.00f, "高空主降速段(9.0m)"));
+    ASSERT_TRUE(wait_speed(6.5f, 0.0f, 0.8125f, "7m→5m 线性减速带 3/4 点(6.5m)"));
+    ASSERT_TRUE(wait_speed(6.0f, 0.0f, 0.625f, "7m→5m 线性减速带中点(6.0m)"));
+    ASSERT_TRUE(wait_speed(5.5f, 0.0f, 0.4375f, "7m→5m 线性减速带 1/4 点(5.5m)"));
+    // 在 5.0m 处给 vz=0.50m/s（高于交段门槛 0.30m/s）保持在 S13a，校验终点 0.25m/s。
+    ASSERT_TRUE(wait_speed(5.0f, 0.50f, 0.25f, "交接高度末端降速(5.0m，垂速未收敛不提前交段)"));
     EXPECT_EQ(CountCommands(sender, 176U), 0U)
-        << "垂速未收敛时应继续在 S13a 按 0.05m/s 下界贴齐，不提前交段";
+        << "垂速未收敛时应继续在 S13a 平滑减速，不得带着高垂速提前交 AUTO.LAND";
     machine.Stop();
 }
 
@@ -10087,8 +10086,7 @@ TEST(MissionStateMachineTest,
     };
 
     // 1) 8m 边界（radar=7.9m > 7.5m，baro=8.4m，local_z=-8.0m，EKF ATO=8.0m）：
-    //    未锁雷达应回 EKF 差分 → target_z = base_z(0) - 1.2 = -1.2m。
-    //    刻意让气压 AGL=8.4m 与 EKF=8.0m 不同：旧气压回退会算成 -0.8m。
+    //    未锁雷达应回 EKF 差分 → target_z = base_z(0) - 5.0 = -5.0m。
     ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-8.0f, 8.4f, true, 7.9f)));
     std::this_thread::sleep_for(150ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
@@ -10098,7 +10096,7 @@ TEST(MissionStateMachineTest,
         ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-8.0f, 8.4f, true, 7.9f)));
         if (auto msg = intent_sub.WaitTakeFor(80ms);
             msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            EXPECT_NEAR((*msg)->target_z, -1.2f, 0.1f)
+            EXPECT_NEAR((*msg)->target_z, -5.0f, 0.1f)
                 << "雷达 7.9m(>7.5m) 处不得提前切入雷达，必须保持 EKF 差分（不得回气压）";
             saw_ekf_at_edge = true;
         }
@@ -10106,7 +10104,7 @@ TEST(MissionStateMachineTest,
     ASSERT_TRUE(saw_ekf_at_edge);
 
     // 2) 降到 7.0m（≤7.5m，baro=7.8m，local_z=-7.4m）连续稳定 ≥5 拍（>500ms）：
-    //    单向切入雷达 AGL → target_z = -7.4 + (7.0 - 1.2) = -1.6m（而非 EKF -1.2m）。
+    //    单向切入雷达 AGL → target_z = -7.4 + (7.0 - 5.0) = -5.4m（而非 EKF -5.0m）。
     while (intent_sub.TryTake().has_value()) {
     }
     bool locked_to_radar = false;
@@ -10115,16 +10113,16 @@ TEST(MissionStateMachineTest,
         ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-7.4f, 7.8f, true, 7.0f)));
         if (auto msg = intent_sub.WaitTakeFor(80ms);
             msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            if (std::fabs((*msg)->target_z - (-1.6f)) < 0.1f) {
+            if (std::fabs((*msg)->target_z - (-5.4f)) < 0.1f) {
                 locked_to_radar = true;
             }
         }
     }
     ASSERT_TRUE(locked_to_radar)
-        << "雷达在 ≤7.5m 连续稳定 5 拍后必须切入雷达 AGL（target_z=-1.6m）";
+        << "雷达在 ≤7.5m 连续稳定 5 拍后必须切入雷达 AGL（target_z=-5.4m）";
 
     // 3) 锁定后短时脱锁 1~2 拍（~180ms < 500ms），local_z 下降 0.1m 到 -7.3m：
-    //    held_agl = 7.0 + (-7.4 - (-7.3)) = 6.9m → target_z 维持 -1.6m，不跳回 EKF -1.2m。
+    //    held_agl = 7.0 + (-7.4 - (-7.3)) = 6.9m → target_z 维持 -5.4m，不跳回 EKF -5.0m。
     while (intent_sub.TryTake().has_value()) {
     }
     bool held_during_brief_loss = false;
@@ -10132,28 +10130,27 @@ TEST(MissionStateMachineTest,
         ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-7.3f, 7.8f, false, 0.f)));
         if (auto msg = intent_sub.WaitTakeFor(80ms);
             msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            EXPECT_NEAR((*msg)->target_z, -1.6f, 0.1f)
+            EXPECT_NEAR((*msg)->target_z, -5.4f, 0.1f)
                 << "雷达偶发短时脱锁期间应平滑保持基准，不得立即跳回 EKF";
             held_during_brief_loss = true;
         }
     }
     EXPECT_TRUE(held_during_brief_loss);
 
-    // 4) 持续脱锁 ≥5 拍（>500ms）：退出雷达锁定并干净退化到 EKF 差分（target_z=-1.2m）。
-    //    此时 baro AGL 仍为 7.8m，旧实现会算出 target_z=-0.7m。
+    // 4) 持续脱锁 ≥5 拍（>500ms）：退出雷达锁定并干净退化到 EKF 差分（target_z=-5.0m）。
     bool degraded_to_ekf = false;
     const auto deg_deadline = std::chrono::steady_clock::now() + 2000ms;
     while (std::chrono::steady_clock::now() < deg_deadline && !degraded_to_ekf) {
         ASSERT_TRUE(PublishFlight(flight_topic, make_snap(-7.3f, 7.8f, false, 0.f)));
         if (auto msg = intent_sub.WaitTakeFor(80ms);
             msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            if (std::fabs((*msg)->target_z - (-1.2f)) < 0.1f) {
+            if (std::fabs((*msg)->target_z - (-5.0f)) < 0.1f) {
                 degraded_to_ekf = true;
             }
         }
     }
     EXPECT_TRUE(degraded_to_ekf)
-        << "雷达连续失效 ≥5 拍后必须退化回 EKF 差分（target_z=-1.2m），不得回裸气压";
+        << "雷达连续失效 ≥5 拍后必须退化回 EKF 差分（target_z=-5.0m），不得回裸气压";
     machine.Stop();
 }
 
@@ -10185,12 +10182,12 @@ TEST(MissionStateMachineTest, EstimatorGuard_DefaultBaroMismatchDoesNotFreezeMis
     machine.Stop();
 }
 
-// 回归测试（2026-12-11 实飞日志 0025）：
-// 1) 高空（6.5m）带着 1.5m 水平误差进入 S13a 时，必须先保高按 0.5m/s 水平归中，不得边急降边拉水平；
-// 2) 归中到 ≤0.6m 且地速 ≤0.4m/s 后，立即切入正常受控下降（target_z 指向 1.2m）；
-// 3) 低空（≤3.5m）偶发 <500ms 的瞬时速度超限不误切 AUTO.LAND，持续 ≥500ms 才触发交段。
+// 回归测试（2026-12-23 分层纯垂直降落）：
+// 进入 S13a（8.0m > 5.0m）时，即使机身当前坐标 (0.8, -0.4) 偏离旧 Home(0, 0)，
+// 也一次性锁存当前 XY 与当前航向纯垂直下降（绝不斜降拉向旧 Home 导致横向漂移），
+// 并在 7m→5m 线性减速到 0.25m/s、垂速收敛后切 PX4 AUTO.LAND(4/6)。
 TEST(MissionStateMachineTest,
-     Landing_S13aPreCentersAtAltitudeBeforeDescendingAndDebouncesLowAltDrift) {
+     Landing_S13aLocksCurrentXyAndYawPureVerticalNoDrift) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = false;
     common::Topic<common::GroundStationTarget> ground_topic;
@@ -10204,72 +10201,45 @@ TEST(MissionStateMachineTest,
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    auto make_snap = [](float x, float y, float z, float vx) {
-        auto flight = MakeReturnHomeFlight(x, y, z);
-        flight.vx_mps = vx;
-        flight.vy_mps = 0.f;
-        flight.vz_mps = 0.f;
+    auto make_snap = [](float x, float y, float z, float vz, float yaw_rad) {
+        auto flight = MakeReturnHomeFlight(x, y, z, 0.f, 0.f, vz);
+        flight.attitude_valid = true;
+        flight.yaw_rad = yaw_rad;
         flight.home_local_z_valid = true;
         flight.home_local_z_m = 0.f;
         return flight;
     };
 
-    // 1) 高度 6.5m，水平距 Home 1.5m（>0.8m）进入 S13a：应先保高（target_z=-6.5m）按 0.5m/s 归中。
-    ASSERT_TRUE(PublishFlight(flight_topic, make_snap(1.5f, 0.f, -6.5f, -0.3f)));
+    ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.8f, -0.4f, -8.0f, 0.f, 0.6f)));
     std::this_thread::sleep_for(120ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    bool saw_pre_center = false;
-    const auto pre_deadline = std::chrono::steady_clock::now() + 1500ms;
-    while (std::chrono::steady_clock::now() < pre_deadline && !saw_pre_center) {
-        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(1.5f, 0.f, -6.5f, -0.3f)));
+    bool saw_locked = false;
+    const auto lock_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < lock_deadline && !saw_locked) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.8f, -0.4f, -8.0f, 0.f, 0.6f)));
         if (auto msg = intent_sub.WaitTakeFor(80ms);
             msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            EXPECT_NEAR((*msg)->target_z, -6.5f, 0.05f)
-                << "高空预归中阶段必须保持当前高度，不得过早开始下降";
-            EXPECT_NEAR((*msg)->max_speed_mps, 0.5f, 0.02f)
-                << "高空预归中水平限速应为 0.5m/s";
-            saw_pre_center = true;
+            EXPECT_NEAR((*msg)->target_x, 0.8f, 0.05f);
+            EXPECT_NEAR((*msg)->target_y, -0.4f, 0.05f);
+            EXPECT_NEAR((*msg)->target_z, -5.0f, 0.05f);
+            EXPECT_TRUE((*msg)->yaw_valid);
+            EXPECT_NEAR((*msg)->yaw_deg, 0.6 * 180.0 / 3.14159265358979323846, 0.5);
+            EXPECT_NEAR((*msg)->max_speed_mps, 1.0f, 0.02f);
+            saw_locked = true;
         }
     }
-    ASSERT_TRUE(saw_pre_center);
+    ASSERT_TRUE(saw_locked);
 
-    // 2) 水平收敛到 0.4m、地速 0.2m/s：退出预归中，开始正常下降（target_z=-1.2m，限速 0.8m/s）。
-    while (intent_sub.TryTake().has_value()) {
-    }
-    bool saw_descent = false;
-    const auto desc_deadline = std::chrono::steady_clock::now() + 1500ms;
-    while (std::chrono::steady_clock::now() < desc_deadline && !saw_descent) {
-        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -6.5f, -0.2f)));
-        if (auto msg = intent_sub.WaitTakeFor(80ms);
-            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            if (std::fabs((*msg)->target_z - (-1.2f)) < 0.05f) {
-                EXPECT_NEAR((*msg)->max_speed_mps, 0.8f, 0.02f);
-                saw_descent = true;
-            }
-        }
-    }
-    ASSERT_TRUE(saw_descent) << "高空归中完成后必须转入受控下降";
-
-    // 3) 降到 3.0m 低空：200ms 瞬时地速 0.65m/s（<500ms 防抖）不得误切 AUTO.LAND。
-    for (int i = 0; i < 2; ++i) {
-        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -3.0f, 0.65f)));
-        std::this_thread::sleep_for(80ms);
-    }
-    ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -3.0f, 0.2f)));
-    std::this_thread::sleep_for(200ms);
-    EXPECT_TRUE(sender.History().empty())
-        << "低空偶发短时速度波动（<500ms）不得提前交 PX4 AUTO.LAND";
-
-    // 4) 低空持续超限 ≥500ms（地速 0.65m/s > 0.5m/s）：正确触发保护 2 交 AUTO.LAND。
-    const auto drift_deadline = std::chrono::steady_clock::now() + 2000ms;
-    while (std::chrono::steady_clock::now() < drift_deadline &&
+    // 降到 5.0m 且垂速平稳 → 交 PX4 AUTO.LAND(4/6)
+    const auto hand_deadline = std::chrono::steady_clock::now() + 2000ms;
+    while (std::chrono::steady_clock::now() < hand_deadline &&
            sender.History().empty()) {
-        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.4f, 0.f, -3.0f, 0.65f)));
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.8f, -0.4f, -5.0f, 0.1f, 0.6f)));
         std::this_thread::sleep_for(80ms);
     }
     ASSERT_TRUE(WaitForCommand(sender, 176U, 500ms))
-        << "低空水平漂移持续 ≥500ms 必须交 PX4 AUTO.LAND";
+        << "纯垂直线性减速到达 5.0m 且垂速收敛后必须切 PX4 AUTO.LAND";
     machine.Stop();
 }
 

@@ -844,8 +844,10 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.interception.min_battery_percent, 0.0);
     EXPECT_TRUE(config.return_home.enabled);
     EXPECT_DOUBLE_EQ(config.return_home.altitude_m, 5.0);
-    EXPECT_DOUBLE_EQ(config.return_home.arrival_radius_m, 2.0);
-    EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(1000));
+    EXPECT_DOUBLE_EQ(config.return_home.final_zone_m, 0.0);
+    EXPECT_DOUBLE_EQ(config.return_home.arrival_radius_m, 1.0);
+    EXPECT_DOUBLE_EQ(config.return_home.arrival_speed_mps, 0.3);
+    EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(400));
     EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 2.1);
     EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
@@ -1434,7 +1436,7 @@ TEST(ConfigTest, ReturnHomeHeadingDefaultsToVelocityDirection) {
     std::filesystem::remove(path);
 }
 
-// 降落两段（landing 节，2026-11-25 重构）：生产配置解析 + 显式覆盖 + 老键静默忽略。
+// 降落两段（landing 节，2026-12-23 分层降落重构）：生产配置解析 + 显式覆盖 + 老键静默忽略。
 TEST(ConfigTest, LandingDefaultsAndParse) {
     const auto baseline = ReadSourceConfig();
     const auto baseline_path =
@@ -1442,14 +1444,14 @@ TEST(ConfigTest, LandingDefaultsAndParse) {
     const auto defaults =
         drone::config::LoadAppConfig(baseline_path.string(), "/opt/drone");
     EXPECT_TRUE(defaults.landing.enabled);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_target_ag_m, 1.2);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_speed_mps, 0.8);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_speed_mps, 0.3);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_zone_m, 3.5);
+    EXPECT_DOUBLE_EQ(defaults.landing.descend_target_ag_m, 5.0);
+    EXPECT_DOUBLE_EQ(defaults.landing.descend_speed_mps, 1.0);
+    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_speed_mps, 0.25);
+    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_zone_m, 7.0);
     EXPECT_DOUBLE_EQ(defaults.landing.handover_alt_tolerance_m, 0.15);
-    EXPECT_DOUBLE_EQ(defaults.landing.handover_vz_mps, 0.2);
-    EXPECT_DOUBLE_EQ(defaults.landing.handover_horizontal_m, 0.5);
-    EXPECT_EQ(defaults.landing.handover_hold.count(), 500);
+    EXPECT_DOUBLE_EQ(defaults.landing.handover_vz_mps, 0.3);
+    EXPECT_DOUBLE_EQ(defaults.landing.handover_horizontal_m, 1.0);
+    EXPECT_EQ(defaults.landing.handover_hold.count(), 200);
     EXPECT_EQ(defaults.landing.descent_timeout.count(), 120000);
     std::filesystem::remove(baseline_path);
 

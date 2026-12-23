@@ -1,14 +1,18 @@
 /**
  * @file landing_supervisor.h
- * @brief S13 两段降落协调器（LandingSupervisor：S13a 受控下降 + 雷达迟滞 + S13b 交 PX4 AUTO.LAND）
+ * @brief S13 两段降落协调器（LandingSupervisor：高空纯垂直线性减速至 5m 内 + S13b 交 PX4 AUTO.LAND）
  *
- * 属于 drone/state_machine 模块。职责：
- *   1. S13a 机载受控下降：Home 围栏前置检查、8m 雷达量程边界迟滞（防边缘闪切）、
- *      高空水平预归中、低空水平漂移防抖、过冲直交 AUTO.LAND、只降不升位置目标与
- *      分段线性下降速度剖面、下降超时与交段保持判据；
- *   2. S13b 交 PX4 AUTO.LAND：确认前原高度保持控制权并按 `command_retry` 重试
- *      `DO_SET_MODE(4/6)`，确认（模式或 ACK result=0）后停发意图；
- *   3. 安全红线（裁决 D5）：**物理上绝不发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)`**，
+ * 属于 drone/state_machine 模块。职责（2026-12-23 分层降落重构）：
+ *   1. S13 入口高度直判：进入 S13 时若相对高度已 ≤ `descend_target_ag_m`（默认 5.0m）
+ *      且垂速平稳（|vz| ≤ `handover_vz_mps`），当拍直接转 S13b 下发 `DO_SET_MODE(AUTO.LAND 4/6)`；
+ *   2. S13a 高空纯垂直线性减速：高于 5.0m 时一次性锁存进入时刻的实际水平位置 `(locked_xy_)`
+ *      与当前航向 `(locked_yaw_deg_)`，只改 Z 向下推进（彻底消除斜降与低速横向拖拽漂移）；
+ *      在 `[descend_target_ag_m, descend_slow_zone_m]`（默认 5m~7m）内沿单一线性斜坡将降速从
+ *      `descend_speed_mps`（1.0 m/s）平滑收敛至 `descend_slow_speed_mps`（0.25 m/s），
+ *      保留 8m 雷达边界迟滞、只降不升、过冲直交与超时兜底；
+ *   3. S13b 交 PX4 AUTO.LAND：确认前按锁存 XY/航向与当前高度原地稳住并按 `command_retry`
+ *      重试 `DO_SET_MODE(4/6)`，确认（模式或 ACK result=0）后停发意图由状态机 1 拍撤控；
+ *   4. 安全红线（裁决 D5）：**物理上绝不发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)`**，
  *      仅监视 `landed_state_valid && landed && !armed` 通知主状态机收口 S14。
  *
  * 设计边界：
@@ -30,15 +34,17 @@ class IPx4CommandSender;
 
 namespace drone::state_machine {
 
-/// S13a/S13b 共享常量（冻结值，与 docs/降落与估计器保护重构方案-2026-11-25.md 同源）。
+/// S13a/S13b 共享常量。
 constexpr double kLandingMinSpeedMps = 0.05;
 constexpr double kLandingOvershootEpsilonM = 0.05;
 
 /// S13 降落位置意图输出（由 MissionStateMachine 发布到 ControlIntent Topic）。
 struct LandingIntentCommand {
-    common::Vec2Ned home_xy{};
+    common::Vec2Ned home_xy{};  ///< S13a/S13b 锁存的当前水平锚点（纯垂直降落，不再拉向旧 Home）
     double target_z = 0.0;
     double speed_limit_mps = 0.0;
+    bool yaw_valid = false;
+    double yaw_deg = 0.0;
 };
 
 /// S13 单拍输入（由 MissionStateMachine 组装）。
@@ -55,7 +61,7 @@ struct LandingStepInput {
 struct LandingStepDecision {
     /// true 表示已观测到 landed_state_valid && landed && !armed，可收口 S14。
     bool transition_to_disarmed = false;
-    /// 非空表示本拍需要发布降落位置意图（S13a 下降或 S13b 确认前保持）。
+    /// 非空表示本拍需要发布降落位置意图（S13a 纯垂直下降或 S13b 确认前原地保持）。
     std::optional<LandingIntentCommand> intent;
 };
 
@@ -82,13 +88,16 @@ public:
     bool InDescentPhase() const { return descent_phase_; }
     bool HandoverConfirmed() const { return handover_confirmed_; }
 
-    /// S13a 分段线性下降速度剖面（纯函数，单调连续、恒 >= min_speed > 0）。
+    /// S13a 线性下降速度剖面（纯函数，单调连续、恒 >= min_speed > 0）：
+    /// - alt >= descend_slow_zone_m：descend_speed_mps；
+    /// - descend_target_ag_m < alt < descend_slow_zone_m：线性减速 descend_speed_mps → descend_slow_speed_mps；
+    /// - alt <= descend_target_ag_m：descend_slow_speed_mps。
     static double ComputeDescentSpeed(double relative_alt_m,
                                       const config::LandingConfig& cfg);
 
 private:
     struct Geometry {
-        common::Vec2Ned home_xy{};
+        common::Vec2Ned anchor_xy{};
         double base_z = 0.0;
         double relative_alt_m = 0.0;
         common::HeightSource height_source = common::HeightSource::kNone;
@@ -101,6 +110,7 @@ private:
 
     static bool ShouldLogThrottled(uint64_t count);
 
+    void LockCurrentHorizontalAndYaw(const common::FlightStateSnapshot& flight);
     std::optional<Geometry> ComputeGeometry(
         const LandingStepInput& input) const;
     void ApplyRadarHysteresis(const common::FlightStateSnapshot& flight,
@@ -126,15 +136,15 @@ private:
     bool descent_phase_ = false;
     uint64_t descent_started_ms_ = 0;
     bool fence_checked_ = false;
+    bool entry_alt_checked_ = false;
+    bool xy_locked_ = false;
+    common::Vec2Ned locked_xy_{};
+    bool yaw_locked_ = false;
+    double locked_yaw_deg_ = 0.0;
     uint64_t handover_hold_since_ms_ = 0;
     bool handover_confirmed_ = false;
     bool handover_confirmed_logged_ = false;
     uint64_t intent_unusable_streak_ = 0;
-    uint64_t drift_since_ms_ = 0;
-    bool pre_center_active_ = false;
-    bool pre_center_done_ = false;
-    uint64_t pre_center_started_ms_ = 0;
-    double pre_center_hold_z_ = 0.0;
     bool descent_timeout_warned_ = false;
     bool height_source_logged_ = false;
     bool radar_locked_ = false;
