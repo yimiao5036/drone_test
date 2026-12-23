@@ -58,6 +58,7 @@
 #include "state_machine/fence_guard.h"
 #include "state_machine/landing_supervisor.h"
 #include "state_machine/preflight_gate.h"
+#include "state_machine/takeoff_supervisor.h"
 #include "state_machine/handover_wait.h"
 #include "state_machine/interception_device.h"
 #include "state_machine/mission_assignment.h"
@@ -494,6 +495,7 @@ public:
           fence_(config.fence),
           fence_guard_(config.fence),
           takeoff_(config.takeoff),
+          takeoff_supervisor_(config.takeoff),
           battery_guard_(config.takeoff.battery_low_debounce),
           approach_(config.approach),
           approach_law_(config.approach.speed_law, config.max_speed_mps),
@@ -760,14 +762,8 @@ public:
         assignment_receive_count_ = 0;
         assignment_reject_count_ = 0;
         assignment_duplicate_count_ = 0;
-        // 自动起飞时序复位（Task 5）：重新允许调度。
-        takeoff_stage_ = TakeoffStage::kNone;
-        takeoff_stage_ms_ = 0;
-        takeoff_last_tick_ms_ = 0;
-        takeoff_stable_since_ms_ = 0;
-        takeoff_z_cmd_ = 0.f;
-        takeoff_disarm_sent_ = false;
-        takeoff_ack_baseline_matched_ = 0;
+        // 自动起飞时序复位（Task 5，委托 TakeoffSupervisor）：重新允许调度。
+        takeoff_supervisor_.Reset();
         takeoff_unavailable_latched_ = false;
         // 返航水平目标（2026-11-04 + 2026-12-10 起飞 WGS84 锚定）：本次任务的起飞原点随任务一起复位。
         return_origin_valid_ = false;
@@ -2234,38 +2230,54 @@ private:
             assignment_tracker_.MarkAirborne(now_ms);
         }
 
-        if (state == common::MissionState::kArming) {
-            EvaluateArmingSequence(flight, now_ms);
-        } else {
-            EvaluateClimbSequence(flight, now_ms);
+        TakeoffStepInput takeoff_in;
+        takeoff_in.flight = &flight;
+        takeoff_in.origin_x = assignment_tracker_.OriginX();
+        takeoff_in.origin_y = assignment_tracker_.OriginY();
+        takeoff_in.origin_z = assignment_tracker_.OriginZ();
+        takeoff_in.state_entered_ms = state_entered_ms_;
+        takeoff_in.command_sender = command_sender_;
+        takeoff_in.now_ms = now_ms;
+        const TakeoffStepDecision dec =
+            (state == common::MissionState::kArming)
+                ? takeoff_supervisor_.StepArming(takeoff_in)
+                : takeoff_supervisor_.StepClimb(takeoff_in);
+        switch (dec.outcome) {
+            case TakeoffOutcome::kEnterTakeoff:
+                TransitionTo(common::MissionState::kTakeoff,
+                             "PX4 已解锁且处于 Offboard");
+                break;
+            case TakeoffOutcome::kEnterGpsApproach:
+                assignment_tracker_.TakeoffComplete();
+                assignment_tracker_.BeginEngage();
+                TransitionTo(common::MissionState::kGpsApproach,
+                             "起飞到达任务高度");
+                break;
+            case TakeoffOutcome::kAbortTakeoff:
+                AbortTakeoff(dec.reason, dec.detail);
+                break;
+            case TakeoffOutcome::kClimbAirborneToLanding:
+                assignment_tracker_.AbortAirborne();
+                RememberTakeoffAbort(dec.reason);
+                if (dec.mark_unavailable) {
+                    takeoff_unavailable_latched_ = true;
+                }
+                return_px4_takeover_ = dec.px4_takeover;
+                TransitionTo(common::MissionState::kLanding, dec.detail);
+                PublishTakeoffAbortAck(dec.reason);
+                break;
+            case TakeoffOutcome::kContinue:
+                break;
         }
 
-        // 迁移（S3→S4、S4→S5）或中止后按当拍新状态决定是否继续发意图：
-        // - 仍在 S3：原点保持（z=z0）；
-        // - 已进入 S4：位置目标按爬升率逐拍推进，同时携带垂直速度前馈
-        //   （进入末段后撤掉前馈，交给位置环收速）；
-        // - 已中止（S2/S12/S13）：停发，不留下持续控制流。
         const auto after = CurrentState();
         if (after == common::MissionState::kArming) {
             PublishTakeoffIntent(assignment_tracker_.OriginZ(), now_ms);
         } else if (after == common::MissionState::kTakeoff) {
-            const double goal_z =
-                static_cast<double>(assignment_tracker_.OriginZ()) -
-                takeoff_.height_m;
-            const double handover_m =
-                std::max(kClimbHandoverMeters, takeoff_.z_tolerance_m);
-            // NED 向上为负（2026-12-03 P0-6 修复）：仅仍在目标下方（local_z_m > goal_z + handover_m）
-            // 时叠加向上爬升前馈；若向上过冲超过 goal_z，绝不再给 -climb_rate_mps 向上前馈
-            // 形成正反馈锁死在目标上方直至起飞超时。
-            const bool climbing =
-                flight.local_position_valid &&
-                static_cast<double>(flight.local_z_m) > goal_z + handover_m;
-            // 末段或向上过冲直接盯目标高度，撤掉向上前馈。
-            const float climb_cmd_z =
-                climbing ? takeoff_z_cmd_ : static_cast<float>(goal_z);
-            PublishTakeoffIntent(
-                climb_cmd_z, now_ms,
-                climbing ? static_cast<float>(-takeoff_.climb_rate_mps) : 0.f);
+            const TakeoffClimbIntent climb =
+                takeoff_supervisor_.ComputeClimbIntent(
+                    flight, assignment_tracker_.OriginZ());
+            PublishTakeoffIntent(climb.target_z, now_ms, climb.vz_feedforward);
         }
     }
 
@@ -3081,202 +3093,6 @@ private:
     /// 控制线程只读快照（FlightController 位置意图钳制用）。
     // 实现见 public 段 LatestFencePolygon（供外部 —— 唯一实现）。
 
-    /// S3：每拍原点保持意图已由入口发布；等待 bootstrap_lead 后只发一次
-    /// DO_SET_MODE(176)，等待实际 6/0 后只发一次 ARM_DISARM(400)，再等待
-    /// 实际 armed。超时/ACK 非 ACCEPTED/入队失败一律中止，不重试。
-    void EvaluateArmingSequence(const common::FlightStateSnapshot& flight,
-                                uint64_t now_ms) {
-        switch (takeoff_stage_) {
-            case TakeoffStage::kOriginHold: {
-                // 先让 FlightController 的 kBootstrap 有若干拍合法原点保持流
-                // （Task 6 线程侧实现；本任务只保证意图持续发布）。
-                const uint64_t held_ms = ElapsedMs(now_ms, state_entered_ms_);
-                if (held_ms <
-                    static_cast<uint64_t>(takeoff_.bootstrap_lead.count())) {
-                    return;
-                }
-                const bool queued = command_sender_->SendCommand(
-                    kMavCmdDoSetMode, kMavModeFlagCustomModeEnabled,
-                    kPx4MainModeOffboard, kPx4SubModeOffboard, 0.f, 0.f, 0.f,
-                    0.f);
-                if (!queued) {
-                    // 命令入队失败同样中止，不重试（不原地循环重发）。
-                    AbortTakeoff(common::MissionAssignmentReason::kBootstrapTimeout,
-                                 "176 DO_SET_MODE 入队失败");
-                    return;
-                }
-                takeoff_stage_ = TakeoffStage::kWaitOffboard;
-                takeoff_stage_ms_ = now_ms;
-                SPDLOG_INFO("S3 起飞模式命令已入队: DO_SET_MODE(176) p1={} p2={} "
-                            "p3={}（本次起飞仅一次）",
-                            static_cast<double>(kMavModeFlagCustomModeEnabled),
-                            static_cast<double>(kPx4MainModeOffboard),
-                            static_cast<double>(kPx4SubModeOffboard));
-                return;
-            }
-            case TakeoffStage::kWaitOffboard: {
-                if (TakeoffAckRejected(kMavCmdDoSetMode)) {
-                    AbortTakeoff(common::MissionAssignmentReason::kModeTimeout,
-                                 "176 ACK 非 ACCEPTED");
-                    return;
-                }
-                if (IsPx4Offboard(flight)) {
-                    // 实际 6/0 才发解锁命令（ACK 只是过程反馈）。
-                    const bool queued = command_sender_->SendCommand(
-                        kMavCmdComponentArmDisarm, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f,
-                        0.f);
-                    if (!queued) {
-                        AbortTakeoff(common::MissionAssignmentReason::kArmTimeout,
-                                     "400 ARM_DISARM 入队失败");
-                        return;
-                    }
-                    takeoff_stage_ = TakeoffStage::kWaitArmed;
-                    takeoff_stage_ms_ = now_ms;
-                    SPDLOG_INFO("S3 已进入 Offboard(6/0)，解锁命令已入队: "
-                                "ARM_DISARM(400) p1=1（本次起飞仅一次）");
-                    return;
-                }
-                if (ElapsedMs(now_ms, takeoff_stage_ms_) >=
-                    static_cast<uint64_t>(takeoff_.mode_timeout.count())) {
-                    AbortTakeoff(common::MissionAssignmentReason::kModeTimeout,
-                                 "等待实际 Offboard(6/0) 超时");
-                }
-                return;
-            }
-            case TakeoffStage::kWaitArmed: {
-                // ACK 非 ACCEPTED（0）且非 IN_PROGRESS（5）立即中止；
-                // 实际 armed 是最终判据。
-                if (TakeoffAckRejected(kMavCmdComponentArmDisarm)) {
-                    // 2026-11-18 H 项：ARM 被拒 **不是** 超时——PX4 的
-                    // `HealthAndArmingChecks` 拒绝解锁时一定会回非 ACCEPTED，
-                    // 常见原因就是罗盘未校准/磁干扰/传感器故障。旧实现回
-                    // kArmTimeout（"解锁超时"），把预检失败报成超时，现场只能猜。
-                    // 这里改回 kPreflightFailed，并把 PX4 拒绝时那句
-                    // STATUSTEXT（P1 已订阅）原样打进日志。
-                    AbortTakeoff(common::MissionAssignmentReason::kPreflightFailed,
-                                 "400 ARM ACK 非 ACCEPTED（PX4 预检/健康检查未通过）");
-                    return;
-                }
-                if (TakeoffAckRejected(kMavCmdDoSetMode)) {
-                    AbortTakeoff(common::MissionAssignmentReason::kModeTimeout,
-                                 "176 ACK 非 ACCEPTED（等待解锁期间）");
-                    return;
-                }
-                if (flight.armed && IsPx4Offboard(flight)) {
-                    // armed + Offboard 是 S3 的最终成功判据；S4 由
-                    // TransitionTo 初始化爬升时序。
-                    TransitionTo(common::MissionState::kTakeoff,
-                                 "PX4 已解锁且处于 Offboard");
-                    return;
-                }
-                if (!IsPx4Offboard(flight)) {
-                    AbortTakeoff(common::MissionAssignmentReason::kModeTimeout,
-                                 "等待解锁期间 PX4 离开 Offboard");
-                    return;
-                }
-                if (ElapsedMs(now_ms, takeoff_stage_ms_) >=
-                    static_cast<uint64_t>(takeoff_.arm_timeout.count())) {
-                    AbortTakeoff(common::MissionAssignmentReason::kArmTimeout,
-                                 "等待实际 armed 超时");
-                }
-                return;
-            }
-            case TakeoffStage::kClimb:
-            case TakeoffStage::kNone:
-                return;
-        }
-    }
-
-    /// S4：水平保持原点，z 目标按 climb_rate 逐拍推进到 z0-height（NED 向上
-    /// 为负），到达判据（z/xy/vz）持续 stable_time 后进 S5。
-    void EvaluateClimbSequence(const common::FlightStateSnapshot& flight,
-                               uint64_t now_ms) {
-        // S4 只在 PX4 仍 armed + Offboard 时继续爬升。离开 Offboard（人工/
-        // failsafe/RTL）或空中失锁必须当拍停止输出：空中转 S13 仅监控；
-        // 地面走统一地面中止。
-        if (!flight.armed || !IsPx4Offboard(flight)) {
-            if (!flight.landed) {
-                assignment_tracker_.AbortAirborne();
-                RememberTakeoffAbort(
-                    common::MissionAssignmentReason::kModeTimeout);
-                if (!flight.armed) {
-                    takeoff_unavailable_latched_ = true;
-                }
-                return_px4_takeover_ = true;
-                SPDLOG_WARN("S4 中 PX4 离开 Offboard 或失锁: mode={}/{} armed={} "
-                            "landed={}，停止爬升并让权（S13 仅监控）",
-                            flight.flight_mode, flight.flight_sub_mode,
-                            flight.armed, flight.landed);
-                TransitionTo(common::MissionState::kLanding,
-                             "S4 PX4 接管/离开 Offboard");
-                PublishTakeoffAbortAck(
-                    common::MissionAssignmentReason::kModeTimeout);
-            } else {
-                AbortTakeoff(common::MissionAssignmentReason::kModeTimeout,
-                             "S4 仍在地面但未 armed/Offboard");
-            }
-            return;
-        }
-        const double goal_z =
-            static_cast<double>(assignment_tracker_.OriginZ()) - takeoff_.height_m;
-        // 逐拍推进，不阶跃；首拍 dt=0。时间回绕/重启双保险钳到 0。
-        const uint64_t dt_ms =
-            now_ms >= takeoff_last_tick_ms_ ? now_ms - takeoff_last_tick_ms_ : 0;
-        takeoff_last_tick_ms_ = now_ms;
-        if (dt_ms > 0) {
-            const double step = takeoff_.climb_rate_mps *
-                                static_cast<double>(dt_ms) / 1000.0;
-            const double candidate = static_cast<double>(takeoff_z_cmd_) - step;
-            takeoff_z_cmd_ =
-                static_cast<float>(candidate <= goal_z ? goal_z : candidate);
-        }
-
-        // 空中超时：PX4 仍在 Offboard → S13 发 AUTO.LAND（现有
-        // EvaluateLandingAndDisarm）；已离开 Offboard → 停发让权，S13 仅监控。
-        // 地面超时：停流 + 必要时一次 DISARM + 回 S2（状态不明则 unavailable）。
-        if (ElapsedMs(now_ms, state_entered_ms_) >=
-            static_cast<uint64_t>(takeoff_.height_timeout.count())) {
-            HandleTakeoffHeightTimeout(flight);
-            return;
-        }
-
-        if (!flight.local_position_valid) {
-            takeoff_stable_since_ms_ = 0;
-            return;
-        }
-        const double z_error =
-            std::fabs(static_cast<double>(flight.local_z_m) - goal_z);
-        const double xy_error = std::hypot(
-            static_cast<double>(flight.local_x_m) -
-                static_cast<double>(assignment_tracker_.OriginX()),
-            static_cast<double>(flight.local_y_m) -
-                static_cast<double>(assignment_tracker_.OriginY()));
-        const double vertical_speed =
-            std::fabs(static_cast<double>(flight.vz_mps));
-        const bool inside = z_error <= takeoff_.z_tolerance_m &&
-                            xy_error <= takeoff_.xy_tolerance_m &&
-                            vertical_speed <= takeoff_.max_vz_mps;
-        if (!inside) {
-            takeoff_stable_since_ms_ = 0;
-            return;
-        }
-        if (takeoff_stable_since_ms_ == 0) {
-            takeoff_stable_since_ms_ = now_ms;
-        }
-        if (ElapsedMs(now_ms, takeoff_stable_since_ms_) <
-            static_cast<uint64_t>(takeoff_.stable_time.count())) {
-            return;
-        }
-        assignment_tracker_.TakeoffComplete();
-        assignment_tracker_.BeginEngage();
-        SPDLOG_INFO("起飞到达任务高度: z={:.2f}（原点 z0={:.2f}，高度 {:.2f}m），"
-                    "进入 GPS_APPROACH",
-                    static_cast<double>(flight.local_z_m),
-                    static_cast<double>(assignment_tracker_.OriginZ()),
-                    takeoff_.height_m);
-        TransitionTo(common::MissionState::kGpsApproach, "起飞到达任务高度");
-    }
-
     /// S3/S4 期间任务故障（S16）的起飞收口：按实际是否离地推进 tracker，
     /// 记 aborted(mission_fault) 并回执；状态迁移由 HandleMissionFault 统一
     /// 进入 S16（故障终态，不可调度）。
@@ -3300,57 +3116,6 @@ private:
         RememberTakeoffAbort(common::MissionAssignmentReason::kMissionFault);
         SPDLOG_WARN("起飞段任务故障，65015 aborted(mission_fault): {}", detail);
         PublishTakeoffAbortAck(common::MissionAssignmentReason::kMissionFault);
-    }
-
-    /// S4 高度超时处置（空中：S13 / 地面：S2）。
-    void HandleTakeoffHeightTimeout(
-        const common::FlightStateSnapshot& flight) {
-        if (!(flight.armed && !flight.landed)) {
-            // 尚未实际离地：按地面中止收口（停流/必要时 DISARM/回 S2）。
-            AbortTakeoff(common::MissionAssignmentReason::kTakeoffTimeout,
-                         "S4 等待到达任务高度超时（仍在地面）");
-            return;
-        }
-        const bool offboard = IsPx4Offboard(flight);
-        assignment_tracker_.AbortAirborne();
-        RememberTakeoffAbort(common::MissionAssignmentReason::kTakeoffTimeout);
-        // S13 入口按 return_px4_takeover_ 决定发 AUTO.LAND 还是仅监控：
-        // PX4 已离开 Offboard 时停发让权，不再争控。
-        return_px4_takeover_ = !offboard;
-        SPDLOG_WARN("起飞爬升超时（height_timeout={}ms）：{}",
-                    takeoff_.height_timeout.count(),
-                    offboard ? "PX4 仍在 Offboard，进入 S13 发 AUTO.LAND"
-                             : "PX4 已离开 Offboard，停发让权并仅监控（S13）");
-        TransitionTo(common::MissionState::kLanding,
-                     offboard ? "起飞爬升超时，AUTO.LAND"
-                              : "起飞爬升超时，PX4 已接管");
-        PublishTakeoffAbortAck(common::MissionAssignmentReason::kTakeoffTimeout);
-    }
-
-    /// 176/400 的 ACK 是否明确失败。只认 S3 入口之后新到的 ACK
-    /// （matched_count 基线），避免上一次任务/命令的陈旧 ACK 误伤本次起飞。
-    /// MAV_RESULT：0=ACCEPTED，5=IN_PROGRESS，其余（含 4=FAILED）视为失败。
-    bool TakeoffAckRejected(uint16_t command) const {
-        if (command_sender_ == nullptr) {
-            return false;
-        }
-        const auto ack = command_sender_->AckStatus();
-        if (ack.matched_count <= takeoff_ack_baseline_matched_) {
-            return false;
-        }
-        return ack.last_command == command && ack.last_result != 0 &&
-               ack.last_result != 5;
-    }
-
-    /// 本轮 S3 的 400 ARM 是否已收到 ACCEPTED（实际 armed 位可能尚未刷新）。
-    bool TakeoffArmCommandAccepted() const {
-        if (command_sender_ == nullptr) {
-            return false;
-        }
-        const auto ack = command_sender_->AckStatus();
-        return ack.matched_count > takeoff_ack_baseline_matched_ &&
-               ack.last_command == kMavCmdComponentArmDisarm &&
-               ack.last_result == 0;
     }
 
     /// S3/S4 中止统一处置：
@@ -3401,8 +3166,8 @@ private:
         // armed 位可能滞后于 400 ACK（心跳/遥测刷新周期）：ACK 已 accepted
         // 时同样按已解锁处置，补发一次 DISARM，避免地面中止把飞机留在 armed。
         if (landed_known && landed &&
-            (armed || TakeoffArmCommandAccepted())) {
-            SendTakeoffDisarmOnce();
+            (armed || takeoff_supervisor_.ArmCommandAccepted(command_sender_))) {
+            takeoff_supervisor_.SendGroundDisarmOnce(command_sender_);
         }
         // 2026-12-03 P0-5 修复：若 S4 已离地（consumed_=true）后又落回地面，
         // AbortOnGround() 会静默空操作；必须将 tracker 推进至终态并收口 kDisarmed，
@@ -3477,21 +3242,6 @@ private:
                      "任务中 PX4 离开 Offboard 或已上锁，停止意图等待收口");
     }
 
-    /// 地面中止的 DISARM：只尝试一次，不重试（本次飞行解锁流程已失败）。
-    void SendTakeoffDisarmOnce() {
-        if (takeoff_disarm_sent_ || command_sender_ == nullptr) {
-            return;
-        }
-        takeoff_disarm_sent_ = true;
-        const bool queued = command_sender_->SendCommand(
-            kMavCmdComponentArmDisarm, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
-        if (queued) {
-            SPDLOG_INFO("地面中止 DISARM 命令已入队（仅一次）");
-        } else {
-            SPDLOG_WARN("地面中止 DISARM 入队失败（不重试，交 PX4/人工处置）");
-        }
-    }
-
     /// 记录本次分配最终结果为 aborted（重复 65014 重发最新结果）。
     void RememberTakeoffAbort(common::MissionAssignmentReason reason) {
         if (!accepted_assignment_.has_value()) {
@@ -3553,38 +3303,17 @@ private:
         last_intent_control_source_ = intent.control_source;
     }
 
-    /// S3 入口初始化（TransitionTo 调用）：记录时序基准与 ACK 基线。
+    /// S3 入口初始化（TransitionTo 调用，委托 TakeoffSupervisor）。
     void BeginArmingSequence(uint64_t now_ms) {
-        takeoff_stage_ = TakeoffStage::kOriginHold;
-        takeoff_stage_ms_ = now_ms;
-        takeoff_last_tick_ms_ = now_ms;
-        takeoff_stable_since_ms_ = 0;
-        takeoff_z_cmd_ = assignment_tracker_.OriginZ();
-        takeoff_disarm_sent_ = false;
-        takeoff_ack_baseline_matched_ =
-            command_sender_ != nullptr ? command_sender_->AckStatus().matched_count
-                                       : 0;
-        SPDLOG_INFO("S3 自动起飞开始: origin=({:.2f},{:.2f},{:.2f}) "
-                    "bootstrap_lead={}ms mode_timeout={}ms arm_timeout={}ms",
-                    static_cast<double>(assignment_tracker_.OriginX()),
-                    static_cast<double>(assignment_tracker_.OriginY()),
-                    static_cast<double>(assignment_tracker_.OriginZ()),
-                    takeoff_.bootstrap_lead.count(),
-                    takeoff_.mode_timeout.count(), takeoff_.arm_timeout.count());
+        takeoff_supervisor_.BeginArming(
+            now_ms, assignment_tracker_.OriginX(),
+            assignment_tracker_.OriginY(), assignment_tracker_.OriginZ(),
+            command_sender_);
     }
 
-    /// S4 入口初始化（TransitionTo 调用）：爬升目标从原点开始逐拍推进。
+    /// S4 入口初始化（TransitionTo 调用，委托 TakeoffSupervisor）。
     void BeginClimbSequence(uint64_t now_ms) {
-        takeoff_stage_ = TakeoffStage::kClimb;
-        takeoff_stage_ms_ = now_ms;
-        takeoff_last_tick_ms_ = now_ms;
-        takeoff_stable_since_ms_ = 0;
-        takeoff_z_cmd_ = assignment_tracker_.OriginZ();
-        SPDLOG_INFO("S4 自动爬升开始: 高度 {:.2f}m 爬升率 {:.2f}m/s "
-                    "到达判据 z±{:.2f}m xy±{:.2f}m vz≤{:.2f}m/s 稳定 {}ms",
-                    takeoff_.height_m, takeoff_.climb_rate_mps,
-                    takeoff_.z_tolerance_m, takeoff_.xy_tolerance_m,
-                    takeoff_.max_vz_mps, takeoff_.stable_time.count());
+        takeoff_supervisor_.BeginClimb(now_ms, assignment_tracker_.OriginZ());
     }
 
     /// 计算 65013/65015 的 availability。影子模式（未注入命令接口）固定
@@ -6311,20 +6040,8 @@ private:
     /// 任务分配生命周期助手（一次上电一次任务、重复 id 回执、原点记录）。
     /// 只由决策线程访问；状态发布读取时受 state_mutex_ 保护。
     MissionAssignmentTracker assignment_tracker_;
-    /// 自动起飞（S3/S4）时序阶段。只由决策线程推进；仅在 S3/S4 状态内有效。
-    enum class TakeoffStage : uint8_t {
-        kNone,          ///< 未在起飞时序中
-        kOriginHold,    ///< S3：发布原点保持意图，等待 bootstrap_lead 后发 176
-        kWaitOffboard,  ///< S3：已发 176，等待实际 6/0
-        kWaitArmed,     ///< S3：已发 400，等待实际 armed
-        kClimb,         ///< S4：逐拍爬升到任务高度
-    };
-    TakeoffStage takeoff_stage_ = TakeoffStage::kNone;
-    uint64_t takeoff_stage_ms_ = 0;        ///< 当前阶段起点（mode/arm 超时基准）
-    uint64_t takeoff_last_tick_ms_ = 0;    ///< S4 爬升 dt 基准
-    uint64_t takeoff_stable_since_ms_ = 0; ///< S4 到达判据连续成立起点
-    float takeoff_z_cmd_ = 0.f;            ///< S4 逐拍推进的 z 目标（局部 NED）
-    bool takeoff_disarm_sent_ = false;     ///< 地面中止 DISARM 已尝试（仅一次）
+    /// 自动起飞与爬升时序独立模块（S3/S4）。
+    TakeoffSupervisor takeoff_supervisor_;
     /// 本次任务的起飞原点（局部 NED，S3 接受分配时记录，2026-11-04）。
     /// 返航水平目标优先用它：PX4 Home 的经纬度会随 GPS 漂移（现场 5~16 m），
     /// 用 Home 经纬度换算会让返航点偏离真实起飞点（表现为“飞过起飞点再拐弯、
@@ -6341,7 +6058,6 @@ private:
     int32_t return_origin_ref_lat_1e7_ = 0;
     int32_t return_origin_ref_lon_1e7_ = 0;
     bool return_use_wgs84_reproject_ = false;
-    uint64_t takeoff_ack_baseline_matched_ = 0;  ///< S3 入口 ACK 匹配计数基线
     /// 起飞中止后 PX4 状态不确定（断连/离地状态不明）：per-boot 锁存，
     /// availability=unavailable 且新分配回 not_ready，直到 Start() 复位。
     bool takeoff_unavailable_latched_ = false;
