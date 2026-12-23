@@ -550,6 +550,30 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
         handover_confirmed_ = true;
     }
 
+    auto check_ack = [&]() {
+        if (handover_confirmed_ || !command_sent_) {
+            return;
+        }
+        const common::CommandAckStatus ack = input.command_sender->AckStatus();
+        if (ack.matched_count > ack_baseline_matched_ &&
+            ack.last_command == kMavCmdDoSetMode &&
+            ack.last_time_ms >= command_ms_) {
+            if (ack.last_result == 0) {
+                handover_confirmed_ = true;
+            } else if (!px4_reject_warned_) {
+                px4_reject_warned_ = true;
+                SPDLOG_WARN(
+                    "PX4 拒绝 AUTO.LAND（DO_SET_MODE result={}），继续重试并"
+                    "保持控制权",
+                    ack.last_result);
+            }
+        }
+    };
+
+    // 先核对上一拍已发 AUTO.LAND 的回执：若 PX4 已 ACCEPTED，本拍立即确认交段，
+    // 不再多发一拍保持意图，也不在重试边界误覆盖 ack_baseline_matched_。
+    check_ack();
+
     const bool already_landed = flight.landed_state_valid && flight.landed;
     if (landing_.enabled && !handover_confirmed_ && !already_landed) {
         if (const auto geo = ComputeGeometry(input); geo.has_value()) {
@@ -584,22 +608,10 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
                 SPDLOG_WARN("AUTO.LAND 入队失败（下拍重试）累计={}", count);
             }
         }
-    }
-
-    if (!handover_confirmed_) {
-        const common::CommandAckStatus ack = input.command_sender->AckStatus();
-        if (ack.matched_count > ack_baseline_matched_ &&
-            ack.last_command == kMavCmdDoSetMode &&
-            ack.last_time_ms >= command_ms_) {
-            if (ack.last_result == 0) {
-                handover_confirmed_ = true;
-            } else if (!px4_reject_warned_) {
-                px4_reject_warned_ = true;
-                SPDLOG_WARN(
-                    "PX4 拒绝 AUTO.LAND（DO_SET_MODE result={}），继续重试并"
-                    "保持控制权",
-                    ack.last_result);
-            }
+        // 兼容同步应答的 mock 发送器：若 SendCommand 当拍即产生 ACCEPTED，立即确认并撤除本拍保持意图。
+        check_ack();
+        if (handover_confirmed_) {
+            decision.intent.reset();
         }
     }
 

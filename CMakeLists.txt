@@ -183,6 +183,7 @@ add_library(drone_state_machine STATIC
     src/state_machine/mission_assignment.cpp
     src/state_machine/mission_state_machine.cpp
     src/state_machine/preflight_gate.cpp
+    src/state_machine/return_home_guidance.cpp
     src/state_machine/takeoff_supervisor.cpp)
 target_include_directories(drone_state_machine PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
@@ -758,6 +759,22 @@ if(BUILD_TESTING)
         endif()
 
         drone_discover_gtest(takeoff_supervisor_test state_machine pbt fast)
+
+        # S12 返航制导独立模块单元测试 + Stateful PBT（0ms 无线程）
+        add_executable(return_home_guidance_test
+            tests/state_machine/return_home_guidance_test.cpp)
+        target_link_libraries(return_home_guidance_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(return_home_guidance_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(return_home_guidance_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(return_home_guidance_test state_machine pbt fast)
 
         # 串口测试：使用 Linux 伪终端验证 poll 超时、双向收发与重启，不依赖真实硬件
         add_executable(serial_port_test tests/communication/serial_port_test.cpp)

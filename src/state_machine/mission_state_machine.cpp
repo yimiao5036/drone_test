@@ -46,7 +46,6 @@
 #include "control/fence_geometry.h"
 #include "control/line_of_sight.h"
 #include "control/rate_limiter.h"
-#include "control/return_speed_law.h"
 #include "control/staleness_checker.h"
 #include "control/tracking_types.h"
 #include "control/visual_control_law.h"
@@ -58,6 +57,7 @@
 #include "state_machine/fence_guard.h"
 #include "state_machine/landing_supervisor.h"
 #include "state_machine/preflight_gate.h"
+#include "state_machine/return_home_guidance.h"
 #include "state_machine/takeoff_supervisor.h"
 #include "state_machine/handover_wait.h"
 #include "state_machine/interception_device.h"
@@ -239,12 +239,6 @@ constexpr uint8_t kPx4FlightSubModeAutoLand = 6;
 bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
     return main_mode == 1U || main_mode == 2U || main_mode == 3U ||
            main_mode == 5U || main_mode == 7U;
-}
-
-bool IsValidGeodetic1e7(int32_t lat_1e7, int32_t lon_1e7) {
-    return !(lat_1e7 == 0 && lon_1e7 == 0) &&
-           lat_1e7 >= -900000000 && lat_1e7 <= 900000000 &&
-           lon_1e7 >= -1800000000 && lon_1e7 <= 1800000000;
 }
 /// 局部 NED 坐标系编码（types.h 文件头约定：3=局部NED）。
 /// 视觉伺服输出（机体系→NED 旋转在控制律内完成）按该坐标系标注。
@@ -482,6 +476,9 @@ public:
           actuator_config_(config.actuator),
           interception_(config.interception),
           return_home_(config.return_home),
+          return_home_guidance_(
+              config.return_home,
+              static_cast<uint64_t>(kDecisionPeriod.count())),
           landing_(config.landing),
           landing_supervisor_(config.landing, config.radar,
                               config.return_home.command_retry),
@@ -765,16 +762,9 @@ public:
         // 自动起飞时序复位（Task 5，委托 TakeoffSupervisor）：重新允许调度。
         takeoff_supervisor_.Reset();
         takeoff_unavailable_latched_ = false;
-        // 返航水平目标（2026-11-04 + 2026-12-10 起飞 WGS84 锚定）：本次任务的起飞原点随任务一起复位。
-        return_origin_valid_ = false;
-        return_origin_x_ = 0.f;
-        return_origin_y_ = 0.f;
-        return_origin_z_ = 0.f;
-        return_origin_wgs84_.reset();
-        return_origin_ref_valid_ = false;
-        return_origin_ref_lat_1e7_ = 0;
-        return_origin_ref_lon_1e7_ = 0;
-        return_use_wgs84_reproject_ = false;
+        // 返航制导与起飞原点锚定统一复位（委托 ReturnHomeGuidance）。
+        return_home_guidance_.Reset();
+        return_px4_takeover_ = false;
         // 电池守卫复位（Task 8）：中止锁存与防抖计时清空。
         battery_guard_.Reset();
         // 目标等待/丢失看门狗与地面站取消（Task 10）复位。
@@ -789,15 +779,6 @@ public:
         // 拦截后返航段状态复位：不得沿用上一轮发射/返航记忆。
         interception_fired_ = false;
         airborne_offboard_observed_ = false;
-        return_climb_phase_ = true;
-        return_cruise_z_.reset();  // P2-2：巡航高度锁随架次复位
-        return_px4_takeover_ = false;
-        return_home_wait_logged_ = false;
-        return_best_distance_m_ = std::numeric_limits<double>::max();
-        return_progress_ms_ = 0;
-        return_stall_warned_ms_ = 0;
-        return_altitude_clamped_ = false;
-        arrival_stable_since_ms_ = 0;
         landing_supervisor_.Reset();
         mission_end_logged_ = false;
         // 估计器保护与悬停自愈协调器统一复位（委托 EstimatorRecovery）。
@@ -1499,11 +1480,12 @@ private:
         if (flight.takeoff_ref_valid) {
             return common::EkfAboveTakeoffLockedM(flight);
         }
-        if (return_origin_wgs84_.has_value() && flight.ned_ref_valid) {
+        if (const auto& origin_wgs84 = return_home_guidance_.OriginWgs84();
+            origin_wgs84.has_value() && flight.ned_ref_valid) {
             const double anchor_alt_m =
                 static_cast<double>(flight.ned_ref_alt_mm) * 1e-3;
             const double ground_local_z =
-                anchor_alt_m - return_origin_wgs84_->altitude_m;
+                anchor_alt_m - origin_wgs84->altitude_m;
             return ground_local_z - static_cast<double>(flight.local_z_m);
         }
         return common::EkfAboveTakeoffLockedM(flight);
@@ -1539,21 +1521,12 @@ private:
     /// 自愈切回 Offboard(6/0) 后按起飞点 WGS84 重投影切入 S12 返航。
     void CompleteEstimatorRecoveryToReturnHome(
         const common::FlightStateSnapshot& flight, bool triggered_by_gcs) {
-        return_use_wgs84_reproject_ = true;
+        return_home_guidance_.EnableWgs84Reproject();
         mission_abort_latched_ = true;
         StopPositionIntent("估计器悬停自愈返航");
         ResetTargetHold();
-        return_climb_phase_ = true;
-        return_cruise_z_.reset();
+        return_home_guidance_.ResetReturnPhase();
         return_px4_takeover_ = false;
-        return_home_wait_logged_ = false;
-        return_best_distance_m_ = std::numeric_limits<double>::max();
-        return_progress_ms_ = 0;
-        return_stall_warned_ms_ = 0;
-        arrival_stable_since_ms_ = 0;
-        control::ResetReturnSpeedState(return_speed_state_);
-        return_speed_last_ms_ = 0;
-        return_speed_phase_ = control::ReturnSpeedPhase::kIdle;
 
         const auto prev_state = CurrentState();
         const auto abort_reason =
@@ -2638,9 +2611,7 @@ private:
         if (state == common::MissionState::kReturnHome) {
             RecordExecutedMissionCommandId(command.command_id);
             RememberDeferredReturnAck(command);
-            return_best_distance_m_ = std::numeric_limits<double>::max();
-            return_progress_ms_ = 0;
-            return_stall_warned_ms_ = 0;
+            return_home_guidance_.ResetStallWatch();
             SPDLOG_INFO("任务指令（主动返航）: 已在返航，按继续返航处理 command_id={}",
                         command.command_id);
             PublishMissionCommandAck(command,
@@ -4987,244 +4958,41 @@ private:
     // ---- 拦截后返航/降落（S11~S14，2026-10-19 V1 单发口径） ----
 
     /// Home 在 EKF 锚点坐标系下的局部 NED（返航目标）。
-    /// 使用 Home 经纬度 + 锚点换算，避免依赖 HOME_POSITION.x/y/z（MAVLink
-    /// 报文未携带 PX4 的 valid_lpos 标志）；home/锚点/当前位置任一无效返回 nullopt。
-    /// 记录本次任务的起飞原点（S3 接受分配时）：同时保存局部 NED、EKF 锚点与物理起飞点 WGS84。
-    /// 常规飞行无原点变化时直接用局部原点（零漂移）；若发生 EKF 原点重设或悬停自愈返航，
-    /// 用物理起飞点 WGS84 按当前最新 `GPS_GLOBAL_ORIGIN` 重投影，避免飞回漂移/重置后的 Home。
+    /// 记录起飞原点（委托 ReturnHomeGuidance）。
     void RememberTakeoffOrigin(const common::FlightStateSnapshot& flight) {
-        return_origin_valid_ = true;
-        return_origin_x_ = flight.local_x_m;
-        return_origin_y_ = flight.local_y_m;
-        return_origin_z_ = flight.local_z_m;
-        return_origin_ref_valid_ = flight.ned_ref_valid;
-        return_origin_ref_lat_1e7_ = flight.ned_ref_lat_1e7;
-        return_origin_ref_lon_1e7_ = flight.ned_ref_lon_1e7;
-        return_use_wgs84_reproject_ = false;
-        return_origin_wgs84_.reset();
-        if (flight.global_position_valid &&
-            IsValidGeodetic1e7(flight.latitude_1e7, flight.longitude_1e7)) {
-            return_origin_wgs84_ = perception::GeodeticCoordinate{
-                static_cast<double>(flight.latitude_1e7) * 1e-7,
-                static_cast<double>(flight.longitude_1e7) * 1e-7,
-                static_cast<double>(flight.altitude_mm) * 1e-3};
-        } else if (flight.home_valid &&
-                   IsValidGeodetic1e7(flight.home_lat_1e7, flight.home_lon_1e7)) {
-            return_origin_wgs84_ = perception::GeodeticCoordinate{
-                static_cast<double>(flight.home_lat_1e7) * 1e-7,
-                static_cast<double>(flight.home_lon_1e7) * 1e-7,
-                static_cast<double>(flight.home_altitude_mm) * 1e-3};
-        }
+        return_home_guidance_.RememberTakeoffOrigin(flight);
     }
 
-    /// 返航水平目标（局部 NED，2026-11-04 + 2026-12-10 起飞 WGS84 重投影）：
-    /// - 若发生 EKF 锚点变化或处于估计器自愈返航：优先将起飞时锁定的物理 WGS84 按当前
-    ///   `GPS_GLOBAL_ORIGIN` 重投影回局部 NED（不受重置后 Home 偏移影响）；
-    /// - 否则优先用 S3 记录的起飞局部原点；无原点时退回 Home 经纬度换算。
+    /// 返航水平目标（委托 ReturnHomeGuidance）。
     std::optional<common::Vec2Ned> ReturnHorizontalTarget() const {
-        if (return_origin_wgs84_.has_value() && latest_flight_.has_value() &&
-            latest_flight_->ned_ref_valid) {
-            const auto& flight = *latest_flight_;
-            const bool ref_changed =
-                return_origin_ref_valid_ &&
-                (flight.ned_ref_lat_1e7 != return_origin_ref_lat_1e7_ ||
-                 flight.ned_ref_lon_1e7 != return_origin_ref_lon_1e7_);
-            if (return_use_wgs84_reproject_ || ref_changed) {
-                const perception::GeodeticCoordinate anchor{
-                    static_cast<double>(flight.ned_ref_lat_1e7) * 1e-7,
-                    static_cast<double>(flight.ned_ref_lon_1e7) * 1e-7,
-                    static_cast<double>(flight.ned_ref_alt_mm) * 1e-3};
-                if (const auto ned = perception::GeodeticToLocalNed(
-                        anchor, *return_origin_wgs84_);
-                    ned.has_value()) {
-                    return common::Vec2Ned{static_cast<float>(ned->north_m),
-                                           static_cast<float>(ned->east_m)};
-                }
-            }
-        }
-        if (return_origin_valid_) {
-            return common::Vec2Ned{return_origin_x_, return_origin_y_};
-        }
-        if (!latest_flight_.has_value()) {
-            return std::nullopt;
-        }
-        const auto& flight = *latest_flight_;
-        if (!flight.home_valid || !flight.ned_ref_valid) {
-            return std::nullopt;
-        }
-        const perception::GeodeticCoordinate anchor{
-            static_cast<double>(flight.ned_ref_lat_1e7) * 1e-7,
-            static_cast<double>(flight.ned_ref_lon_1e7) * 1e-7,
-            static_cast<double>(flight.ned_ref_alt_mm) * 1e-3};
-        const perception::GeodeticCoordinate home{
-            static_cast<double>(flight.home_lat_1e7) * 1e-7,
-            static_cast<double>(flight.home_lon_1e7) * 1e-7,
-            static_cast<double>(flight.home_altitude_mm) * 1e-3};
-        const auto ned = perception::GeodeticToLocalNed(anchor, home);
-        if (!ned.has_value()) {
-            return std::nullopt;
-        }
-        return common::Vec2Ned{static_cast<float>(ned->north_m),
-                               static_cast<float>(ned->east_m)};
+        return return_home_guidance_.ResolveHorizontalTarget(
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr);
     }
 
-    /// 返航目标相对高度（m，相对起飞点/AMSL 由区域口径决定，2026-11-04）。
-    /// 默认 `return_home_.altitude_m`（5 m），但如果区域高度带上限更低，必须
-    /// 收敛到 `上限 − 0.5m`：否则飞控把设定值压在上限，垂直差永远大于
-    /// `arrival_vertical_m`，S12 会永远判不到"到达"，表现就是一直返航不降落。
-    double ReturnAltitudeM() const {
-        double altitude_m = return_home_.altitude_m;
-        if (const auto rel_max = fence_guard_.RelativeAltMaxM();
-            rel_max.has_value()) {
-            const double capped = *rel_max - kReturnAltitudeMarginM;
-            if (capped > 0.0 && altitude_m > capped) {
-                altitude_m = capped;
-            }
-        }
-        return altitude_m;
-    }
-
+    /// Home 经纬度换算局部 NED（委托 ReturnHomeGuidance）。
     std::optional<perception::LocalNedCoordinate> HomeLocalNed() const {
-        if (!latest_flight_.has_value()) {
-            return std::nullopt;
-        }
-        const auto& flight = *latest_flight_;
-        if (!flight.home_valid || !flight.ned_ref_valid ||
-            !flight.local_position_valid) {
-            return std::nullopt;
-        }
-        const perception::GeodeticCoordinate anchor{
-            static_cast<double>(flight.ned_ref_lat_1e7) * 1e-7,
-            static_cast<double>(flight.ned_ref_lon_1e7) * 1e-7,
-            static_cast<double>(flight.ned_ref_alt_mm) * 1e-3};
-        const perception::GeodeticCoordinate home{
-            static_cast<double>(flight.home_lat_1e7) * 1e-7,
-            static_cast<double>(flight.home_lon_1e7) * 1e-7,
-            static_cast<double>(flight.home_altitude_mm) * 1e-3};
-        return perception::GeodeticToLocalNed(anchor, home);
+        return ReturnHomeGuidance::HomeLocalNed(
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr);
     }
 
     /// 发布返航位置意图（低位原因码 8）。
-    /// heading_valid 时附带航向（S12 机头朝飞行方向，2026-10-29）。
-    /// S12 返航位置意图（2026-11-03）：`max_speed_mps` 交给控制器位置引导限速，
-    /// 爬升段传 `climb_rate_mps`、水平段传本拍速度剖面输出；悬停收口传 0（不推进）。
-    ///
-    /// **2026-12-03 P1-05①**：水平返航段同时下发沿指 Home 方向的水平速度前馈
-    /// （`ff_vn/ff_ve`）。背景：`return_home` 的速度剖面输出 `accel_plan_mps2`
-    /// 单步斜坡，但控制器位置引导限速还会叠加 `√(2·a·d)` 静态减速曲线并让
-    /// 引导点逐拍追赶——两层斜坡串联把有效加速度压掉近一个数量级（实飞
-    /// `0012` 5 s 才爬到 0.88 m/s）。带速度前馈后控制器走 P0-11 分支（保留硬
-    /// 速限、跳过静态减速曲线），剖面斜坡成为唯一加速度来源。爬升段与
-    /// 悬停收口仍不带前馈（垂直通道不需要，收口要停）。
-    void PublishReturnHomeIntent(float x, float y, float z, uint64_t now_ms,
-                                 bool heading_valid = false,
-                                 float heading_deg = 0.f,
-                                 float max_speed_mps = 0.f,
-                                 float ff_vn_mps = 0.f,
-                                 float ff_ve_mps = 0.f) {
+    void PublishReturnHomeIntent(const ReturnHomeIntentCommand& cmd,
+                                 uint64_t now_ms) {
         PositionIntentTarget target;
-        target.x = x;
-        target.y = y;
-        target.z = z;
+        target.x = cmd.x;
+        target.y = cmd.y;
+        target.z = cmd.z;
         target.frame_id = kFrameLocalNed;
-        target.yaw_valid = heading_valid;
-        target.yaw_deg = heading_deg;
-        target.max_speed_mps = max_speed_mps;
-        if (ff_vn_mps != 0.f || ff_ve_mps != 0.f) {
-            target.feedforward_vx_mps = ff_vn_mps;
-            target.feedforward_vy_mps = ff_ve_mps;
+        target.yaw_valid = cmd.heading_valid;
+        target.yaw_deg = cmd.heading_deg;
+        target.max_speed_mps = cmd.max_speed_mps;
+        if (cmd.ff_vn_mps != 0.f || cmd.ff_ve_mps != 0.f) {
+            target.feedforward_vx_mps = cmd.ff_vn_mps;
+            target.feedforward_vy_mps = cmd.ff_ve_mps;
             target.feedforward_valid_mask = static_cast<uint8_t>(
                 common::kVelocityValidNorth | common::kVelocityValidEast);
         }
         PublishPositionIntent(target, now_ms, kReasonReturnHome);
-    }
-
-    /// 返航速度剖面参数（return_home 节 → 纯函数配置，构造期固化）。
-    control::ReturnSpeedLawConfig ReturnSpeedConfig() const {
-        control::ReturnSpeedLawConfig law;
-        law.cruise_mps = return_home_.cruise_speed_mps;
-        law.accel_mps2 = return_home_.accel_plan_mps2;
-        law.decel_mps2 = return_home_.decel_plan_mps2;
-        law.brake_safety = return_home_.brake_safety;
-        law.final_speed_mps = return_home_.final_speed_mps;
-        law.final_zone_m = return_home_.final_zone_m;
-        law.arrival_radius_m = return_home_.arrival_radius_m;
-        return law;
-    }
-
-    /// 推进一拍返航速度剖面（2026-11-12）。
-    ///
-    /// 调用前提：S12 水平段且局部位置/返航目标已可用（调用方保证，进入本函数
-    /// 前已做过分支判定）。输入全部取实时测量：`remaining_m` 为到返航水平目标
-    /// 的剩余距离，`ground_speed_mps` 为 PX4 实测水平地速。用实测值而非上一拍
-    /// 指令的原因：
-    ///   - 起步段（目标未运动/已掉落，飞机已被追停到 0）必须靠实测 0 才能
-    ///     生成加速斜坡；按指令积分会让剖面"以为自己在巡航"，永远不加速；
-    ///   - 超速进入（始终追不上目标转返航，飞机可能 6~10 m/s）必须靠实测
-    ///     才能生成减速斜坡，否则指令一直高于实际、退不回来。
-    float UpdateReturnSpeed(float remaining_m, float ground_speed_mps,
-                            uint64_t now_ms) {
-        control::ReturnSpeedInput input;
-        input.valid = true;
-        input.remaining_m = static_cast<double>(remaining_m);
-        input.ground_speed_mps = static_cast<double>(ground_speed_mps);
-        double dt_s = static_cast<double>(kDecisionPeriod.count()) / 1000.0;
-        if (return_speed_last_ms_ != 0 && now_ms > return_speed_last_ms_) {
-            dt_s = static_cast<double>(now_ms - return_speed_last_ms_) / 1000.0;
-            // 节拍异常（调度抖动/系统卡顿）时钳住 dt：过大的 dt 会让斜坡
-            // 一步跨到顶速，过小会让斜坡停滞。
-            dt_s = std::clamp(dt_s, 0.02, 0.5);
-        }
-        return_speed_last_ms_ = now_ms;
-        input.dt_s = dt_s;
-        const control::ReturnSpeedOutput out =
-            control::ComputeReturnSpeed(ReturnSpeedConfig(), input,
-                                        return_speed_state_);
-        // brake_limited 只用于诊断（phase=brake 已能表达），不额外存一份状态。
-        return_speed_phase_ = out.valid ? out.phase : control::ReturnSpeedPhase::kIdle;
-        return out.valid ? static_cast<float>(out.speed_mps) : 0.f;
-    }
-
-    /// 返航航向（机头朝飞行方向）：方位角 = atan2(东, 北)，按
-    /// return_home.heading_rate_limit_dps / heading_accel_limit_dps2 做二阶限幅，
-    /// 角度走最短路径（±180°）。距离 <1m 不改航向（避免终点抖动）。
-    /// heading_mode=0 返回 0 且由调用方保持 heading_valid=false（PX4 保持原机头）。
-    float ReturnHeadingToward(float from_x, float from_y, float to_x, float to_y,
-                              uint64_t now_ms) {
-        const double north = static_cast<double>(to_x) - static_cast<double>(from_x);
-        const double east = static_cast<double>(to_y) - static_cast<double>(from_y);
-        if (std::hypot(north, east) < 1.0) {
-            return static_cast<float>(return_heading_cmd_deg_);
-        }
-        const double bearing_deg = std::atan2(east, north) * kRadToDeg;
-        double dt_s = 0.0;
-        if (return_heading_last_ms_ != 0 && now_ms > return_heading_last_ms_) {
-            dt_s = static_cast<double>(now_ms - return_heading_last_ms_) / 1000.0;
-        }
-        return_heading_last_ms_ = now_ms;
-        if (dt_s <= 0.0) {
-            // 首拍直接对齐方位角：返航起点即可见机头朝向，不从 0° 慢慢转。
-            return_heading_cmd_deg_ = bearing_deg;
-            return_heading_rate_dps_ = 0.0;
-        } else {
-            // 最短角差（-180~180）+ 角速度限幅 + 角加速度限幅。
-            const double delta =
-                std::fmod(bearing_deg - return_heading_cmd_deg_ + 540.0, 360.0) -
-                180.0;
-            const double desired_rate = control::Clamp(
-                delta / dt_s, -return_home_.heading_rate_limit_dps,
-                return_home_.heading_rate_limit_dps);
-            const double max_dv = return_home_.heading_accel_limit_dps2 * dt_s;
-            return_heading_rate_dps_ =
-                control::Clamp(desired_rate, return_heading_rate_dps_ - max_dv,
-                               return_heading_rate_dps_ + max_dv);
-            return_heading_cmd_deg_ =
-                std::fmod(return_heading_cmd_deg_ +
-                              return_heading_rate_dps_ * dt_s + 540.0,
-                          360.0) -
-                180.0;
-        }
-        return static_cast<float>(return_heading_cmd_deg_);
     }
 
     /// 单发拦截完成：S10 动作已入队（`Triggered()`，不等 ACK）→ S11 → S12。
@@ -5251,8 +5019,7 @@ private:
         }
     }
 
-    /// S12 返航：低于 5m 先原地爬升，再位置设定值飞 Home；到达后进 S13。
-    /// PX4 离开 Offboard（failsafe/人工）→ 停止争控，转 S13 仅监控降落。
+    /// S12 返航（委托独立模块 ReturnHomeGuidance）。
     void EvaluateReturnHome(uint64_t now_ms) {
         if (!return_home_.enabled ||
             CurrentState() != common::MissionState::kReturnHome) {
@@ -5261,261 +5028,21 @@ private:
         if (!latest_flight_.has_value()) {
             return;
         }
-        const auto& flight = *latest_flight_;
-        // 进入返航前 PX4 已自行落地并上锁（例如 S5 无目标停发后 PX4 RTL
-        // 完成，模式又恢复为 Offboard）：不再发返航设定值，直接交 S13 收口。
-        // 否则 S12 会对着已落地/已上锁的飞机持续发位置目标并卡到返航超时。
-        if (flight.landed_state_valid && flight.landed && !flight.armed) {
-            SPDLOG_INFO("返航前 PX4 已落地并上锁，直接进入降落收口");
-            TransitionTo(common::MissionState::kLanding,
-                         "返航前已落地/上锁");
-            return;
-        }
-        if (flight.flight_mode != kPx4FlightMainModeOffboard ||
-            flight.flight_sub_mode != kPx4FlightSubModeOffboard) {
+        ReturnHomeStepInput input;
+        input.flight = &(*latest_flight_);
+        input.fence_rel_alt_max_m = fence_guard_.RelativeAltMaxM();
+        input.now_ms = now_ms;
+        const ReturnHomeStepDecision decision =
+            return_home_guidance_.Step(input);
+        if (decision.px4_takeover) {
             return_px4_takeover_ = true;
-            SPDLOG_WARN("返航中 PX4 已离开 Offboard（mode={}/{}），停止返航设定值",
-                        flight.flight_mode, flight.flight_sub_mode);
-            TransitionTo(common::MissionState::kLanding, "PX4 接管返航/降落");
-            return;
         }
-        if (!flight.local_position_valid) {
-            if (!return_home_wait_logged_) {
-                SPDLOG_WARN("返航等待 PX4 局部位置有效");
-                return_home_wait_logged_ = true;
-            }
-            return;
+        if (decision.has_intent) {
+            PublishReturnHomeIntent(decision.intent, now_ms);
         }
-        // 返航不设总时长上限（2026-11-04 用户裁决）：用"从进 S12 起的绝对时长"
-        // 猜"飞不飞得到"必然误判——现场 128m、限速 1.5m/s 需要 85s，旧 60s
-        // 超时一到就原地悬停。返航一直飞到"到达判据"成立为止；卡住与否改用
-        // 长度无关的停滞诊断（见下方 horizontal_m 段），只 WARN 不中止。
-        const auto home_xy = ReturnHorizontalTarget();
-        if (!home_xy.has_value()) {
-            if (!return_home_wait_logged_) {
-                SPDLOG_WARN("返航等待起飞原点/Home/EKF 锚点有效（无局部返航基准）");
-                return_home_wait_logged_ = true;
-            }
-            // 无基准时原地悬停，不盲目返航。**仍要限速**：目标=当前位置本身
-            // 不推进，但 max_speed_mps=0 在控制器语义里是"回退硬上限 10m/s"，
-            // 一旦分支行为变动就会按 10m/s 跑（2026-11-12 收口为 cruise）。
-            PublishReturnHomeIntent(flight.local_x_m, flight.local_y_m,
-                                    flight.local_z_m, now_ms, false, 0.f,
-                                    static_cast<float>(return_home_.cruise_speed_mps));
-            return;
-        }
-        // 返航高度基准（2026-11-04）：优先与围栏/65011 同口径的 EKF 差分，
-        // 不再用 Home 的 GNSS 绝对海拔（现场会漂 18~38 m）；仅有 Home 基准的
-        // 老装配（无 HOME_POSITION.z / 起飞快照）退回 Home 换算，保持旧行为。
-        double base_z = 0.0;
-        bool altitude_known = false;
-        // 2026-12-14：高度基准统一走 RelativeAltitudeBaseZ（Px4Link 已随锚点海拔变化
-        // 同步平移 takeoff_ref_local_z_m），不再在锚点稍有变化时切换公式造成目标台阶。
-        if (const auto ekf_base = common::RelativeAltitudeBaseZ(flight);
-                   ekf_base.has_value()) {
-            base_z = *ekf_base;
-            altitude_known = true;
-        } else if (const auto home = HomeLocalNed(); home.has_value()) {
-            base_z = home->down_m;
-            altitude_known = true;
-        }
-        if (!altitude_known) {
-            if (!return_home_wait_logged_) {
-                SPDLOG_WARN("返航等待相对高度基准（HOME_POSITION/起飞快照/Home）");
-                return_home_wait_logged_ = true;
-            }
-            // 同上：无高度基准也只做水平悬停等待，但仍按 cruise 限速，
-            // 避免 max_speed_mps=0 落回控制器硬上限（2026-11-12）。
-            PublishReturnHomeIntent(flight.local_x_m, flight.local_y_m,
-                                    flight.local_z_m, now_ms, false, 0.f,
-                                    static_cast<float>(return_home_.cruise_speed_mps));
-            return;
-        }
-
-        // 返航高度：低于目标高度（默认 5m，受区域上限约束）先原地爬升；
-        // 已达到则保持当前高度。
-        const double return_altitude_m = ReturnAltitudeM();
-        if (return_altitude_m < return_home_.altitude_m &&
-            !return_altitude_clamped_) {
-            return_altitude_clamped_ = true;
-            SPDLOG_WARN("返航高度受区域高度带上限约束: {:.1f}m -> {:.1f}m"
-                        "（否则飞控钳制后垂直差永远超限、无法判到达）",
-                        return_home_.altitude_m, return_altitude_m);
-        }
-        const double relative_alt_m =
-            base_z - static_cast<double>(flight.local_z_m);
-        // 2026-12-03 P2-2：巡航高度**锁定**。
-        // 旧实现每拍把 `target_z` 取成当前 `local_z_m`（"已够高就保持当前高度"），
-        // 于是水平巡航段垂直误差恒为 0，垂直通道完全没有参考——风扰/前馈把高度
-        // 抬高一点就再也不会被拉回，高度单调上漂（棘轮），且永远不触发爬升分支。
-        // 现在：爬升段目标仍是 `base_z - return_altitude_m`；一旦到达并转入水平
-        // 巡航，就把当时的目标高度锁进 `return_cruise_z_`，整段水平返航按它修正。
-        double target_z = static_cast<double>(flight.local_z_m);
-        if (relative_alt_m < return_altitude_m) {
-            target_z = base_z - return_altitude_m;
-            // 重新进入爬升（高度掉回门限下）：作废锁定，爬完再定。
-            return_cruise_z_.reset();
-        } else {
-            return_climb_phase_ = false;
-            if (!return_cruise_z_.has_value()) {
-                return_cruise_z_ = target_z;
-                SPDLOG_INFO("返航巡航高度锁定: local_z={:.2f}m（相对起飞点 "
-                            "{:.1f}m），水平段按该高度保持",
-                            target_z, relative_alt_m);
-            }
-            target_z = *return_cruise_z_;
-        }
-        if (return_climb_phase_) {
-            const bool climbed =
-                std::fabs(static_cast<double>(flight.local_z_m) - target_z) <=
-                    return_home_.arrival_vertical_m &&
-                std::fabs(static_cast<double>(flight.vz_mps)) <=
-                    return_home_.arrival_speed_mps;
-            if (climbed) {
-                return_climb_phase_ = false;
-                SPDLOG_INFO("返航爬升完成（相对起飞点 {:.1f}m），开始水平返航",
-                            return_altitude_m);
-            }
-        }
-        const double target_x = return_climb_phase_
-                                    ? static_cast<double>(flight.local_x_m)
-                                    : static_cast<double>(home_xy->north_m);
-        const double target_y = return_climb_phase_
-                                    ? static_cast<double>(flight.local_y_m)
-                                    : static_cast<double>(home_xy->east_m);
-        // 返航航向（机头朝飞行方向，2026-10-29）：只在水平返航段生效；
-        // 爬升段（水平目标=当前位置）与 heading_mode=0 不指定航向。
-        const bool heading_valid = !return_climb_phase_ &&
-                                   return_home_.heading_mode != 0U;
-        const float heading_deg =
-            heading_valid
-                ? ReturnHeadingToward(flight.local_x_m, flight.local_y_m,
-                                      static_cast<float>(target_x),
-                                      static_cast<float>(target_y), now_ms)
-                : 0.f;
-        // 返航速度指令（2026-11-12）：爬升段用 climb_rate_mps（垂直通道，
-        // 水平目标=当前位置不推进）；水平段走速度剖面——起步加速、超速减速、
-        // 末端制动包络与低速档，全部由 return_speed_law 纯函数给出。
-        float return_speed_mps = static_cast<float>(return_home_.climb_rate_mps);
-        // 指向 Home 的水平单位向量与剩余距离（水平返航段用于速度前馈）。
-        double home_dir_n = 0.0;
-        double home_dir_e = 0.0;
-        bool use_return_ff = false;
-        if (!return_climb_phase_) {
-            const double dx_home = static_cast<double>(home_xy->north_m) -
-                                   static_cast<double>(flight.local_x_m);
-            const double dy_home = static_cast<double>(home_xy->east_m) -
-                                   static_cast<double>(flight.local_y_m);
-            const double remaining_m = std::hypot(dx_home, dy_home);
-            if (remaining_m > 1e-3) {
-                home_dir_n = dx_home / remaining_m;
-                home_dir_e = dy_home / remaining_m;
-            }
-            // 2026-12-03 P1-05：向速度剖面传入沿指向 Home 方向的有符号投影速率
-            // （背离 Home 时按 0 计），避免高速背离 Home 转返航时把背离速率当成返航初速。
-            const double vx = std::isfinite(flight.vx_mps)
-                                  ? static_cast<double>(flight.vx_mps)
-                                  : 0.0;
-            const double vy = std::isfinite(flight.vy_mps)
-                                  ? static_cast<double>(flight.vy_mps)
-                                  : 0.0;
-            const double closing_speed_mps =
-                remaining_m > 1e-3
-                    ? std::max(0.0, (vx * dx_home + vy * dy_home) / remaining_m)
-                    : 0.0;
-            return_speed_mps = UpdateReturnSpeed(
-                static_cast<float>(remaining_m),
-                static_cast<float>(closing_speed_mps), now_ms);
-            // 2026-12-10（实飞 0021 过冲修复）：仅在到达半径之外下发朝 Home 速度前馈；
-            // 进入 arrival_radius_m 后撤掉水平前馈，交由控制器静态终端减速曲线与
-            // PX4 位置环无超调刹停，避免 kReturnSpeedMinCapMps/过冲回摆引发 180° 前馈震荡。
-            use_return_ff = remaining_m > return_home_.arrival_radius_m;
-        }
-        // P1-05①：到达半径外的水平返航段把剖面速率作为沿指 Home 方向的速度前馈下发；
-        // 爬升段/到达半径内/无方向时保持 0（不带前馈）。
-        const float ff_vn_mps =
-            use_return_ff ? static_cast<float>(return_speed_mps * home_dir_n)
-                          : 0.f;
-        const float ff_ve_mps =
-            use_return_ff ? static_cast<float>(return_speed_mps * home_dir_e)
-                          : 0.f;
-        PublishReturnHomeIntent(static_cast<float>(target_x),
-                                static_cast<float>(target_y),
-                                static_cast<float>(target_z), now_ms,
-                                heading_valid, heading_deg, return_speed_mps,
-                                ff_vn_mps, ff_ve_mps);
-
-        if (return_climb_phase_) {
-            return;
-        }
-        const double horizontal_m = std::hypot(
-            static_cast<double>(home_xy->north_m) -
-                static_cast<double>(flight.local_x_m),
-            static_cast<double>(home_xy->east_m) -
-                static_cast<double>(flight.local_y_m));
-
-        // 停滞诊断（只告警，不中止）：距离连续 `return_home_.timeout` 没有缩短
-        // kReturnStallProgressM 以上，说明"没在靠近"，排查风/围栏钳制/遥控接管，
-        // 但返航照常继续——程序和 PX4 都可能在正常工作。
-        if (horizontal_m + kReturnStallProgressM < return_best_distance_m_) {
-            return_best_distance_m_ = horizontal_m;
-            return_progress_ms_ = now_ms;
-        } else if (return_progress_ms_ != 0 && now_ms >= return_progress_ms_) {
-            const uint64_t stalled_ms = now_ms - return_progress_ms_;
-            // `return_home.timeout_ms` 语义已改为“停滞告警间隔”（2026-11-04，
-            // 不再用于中止返航），默认 60s。
-            const uint64_t warn_interval =
-                static_cast<uint64_t>(return_home_.timeout.count());
-            if (stalled_ms >= warn_interval &&
-                (return_stall_warned_ms_ == 0 ||
-                 now_ms - return_stall_warned_ms_ >= warn_interval)) {
-                return_stall_warned_ms_ = now_ms;
-                SPDLOG_WARN("返航停滞: {:.1f}s 未靠近返航目标（距目标 {:.1f}m，"
-                            "检查逆风/区域钳制/遥控接管），继续返航",
-                            static_cast<double>(stalled_ms) / 1000.0,
-                            horizontal_m);
-            }
-        }
-
-        const double vertical_m =
-            std::fabs(target_z - static_cast<double>(flight.local_z_m));
-        const double horizontal_speed_mps =
-            std::hypot(static_cast<double>(flight.vx_mps),
-                       static_cast<double>(flight.vy_mps));
-        // 返航速度摘要（2026-11-11，1Hz）：给出"距目标/地速/指令上限"三件套，
-        // 现场核对"返航是不是太慢"时不必再从两个状态跳变时刻反推平均值。
-        // 2026-11-12：补速度剖面分级（accel/cruise/decel/brake/final），
-        // 用于核对"起步加速/超速回落/末端制动"是否按预期推进。
-        if (now_ms - return_diag_last_ms_ >= 1000) {
-            return_diag_last_ms_ = now_ms;
-            const double command_mps =
-                return_climb_phase_ ? return_home_.climb_rate_mps
-                                    : static_cast<double>(return_speed_mps);
-            SPDLOG_INFO(
-                "S12 返航摘要: 距目标={:.1f}m 垂直差={:.2f}m 地速={:.2f}m/s "
-                "指令上限={:.2f}m/s 剖面={} 爬升段={} 相对高度={:.1f}m",
-                horizontal_m, vertical_m, horizontal_speed_mps, command_mps,
-                control::ReturnSpeedPhaseName(return_speed_phase_),
-                return_climb_phase_ ? "是" : "否", relative_alt_m);
-        }
-        const bool inside = horizontal_m <= return_home_.arrival_radius_m &&
-                            vertical_m <= return_home_.arrival_vertical_m &&
-                            horizontal_speed_mps <= return_home_.arrival_speed_mps;
-        if (!inside) {
-            arrival_stable_since_ms_ = 0;
-            return;
-        }
-        if (arrival_stable_since_ms_ == 0) {
-            arrival_stable_since_ms_ = now_ms;
-        }
-        const uint64_t arrival_held_ms =
-            now_ms >= arrival_stable_since_ms_
-                ? now_ms - arrival_stable_since_ms_
-                : 0;
-        if (arrival_held_ms >=
-            static_cast<uint64_t>(return_home_.arrival_hold.count())) {
+        if (decision.outcome == ReturnHomeOutcome::kEnterLanding) {
             TransitionTo(common::MissionState::kLanding,
-                         "到达 Home 附近，进入降落");
+                         decision.transition_reason);
         }
     }
 
@@ -5632,26 +5159,9 @@ private:
             ++transition_count_;
             // 拦截后返航/降落段入口状态初始化（S11~S14，2026-10-19）。
             if (next_state == common::MissionState::kReturnHome) {
-                return_climb_phase_ = true;
-                return_cruise_z_.reset();  // P2-2：每轮返航重新锁巡航高度
                 return_px4_takeover_ = false;
-                return_home_wait_logged_ = false;
-                return_best_distance_m_ = std::numeric_limits<double>::max();
-                return_progress_ms_ = 0;
-                return_stall_warned_ms_ = 0;
-                return_diag_last_ms_ = 0;
-                return_altitude_clamped_ = false;
-                arrival_stable_since_ms_ = 0;
-                // 返航速度剖面复位（2026-11-12）：本轮返航从当前实测地速
-                // 重新起步（可能是 0=目标未动，也可能高于巡航=追不上转返航）。
-                control::ResetReturnSpeedState(return_speed_state_);
-                return_speed_last_ms_ = 0;
-                return_speed_phase_ = control::ReturnSpeedPhase::kIdle;
-                SPDLOG_INFO("返航开始: 水平目标={}（起飞原点优先，Home 经纬度仅兜底），"
-                            "高度基准=EKF 差分，返航高度 {:.1f}m，到达半径 {:.1f}m，"
-                            "不设总时长上限",
-                            return_origin_valid_ ? "起飞原点" : "Home 经纬度",
-                            ReturnAltitudeM(), return_home_.arrival_radius_m);
+                return_home_guidance_.EnterReturn(
+                    fence_guard_.RelativeAltMaxM());
             } else if (next_state == common::MissionState::kLanding) {
                 landing_supervisor_.Enter(now_ms, command_sender_ != nullptr,
                                           return_px4_takeover_);
@@ -5872,14 +5382,6 @@ private:
     const config::FenceConfig fence_;
     FenceGuard fence_guard_;
     uint64_t mission_command_ack_count_ = 0;  ///< 65021 回执累计（节流日志用）
-    // 返航航向（S12 机头朝飞行方向）：二阶限幅状态。
-    double return_heading_cmd_deg_ = 0.0;
-    double return_heading_rate_dps_ = 0.0;
-    uint64_t return_heading_last_ms_ = 0;
-    // 返航速度剖面（2026-11-12）：分段恒定加速度，覆盖起步加速/超速减速/末端制动。
-    control::ReturnSpeedState return_speed_state_;
-    uint64_t return_speed_last_ms_ = 0;
-    control::ReturnSpeedPhase return_speed_phase_ = control::ReturnSpeedPhase::kIdle;
     /// 贴边保持（2026-11-12）：目标跑出区域后，S5/S6 引导点被围栏挡住时，
     /// 改为"贴边保持 + 告警"，不中止任务；目标回到区域内足够远才解除。
     bool guide_edge_hold_ = false;
@@ -6042,22 +5544,8 @@ private:
     MissionAssignmentTracker assignment_tracker_;
     /// 自动起飞与爬升时序独立模块（S3/S4）。
     TakeoffSupervisor takeoff_supervisor_;
-    /// 本次任务的起飞原点（局部 NED，S3 接受分配时记录，2026-11-04）。
-    /// 返航水平目标优先用它：PX4 Home 的经纬度会随 GPS 漂移（现场 5~16 m），
-    /// 用 Home 经纬度换算会让返航点偏离真实起飞点（表现为“飞过起飞点再拐弯、
-    /// 落到坡上”）。`ReturnHorizontalTarget()` 在无原点（人工返航未走分配）时
-    /// 退回 Home 换算。
-    bool return_origin_valid_ = false;
-    float return_origin_x_ = 0.f;
-    float return_origin_y_ = 0.f;
-    float return_origin_z_ = 0.f;
-    /// 起飞时刻锁定的物理起飞点 WGS84 与对应 EKF 投影锚点（2026-12-10）：
-    /// 仅在 GPS_GLOBAL_ORIGIN 变更或估计器悬停自愈返航时用于按新锚点重投影。
-    std::optional<perception::GeodeticCoordinate> return_origin_wgs84_;
-    bool return_origin_ref_valid_ = false;
-    int32_t return_origin_ref_lat_1e7_ = 0;
-    int32_t return_origin_ref_lon_1e7_ = 0;
-    bool return_use_wgs84_reproject_ = false;
+    /// S12 返航制导与起飞原点锚定独立模块。
+    ReturnHomeGuidance return_home_guidance_;
     /// 起飞中止后 PX4 状态不确定（断连/离地状态不明）：per-boot 锁存，
     /// availability=unavailable 且新分配回 not_ready，直到 Start() 复位。
     bool takeoff_unavailable_latched_ = false;
@@ -6088,29 +5576,7 @@ private:
     bool interception_fired_ = false;       ///< 单发触发命令已入队（S10→S11 依据）
     /// 空中控制任务曾观测到 armed + Offboard（用于区分实飞与纯测试钩子，2026-12-03 P0-7）。
     bool airborne_offboard_observed_ = false;
-    bool return_climb_phase_ = true;        ///< S12：先爬升到 5m（若不足）
-    /// S12 水平巡航段锁定的目标高度（局部 NED，m）。首次转入水平巡航时定住，
-    /// 整段按它修正，避免"目标=当前高度"造成的高度棘轮漂移（2026-12-03 P2-2）。
-    /// 掉回爬升门限下时作废重锁。
-    std::optional<double> return_cruise_z_;
-    bool return_px4_takeover_ = false;      ///< S12 中 PX4 离开 Offboard（停止争控）
-    bool return_home_wait_logged_ = false;  ///< Home/锚点无效告警已打印
-    /// 返航停滞诊断（2026-11-04）：只告警不中止。
-    /// 总时长超时已删除——用"从进 S12 起的绝对时长"猜"飞不飞得到"必然误判
-    /// （现场 128m/1.5m/s 需 85s，给了 60s 就原地悬停）。改为看"有没有靠近"：
-    /// 到返航目标的距离连续 `return_home_.timeout` 没有缩短 kReturnStallProgressM
-    /// 以上就 WARN 一次（提示风/围栏钳制/遥控接管），返航继续。
-    static constexpr double kReturnStallProgressM = 0.3;
-    /// 返航高度相对区域上限的安全余量（m）。
-    static constexpr double kReturnAltitudeMarginM = 0.5;
-    double return_best_distance_m_ = std::numeric_limits<double>::max();
-    uint64_t return_progress_ms_ = 0;       ///< 最近一次"靠近"的时刻
-    uint64_t return_stall_warned_ms_ = 0;   ///< 最近一次停滞告警时刻（节流）
-    /// S12 返航速度摘要 1Hz 节流（2026-11-11）：返航段此前没有周期日志，
-    /// 只能靠"进入 S12 / 到达"两个时刻反推平均速度，无法核对配置上限与实际地速。
-    uint64_t return_diag_last_ms_ = 0;
-    bool return_altitude_clamped_ = false;  ///< 返航高度被区域上限压低的告警已打印
-    uint64_t arrival_stable_since_ms_ = 0;  ///< 到达判据连续成立起点
+    bool return_px4_takeover_ = false;      ///< 空中/S12 中 PX4 离开 Offboard（停止争控）
     bool mission_end_logged_ = false;       ///< S14 结束日志只打一次
     uint64_t handover_diag_last_ms_ = 0;           ///< 1Hz S5→S6 交接门禁诊断节流
     uint64_t s7_diag_last_ms_ = 0;                 ///< 1Hz S7 视觉跟踪摘要节流
