@@ -108,7 +108,7 @@
         "cruise_speed_mps": 4.0
     },
     "landing": {
-        "_comment": "2026-12-23 分层降落：返航到位后 ≤5m 直接切 PX4 AUTO.LAND(4/6)；>5m 锁当前 XY 与航向纯垂直下降，7m→5m 线性减速（1.0→0.25m/s）后切 AUTO.LAND。",
+        "_comment": "2026-12-23 分层降落：S12 先精准收敛到 Home 点（0.30m/0.20m/s/500ms），交 S13 后沿 Home 经纬度垂直线下降；≤5m 且水平偏差≤0.40m 直接切 PX4 AUTO.LAND(4/6)，>5m 先归位到 Home 垂直线再纯垂直下降，7m→5m 线性减速（1.0→0.25m/s）后切 AUTO.LAND。",
         "enabled": true,
         "descend_target_ag_m": 5.0
     },

@@ -845,9 +845,9 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_TRUE(config.return_home.enabled);
     EXPECT_DOUBLE_EQ(config.return_home.altitude_m, 5.0);
     EXPECT_DOUBLE_EQ(config.return_home.final_zone_m, 0.0);
-    EXPECT_DOUBLE_EQ(config.return_home.arrival_radius_m, 1.0);
-    EXPECT_DOUBLE_EQ(config.return_home.arrival_speed_mps, 0.3);
-    EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(400));
+    EXPECT_DOUBLE_EQ(config.return_home.arrival_radius_m, 0.30);
+    EXPECT_DOUBLE_EQ(config.return_home.arrival_speed_mps, 0.20);
+    EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(500));
     EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 2.1);
     EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
@@ -1450,7 +1450,7 @@ TEST(ConfigTest, LandingDefaultsAndParse) {
     EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_zone_m, 7.0);
     EXPECT_DOUBLE_EQ(defaults.landing.handover_alt_tolerance_m, 0.15);
     EXPECT_DOUBLE_EQ(defaults.landing.handover_vz_mps, 0.3);
-    EXPECT_DOUBLE_EQ(defaults.landing.handover_horizontal_m, 1.0);
+    EXPECT_DOUBLE_EQ(defaults.landing.handover_horizontal_m, 0.40);
     EXPECT_EQ(defaults.landing.handover_hold.count(), 200);
     EXPECT_EQ(defaults.landing.descent_timeout.count(), 120000);
     std::filesystem::remove(baseline_path);

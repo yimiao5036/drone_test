@@ -1938,14 +1938,14 @@ TEST(MissionStateMachineTest, InterceptionFiresThenReturnsHomeAndLands) {
     EXPECT_FLOAT_EQ(return_intent->feedforward_vz_mps, 0.0f)
         << "返航不得叠加垂直速度前馈";
 
-    // 到达 Home 附近并稳定 300ms → S13。2026-11-17 起 S13 是两段（P2）：
-    // 先进 S13a 机载下降（reason 12），到 1.2m 交段判据保持 500ms 后才发
-    // AUTO.LAND（176，4/6）。两段细节由 Landing_* 用例覆盖，这里只验证
-    // "拦截→返航→两段降落→上锁"整链不断。
+    // 精准到达 Home 点（0.20m ≤ 0.30m 到点半径、地速 0）并稳定 300ms → S13。
+    // S13 在 Home 点正上方垂直下降（reason 12），到 5m 交接高度且垂速收敛后
+    // 发 AUTO.LAND（176，4/6）。两段细节由 Landing_* 用例覆盖，这里只验证
+    // "拦截→返航→Home 点垂直降落→上锁"整链不断。
     for (int round = 0; round < 8; ++round) {
         ASSERT_TRUE(flight_topic.Publish(
             std::make_shared<const common::FlightStateSnapshot>(
-                MakeReturnHomeFlight(0.5f, 0.0f, -10.0f))).accepted);
+                MakeReturnHomeFlight(0.2f, 0.0f, -10.0f))).accepted);
         std::this_thread::sleep_for(80ms);
     }
     ASSERT_TRUE(WaitForState(status_subscription,
@@ -2360,8 +2360,9 @@ std::optional<common::ControlIntent> WaitForLandingIntentIf(
     return std::nullopt;
 }
 
-// 正常路径（2026-12-23 分层降落）：高于 5m 时锁当前 XY/航向纯垂直下降，
-// ≥7m 主降速 1.0m/s → 7m→5m 线性减速到 0.25m/s → 到达 5.0m 且垂速平稳保持 200ms → 发 AUTO.LAND（4/6）。
+// 正常路径（2026-12-23 分层降落）：S12 先精准到达 Home 点，S13 在 Home 点正上方
+// 纯垂直下降；≥7m 主降速 1.0m/s → 7m→5m 线性减速到 0.25m/s → 到达 5.0m、水平在
+// Home 允许半径 0.40m 内且垂速平稳保持 200ms → 发 AUTO.LAND（4/6）。
 TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     common::Topic<common::GroundStationTarget> ground_topic;
     common::Topic<common::FlightStateSnapshot> flight_topic;
@@ -2375,8 +2376,8 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     ASSERT_TRUE(machine.Start());
     ASSERT_TRUE(WaitForSelfCheck(machine));
 
-    // 相对高度 10m ≥ 7.0m 减速起点 → 主降速 1.0 m/s，锁当前 XY(0.4, -0.2) 与航向。
-    auto high_flight = MakeReturnHomeFlight(0.4f, -0.2f, -10.f);
+    // 相对高度 10m ≥ 7.0m 减速起点 → 主降速 1.0 m/s，目标为 Home 点(0,0) 并锁航向。
+    auto high_flight = MakeReturnHomeFlight(0.10f, -0.05f, -10.f);
     high_flight.attitude_valid = true;
     high_flight.yaw_rad = 0.5f;
     ASSERT_TRUE(flight_topic.Publish(
@@ -2391,8 +2392,9 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
             return std::fabs(intent.max_speed_mps - 1.0f) < 0.02f;
         });
     ASSERT_TRUE(fast_intent.has_value()) << "S13a 应发布主降速档下降意图(1.0m/s)";
-    EXPECT_NEAR(fast_intent->target_x, 0.4f, 0.05f) << "应锁存进入时水平位置而非拉回旧Home";
-    EXPECT_NEAR(fast_intent->target_y, -0.2f, 0.05f);
+    EXPECT_NEAR(fast_intent->target_x, 0.0f, 0.05f)
+        << "S13 水平目标必须是 Home 点(0,0)，不得停在进入时刻的偏移位置";
+    EXPECT_NEAR(fast_intent->target_y, 0.0f, 0.05f);
     EXPECT_NEAR(fast_intent->target_z, -5.0f, 0.05f);  // base_z(0) - 5.0
     EXPECT_EQ(fast_intent->feedforward_valid_mask, 0U) << "垂直下降不叠前馈";
     EXPECT_TRUE(fast_intent->yaw_valid) << "垂直下降必须锁定当前航向";
@@ -2401,7 +2403,7 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     EXPECT_EQ(CountCommands(sender, 176U), 0U) << "未到交段高度不得发 AUTO.LAND";
 
     // 相对高度 6.0m（7.0→5.0m 线性减速带中点）→ 限速线性降到 0.625 m/s。
-    auto mid_flight = MakeReturnHomeFlight(0.4f, -0.2f, -6.0f);
+    auto mid_flight = MakeReturnHomeFlight(0.10f, -0.05f, -6.0f);
     mid_flight.attitude_valid = true;
     mid_flight.yaw_rad = 0.5f;
     ASSERT_TRUE(flight_topic.Publish(
@@ -2415,11 +2417,11 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
     ASSERT_TRUE(mid_intent.has_value()) << "进入 7m→5m 减速带应线性降速至 0.625m/s";
     EXPECT_NEAR(mid_intent->target_z, -5.0f, 0.05f);
 
-    // 到达交接高度（5.0m）+ 垂速 0 + 水平贴近锁存点，保持 ≥200ms → 发 AUTO.LAND。
+    // 到达交接高度（5.0m）+ 垂速 0 + 水平在 Home 允许半径 0.40m 内，保持 ≥200ms → 发 AUTO.LAND。
     for (int round = 0; round < 10; ++round) {
         ASSERT_TRUE(flight_topic.Publish(
             std::make_shared<const common::FlightStateSnapshot>(
-                MakeReturnHomeFlight(0.4f, -0.2f, -5.0f))).accepted);
+                MakeReturnHomeFlight(0.10f, -0.05f, -5.0f))).accepted);
         std::this_thread::sleep_for(80ms);
     }
     ASSERT_TRUE(WaitForCommand(sender, 176U, 3000ms)) << "交段判据满足应发 AUTO.LAND";
@@ -2438,7 +2440,7 @@ TEST(MissionStateMachineTest, Landing_DescentReachesHandover) {
 
     // PX4 确认接管（4/6）后落地 → 落地上锁收口（S14）。
     ASSERT_TRUE(flight_topic.Publish(std::make_shared<const common::FlightStateSnapshot>(
-                                         MakeReturnHomeFlight(0.4f, -0.2f, 0.f, 0, 0, 0,
+                                         MakeReturnHomeFlight(0.10f, -0.05f, 0.f, 0, 0, 0,
                                                               /*armed=*/false,
                                                               /*landed=*/true, 4, 6)))
                     .accepted);
@@ -10182,12 +10184,13 @@ TEST(MissionStateMachineTest, EstimatorGuard_DefaultBaroMismatchDoesNotFreezeMis
     machine.Stop();
 }
 
-// 回归测试（2026-12-23 分层纯垂直降落）：
-// 进入 S13a（8.0m > 5.0m）时，即使机身当前坐标 (0.8, -0.4) 偏离旧 Home(0, 0)，
-// 也一次性锁存当前 XY 与当前航向纯垂直下降（绝不斜降拉向旧 Home 导致横向漂移），
-// 并在 7m→5m 线性减速到 0.25m/s、垂速收敛后切 PX4 AUTO.LAND(4/6)。
+// 回归测试（2026-12-23 精准到 Home 点再垂直降落）：
+// 1) S13a 水平目标始终是 Home 点 (0, 0)（同一物理 Home 经当前锚点换算），不再锁存
+//    进入时刻的当前位置；2) 水平偏离 Home 超过 handover_horizontal_m(0.40m) 时先保持
+//    当前高度慢速归位，归位后才开始纯垂直下降；3) 下降中航向保持进入时锁存值；
+// 4) 到 5m 且水平在 Home 允许半径内、垂速收敛后切 PX4 AUTO.LAND(4/6)。
 TEST(MissionStateMachineTest,
-     Landing_S13aLocksCurrentXyAndYawPureVerticalNoDrift) {
+     Landing_S13aDescendsOnHomeVerticalLineAndCentersBeforeDescending) {
     auto config = MakeLandingDescentTestConfig();
     config.radar.enabled = false;
     common::Topic<common::GroundStationTarget> ground_topic;
@@ -10214,32 +10217,57 @@ TEST(MissionStateMachineTest,
     std::this_thread::sleep_for(120ms);
     machine.ForceStateForTest(common::MissionState::kLanding);
 
-    bool saw_locked = false;
-    const auto lock_deadline = std::chrono::steady_clock::now() + 1500ms;
-    while (std::chrono::steady_clock::now() < lock_deadline && !saw_locked) {
+    // 1) 当前 (0.8, -0.4) 距 Home 0.89m > 0.40m：先保持 8.0m 高度向 Home(0,0) 归位，
+    //    归位交叉限速 0.25m/s，航向锁存进入时 0.6 rad。
+    bool saw_centering = false;
+    const auto center_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < center_deadline && !saw_centering) {
         ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.8f, -0.4f, -8.0f, 0.f, 0.6f)));
         if (auto msg = intent_sub.WaitTakeFor(80ms);
             msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
-            EXPECT_NEAR((*msg)->target_x, 0.8f, 0.05f);
-            EXPECT_NEAR((*msg)->target_y, -0.4f, 0.05f);
-            EXPECT_NEAR((*msg)->target_z, -5.0f, 0.05f);
+            EXPECT_NEAR((*msg)->target_x, 0.0f, 0.05f)
+                << "水平目标必须是 Home 点(0,0)，不是进入时的偏移位置";
+            EXPECT_NEAR((*msg)->target_y, 0.0f, 0.05f);
+            EXPECT_NEAR((*msg)->target_z, -8.0f, 0.05f)
+                << "水平未归位前必须保持当前高度，不得斜降";
             EXPECT_TRUE((*msg)->yaw_valid);
             EXPECT_NEAR((*msg)->yaw_deg, 0.6 * 180.0 / 3.14159265358979323846, 0.5);
-            EXPECT_NEAR((*msg)->max_speed_mps, 1.0f, 0.02f);
-            saw_locked = true;
+            EXPECT_NEAR((*msg)->max_speed_mps, 0.25f, 0.02f)
+                << "归位阶段采用交接末端慢速 0.25m/s";
+            EXPECT_EQ((*msg)->feedforward_valid_mask, 0U);
+            saw_centering = true;
         }
     }
-    ASSERT_TRUE(saw_locked);
+    ASSERT_TRUE(saw_centering);
 
-    // 降到 5.0m 且垂速平稳 → 交 PX4 AUTO.LAND(4/6)
+    // 2) 水平进入 Home 允许半径 0.40m 内（(0.2,-0.1) 距 Home 0.224m）：
+    //    立即恢复 8m 主降速 1.0m/s，向 5.0m 目标高度下降，水平目标仍是 Home(0,0)。
+    bool saw_descent = false;
+    const auto descent_deadline = std::chrono::steady_clock::now() + 1500ms;
+    while (std::chrono::steady_clock::now() < descent_deadline && !saw_descent) {
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.2f, -0.1f, -8.0f, 0.f, 0.6f)));
+        if (auto msg = intent_sub.WaitTakeFor(80ms);
+            msg.has_value() && ((*msg)->reason_code & 0xFFU) == 12U) {
+            EXPECT_NEAR((*msg)->target_x, 0.0f, 0.05f);
+            EXPECT_NEAR((*msg)->target_y, 0.0f, 0.05f);
+            EXPECT_NEAR((*msg)->target_z, -5.0f, 0.05f);
+            EXPECT_NEAR((*msg)->max_speed_mps, 1.0f, 0.02f);
+            saw_descent = true;
+        }
+    }
+    ASSERT_TRUE(saw_descent) << "水平归位后必须恢复纯垂直下降";
+
+    // 3) 降到 5.0m 且垂速平稳、水平在 Home 允许半径内 → 交 PX4 AUTO.LAND(4/6)
     const auto hand_deadline = std::chrono::steady_clock::now() + 2000ms;
     while (std::chrono::steady_clock::now() < hand_deadline &&
            sender.History().empty()) {
-        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.8f, -0.4f, -5.0f, 0.1f, 0.6f)));
+        ASSERT_TRUE(PublishFlight(flight_topic, make_snap(0.1f, -0.05f, -5.0f, 0.1f, 0.6f)));
         std::this_thread::sleep_for(80ms);
     }
     ASSERT_TRUE(WaitForCommand(sender, 176U, 500ms))
-        << "纯垂直线性减速到达 5.0m 且垂速收敛后必须切 PX4 AUTO.LAND";
+        << "Home 垂直线线性减速到达 5.0m 且垂速收敛后必须切 PX4 AUTO.LAND";
+    EXPECT_EQ(CountCommands(sender, 400U), 0U)
+        << "S13 全程绝不主动发 DISARM(400)";
     machine.Stop();
 }
 

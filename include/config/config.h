@@ -218,12 +218,14 @@ struct ReturnHomeConfig {
     /// 从巡航顶速平滑连续减速至到达半径，消除返航顿挫）。
     double final_speed_mps = 1.0;
     double final_zone_m = 0.0;
-    /// 到达判据：水平半径、垂直误差、水平速度与稳定保持时长（2026-12-23 收紧至 1.0m / 0.3m/s / 400ms，
-    /// 确保切入 S13 纯垂直降落前已精准刹停，避免带横速切降落引起水平漂移）。
-    double arrival_radius_m = 1.0;
+    /// 到达判据：水平半径、垂直误差、水平速度与稳定保持时长（2026-12-23 末次收紧至
+    /// 0.30m / 0.20m/s / 500ms）。返航终点是"物理 Home 点经纬度"而非"Home 附近"：
+    /// 必须先真正收敛到 Home 点并刹停，才允许交 S13 进入垂直降落，避免把 S12 的
+    /// 到达半径残差直接变成最终落点偏差。
+    double arrival_radius_m = 0.30;
     double arrival_vertical_m = 0.5;
-    double arrival_speed_mps = 0.3;
-    std::chrono::milliseconds arrival_hold{400};
+    double arrival_speed_mps = 0.20;
+    std::chrono::milliseconds arrival_hold{500};
     /// 返航超时：超时后原地悬停告警（不自动转 RTL，交地面站/人工）。
     std::chrono::milliseconds timeout{60000};
     /// S10 发射命令入队超时：超时按"发射失败"结束并返航。
@@ -239,13 +241,17 @@ struct ReturnHomeConfig {
     void Validate() const;
 };
 
-/// 降落两段（landing 节，2026-12-23 分层降落重构）。
-/// - **入口高度直判**：进入 S13 时若相对高度已 ≤ `descend_target_ag_m`（默认 5.0 m）且垂速平稳，
-///   直接切 S13b 发 `DO_SET_MODE(AUTO.LAND 4/6)` 交由 PX4 垂直着陆；
-/// - **S13a**（高空纯垂直线性减速）：高于 `descend_target_ag_m` 时一次性锁存当前水平位置与当前航向，
-///   只改 Z 纯垂直下降（根治斜降与横向漂移）；进入 `descend_slow_zone_m`（默认 7.0 m）后沿单一
+/// 降落两段（landing 节，2026-12-23 分层降落重构 + 精准到 Home 点后垂直降落）。
+/// - **入口直判**：进入 S13 时若相对高度已 ≤ `descend_target_ag_m`（默认 5.0 m）、垂速平稳
+///   且水平已在 Home 点允许半径 `handover_horizontal_m` 内，直接切 S13b 发
+///   `DO_SET_MODE(AUTO.LAND 4/6)` 交由 PX4 垂直着陆；否则留在 S13a 先保持高度归位；
+/// - **S13a**（Home 点垂直线纯垂直下降）：水平目标始终是 Home 点（与 S12 同一个物理 Home，
+///   随当前 EKF 锚点重投影；仅基准不可用时退化为锁存当前 XY），只改 Z 纯垂直下降；水平偏差
+///   超过 `handover_horizontal_m` 时先保持当前高度、以 `descend_slow_speed_mps` 慢速向 Home
+///   垂直线归位，进入允许半径后才下降；进入 `descend_slow_zone_m`（默认 7.0 m）后沿单一
 ///   线性斜坡从 `descend_speed_mps`（1.0 m/s）平滑减速至 `descend_slow_speed_mps`（0.25 m/s），
-///   落入 5.0 m 内且垂速收敛至 `handover_vz_mps`（0.30 m/s）以下即转 S13b；
+///   落入 5.0 m 内、水平偏差 ≤ `handover_horizontal_m` 且垂速收敛至 `handover_vz_mps`
+///   （0.30 m/s）以下并保持 `handover_hold` 后转 S13b；
 /// - **S13b**（交 PX4）：发 `DO_SET_MODE(AUTO.LAND 4/6)`，确认后立即单次撤控停流；
 ///   **机载绝不主动发 DISARM**，5 m 以下着陆与上锁全权交由 PX4 `AUTO.LAND` + `COM_DISARM_LAND=2.0 s`。
 /// `enabled=false` 是回滚开关：S13 直接发 AUTO.LAND。
@@ -264,8 +270,10 @@ struct LandingConfig {
     double handover_alt_tolerance_m = 0.15;
     /// 交段判据：垂直速度上限（m/s），防止带着高下降速度切换 AUTO.LAND。
     double handover_vz_mps = 0.3;
-    /// 交段判据：相对锁存水平落点的最大水平偏差（m）。
-    double handover_horizontal_m = 1.0;
+    /// 交段判据：相对 Home 点（当前 EKF 锚点重投影后的局部 NED）的最大水平偏差（m）。
+    /// 同时作为 S13a 的"先归位再下降"门槛与 S13b 交 PX4 AUTO.LAND 的落点精度门槛：
+    /// 水平偏差超过该值时只保持高度向 Home 垂直线归位，不下降，确保最终落点在 Home 点。
+    double handover_horizontal_m = 0.40;
     /// 交段判据持续成立时长（ms）：简短防抖，避免瞬态抖动误切。
     std::chrono::milliseconds handover_hold{200};
     /// S13a 超时兜底：到点即交 PX4。

@@ -3154,7 +3154,7 @@ private:
         return control::fence::PointInPolygon(polygon.vertices, *home_xy);
     }
 
-    /// 发布 S13 降落位置意图（S13a 锁当前 XY/航向纯垂直下降 / S13b 确认前原地保持共用）。
+    /// 发布 S13 降落位置意图（S13a Home 点垂直线纯垂直下降 / S13b 确认前 Home 点保持共用）。
     void PublishLandingIntent(const LandingIntentCommand& cmd,
                               uint64_t now_ms) {
         PositionIntentTarget target;

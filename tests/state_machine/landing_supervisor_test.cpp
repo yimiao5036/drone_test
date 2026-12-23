@@ -109,7 +109,7 @@ TEST(LandingSupervisorTest, BelowFiveMetersHandsOverDirectlyToAutoLand) {
 }
 
 TEST(LandingSupervisorTest,
-     AboveFiveMetersLocksCurrentXyAndYawForPureVerticalLinearDescent) {
+     AboveFiveMetersDescendsOnHomeVerticalLineLocksYawAndRamps) {
     ScopedLogMute mute;
     config::LandingConfig lcfg;  // 5.0m / 7.0m / 1.0→0.25 m/s / vz<=0.3
     config::RadarConfig rcfg;
@@ -118,10 +118,11 @@ TEST(LandingSupervisorTest,
     LandingSupervisor sup(lcfg, rcfg, std::chrono::milliseconds(500));
     sup.Enter(1000, true, false);
 
-    // 在 (0.85, -0.35, -9.0m) 航向 0.5 rad 进入 S13，而旧 Home 在 (0, 0)
+    // 在 (0.20, -0.10, -9.0m) 航向 0.5 rad 进入 S13，Home 在 (0, 0)：
+    // 已在 Home 垂直线允许半径 0.40m 内，直接在 Home 点 (0, 0) 正上方垂直下降。
     auto f1 = MakeAirborneLandingFlight(1100, -9.0f, 0.0f);
-    f1.local_x_m = 0.85f;
-    f1.local_y_m = -0.35f;
+    f1.local_x_m = 0.20f;
+    f1.local_y_m = -0.10f;
     f1.yaw_rad = 0.5f;
     LandingStepInput in;
     in.flight = &f1;
@@ -131,33 +132,33 @@ TEST(LandingSupervisorTest,
     in.now_ms = 1100;
     const auto d1 = sup.Step(in);
     ASSERT_TRUE(d1.intent.has_value());
-    EXPECT_NEAR(d1.intent->home_xy.north_m, 0.85f, 1e-4f)
-        << "S13a 必须锁存当前位置纯垂直下降，绝不再拉向旧 Home(0,0)";
-    EXPECT_NEAR(d1.intent->home_xy.east_m, -0.35f, 1e-4f);
+    EXPECT_NEAR(d1.intent->home_xy.north_m, 0.0f, 1e-4f)
+        << "S13a 水平目标必须是 Home 点(0,0) 而非进入时刻的当前位置";
+    EXPECT_NEAR(d1.intent->home_xy.east_m, 0.0f, 1e-4f);
     EXPECT_TRUE(d1.intent->yaw_valid);
     EXPECT_NEAR(d1.intent->yaw_deg, 0.5 * 180.0 / 3.14159265358979323846, 0.1);
     EXPECT_NEAR(d1.intent->target_z, -5.0, 1e-4);
     EXPECT_DOUBLE_EQ(d1.intent->speed_limit_mps, 1.0);
     EXPECT_EQ(sender.CallCount(), 0U);
 
-    // 降到 6.0m（线性减速带中点）：速度线性降至 0.625 m/s，水平锚点仍锁死在 (0.85, -0.35)
+    // 降到 6.0m（线性减速带中点）：速度线性降至 0.625 m/s，水平目标仍是 Home(0,0)
     auto f2 = MakeAirborneLandingFlight(1200, -6.0f, 0.7f);
-    f2.local_x_m = 0.90f;
-    f2.local_y_m = -0.30f;
+    f2.local_x_m = 0.15f;
+    f2.local_y_m = -0.05f;
     f2.yaw_rad = 0.6f;
     in.flight = &f2;
     in.now_ms = 1200;
     const auto d2 = sup.Step(in);
     ASSERT_TRUE(d2.intent.has_value());
-    EXPECT_NEAR(d2.intent->home_xy.north_m, 0.85f, 1e-4f);
-    EXPECT_NEAR(d2.intent->home_xy.east_m, -0.35f, 1e-4f);
+    EXPECT_NEAR(d2.intent->home_xy.north_m, 0.0f, 1e-4f);
+    EXPECT_NEAR(d2.intent->home_xy.east_m, 0.0f, 1e-4f);
     EXPECT_NEAR(d2.intent->speed_limit_mps, 0.625, 1e-4);
     EXPECT_EQ(sender.CallCount(), 0U);
 
     // 刚到 5.0m 但垂速仍有 0.8 m/s（> 0.3）：不得带着高速切 AUTO.LAND！
     auto f3 = MakeAirborneLandingFlight(1300, -5.0f, 0.8f);
-    f3.local_x_m = 0.85f;
-    f3.local_y_m = -0.35f;
+    f3.local_x_m = 0.15f;
+    f3.local_y_m = -0.05f;
     in.flight = &f3;
     in.now_ms = 1300;
     const auto d3 = sup.Step(in);
@@ -168,8 +169,8 @@ TEST(LandingSupervisorTest,
 
     // 垂速收敛到 0.20 m/s（≤ 0.3）并保持满 200ms → 切 PX4 AUTO.LAND(4/6)
     auto f4 = MakeAirborneLandingFlight(1400, -5.0f, 0.2f);
-    f4.local_x_m = 0.85f;
-    f4.local_y_m = -0.35f;
+    f4.local_x_m = 0.15f;
+    f4.local_y_m = -0.05f;
     in.flight = &f4;
     in.now_ms = 1400;
     sup.Step(in);
@@ -177,6 +178,89 @@ TEST(LandingSupervisorTest,
 
     f4.distance_time_ms = 1650;
     in.now_ms = 1650;
+    sup.Step(in);
+    EXPECT_FALSE(sup.InDescentPhase());
+    ASSERT_EQ(sender.CallCount(), 1U);
+    EXPECT_EQ(sender.LastCommand(), 176U);
+}
+
+TEST(LandingSupervisorTest,
+     HorizontalOffsetHoldsAltitudeAndCentersOnHomeBeforeDescending) {
+    ScopedLogMute mute;
+    config::LandingConfig lcfg;  // handover_horizontal_m=0.40m
+    config::RadarConfig rcfg;
+    rcfg.enabled = false;
+    FakeCommandSender sender;
+    LandingSupervisor sup(lcfg, rcfg, std::chrono::milliseconds(500));
+    sup.Enter(1000, true, false);
+    LandingStepInput in;
+    in.home_xy = common::Vec2Ned{0.0, 0.0};
+    in.base_z = 0.0;
+    in.command_sender = &sender;
+
+    // 1) 8.0m 高空但水平偏离 Home 0.92m（>0.40m）：先保持当前高度、慢速归位到 Home，
+    //    绝不在未到达 Home 垂直线时开始下降。
+    auto f1 = MakeAirborneLandingFlight(1100, -8.0f, 0.0f);
+    f1.local_x_m = 0.85f;
+    f1.local_y_m = -0.35f;
+    in.flight = &f1;
+    in.now_ms = 1100;
+    const auto d1 = sup.Step(in);
+    ASSERT_TRUE(d1.intent.has_value());
+    EXPECT_NEAR(d1.intent->home_xy.north_m, 0.0f, 1e-4f)
+        << "归位目标必须是 Home 点而不是进入时的偏移位置";
+    EXPECT_NEAR(d1.intent->home_xy.east_m, 0.0f, 1e-4f);
+    EXPECT_NEAR(d1.intent->target_z, -8.0, 1e-4)
+        << "水平未到位前必须保持当前高度，不得斜降";
+    EXPECT_DOUBLE_EQ(d1.intent->speed_limit_mps, 0.25)
+        << "归位阶段交叉限速取交接末端慢速 0.25m/s";
+    EXPECT_TRUE(sup.InDescentPhase());
+    EXPECT_EQ(sender.CallCount(), 0U);
+
+    // 2) 水平逼近但仍差 0.50m（>0.40m）：仍然保持高度不下降。
+    auto f2 = MakeAirborneLandingFlight(1200, -8.0f, 0.0f);
+    f2.local_x_m = 0.50f;
+    f2.local_y_m = 0.0f;
+    in.flight = &f2;
+    in.now_ms = 1200;
+    const auto d2 = sup.Step(in);
+    ASSERT_TRUE(d2.intent.has_value());
+    EXPECT_NEAR(d2.intent->target_z, -8.0, 1e-4);
+
+    // 3) 水平进入 Home 垂直线 0.20m（≤0.40m）：立即恢复按高度线性限速下降。
+    auto f3 = MakeAirborneLandingFlight(1300, -8.0f, 0.0f);
+    f3.local_x_m = 0.20f;
+    f3.local_y_m = 0.0f;
+    in.flight = &f3;
+    in.now_ms = 1300;
+    const auto d3 = sup.Step(in);
+    ASSERT_TRUE(d3.intent.has_value());
+    EXPECT_NEAR(d3.intent->target_z, -5.0, 1e-4);
+    EXPECT_DOUBLE_EQ(d3.intent->speed_limit_mps, 1.0);
+
+    // 4) 入口高度已 ≤5m 但水平偏移 0.92m：不得直接切 AUTO.LAND，先保持在当前高度归位；
+    //    归位进入 0.40m 并保持满 200ms 后才交 PX4 AUTO.LAND。
+    sup.Enter(2000, true, false);
+    auto f4 = MakeAirborneLandingFlight(2100, -5.0f, 0.0f);
+    f4.local_x_m = 0.85f;
+    f4.local_y_m = -0.35f;
+    in.flight = &f4;
+    in.now_ms = 2100;
+    const auto d4 = sup.Step(in);
+    ASSERT_TRUE(d4.intent.has_value());
+    EXPECT_NEAR(d4.intent->target_z, -5.0, 1e-4);
+    EXPECT_EQ(sender.CallCount(), 0U)
+        << "水平未到 Home 垂直线允许半径内不得直接切 AUTO.LAND";
+
+    auto f5 = MakeAirborneLandingFlight(2200, -5.0f, 0.1f);
+    f5.local_x_m = 0.15f;
+    f5.local_y_m = 0.0f;
+    in.flight = &f5;
+    in.now_ms = 2200;
+    sup.Step(in);
+    EXPECT_EQ(sender.CallCount(), 0U);
+    in.now_ms = 2400;
+    f5.distance_time_ms = 2400;
     sup.Step(in);
     EXPECT_FALSE(sup.InDescentPhase());
     ASSERT_EQ(sender.CallCount(), 1U);

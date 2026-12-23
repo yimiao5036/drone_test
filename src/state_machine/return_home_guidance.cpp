@@ -82,9 +82,11 @@ void ReturnHomeGuidance::EnterReturn(
     ResetReturnPhase();
     SPDLOG_INFO("返航开始: 水平目标={}（起飞原点优先，Home 经纬度仅兜底），"
                 "高度基准=EKF 差分，返航高度 {:.1f}m，到达半径 {:.1f}m，"
+                "到点速度上限 {:.2f}m/s、保持 {}ms（精准到点后交 S13 垂直降落），"
                 "不设总时长上限",
                 origin_valid_ ? "起飞原点" : "Home 经纬度",
-                ReturnAltitudeM(fence_rel_alt_max_m), config_.arrival_radius_m);
+                ReturnAltitudeM(fence_rel_alt_max_m), config_.arrival_radius_m,
+                config_.arrival_speed_mps, config_.arrival_hold.count());
 }
 
 void ReturnHomeGuidance::ResetStallWatch() {
@@ -501,7 +503,7 @@ ReturnHomeStepDecision ReturnHomeGuidance::Step(
     if (arrival_held_ms >=
         static_cast<uint64_t>(config_.arrival_hold.count())) {
         decision.outcome = ReturnHomeOutcome::kEnterLanding;
-        decision.transition_reason = "到达 Home 附近，进入降落";
+        decision.transition_reason = "到达 Home 点，进入垂直降落";
     }
     return decision;
 }

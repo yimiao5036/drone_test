@@ -1,6 +1,6 @@
 /**
  * @file landing_supervisor.cpp
- * @brief S13 两段降落协调器实现（2026-12-23 分层降落：锁当前 XY/航向纯垂直线性减速至 5m 内 → 切 PX4 AUTO.LAND）
+ * @brief S13 两段降落协调器实现（2026-12-23 分层降落：沿 Home 点垂直线归位 + 纯垂直线性减速至 5m 内 → 切 PX4 AUTO.LAND）
  */
 #include "state_machine/landing_supervisor.h"
 
@@ -82,8 +82,8 @@ void LandingSupervisor::Reset() {
     descent_started_ms_ = 0;
     fence_checked_ = false;
     entry_alt_checked_ = false;
-    xy_locked_ = false;
-    locked_xy_ = common::Vec2Ned{};
+    fallback_xy_latched_ = false;
+    fallback_xy_ = common::Vec2Ned{};
     yaw_locked_ = false;
     locked_yaw_deg_ = 0.0;
     handover_hold_since_ms_ = 0;
@@ -112,7 +112,7 @@ void LandingSupervisor::Enter(uint64_t now_ms, bool has_command_sender,
     descent_started_ms_ = descent_phase_ ? now_ms : 0;
     if (descent_phase_) {
         SPDLOG_INFO(
-            "S13a 分层纯垂直降落开始: 交接高度={:.2f}m 主降速={:.2f}m/s "
+            "S13a Home 垂直线分层纯垂直降落开始: 交接高度={:.2f}m 主降速={:.2f}m/s "
             "线性减速带={:.1f}m→{:.1f}m({:.2f}→{:.2f}m/s) 超时={}ms",
             landing_.descend_target_ag_m, landing_.descend_speed_mps,
             landing_.descend_slow_zone_m, landing_.descend_target_ag_m,
@@ -121,7 +121,7 @@ void LandingSupervisor::Enter(uint64_t now_ms, bool has_command_sender,
     }
     SPDLOG_INFO("降落阶段: {}",
                 descent_phase_
-                    ? "S13a 高度判定（≤交接高度直切 AUTO.LAND；更高则锁 XY/航向线性减速纯垂直下降）"
+                    ? "S13a 高度判定（在 Home 点垂直线归位后线性减速纯垂直下降，≤交接高度且水平到位直切 AUTO.LAND）"
                     : (takeover_
                            ? "PX4 已接管，停止发设定值并等待 landed/disarmed"
                            : "发 AUTO.LAND（4/6）"));
@@ -137,28 +137,45 @@ void LandingSupervisor::EnterHandover() {
     radar_lost_streak_ = 0;
 }
 
-void LandingSupervisor::LockCurrentHorizontalAndYaw(
+void LandingSupervisor::LockYawOnly(
     const common::FlightStateSnapshot& flight) {
-    if (!xy_locked_ && flight.local_position_valid) {
-        locked_xy_ = common::Vec2Ned{flight.local_x_m, flight.local_y_m};
-        xy_locked_ = true;
-    }
     if (!yaw_locked_ && flight.attitude_valid && std::isfinite(flight.yaw_rad)) {
         locked_yaw_deg_ = static_cast<double>(flight.yaw_rad) * kRadToDeg;
         yaw_locked_ = true;
     }
 }
 
+common::Vec2Ned LandingSupervisor::ResolveAnchorXy(
+    const LandingStepInput& input) {
+    const auto& flight = *input.flight;
+    if (input.home_xy.has_value()) {
+        return *input.home_xy;
+    }
+    // Home 水平基准不可用（正常 S12 到达路径不会发生）：退化为一次性锁存当前 XY
+    // 纯垂直下降，宁可在当前位置垂直落地也不乱飞。
+    if (!fallback_xy_latched_ && flight.local_position_valid) {
+        fallback_xy_ = common::Vec2Ned{flight.local_x_m, flight.local_y_m};
+        fallback_xy_latched_ = true;
+        SPDLOG_WARN(
+            "S13 Home 水平基准不可用，退化为锁存当前 XY({:.2f},{:.2f}) 纯垂直下降",
+            fallback_xy_.north_m, fallback_xy_.east_m);
+    }
+    if (fallback_xy_latched_) {
+        return fallback_xy_;
+    }
+    return common::Vec2Ned{flight.local_x_m, flight.local_y_m};
+}
+
 std::optional<LandingSupervisor::Geometry> LandingSupervisor::ComputeGeometry(
-    const LandingStepInput& input) const {
+    const LandingStepInput& input) {
     if (input.flight == nullptr || !input.flight->local_position_valid ||
         !input.base_z.has_value()) {
         return std::nullopt;
     }
     const auto& flight = *input.flight;
-    const common::Vec2Ned anchor_xy =
-        xy_locked_ ? locked_xy_
-                   : common::Vec2Ned{flight.local_x_m, flight.local_y_m};
+    // 水平锚点始终是 Home 点（WGS84 经当前 EKF 锚点重投影）：S12 先飞到 Home 点，
+    // S13 在 Home 点正上方垂直下降，消除"到达半径残差 = 落点偏差"。
+    const common::Vec2Ned anchor_xy = ResolveAnchorXy(input);
     const double ekf_relative_alt =
         *input.base_z - static_cast<double>(flight.local_z_m);
     const auto height = common::AboveTakeoffM(
@@ -305,8 +322,8 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         return;
     }
 
-    // 首次有效局部位置即一次性锁存当前 XY 与航向，整个 S13a/S13b 只改 Z 不做横向拉扯。
-    LockCurrentHorizontalAndYaw(flight);
+    // 只锁存进入时的航向；水平目标由 ResolveAnchorXy 每拍跟随 Home 点。
+    LockYawOnly(flight);
 
     auto geo = ComputeGeometry(input);
     if (!geo.has_value()) {
@@ -349,18 +366,25 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         std::isfinite(flight.vz_mps) &&
         std::fabs(static_cast<double>(flight.vz_mps)) <=
             landing_.handover_vz_mps;
+    // "先到 Home 点、再下降"门槛：水平必须位于 Home 点垂直线允许半径内。
+    const bool centered =
+        geo->horizontal_m <= landing_.handover_horizontal_m;
 
     // 入口高度直判（2026-12-23）：返航到位进入 S13 时若相对高度已 ≤ descend_target_ag_m(5m)
-    // 且垂速平稳，直接切 PX4 AUTO.LAND(4/6)，不进 S13a。
+    // 且垂速平稳、水平已在 Home 点垂直线允许半径内，直接切 PX4 AUTO.LAND(4/6)；
+    // 水平尚未到位则留在 S13a 先保持高度归位，绝不带水平偏差直接落地。
     if (!entry_alt_checked_) {
         entry_alt_checked_ = true;
-        if (geo->relative_alt_m <= landing_.descend_target_ag_m && vz_settled) {
+        if (geo->relative_alt_m <= landing_.descend_target_ag_m && vz_settled &&
+            centered) {
             SPDLOG_INFO(
                 "S13 入口相对高度 {:.2f}m@{} ≤ 交接高度 {:.2f}m（垂速={:.2f}m/s），"
+                "水平偏移={:.2f}m ≤ {:.2f}m（已在 Home 点垂直线），"
                 "直接切 PX4 AUTO.LAND（4/6）",
                 geo->relative_alt_m, common::HeightSourceText(geo->height_source),
                 landing_.descend_target_ag_m,
-                static_cast<double>(flight.vz_mps));
+                static_cast<double>(flight.vz_mps), geo->horizontal_m,
+                landing_.handover_horizontal_m);
             EnterHandover();
             StepHandover(input, decision);
             return;
@@ -378,11 +402,12 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         return;
     }
 
-    // 过冲保护：相对高度已低于交接高度且垂速收敛，不再向上拉，直接切 AUTO.LAND。
+    // 过冲保护：相对高度已低于交接高度、垂速收敛且水平已在 Home 垂直线允许半径内，
+    // 不再向上拉，直接切 AUTO.LAND；水平未到位则继续保持在当前高度归位。
     const bool landing_overshoot =
         geo->relative_alt_m <=
             landing_.descend_target_ag_m - kLandingOvershootEpsilonM &&
-        vz_settled;
+        vz_settled && centered;
     if (landing_overshoot) {
         SPDLOG_WARN(
             "S13a 高度已低于交接高度（高度={:.2f}m@{} 目标={:.2f}m 垂速={:.2f}m/s），"
@@ -394,12 +419,22 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
         return;
     }
 
-    const double speed_limit = ComputeDescentSpeed(geo->relative_alt_m, landing_);
+    const double descent_speed_limit =
+        ComputeDescentSpeed(geo->relative_alt_m, landing_);
+    // 水平未归位时只做慢速归位（交叉限速取交接末端慢速），不动高度。
+    const double speed_limit =
+        centered ? descent_speed_limit
+                 : std::min(descent_speed_limit,
+                            landing_.descend_slow_speed_mps);
     double descent_target_z =
         (geo->height_source == common::HeightSource::kEkf)
             ? (geo->base_z - landing_.descend_target_ag_m)
             : (static_cast<double>(flight.local_z_m) +
                (geo->relative_alt_m - landing_.descend_target_ag_m));
+    if (!centered) {
+        // 未到达 Home 点垂直线：保持当前高度，先向 Home 点归位，归位后再开始纯垂直下降。
+        descent_target_z = static_cast<double>(flight.local_z_m);
+    }
     // 只降不升：任何高度源绝不允许把目标点往当前高度上方抬。
     descent_target_z =
         std::max(descent_target_z, static_cast<double>(flight.local_z_m));
@@ -414,7 +449,7 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
     intent_unusable_streak_ = 0;
 
     // 交段判据：落入交接高度内（≤ 5.0m + 容差）、垂速已随线性斜坡收敛（≤ handover_vz_mps）
-    // 且相对锁存落点水平稳定，持续 handover_hold 后切 PX4 AUTO.LAND(4/6)。
+    // 且相对 Home 点水平稳定在允许半径内，持续 handover_hold 后切 PX4 AUTO.LAND(4/6)。
     const bool at_target =
         geo->relative_alt_m <=
             landing_.descend_target_ag_m + landing_.handover_alt_tolerance_m &&
@@ -464,12 +499,12 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
             }
         }
         SPDLOG_INFO(
-            "S13a 纯垂直下降摘要: 高度={:.2f}m@{}{} 目标={:.2f}m 垂速={:.2f}m/s "
-            "水平偏移={:.2f}m 地速={:.2f}m/s 线性限速={:.2f}m/s",
+            "S13a Home 垂直线下降摘要: 高度={:.2f}m@{}{} 目标={:.2f}m 垂速={:.2f}m/s "
+            "距Home水平={:.2f}m 已归位={} 地速={:.2f}m/s 线性限速={:.2f}m/s",
             geo->relative_alt_m, common::HeightSourceText(geo->height_source),
             height_cmp, landing_.descend_target_ag_m,
             static_cast<double>(flight.vz_mps), geo->horizontal_m,
-            geo->ground_speed_mps, speed_limit);
+            centered ? "是" : "否", geo->ground_speed_mps, speed_limit);
     }
 }
 
@@ -527,9 +562,10 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
 
     check_ack();
 
-    // 等待 AUTO.LAND ACK 确认的极短窗口内，原地锁住当前水平位置、当前高度与当前航向，
-    // 绝不再往旧 Home 拉扯引起水平漂移。
-    LockCurrentHorizontalAndYaw(flight);
+    // 等待 AUTO.LAND ACK 确认的极短窗口内，保持 Home 点水平目标（随当前锚点重投影）、
+    // 当前高度与进入时锁存的航向；水平已收敛在允许半径内，保持的是 Home 点而非旧基准。
+    LockYawOnly(flight);
+    const common::Vec2Ned anchor_xy = ResolveAnchorXy(input);
     const bool already_landed = flight.landed_state_valid && flight.landed;
     if (landing_.enabled && !handover_confirmed_ && !already_landed &&
         flight.local_position_valid) {
@@ -538,7 +574,7 @@ void LandingSupervisor::StepHandover(const LandingStepInput& input,
              now_ms - hold_intent_ms_ >= kIntentRepublishIntervalMs)) {
             hold_intent_ms_ = now_ms;
             LandingIntentCommand hold;
-            hold.home_xy = locked_xy_;
+            hold.home_xy = anchor_xy;
             hold.target_z = static_cast<double>(flight.local_z_m);
             hold.speed_limit_mps = landing_.descend_slow_speed_mps;
             hold.yaw_valid = yaw_locked_;

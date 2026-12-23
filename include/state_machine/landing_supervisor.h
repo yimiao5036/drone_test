@@ -1,16 +1,22 @@
 /**
  * @file landing_supervisor.h
- * @brief S13 两段降落协调器（LandingSupervisor：高空纯垂直线性减速至 5m 内 + S13b 交 PX4 AUTO.LAND）
+ * @brief S13 两段降落协调器（LandingSupervisor：Home 点垂直线归位 + 纯垂直线性减速至 5m 内 + S13b 交 PX4 AUTO.LAND）
  *
  * 属于 drone/state_machine 模块。职责（2026-12-23 分层降落重构）：
- *   1. S13 入口高度直判：进入 S13 时若相对高度已 ≤ `descend_target_ag_m`（默认 5.0m）
- *      且垂速平稳（|vz| ≤ `handover_vz_mps`），当拍直接转 S13b 下发 `DO_SET_MODE(AUTO.LAND 4/6)`；
- *   2. S13a 高空纯垂直线性减速：高于 5.0m 时一次性锁存进入时刻的实际水平位置 `(locked_xy_)`
- *      与当前航向 `(locked_yaw_deg_)`，只改 Z 向下推进（彻底消除斜降与低速横向拖拽漂移）；
+ *   1. S13 入口直判：进入 S13 时若相对高度已 ≤ `descend_target_ag_m`（默认 5.0m）、
+ *      垂速平稳（|vz| ≤ `handover_vz_mps`）且水平已在 Home 点允许半径
+ *      `handover_horizontal_m`（默认 0.40m）内，当拍直接转 S13b 下发
+ *      `DO_SET_MODE(AUTO.LAND 4/6)`；否则留在 S13a 先保持高度归位；
+ *   2. S13a Home 点垂直线纯垂直下降：水平目标始终取 `home_xy`——即 S12 同一个物理 Home 点
+ *      （起飞锁定原点 WGS84 经当前 EKF 锚点重投影的局部 NED），不再锁存进入时刻的水平位置，
+ *      因此 S12 到达 Home 点后 S13 就在 Home 点正上方垂直下降；仅当 Home 水平基准不可用时
+ *      才退化为一次性锁存当前 XY 纯垂直下降。下降前与下降过程中若水平偏差超过
+ *      `handover_horizontal_m`，先保持当前高度向 Home 垂直线归位（速度 ≤ 交接末端慢速），
+ *      归位后再纯垂直下降，确保最终落点在 Home 点。航向进入时一次性锁存 `(locked_yaw_deg_)`；
  *      在 `[descend_target_ag_m, descend_slow_zone_m]`（默认 5m~7m）内沿单一线性斜坡将降速从
  *      `descend_speed_mps`（1.0 m/s）平滑收敛至 `descend_slow_speed_mps`（0.25 m/s），
  *      保留 8m 雷达边界迟滞、只降不升、过冲直交与超时兜底；
- *   3. S13b 交 PX4 AUTO.LAND：确认前按锁存 XY/航向与当前高度原地稳住并按 `command_retry`
+ *   3. S13b 交 PX4 AUTO.LAND：确认前保持 Home 点水平目标/锁存航向与当前高度稳住并按 `command_retry`
  *      重试 `DO_SET_MODE(4/6)`，确认（模式或 ACK result=0）后停发意图由状态机 1 拍撤控；
  *   4. 安全红线（裁决 D5）：**物理上绝不发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)`**，
  *      仅监视 `landed_state_valid && landed && !armed` 通知主状态机收口 S14。
@@ -40,7 +46,7 @@ constexpr double kLandingOvershootEpsilonM = 0.05;
 
 /// S13 降落位置意图输出（由 MissionStateMachine 发布到 ControlIntent Topic）。
 struct LandingIntentCommand {
-    common::Vec2Ned home_xy{};  ///< S13a/S13b 锁存的当前水平锚点（纯垂直降落，不再拉向旧 Home）
+    common::Vec2Ned home_xy{};  ///< S13a/S13b 的 Home 点水平目标（WGS84 经当前锚点重投影；退化时锁当前 XY）
     double target_z = 0.0;
     double speed_limit_mps = 0.0;
     bool yaw_valid = false;
@@ -110,9 +116,11 @@ private:
 
     static bool ShouldLogThrottled(uint64_t count);
 
-    void LockCurrentHorizontalAndYaw(const common::FlightStateSnapshot& flight);
-    std::optional<Geometry> ComputeGeometry(
-        const LandingStepInput& input) const;
+    void LockYawOnly(const common::FlightStateSnapshot& flight);
+    /// 解析 S13 水平锚点：优先 Home 点（随当前 EKF 锚点重投影）；Home 不可用时一次性
+    /// 锁存当前 XY 作为退化纯垂直基准并告警一次。
+    common::Vec2Ned ResolveAnchorXy(const LandingStepInput& input);
+    std::optional<Geometry> ComputeGeometry(const LandingStepInput& input);
     void ApplyRadarHysteresis(const common::FlightStateSnapshot& flight,
                               uint64_t now_ms, Geometry& geo);
     void EnterHandover();
@@ -137,8 +145,8 @@ private:
     uint64_t descent_started_ms_ = 0;
     bool fence_checked_ = false;
     bool entry_alt_checked_ = false;
-    bool xy_locked_ = false;
-    common::Vec2Ned locked_xy_{};
+    bool fallback_xy_latched_ = false;
+    common::Vec2Ned fallback_xy_{};
     bool yaw_locked_ = false;
     double locked_yaw_deg_ = 0.0;
     uint64_t handover_hold_since_ms_ = 0;

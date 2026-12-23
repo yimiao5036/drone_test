@@ -210,6 +210,55 @@ TEST(ReturnHomeGuidanceTest, PreLandedPx4TakeoverAndMissingReferenceSafety) {
     EXPECT_FLOAT_EQ(d_hold.intent.ff_ve_mps, 0.f);
 }
 
+// 精准到点（2026-12-23）：生产默认配置下，返航终点是固定物理 Home 点，不是"Home 附近"。
+// 0.5m 处（旧 1.0m 到达圈内、新 0.30m 圈外）即使静止也不得提前交 S13；
+// 必须水平≤0.30m、地速≤0.20m/s 连续保持 500ms 才允许进入垂直降落。
+TEST(ReturnHomeGuidanceTest,
+     DefaultConfigRequiresConvergenceAtHomePointBeforeHandover) {
+    ScopedLogMute mute;
+    const config::ReturnHomeConfig cfg;  // 生产默认值
+    EXPECT_DOUBLE_EQ(cfg.arrival_radius_m, 0.30);
+    EXPECT_DOUBLE_EQ(cfg.arrival_speed_mps, 0.20);
+    EXPECT_EQ(cfg.arrival_hold.count(), 500);
+    ReturnHomeGuidance guidance(cfg);
+    auto origin = MakeOffboardFlight(0.f, 0.f, 0.f);
+    guidance.RememberTakeoffOrigin(origin);
+    guidance.EnterReturn(std::nullopt);
+
+    // 0.50m 处静止：位于旧 1.0m 到达圈内但未到 Home 点，500ms 后仍必须停留在 S12。
+    auto f_off = MakeOffboardFlight(0.5f, 0.f, -5.f, 0.f, 0.f, 0.f);
+    ReturnHomeStepDecision d_off;
+    for (uint64_t t = 1000; t <= 2500; t += 50) {
+        d_off = guidance.Step({&f_off, std::nullopt, t});
+        EXPECT_EQ(d_off.outcome, ReturnHomeOutcome::kPublishIntent)
+            << "距 Home 0.50m > 0.30m 时不得提前进入降落 (t=" << t << ")";
+        ASSERT_TRUE(d_off.has_intent);
+    }
+    EXPECT_FLOAT_EQ(d_off.intent.x, 0.f);
+    EXPECT_FLOAT_EQ(d_off.intent.y, 0.f);
+    EXPECT_FLOAT_EQ(d_off.intent.z, -5.f);
+    // 0.50m 位于过渡带 [0.30, 1.80] 内：前馈已线性衰减到 ≤0.02m/s 但目标仍严格是 Home 点。
+    EXPECT_LE(std::fabs(d_off.intent.ff_vn_mps), 0.02f);
+    EXPECT_FLOAT_EQ(d_off.intent.ff_ve_mps, 0.f);
+
+    // 收敛到 0.20m 但地速 0.25m/s > 0.20m/s：仍不得交段。
+    auto f_fast = MakeOffboardFlight(0.2f, 0.f, -5.f, -0.25f, 0.f, 0.f);
+    EXPECT_EQ(guidance.Step({&f_fast, std::nullopt, 2550}).outcome,
+              ReturnHomeOutcome::kPublishIntent);
+
+    // 0.20m ≤ 0.30m 且地速 0：必须连续稳定满 500ms 才交 S13。
+    auto f_ok = MakeOffboardFlight(0.2f, 0.f, -5.f, 0.f, 0.f, 0.f);
+    EXPECT_EQ(guidance.Step({&f_ok, std::nullopt, 2600}).outcome,
+              ReturnHomeOutcome::kPublishIntent)
+        << "刚进入 0.30m/0.20m/s 门限尚未保持满 500ms，不得交段";
+    EXPECT_EQ(guidance.Step({&f_ok, std::nullopt, 3000}).outcome,
+              ReturnHomeOutcome::kPublishIntent)
+        << "稳定 400ms < 500ms，不得交段";
+    const auto d_arrive = guidance.Step({&f_ok, std::nullopt, 3100});
+    EXPECT_EQ(d_arrive.outcome, ReturnHomeOutcome::kEnterLanding);
+    EXPECT_TRUE(d_arrive.has_intent);
+}
+
 struct ReturnAction {
     int kind = 0;  // 0=reset_stall, 1=reproj, 2=takeover, 3=no_lpos, 4=no_home, 5..6=normal
     float x = 0.f;
