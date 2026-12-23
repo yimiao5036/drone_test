@@ -44,11 +44,8 @@
 #include "config/zone_store.h"
 #include "control/approach_speed_law.h"
 #include "control/fence_geometry.h"
-#include "control/line_of_sight.h"
 #include "control/rate_limiter.h"
 #include "control/staleness_checker.h"
-#include "control/tracking_types.h"
-#include "control/visual_control_law.h"
 #include "perception/geodetic_converter.h"
 #include "perception/target_estimator.h"
 #include "state_machine/battery_guard.h"
@@ -60,6 +57,7 @@
 #include "state_machine/preflight_gate.h"
 #include "state_machine/return_home_guidance.h"
 #include "state_machine/takeoff_supervisor.h"
+#include "state_machine/visual_handover_coordinator.h"
 #include "state_machine/handover_wait.h"
 #include "state_machine/interception_device.h"
 #include "state_machine/mission_assignment.h"
@@ -142,12 +140,6 @@ constexpr uint64_t kIntentRepublishIntervalMs = 100;
 /// 位置引导意图低位原因码：地面站任务下发（docs/数据接口文档.md §3.5 编码 7），
 /// 与 bit31 控制权请求位正交叠加。
 constexpr uint32_t kReasonGroundStationTask = 7;
-/// 视觉伺服意图低位原因码（复用 100 段视觉跟踪语义，docs/数据接口文档.md §3.5
-/// 编码 100/102）：100=正常跟踪，102=判丢零速刹车。主链路无预测坐标
-/// （is_predicted 恒 false），101（Coast 预测跟踪）在本链路不可达；短时丢失
-/// 按控制律判丢语义映射为 102。
-constexpr uint32_t kReasonVisualTracking = 100;
-constexpr uint32_t kReasonVisualBrake = 102;
 /// 拦截后返航位置意图低位原因码（8 在 0~7 规划语义之外；S11~S14 V1 口径）。
 constexpr uint32_t kReasonReturnHome = 8;
 /// 目标失效"原地保持"位置意图低位原因码（9）：目标取 PX4 当前局部位置、
@@ -215,14 +207,10 @@ bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
            main_mode == 5U || main_mode == 7U;
 }
 /// 局部 NED 坐标系编码（types.h 文件头约定：3=局部NED）。
-/// 视觉伺服输出（机体系→NED 旋转在控制律内完成）按该坐标系标注。
 constexpr uint8_t kFrameLocalNed = 3;
-/// 热备份年龄核对周期（设计 §2.4「S7 期间每秒核对」）。
-constexpr uint64_t kHotBackupCheckIntervalMs = 1000;
 /// S4 爬升：距目标高度小于该值即从速度型切回位置保持（末段收敛）。
 /// 与到达判据容差取较大者，避免切回位置时离目标仍太远。
 constexpr double kClimbHandoverMeters = 0.20;
-/// MAV_CMD_DO_SET_ACTUATOR（MAVLink common.xml #187，Task 10 捕网触发）。
 /// 弧度 → 度换算（视线角与视场半角比较统一用度，与配置项单位一致）。
 constexpr double kRadToDeg = 57.29577951308232;
 /// S5 位置意图记忆的有效窗口（2026-12-03 P2-2）。
@@ -231,79 +219,6 @@ constexpr double kRadToDeg = 57.29577951308232;
 /// 那时记忆里还是上一次任务的位置。超过该窗口按"无记忆"处理，回退到估计点
 /// 兜底，避免交接瞬间把飞机拉回旧坐标。控制周期 50ms，取 10 拍余量。
 constexpr uint64_t kS5IntentMemoValidMs = 500;
-
-/// 交接状态迁移原因（状态转移日志用，中文可读）。
-constexpr const char* kReasonEnterHandover =
-    "交接进入判据满足（连续锁定/测距有效/视场余量/创新门限）";
-constexpr const char* kReasonHandoverVerified =
-    "交接验证通过（视觉链持续推进），进入VISUAL_TRACKING";
-constexpr const char* kReasonHandoverRevoked =
-    "交接验证失败（进入判据失效），撤销回GPS_APPROACH";
-constexpr const char* kReasonHandoverTimeout =
-    "S6驻留超时（首条视觉指令未生效），回GPS_APPROACH";
-constexpr const char* kReasonVisualTrackingExit =
-    "视觉连续丢失达退出迟滞门限，回退GPS_APPROACH";
-constexpr const char* kReasonVisionStreamLost =
-    "视觉状态断流超龄（监视器/链路中断），退出VISUAL_TRACKING回GPS_APPROACH";
-constexpr const char* kReasonDistanceLostExit =
-    "双目测距失效达距离丢失门限，退出VISUAL_TRACKING回GPS_APPROACH";
-constexpr const char* kReasonServoNotStartedTimeout =
-    "S7伺服未启动超时（首条视觉伺服意图未生效），回GPS_APPROACH";
-
-/// 交接进入判据输入（阶段四 Task 8；纯数据，供判定函数与 Task 9 复用）。
-struct HandoverInputs {
-    common::VisualTargetStatus visual;  ///< 最新视觉稳定性状态（state/置信度/中心）
-    bool distance_valid = false;        ///< 双目距离有效（StereoTargetDistance.valid）
-    bool distance_fresh = false;        ///< 双目距离未超龄（receive_time + 超龄阈值）
-    double los_azimuth_deg = 0.0;       ///< 视线方位角（左负右正，像素中心 + 标定内参）
-    double los_elevation_deg = 0.0;     ///< 视线俯仰角（上负下正）
-    double fow_half_left_deg = 0.0;     ///< 视场左侧半角（atan(cx / fx)，正值）
-    double fow_half_right_deg = 0.0;    ///< 视场右侧半角（atan((W - cx) / fx)，正值）
-    double fow_half_up_deg = 0.0;       ///< 视场上方半角（atan(cy / fy)，正值）
-    double fow_half_down_deg = 0.0;     ///< 视场下方半角（atan((H - cy) / fy)，正值）
-    double innovation_distance_m =
-        std::numeric_limits<double>::quiet_NaN();  ///< 视觉观测与预测水平距离
-};
-
-/// 水平/垂直四边非对称视场余量判定（2026-12-02 实飞日志 0006 修复）：
-/// 相机主点偏下（cy_px=532.07@720p）时上方半角约 26.7°、下方仅 10.6°，
-/// 必须按四边各自边缘独立扣除 fow_margin_deg，不得拿短边当对称半角误杀画面中部目标。
-bool AzimuthExceedsFov(const HandoverInputs& in, double margin_deg) {
-    return (in.los_azimuth_deg < -(in.fow_half_left_deg - margin_deg)) ||
-           (in.los_azimuth_deg > (in.fow_half_right_deg - margin_deg));
-}
-
-bool ElevationExceedsFov(const HandoverInputs& in, double margin_deg) {
-    return (in.los_elevation_deg < -(in.fow_half_up_deg - margin_deg)) ||
-           (in.los_elevation_deg > (in.fow_half_down_deg - margin_deg));
-}
-
-/// 交接进入判据（S5→S6 的必要条件，全部满足才放行；连续帧迟滞由调用方计数）。
-/// 纯函数便于单测与 Task 9 复用；不满足即返回 false，不区分原因（原因由调用方
-/// 的诊断计数与日志承担）。
-bool HandoverEntryConditionsMet(const HandoverInputs& in,
-                                const config::HandoverConfig& cfg) {
-    // 视觉必须处于稳定锁定（LOCKED），且测距有效且未超龄
-    if (in.visual.state != common::VisualTargetState::kLocked) {
-        return false;
-    }
-    if (!in.distance_valid || !in.distance_fresh) {
-        return false;
-    }
-    // 视线角余量：目标视线角距四边真实视场边缘均至少 fow_margin_deg
-    if (AzimuthExceedsFov(in, cfg.fow_margin_deg)) {
-        return false;
-    }
-    if (ElevationExceedsFov(in, cfg.fow_margin_deg)) {
-        return false;
-    }
-    // 创新门限：NaN（无有效视觉创新）不得当作"一致"放行
-    if (!std::isfinite(in.innovation_distance_m) ||
-        in.innovation_distance_m > cfg.innovation_gate_m) {
-        return false;
-    }
-    return true;
-}
 
 /// 返回当前进程单调时钟毫秒，用于内部Topic时间戳和新鲜度判断。
 uint64_t MonotonicMs() {
@@ -372,21 +287,6 @@ uint8_t TaskPhase(common::MissionState state) {
     return static_cast<uint8_t>(state);
 }
 
-/// 控制律降级原因中文名（仅降级停发日志用）。
-const char* DegradedReasonName(control::DegradedReason reason) {
-    switch (reason) {
-        case control::DegradedReason::kNone:
-            return "无";
-        case control::DegradedReason::kAttitudeStale:
-            return "姿态超龄";
-        case control::DegradedReason::kVisionStale:
-            return "视觉超龄";
-        case control::DegradedReason::kNoDistanceExit:
-            return "持续无距离退出";
-    }
-    return "未知";
-}
-
 /// 配置节 → 判据阈值（**唯一转换点**）：`config::EstimatorGuardConfig` 只承载
 /// JSON 参数，`EstimatorGuardThresholds` 是判据模块的入参，两处字段一一对应。
 /// 放在这里而不是让判据模块依赖 config：`estimator_guard` 是纯函数模块，保持
@@ -409,29 +309,6 @@ EstimatorGuardThresholds ToEstimatorThresholds(
     return thresholds;
 }
 
-/// 控制意图类型中文名（仅意图切换日志用）。
-const char* IntentTypeName(common::ControlIntentType type) {
-    switch (type) {
-        case common::ControlIntentType::kNone:
-            return "无";
-        case common::ControlIntentType::kPositionGuide:
-            return "位置引导";
-        case common::ControlIntentType::kVelocityHeading:
-            return "速度航向";
-        case common::ControlIntentType::kBrakeHover:
-            return "零速刹车";
-        case common::ControlIntentType::kTakeoff:
-            return "起飞";
-        case common::ControlIntentType::kLand:
-            return "降落";
-        case common::ControlIntentType::kRtl:
-            return "返航";
-        case common::ControlIntentType::kManualOverride:
-            return "人工接管";
-    }
-    return "未知";
-}
-
 }  // namespace
 
 /// MissionStateMachine的实际状态与线程实现，隐藏在PIMPL中保持头文件稳定。
@@ -441,12 +318,11 @@ public:
         : intent_valid_for_ms_(
               static_cast<uint64_t>(config.intent_valid_for.count())),
           handover_(config.handover),
-          handover_timeout_ms_(static_cast<uint64_t>(config.handover.timeout.count())),
-          visual_stale_ms_(config.visual_stale.count()),
-          distance_stale_ms_(config.distance_stale.count()),
-          tracking_config_(config.tracking),
-          visual_law_(control::CreateVisualControlLaw(config.visual_profile,
-                                                      config.tracking)),
+          visual_handover_(VisualHandoverConfig{
+              config.handover, config.visual_stale.count(),
+              config.distance_stale.count(),
+              static_cast<uint64_t>(config.intent_valid_for.count()),
+              config.tracking, config.visual_profile}),
           actuator_config_(config.actuator),
           interception_(config.interception),
           return_home_(config.return_home),
@@ -472,11 +348,7 @@ public:
           approach_(config.approach),
           approach_law_(config.approach.speed_law, config.max_speed_mps),
           expected_interceptor_type_(config.expected_interceptor_type),
-          test_hooks_enabled_(config.test_hooks_enabled),
-          azimuth_converter_(config.tracking.camera.fx_px,
-                             config.tracking.camera.cx_px),
-          elevation_converter_(config.tracking.camera.fy_px,
-                               config.tracking.camera.cy_px) {
+          test_hooks_enabled_(config.test_hooks_enabled) {
         // 执行器配置构造期兜底校验：single_pwm 实现最终以
         // `params[net_channel-1]` 索引固定 7 元素数组，程序化构造的越界
         // channel（如 8）即 UB。配置加载期（`LoadAppConfig`）已校验，此处
@@ -510,39 +382,20 @@ public:
                 "interception.enabled=true 时 return_home.enabled 必须为 true"
                 "（发射后必须有返航收口）");
         }
-        // 视场四边半角由标定内参精确推算（主点非画面中心，见 control/tracking_config.h）：
-        // 水平左 cx / 右 (W−cx)，垂直上 cy / 下 (H−cy)，构造期固化，避免用短边对称截断。
-        const double width = static_cast<double>(config.tracking.camera.image_width);
-        const double height =
-            static_cast<double>(config.tracking.camera.image_height);
-        fow_half_left_deg_ =
-            std::atan(config.tracking.camera.cx_px /
-                      config.tracking.camera.fx_px) *
-            kRadToDeg;
-        fow_half_right_deg_ =
-            std::atan((width - config.tracking.camera.cx_px) /
-                      config.tracking.camera.fx_px) *
-            kRadToDeg;
-        fow_half_up_deg_ =
-            std::atan(config.tracking.camera.cy_px /
-                      config.tracking.camera.fy_px) *
-            kRadToDeg;
-        fow_half_down_deg_ =
-            std::atan((height - config.tracking.camera.cy_px) /
-                      config.tracking.camera.fy_px) *
-            kRadToDeg;
         SPDLOG_INFO(
             "任务状态机创建: intent_valid_for_ms={} "
             "handover(enter_s6_lock_frames={} exit_lost_frames={} timeout_ms={} "
             "fow_margin_deg={:.1f} innovation_gate_m={:.1f}) "
             "fov_half(L={:.2f}/R={:.2f} U={:.2f}/D={:.2f}deg) servo_profile={} servo={:.1f}Hz",
             intent_valid_for_ms_, handover_.enter_s6_lock_frames,
-            handover_.exit_lost_frames,
-            handover_timeout_ms_, handover_.fow_margin_deg,
-            handover_.innovation_gate_m, fow_half_left_deg_,
-            fow_half_right_deg_, fow_half_up_deg_, fow_half_down_deg_,
-            control::VisualProfileName(visual_law_->Profile()),
-            tracking_config_.control.frequency_hz);
+            handover_.exit_lost_frames, handover_.timeout.count(),
+            handover_.fow_margin_deg, handover_.innovation_gate_m,
+            visual_handover_.FowHalfLeftDeg(),
+            visual_handover_.FowHalfRightDeg(),
+            visual_handover_.FowHalfUpDeg(),
+            visual_handover_.FowHalfDownDeg(),
+            control::VisualProfileName(visual_handover_.VisualProfile()),
+            config.tracking.control.frequency_hz);
         // 降落两段（2026-11-25 重构）：启动日志打印生效参数。
         SPDLOG_INFO(
             "降落两段配置: {}（descend_target={:.2f}m 主降速={:.2f}m/s "
@@ -717,9 +570,9 @@ public:
         // 窗口内 `control_authority` 还可能短暂报 1，地面站会看到"刚重置就在控"。
         last_intent_publish_ms_ = 0;
         last_intent_control_source_ = 0;
-        // 交接层迟滞计数复位；去重记忆一并清空，新一轮任务不得沿用旧帧计数。
+        // 交接层迟滞计数与去重记忆统一复位，新一轮任务不得沿用旧帧计数。
         ResetHandoverHysteresis();
-        last_counted_locked_frame_.reset();
+        visual_handover_.ResetSortie();
         // 任务故障标志复位：不得沿用上一轮 S16 记忆（执行器本体若已处于终态
         // 故障仍由执行器自身拒绝动作，需人工/维护处置）。
         // 注意：65020 重置指令在 mission_faulted_=true 时直接拒绝，所以这条
@@ -794,7 +647,7 @@ public:
     /// 只有 S7 决策线程写，外部在整定装置里按 20Hz 读，属"最新值诊断"，
     /// 与 Topic 快照同样不做严格同步。
     const control::PidTerms& LastVisualDistancePidTerms() const {
-        return last_visual_distance_terms_;
+        return visual_handover_.LastVisualDistanceTerms();
     }
 
     /// 估计器降级是否已锁存（线程安全读取；供外层转发与测试/SITL 断言）。
@@ -1030,64 +883,10 @@ private:
             latest_estimated_ = **message;
         }
         while (auto message = visual_status_subscription_.TryTake()) {
-            // 主目标测距绑定（0035 复盘）：测距输入已由 PrimaryTargetRangeBinder
-            // 按主目标实测框筛选；此处再按视觉状态约束缓存，换轨时立即作废旧目标的
-            // 距离快照与最近有效距离，避免交接/重捕获沿用旧轨迹距离。非 LOCKED
-            // 的短时闪断保留最近有效缓存至 distance_stale，由绑定器发无效占位驱动计时。
-            if ((*message)->state == common::VisualTargetState::kLocked &&
-                (*message)->track_id >= 0 &&
-                ((last_valid_distance_.has_value() &&
-                  last_valid_distance_->track_id !=
-                      static_cast<uint32_t>((*message)->track_id)) ||
-                 (latest_distance_.has_value() &&
-                  latest_distance_->track_id !=
-                      static_cast<uint32_t>((*message)->track_id)))) {
-                // 换轨：旧目标距离快照与最近有效缓存都必须清空。
-                latest_distance_.reset();
-                last_valid_distance_.reset();
-            }
-            latest_visual_status_ = **message;
-            UpdateVisualHysteresis(**message);
+            visual_handover_.OnVisualStatus(**message);
         }
         while (auto message = distance_subscription_.TryTake()) {
-            // 绑定器输出按轨迹顺序发布，但本循环先排空视觉队列再排空距离队列；
-            // 若视觉已切到新轨道/非 LOCKED，而距离队列里仍有旧轨道的晚到有效
-            // 消息，必须在入缓存前复核当前主目标身份，避免旧距离被重新填回。
-            bool belongs_to_current_primary = true;
-            if (latest_visual_status_.has_value()) {
-                if (latest_visual_status_->state !=
-                    common::VisualTargetState::kLocked) {
-                    belongs_to_current_primary = false;
-                } else if (latest_visual_status_->track_id >= 0 &&
-                           (*message)->track_id !=
-                               static_cast<uint32_t>(
-                                   latest_visual_status_->track_id)) {
-                    belongs_to_current_primary = false;
-                }
-            }
-            if (belongs_to_current_primary) {
-                latest_distance_ = **message;
-                if ((*message)->valid &&
-                    (*message)->header.receive_time_ms > 0) {
-                    last_valid_distance_ = **message;
-                }
-            } else {
-                // 旧轨道/无主目标的有效样本不得成为 latest 有效快照；
-                // 保留无效占位以驱动 S7 测距失效计时，不污染最近有效缓存。
-                common::StereoTargetDistance rejected = **message;
-                rejected.valid = false;
-                rejected.forward_distance_m =
-                    std::numeric_limits<float>::quiet_NaN();
-                latest_distance_ = std::move(rejected);
-                if (last_valid_distance_.has_value() &&
-                    latest_visual_status_.has_value() &&
-                    latest_visual_status_->track_id >= 0 &&
-                    last_valid_distance_->track_id !=
-                        static_cast<uint32_t>(
-                            latest_visual_status_->track_id)) {
-                    last_valid_distance_.reset();
-                }
-            }
+            visual_handover_.OnStereoDistance(**message);
         }
         // 任务分配（65014）：队列里只保留最新一条，由 EvaluateAssignmentEntry
         // 在 S2 处理一次后清空（每条消息只回一条 65015，不按决策周期重发）。
@@ -1318,7 +1117,7 @@ private:
         } else {
             // 本拍不跑视觉伺服：按"未发伺服"处理，但 bit3 由下面的条件排除
             // （保持是主动策略，不是伺服降级/停发）。
-            servo_intent_active_ = false;
+            visual_handover_.ClearServoActive();
         }
         if (target_outside_hold) {
             PublishTargetOutsideHoldIntent(now_ms);
@@ -1328,11 +1127,14 @@ private:
         // 或控制律降级停发（姿态/视觉超龄 → 控制器意图超时门禁接手刹停）。
         // 状态按当拍（迁移后）判定；离开 S7 即不置位。
         if (CurrentState() == common::MissionState::kVisualTracking &&
-            !servo_intent_active_ && !target_outside_hold) {
+            !visual_handover_.ServoIntentActive() && !target_outside_hold) {
             warnings |= kWarningServoSuspended;
         }
         // 热备份核对（Task 9）：S7 期间每秒核对卡尔曼状态年龄，断粮置告警位。
-        warnings |= EvaluateHotBackup(now_ms);
+        if (visual_handover_.EvaluateHotBackup(
+                CurrentState(), HasFreshEstimate(now_ms), now_ms)) {
+            warnings |= kWarningHotBackupStarved;
+        }
         // 单发拦截结束（S10→S11→S12）与返航/降落（S11~S14，2026-10-19）。
         // 顺序：先完成拦截判定，再执行返航/降落；S12 的位置意图在本拍最后发布。
         EvaluateInterceptionCompletion();
@@ -2291,8 +2093,7 @@ private:
     /// 视觉是否已锁定：状态为 LOCKED 且视觉状态消息未超龄（与 S6 进入判据
     /// 同一视觉新鲜度阈值，避免两处对"视觉还在"给出不同答案）。
     bool VisualLockedNow(uint64_t now_ms) const {
-        return !VisualStatusStale(now_ms) && latest_visual_status_.has_value() &&
-               latest_visual_status_->state == common::VisualTargetState::kLocked;
+        return visual_handover_.VisualLockedNow(now_ms);
     }
 
     void EvaluateTargetWatchdog(uint64_t now_ms) {
@@ -2795,7 +2596,7 @@ private:
             MissionStateName(state), flight.armed, flight.flight_mode,
             flight.flight_sub_mode);
         StopPositionIntent("任务中飞手/PX4 接管或已上锁，停发意图");
-        servo_intent_active_ = false;
+        visual_handover_.ClearServoActive();
         last_intent_publish_ms_ = 0;
         ResetTargetHold();
         return_px4_takeover_ = true;
@@ -2988,25 +2789,16 @@ private:
             intercept_device_->Triggered() || !intercept_device_->Ready()) {
             return false;  // 命令接口未注入 / 已触发 / 时序未回到 Ready / 故障
         }
-        if (VisualStatusStale(now_ms) || !latest_visual_status_ ||
-            latest_visual_status_->state != common::VisualTargetState::kLocked) {
+        if (!visual_handover_.VisualLockedNow(now_ms)) {
             return false;
         }
-        if (consecutive_lock_frames_ < interception_.enter_s9_lock_frames) {
+        if (visual_handover_.ConsecutiveLockFrames() <
+            interception_.enter_s9_lock_frames) {
             return false;
         }
-        // 2026-12-03 P2-2：测距判据与交接路径（`HandoverEntrySatisfied`）统一口径，
-        // 复用最近一次**有效**测距（`last_valid_distance_` + `distance_stale` 窗口）。
-        // 此前这里直接看 `latest_distance_->valid`：双目 30Hz 偶发一帧 valid=false
-        // 就会让 S9 当拍退出回 S7，下一拍锁定帧重新凑够又回 S9，形成
-        // `S7→S9→S7` 振荡（65013 状态抖动、拦截授权计时被反复清零）。
-        if (!LastValidDistanceFresh(now_ms)) {
-            return false;
-        }
-        const double range_m =
-            static_cast<double>(last_valid_distance_->forward_distance_m);
-        return std::isfinite(range_m) && range_m >= interception_.min_range_m &&
-               range_m <= interception_.max_range_m;
+        const auto range_m = visual_handover_.LastValidDistanceM(now_ms);
+        return range_m.has_value() && *range_m >= interception_.min_range_m &&
+               *range_m <= interception_.max_range_m;
     }
 
     /// S7→S9（入口条件满足）、S9 条件失效→S7、S9 自动授权→S10 /
@@ -3021,12 +2813,13 @@ private:
             if (!InterceptEntrySatisfied(now_ms)) {
                 return;
             }
-            const double range_m = latest_distance_
-                ? static_cast<double>(latest_distance_->forward_distance_m)
+            const auto& latest_dist = visual_handover_.LatestDistance();
+            const double range_m = latest_dist.has_value()
+                ? static_cast<double>(latest_dist->forward_distance_m)
                 : std::numeric_limits<double>::quiet_NaN();
             SPDLOG_WARN("拦截入口条件满足: LOCKED 帧={} 测距={:.2f}m（窗口 "
                         "{:.1f}~{:.1f}m）→ S9",
-                        consecutive_lock_frames_, range_m,
+                        visual_handover_.ConsecutiveLockFrames(), range_m,
                         interception_.min_range_m, interception_.max_range_m);
             TransitionTo(common::MissionState::kInterceptReady,
                          "拦截入口条件满足");
@@ -3090,7 +2883,8 @@ private:
                 PublishFrozenHandoverIntent(now_ms);
                 return;
             case common::MissionState::kVisualTracking:
-                if (!s7_servo_started_ && frozen_position_target_.has_value()) {
+                if (!visual_handover_.S7ServoStarted() &&
+                    frozen_position_target_.has_value()) {
                     PublishFrozenHandoverIntent(now_ms);
                     return;
                 }
@@ -3297,422 +3091,56 @@ private:
         SPDLOG_INFO("位置引导意图停止: {}", reason);
     }
 
-    /// 交接层独立迟滞计数（与 VisualTargetMonitor 内部 acquire_lock_frames 判据是两套
-    /// 口径，不得混用：监视器判"视觉是否稳定看到"，这里判"交接是否允许切换"）。
-    ///
-    /// 计数口径（每条视觉状态消息在抽干时计数一次）：
-    /// - LOCKED：仅当 frame_sequence 推进（新的锁定帧）才 +1——监视器会周期重发
-    ///   同一帧的状态消息，重发不得重复计数（否则"连续帧"被时间稀释）；
-    /// - LOST：每条 LOST 状态消息 +1——观测断流（无新帧）时帧序冻结，
-    ///   靠状态消息本身表达"仍未见目标"，按帧序去重会让退出永不触发；
-    /// - ACQUIRING/SEARCHING：其锁定计数清零、丢失计数清零（既非锁定也非判丢）。
-    void UpdateVisualHysteresis(const common::VisualTargetStatus& status) {
-        if (status.state == common::VisualTargetState::kLocked) {
-            consecutive_lost_frames_ = 0;
-            if (!last_counted_locked_frame_.has_value() ||
-                *last_counted_locked_frame_ != status.frame_sequence) {
-                last_counted_locked_frame_ = status.frame_sequence;
-                ++consecutive_lock_frames_;
-            }
-            return;
-        }
-        consecutive_lock_frames_ = 0;
-        if (status.state == common::VisualTargetState::kLost) {
-            ++consecutive_lost_frames_;
-        } else {
-            consecutive_lost_frames_ = 0;
-        }
-    }
-
-    /// 复位交接迟滞计数（不清去重记忆：回退后重发的旧锁定帧不得立即重新起算，
-    /// 重新进入 S6 必须依赖新的锁定帧）。同时作为**交接段收口**：冻结目标、
-    /// 视觉伺服标志、控制律历史与热备份核对状态随段结束清空（S6/S7 回退与
-    /// Start 均经此函数；S6→S7 不调用，段内继续）。
+    /// 复位交接段状态（委托 VisualHandoverCoordinator 并清空冻结目标与 S5 速度律）。
     void ResetHandoverHysteresis() {
-        consecutive_lock_frames_ = 0;
-        consecutive_lost_frames_ = 0;
-        s6_lock_baseline_ = 0;
-        s6_entered_ms_ = 0;
-        s7_entered_ms_ = 0;
-        distance_lost_since_ms_.reset();
-        last_valid_distance_.reset();
+        visual_handover_.ResetHandoverSegment();
         if (frozen_position_target_.has_value()) {
             SPDLOG_INFO("交接段收口: 停止冻结位置续发/视觉伺服意图");
         }
         frozen_position_target_.reset();
-        // 2026-12-03 P2-2：交接段收口同时清掉 S5 意图记忆。此前只清冻结目标，
-        // `last_s5_position_target_` 会一直留着上一次交接段的坐标，跨架次/中止后
-        // 重进 S5 再交接时可能冻结到旧位置（另由新鲜度窗口兜底）。
         last_s5_position_target_.reset();
         last_s5_position_target_ms_ = 0;
-        s7_servo_started_ = false;
-        servo_intent_active_ = false;  // 交接段收口：背离告警位随段结束清空
-        hot_backup_check_ms_ = 0;
-        hot_backup_starved_ = false;
-        visual_law_->Reset();
         approach_law_.Reset();
     }
 
-    /// 交接判据总入口（S5→S6→S7 推进与 S7 退出迟滞）。
-    /// 仅在估计/视觉/测距输入已绑定且估计器诊断已注入时工作，否则保持 S5 影子。
+    /// 交接判据总入口（委托独立模块 VisualHandoverCoordinator）。
     void EvaluateHandover(uint64_t now_ms) {
         if (!estimation_inputs_active_ || estimator_diagnostics_ == nullptr) {
             return;
         }
-        switch (CurrentState()) {
-            case common::MissionState::kGpsApproach:
-                TryEnterVisualHandover(now_ms);
-                break;
-            case common::MissionState::kVisualHandover:
-                EvaluateVisualHandover(now_ms);
-                break;
-            case common::MissionState::kVisualTracking:
-                EvaluateVisualTrackingExit(now_ms);
-                break;
-            default:
-                break;
+        HandoverStepInput input;
+        input.state = CurrentState();
+        input.has_fresh_estimate = HasFreshEstimate(now_ms);
+        input.innovation_distance_m =
+            estimator_diagnostics_->LastVisualInnovationM();
+        input.now_ms = now_ms;
+        const HandoverStepDecision decision =
+            visual_handover_.StepHandover(input);
+        switch (decision.action) {
+            case HandoverStepAction::kStay:
+                return;
+            case HandoverStepAction::kEnterVisualHandover:
+                FreezeHandoverTarget(now_ms);
+                TransitionTo(common::MissionState::kVisualHandover,
+                             decision.transition_reason);
+                return;
+            case HandoverStepAction::kEnterVisualTracking:
+                TransitionTo(common::MissionState::kVisualTracking,
+                             decision.transition_reason);
+                return;
+            case HandoverStepAction::kFallbackToGpsApproach:
+                // 视觉协调器内部已复位交接迟滞与控制律，此处同步清理冻结位置与接近律。
+                if (frozen_position_target_.has_value()) {
+                    SPDLOG_INFO("交接段收口: 停止冻结位置续发/视觉伺服意图");
+                }
+                frozen_position_target_.reset();
+                last_s5_position_target_.reset();
+                last_s5_position_target_ms_ = 0;
+                approach_law_.Reset();
+                TransitionTo(common::MissionState::kGpsApproach,
+                             decision.transition_reason);
+                return;
         }
-    }
-
-    static const char* VisualTargetStateName(common::VisualTargetState state) {
-        switch (state) {
-            case common::VisualTargetState::kSearching:
-                return "SEARCHING";
-            case common::VisualTargetState::kAcquiring:
-                return "ACQUIRING";
-            case common::VisualTargetState::kLocked:
-                return "LOCKED";
-            case common::VisualTargetState::kLost:
-                return "LOST";
-        }
-        return "UNKNOWN";
-    }
-
-    /// 1Hz 打印 S5→S6 视觉交接门禁诊断（仅在收到活跃视觉目标 ACQUIRING/LOCKED 时输出）：
-    /// 现场看到目标框但未进入 S6 时，可直接看出卡在连锁帧数、双目测距、视场余量还是 3D 残差。
-    void MaybeLogHandoverDiag(uint64_t now_ms) {
-        if (!latest_visual_status_.has_value()) {
-            return;
-        }
-        const auto vstate = latest_visual_status_->state;
-        const bool active_visual =
-            vstate == common::VisualTargetState::kAcquiring ||
-            vstate == common::VisualTargetState::kLocked ||
-            consecutive_lock_frames_ > 0;
-        if (!active_visual) {
-            return;
-        }
-        if (now_ms - handover_diag_last_ms_ < 1000) {
-            return;
-        }
-        handover_diag_last_ms_ = now_ms;
-
-        const HandoverInputs in = BuildHandoverInputs(now_ms);
-        std::string blockers;
-        auto add_blocker = [&](const char* item) {
-            if (!blockers.empty()) {
-                blockers += '|';
-            }
-            blockers += item;
-        };
-        if (VisualStatusStale(now_ms)) add_blocker("视觉超龄");
-        if (!HasFreshEstimate(now_ms)) add_blocker("估计失效");
-        if (in.visual.state != common::VisualTargetState::kLocked) {
-            add_blocker("未锁定");
-        }
-        if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames) {
-            add_blocker("连锁不足");
-        }
-        if (!in.distance_valid) {
-            add_blocker("双目无效");
-        } else if (!in.distance_fresh) {
-            add_blocker("双目超龄");
-        }
-        if (AzimuthExceedsFov(in, handover_.fow_margin_deg)) {
-            add_blocker("方位超视场");
-        }
-        if (ElevationExceedsFov(in, handover_.fow_margin_deg)) {
-            add_blocker("俯仰超视场");
-        }
-        if (!std::isfinite(in.innovation_distance_m)) {
-            add_blocker("残差无效");
-        } else if (in.innovation_distance_m > handover_.innovation_gate_m) {
-            add_blocker("残差超限");
-        }
-        if (blockers.empty()) {
-            blockers = "无";
-        }
-        std::string dist_text = "无效";
-        if (last_valid_distance_.has_value() && last_valid_distance_->valid) {
-            char buf[32];
-            std::snprintf(
-                buf, sizeof(buf), "%.2fm%s",
-                static_cast<double>(last_valid_distance_->forward_distance_m),
-                in.distance_fresh ? "" : "(超龄)");
-            dist_text = buf;
-        }
-        std::string innov_text = "--";
-        if (std::isfinite(in.innovation_distance_m)) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.2fm/%.1fm",
-                          in.innovation_distance_m, handover_.innovation_gate_m);
-            innov_text = buf;
-        }
-        SPDLOG_INFO(
-            "S5 交接门禁: state={} 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
-            "视线角=({:.1f},{:.1f})°/([-{:.1f},+{:.1f}],[-{:.1f},+{:.1f}])° "
-            "双目={} 残差={} 阻断=[{}]",
-            VisualTargetStateName(in.visual.state), consecutive_lock_frames_,
-            handover_.enter_s6_lock_frames,
-            static_cast<double>(in.visual.confidence),
-            static_cast<double>(in.visual.center_pixel_x),
-            static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
-            in.los_elevation_deg,
-            std::max(0.0, in.fow_half_left_deg - handover_.fow_margin_deg),
-            std::max(0.0, in.fow_half_right_deg - handover_.fow_margin_deg),
-            std::max(0.0, in.fow_half_up_deg - handover_.fow_margin_deg),
-            std::max(0.0, in.fow_half_down_deg - handover_.fow_margin_deg),
-            dist_text, innov_text, blockers);
-    }
-
-    /// S5→S6：进入条件全部满足且 LOCKED 连续帧数达 handover.enter_s6_lock_frames。
-    /// 进入当拍冻结最后位置目标（设计 §2.1，取进入时刻的 TargetState 值），
-    /// 此后 S6 驻留期由 EvaluatePositionIntent 逐拍续发该冻结位置意图
-    /// （valid_until 滚动），直到首条视觉速度意图发出（S7，Task 9）——
-    /// 避免位置意图在交接期超龄 → 控制器刹车 → 再起步（设计 §2.5）。
-    void TryEnterVisualHandover(uint64_t now_ms) {
-        if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames ||
-            !HandoverEntrySatisfied(now_ms)) {
-            MaybeLogHandoverDiag(now_ms);
-            return;
-        }
-        const HandoverInputs in = BuildHandoverInputs(now_ms);
-        SPDLOG_INFO(
-            "S5→S6 交接判据满足: 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
-            "视线角=({:.1f},{:.1f})° 双目={:.2f}m 残差={:.2f}m",
-            consecutive_lock_frames_, handover_.enter_s6_lock_frames,
-            static_cast<double>(in.visual.confidence),
-            static_cast<double>(in.visual.center_pixel_x),
-            static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
-            in.los_elevation_deg,
-            last_valid_distance_.has_value()
-                ? static_cast<double>(last_valid_distance_->forward_distance_m)
-                : 0.0,
-            in.innovation_distance_m);
-        s6_lock_baseline_ = consecutive_lock_frames_;
-        s6_entered_ms_ = now_ms;
-        consecutive_lost_frames_ = 0;
-        FreezeHandoverTarget(now_ms);
-        TransitionTo(common::MissionState::kVisualHandover, kReasonEnterHandover);
-    }
-
-    /// S6（VISUAL_HANDOVER）驻留验证：
-    /// - 进入条件任一致失效 → 撤销回 S5（不得带着失效条件推进交接）；
-    /// - 条件持续满足且再收到一条新的 LOCKED 帧（视觉链在交接期继续推进）
-    ///   → S7 VISUAL_TRACKING；
-    /// - 驻留超 handover.timeout_ms（首条视觉指令未生效）→ 回 S5 防卡死。
-    /// 注：设计 §2.2 的"位置误差/地速/首条视觉指令经限幅生效"三项验证量
-    /// 依赖控制侧反馈与尚未冻结的阈值配置，归 Task 9/T12 补齐；本任务用
-    /// "条件持续满足 + 视觉链继续推进 + 驻留超时"作为等价的最小验证。
-    void EvaluateVisualHandover(uint64_t now_ms) {
-        if (!HandoverEntrySatisfied(now_ms)) {
-            ResetHandoverHysteresis();
-            TransitionTo(common::MissionState::kGpsApproach, kReasonHandoverRevoked);
-            return;
-        }
-        if (consecutive_lock_frames_ > s6_lock_baseline_) {
-            consecutive_lost_frames_ = 0;
-            s7_entered_ms_ = now_ms;  // S7 伺服未启动超时计时基准（见退出路径④）
-            TransitionTo(common::MissionState::kVisualTracking,
-                         kReasonHandoverVerified);
-            return;
-        }
-        if (now_ms - s6_entered_ms_ >= handover_timeout_ms_) {
-            // 超时回退同样复位计数：重新进入 S6 需要新的连续锁定证据，
-            // 不得因陈旧计数在下一拍立即回跳。
-            ResetHandoverHysteresis();
-            TransitionTo(common::MissionState::kGpsApproach, kReasonHandoverTimeout);
-        }
-    }
-
-    /// S7 退出（四条独立路径，任一成立即回退 S5）：
-    /// ① 视觉状态断流：最近一条 VisualTargetStatus 的接收年龄超过 S6 进入判据
-    ///    所用的同一视觉新鲜度阈值（监视器线程死亡/链路中断时无 LOST 消息可计数、
-    ///    帧序冻结，按超龄直接收口）；
-    /// ② 测距失效连续计时达 handover.distance_lost_ms（valid=false 或超龄；
-    ///    恢复有效即清零）——覆盖"测距丢失但视觉仍锁定"的收口；
-    /// ③ 视觉 LOST 连续帧数达 handover.exit_lost_frames（进入 enter_s6_lock_frames 与
-    ///    退出 exit_lost_frames 门限不同防抖动）；
-    /// ④ 伺服未启动超时：S7 驻留超 handover.timeout_ms 仍未见首条有效视觉意图
-    ///    （控制律持续降级，如姿态超龄）——冻结位置续发不得无限续期（S6 有
-    ///    超时封顶，S7 需等价封顶），收口回 S5 重新走交接判据。
-    /// 未达门限保持 S7，短时丢失的图像空间 coast 由 Task 9 的视觉伺服承担
-    /// （监视器按 publish_interval≈100ms 发布，健康流不会触及 200ms 超龄阈值）。
-    void EvaluateVisualTrackingExit(uint64_t now_ms) {
-        if (VisualStreamStaleInTracking(now_ms)) {
-            ResetHandoverHysteresis();
-            TransitionTo(common::MissionState::kGpsApproach, kReasonVisionStreamLost);
-            return;
-        }
-        UpdateDistanceLostTimer(now_ms);
-        if (distance_lost_since_ms_.has_value() &&
-            now_ms - *distance_lost_since_ms_ >=
-                static_cast<uint64_t>(handover_.distance_lost_ms.count())) {
-            ResetHandoverHysteresis();
-            TransitionTo(common::MissionState::kGpsApproach,
-                         kReasonDistanceLostExit);
-            return;
-        }
-        if (consecutive_lost_frames_ >= handover_.exit_lost_frames) {
-            ResetHandoverHysteresis();
-            TransitionTo(common::MissionState::kGpsApproach,
-                         kReasonVisualTrackingExit);
-            return;
-        }
-        // 防御：s7_entered_ms_ 由 S6→S7 迁移当拍赋值，正常路径进入 S7 必有值
-        //（未赋值时不评估，避免误判 0 为"已驻留超时"当拍即退）。
-        if (!s7_servo_started_ && s7_entered_ms_ != 0 &&
-            now_ms - s7_entered_ms_ >= handover_timeout_ms_) {
-            // 超时回退同样复位计数：重新进入 S6 需要新的连续锁定证据，
-            // 不得因陈旧计数在下一拍立即回跳。
-            ResetHandoverHysteresis();
-            TransitionTo(common::MissionState::kGpsApproach,
-                         kReasonServoNotStartedTimeout);
-        }
-    }
-
-    /// 测距失效计时（S7 专用）：invalid 或超龄即累计起始时刻，恢复有效清零。
-    void UpdateDistanceLostTimer(uint64_t now_ms) {
-        if (DistanceLost(now_ms)) {
-            if (!distance_lost_since_ms_.has_value()) {
-                distance_lost_since_ms_ = now_ms;
-            }
-            return;
-        }
-        distance_lost_since_ms_.reset();
-    }
-
-    /// 测距是否失效：无测距快照、valid=false 或接收超龄（阈值与进入判据同源）。
-    /// 2026-12-03 P2-2 复核：这里**保持"看最新一帧"的口径**，不改成
-    /// `LastValidDistanceFresh`。原因：本判据不是当拍生效的边界条件，而是
-    /// `distance_lost_ms` 计时器的输入（生产 1000ms，双目 30Hz → 约 30 帧），
-    /// 单帧 valid=false 下一帧即清零，本身就抗闪断；若再叠加 `distance_stale`
-    /// （500ms）的最近有效窗口，等于把退出门限放宽到 3.5s 以上，S7 该退不退、
-    /// 反而拖长带病追击。进入判据/拦截判据属当拍边界，才需要最近有效值。
-    bool DistanceLost(uint64_t now_ms) const {
-        if (!latest_distance_) {
-            return true;
-        }
-        if (!latest_distance_->valid) {
-            return true;
-        }
-        return !DistanceFresh(now_ms);
-    }
-
-    /// 测距接收是否新鲜（存在且未超龄；valid 单独判定，供 S7 失效计时使用）。
-    bool DistanceFresh(uint64_t now_ms) const {
-        if (!latest_distance_) {
-            return false;
-        }
-        return !control::StalenessChecker::IsStale(
-            static_cast<int64_t>(latest_distance_->header.receive_time_ms),
-            static_cast<int64_t>(now_ms), distance_stale_ms_);
-    }
-
-    /// 最近一次有效双目测距是否新鲜（2026-12-02 实飞日志 0010 修复）：
-    /// 与 S7 BuildVisualIntent 保持同一防抖口径，避免 30Hz 双目测距偶发 1 帧
-    /// valid=false 瞬间把 S5→S6 / S6→S7 交接踢回并清零连锁计数；持续无有效测距
-    /// 超过 distance_stale_ms（500ms）后仍按超龄拒绝。
-    bool LastValidDistanceFresh(uint64_t now_ms) const {
-        if (!last_valid_distance_ || !last_valid_distance_->valid ||
-            last_valid_distance_->header.receive_time_ms == 0) {
-            return false;
-        }
-        return !control::StalenessChecker::IsStale(
-            static_cast<int64_t>(last_valid_distance_->header.receive_time_ms),
-            static_cast<int64_t>(now_ms), distance_stale_ms_);
-    }
-
-    /// 视觉状态是否断流：无状态消息或接收超龄（阈值与进入判据同源）。
-    bool VisualStatusStale(uint64_t now_ms) const {
-        if (!latest_visual_status_) {
-            return true;
-        }
-        return control::StalenessChecker::IsStale(
-            static_cast<int64_t>(latest_visual_status_->header.receive_time_ms),
-            static_cast<int64_t>(now_ms), visual_stale_ms_);
-    }
-
-    /// S7 跟踪期视觉流断流判据：与 TrackingControlLaw 保持同口径。
-    /// 合法 Coast 期间（LOCKED + is_predicted）上游不再推进 header.receive_time_ms
-    /// （P1-01），改用 last_observation_ms 判视觉链路存活并限制纯预测最长时长，
-    /// 避免短时 Coast 被 200ms 实测阈值提前截胡，同时保留 YOLO 卡死立即退出的底线。
-    bool VisualStreamStaleInTracking(uint64_t now_ms) const {
-        if (!latest_visual_status_) {
-            return true;
-        }
-        if (latest_visual_status_->state == common::VisualTargetState::kLocked &&
-            latest_visual_status_->is_predicted &&
-            latest_visual_status_->last_observation_ms > 0) {
-            const int64_t coast_max_ms = std::max<int64_t>(
-                visual_stale_ms_, control::kVisualCoastMaxFloorMs);
-            return control::StalenessChecker::IsStale(
-                       static_cast<int64_t>(
-                           latest_visual_status_->last_observation_ms),
-                       static_cast<int64_t>(now_ms), visual_stale_ms_) ||
-                   control::StalenessChecker::IsStale(
-                       static_cast<int64_t>(
-                           latest_visual_status_->header.receive_time_ms),
-                       static_cast<int64_t>(now_ms), coast_max_ms);
-        }
-        return VisualStatusStale(now_ms);
-    }
-
-    /// 进入判据整体核验：视觉状态新鲜 + 卡尔曼估计存活 + 四项判据（纯函数）。
-    /// 视觉/测距状态消息不携带 valid_for_ms（生产者未设置），新鲜度按
-    /// receive_time + 注入的超龄阈值判定；估计新鲜是创新门限的前提
-    /// （卡尔曼必须存活，预测才有意义）。
-    bool HandoverEntrySatisfied(uint64_t now_ms) const {
-        if (VisualStatusStale(now_ms)) {
-            return false;
-        }
-        if (!HasFreshEstimate(now_ms)) {
-            return false;
-        }
-        return HandoverEntryConditionsMet(BuildHandoverInputs(now_ms), handover_);
-    }
-
-    /// 组装交接判据输入：视线角由平滑像素中心经标定内参换算（PixelToAngle），
-    /// 视场半角为构造期固化的内参推断值，创新值取自估计器诊断接口。
-    HandoverInputs BuildHandoverInputs(uint64_t now_ms) const {
-        HandoverInputs in;
-        in.fow_half_left_deg = fow_half_left_deg_;
-        in.fow_half_right_deg = fow_half_right_deg_;
-        in.fow_half_up_deg = fow_half_up_deg_;
-        in.fow_half_down_deg = fow_half_down_deg_;
-        if (latest_visual_status_) {
-            in.visual = *latest_visual_status_;
-            in.los_azimuth_deg =
-                azimuth_converter_.Convert(
-                    static_cast<double>(in.visual.center_pixel_x)) *
-                kRadToDeg;
-            in.los_elevation_deg =
-                elevation_converter_.Convert(
-                    static_cast<double>(in.visual.center_pixel_y)) *
-                kRadToDeg;
-        }
-        if (last_valid_distance_.has_value() && last_valid_distance_->valid) {
-            in.distance_valid = true;
-            in.distance_fresh = LastValidDistanceFresh(now_ms);
-        } else if (latest_distance_) {
-            in.distance_valid = latest_distance_->valid;
-            in.distance_fresh = DistanceFresh(now_ms);
-        }
-        if (estimator_diagnostics_ != nullptr) {
-            in.innovation_distance_m =
-                estimator_diagnostics_->LastVisualInnovationM();
-        }
-        return in;
     }
 
     /// 控制任务下是否按当前分配的 target_id 过滤目标（设计 §7.5）。
@@ -4162,298 +3590,35 @@ private:
         }
     }
 
-    // ---- S7 视觉伺服（Task 9：TrackingControlLaw 迁入状态机） ----
+    // ---- S7 视觉伺服（委托独立模块 VisualHandoverCoordinator） ----
 
-    /// S7 视觉伺服意图发布入口。仅在估计输入已绑定且处于 S7 时工作；
-    /// 意图逐拍发布（决策周期 10Hz；控制律按实际时钟差推算 dt，配置频率
-    /// 仅作首拍兜底）。S7 去留由 EvaluateVisualTrackingExit 四条路径决定，
-    /// 本函数不迁移状态。
     void EvaluateVisualServoIntent(uint64_t now_ms) {
         if (!estimation_inputs_active_) {
             return;
         }
         const auto state = CurrentState();
-        // S7 正常跟踪；S9/S10 期间继续输出伺服意图（保持瞄准/稳定，避免
-        // 拦截准备段因意图停发触发控制器 COAST 刹车）。S11/S12 起返航接管。
         if (state != common::MissionState::kVisualTracking &&
             state != common::MissionState::kInterceptReady &&
             state != common::MissionState::kInterceptExecuting) {
             return;
         }
-        servo_intent_active_ = false;  // 本拍默认停发（S7 背离告警位按拍评估）
-        auto intent = BuildVisualIntent(now_ms);
-        if (!intent.has_value()) {
-            // 控制律降级保持（output.valid=false，姿态/视觉超龄）：不发布意图。
-            // 安全语义——控制律已明确"禁止正常控制"，补发零速会与其矛盾；
-            // 收口交 FlightController 意图超时门禁（intent_timeout）刹停。
-            const uint64_t count = ++servo_degraded_count_;
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN("S7 视觉伺服停发意图: 控制律降级（{}）count={}",
-                            DegradedReasonName(last_degraded_reason_), count);
-            }
-            return;
-        }
-        // 围栏停止点预测（2026-11-12 复审三轮）：S7 发的是速度意图，
-        // FlightController 的位置钳制不覆盖速度通道，必须在这里按实测速度
-        // 方向预测刹停点。预测越界 → 限速；已无可用制动距离 → 贴边悬停
-        // （清零平移速度，只保留偏航跟踪），并置 bit8。
+        VisualServoStepInput input;
+        input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
         if (const common::FencePolygonNed polygon = LatestFencePolygon();
             polygon.valid()) {
-            if (const auto cap = PredictiveFenceSpeedCap(polygon)) {
-                const double existing =
-                    intent->max_speed_mps > 0.f
-                        ? static_cast<double>(intent->max_speed_mps)
-                        : std::numeric_limits<double>::infinity();
-                const double applied = std::min(existing, *cap);
-                intent->max_speed_mps = static_cast<float>(applied);
-                if (applied <= kFenceHoldSpeedMps) {
-                    intent->target_x = 0.f;
-                    intent->target_y = 0.f;
-                    intent->target_z = 0.f;
-                }
-            }
+            input.fence_speed_cap_mps = PredictiveFenceSpeedCap(polygon);
         }
-        if (!s7_servo_started_) {
-            s7_servo_started_ = true;
-            s7_diag_last_ms_ = now_ms;
-            SPDLOG_INFO(
-                "S7 视觉伺服意图启动: type={} vx={:.2f} vy={:.2f} vz={:.2f} "
-                "yaw_rate={:.1f}dps",
-                IntentTypeName(intent->type),
-                static_cast<double>(intent->target_x),
-                static_cast<double>(intent->target_y),
-                static_cast<double>(intent->target_z),
-                static_cast<double>(intent->yaw_rate_dps));
-        } else if (now_ms - s7_diag_last_ms_ >= 1000) {
-            s7_diag_last_ms_ = now_ms;
-            const char* vstate = latest_visual_status_.has_value()
-                                     ? VisualTargetStateName(
-                                           latest_visual_status_->state)
-                                     : "NONE";
-            const double conf = latest_visual_status_.has_value()
-                                    ? static_cast<double>(
-                                          latest_visual_status_->confidence)
-                                    : 0.0;
-            const double cx = latest_visual_status_.has_value()
-                                  ? static_cast<double>(
-                                        latest_visual_status_->center_pixel_x)
-                                  : 0.0;
-            const double cy = latest_visual_status_.has_value()
-                                  ? static_cast<double>(
-                                        latest_visual_status_->center_pixel_y)
-                                  : 0.0;
-            const double bw = latest_distance_.has_value()
-                                  ? static_cast<double>(latest_distance_->bbox_w)
-                                  : 0.0;
-            const double bh = latest_distance_.has_value()
-                                  ? static_cast<double>(latest_distance_->bbox_h)
-                                  : 0.0;
-            std::string dist_text = "--";
-            if (latest_distance_.has_value() && latest_distance_->valid &&
-                DistanceFresh(now_ms)) {
-                char buf[32];
-                std::snprintf(
-                    buf, sizeof(buf), "%.2fm",
-                    static_cast<double>(latest_distance_->forward_distance_m));
-                dist_text = buf;
-            }
-            SPDLOG_INFO(
-                "S7 视觉跟踪摘要: state={} conf={:.2f} 中心=({:.0f},{:.0f}) "
-                "框={:.0f}x{:.0f}px 双目={} type={} v=({:.2f},{:.2f},{:.2f}) "
-                "yaw_rate={:.1f}dps",
-                vstate, conf, cx, cy, bw, bh, dist_text,
-                IntentTypeName(intent->type),
-                static_cast<double>(intent->target_x),
-                static_cast<double>(intent->target_y),
-                static_cast<double>(intent->target_z),
-                static_cast<double>(intent->yaw_rate_dps));
+        input.fence_hold_speed_mps = kFenceHoldSpeedMps;
+        input.now_ms = now_ms;
+        auto decision = visual_handover_.StepVisualServo(input);
+        if (!decision.intent.has_value()) {
+            return;
         }
-        servo_intent_active_ = true;
+        decision.intent->header.sequence = ++intent_sequence_;
         (void)intent_output_.Publish(
-            std::make_shared<const common::ControlIntent>(*intent));
+            std::make_shared<const common::ControlIntent>(*decision.intent));
         last_intent_publish_ms_ = now_ms;
-        last_intent_control_source_ = intent->control_source;
-    }
-
-    /// 组装控制快照并计算 S7 视觉伺服意图（本任务核心）：
-    /// ① 快照：视觉（`LOCKED`→tracked；主链路无预测坐标 → is_predicted 恒
-    ///    false）、双目距离（valid 且接收时间有效才透传，超龄判定在控制律内）、
-    ///    真实姿态（正式路径不做虚拟姿态兜底——姿态缺失按控制律原语义降级）；
-    /// ② TrackingControlLaw::Update（机体系增益/限幅 + 机体系→NED 旋转）；
-    /// ③ 输出映射：kVelocityHeading 填 NED 速度与航向通道；kBrakeHover 为零速
-    ///    安全意图（判丢刹车，§6.4）；二者均 control_source=1、带 bit31 控制权
-    ///    请求位（刹车保持控制权比停发更安全）；降级保持返回 nullopt。
-    std::optional<common::ControlIntent> BuildVisualIntent(uint64_t now_ms) {
-        control::ControlSnapshot snapshot;
-        if (latest_visual_status_.has_value() &&
-            latest_visual_status_->header.receive_time_ms > 0) {
-            snapshot.track.tracked =
-                latest_visual_status_->state == common::VisualTargetState::kLocked;
-            snapshot.track.is_predicted = latest_visual_status_->is_predicted;
-            snapshot.track.center_x =
-                static_cast<double>(latest_visual_status_->center_pixel_x);
-            snapshot.track.center_y =
-                static_cast<double>(latest_visual_status_->center_pixel_y);
-            snapshot.track.velocity_x_px_per_frame =
-                static_cast<double>(latest_visual_status_->velocity_pixel_x);
-            snapshot.track.velocity_y_px_per_frame =
-                static_cast<double>(latest_visual_status_->velocity_pixel_y);
-            snapshot.track_time_ms = static_cast<int64_t>(
-                latest_visual_status_->header.receive_time_ms);
-            snapshot.observation_time_ms = static_cast<int64_t>(
-                latest_visual_status_->last_observation_ms);
-        }
-        // S7 视觉伺服控制律消费最近一次有效双目距离，避免偶发单帧 valid=false（如帧未配）
-        // 立刻打断距离通道 PID；持续无有效测距由控制律 distance_stale_ms 与
-        // 状态机 handover.distance_lost_ms 双重收口。
-        if (last_valid_distance_.has_value() && last_valid_distance_->valid &&
-            last_valid_distance_->header.receive_time_ms > 0) {
-            snapshot.target_distance_m =
-                static_cast<double>(last_valid_distance_->forward_distance_m);
-            snapshot.distance_valid = true;
-            snapshot.distance_time_ms = static_cast<int64_t>(
-                last_valid_distance_->header.receive_time_ms);
-        }
-        if (latest_flight_.has_value()) {
-            snapshot.attitude_present = latest_flight_->attitude_valid &&
-                latest_flight_->header.receive_time_ms > 0;
-            snapshot.attitude_time_ms = static_cast<int64_t>(
-                latest_flight_->header.receive_time_ms);
-            snapshot.roll_rad = static_cast<double>(latest_flight_->roll_rad);
-            snapshot.pitch_rad = static_cast<double>(latest_flight_->pitch_rad);
-            snapshot.yaw_rad = static_cast<double>(latest_flight_->yaw_rad);
-            snapshot.velocity_x_mps = static_cast<double>(latest_flight_->vx_mps);
-            snapshot.velocity_y_mps = static_cast<double>(latest_flight_->vy_mps);
-            snapshot.velocity_z_mps = static_cast<double>(latest_flight_->vz_mps);
-        }
-
-        const auto output =
-            visual_law_->Update(snapshot, static_cast<int64_t>(now_ms));
-        // 2026-12-04：缓存本拍距离通道 PID 分解，供外部整定装置读取（不参与决策）。
-        last_visual_distance_terms_ = output.distance_pid_terms;
-        last_degraded_reason_ = output.degraded_reason;
-        // 2026-12-04：若启用了视觉遥测异步 CSV，记录正式 S7 姿态/速度/视线角/控制输出拍
-        if (auto csv = spdlog::get(common::kVisualTelemetryCsvLoggerName)) {
-            constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
-            const char* mode_code =
-                output.mode == control::ControlMode::kVelocityHeading
-                    ? "velocity_heading"
-                    : (output.mode == control::ControlMode::kBrakeHover
-                           ? "brake_hover"
-                           : "degraded_hold");
-            const char* deg_code = "none";
-            switch (output.degraded_reason) {
-                case control::DegradedReason::kAttitudeStale:
-                    deg_code = "attitude_stale";
-                    break;
-                case control::DegradedReason::kVisionStale:
-                    deg_code = "vision_stale";
-                    break;
-                case control::DegradedReason::kNoDistanceExit:
-                    deg_code = "no_distance_exit";
-                    break;
-                case control::DegradedReason::kNone:
-                    break;
-            }
-            const auto& vs = latest_visual_status_.has_value()
-                                 ? *latest_visual_status_
-                                 : common::VisualTargetStatus{};
-            const int64_t age_ms =
-                (snapshot.track_time_ms > 0 &&
-                 static_cast<int64_t>(now_ms) >= snapshot.track_time_ms)
-                    ? (static_cast<int64_t>(now_ms) - snapshot.track_time_ms)
-                    : 0;
-            csv->info(
-                "{},s7,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},"
-                "{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f},,,,,"
-                "{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
-                now_ms, vs.frame_sequence,
-                vs.state == common::VisualTargetState::kLocked
-                    ? "LOCKED"
-                    : (vs.state == common::VisualTargetState::kAcquiring
-                           ? "ACQUIRING"
-                           : (vs.state == common::VisualTargetState::kLost
-                                  ? "LOST"
-                                  : "SEARCHING")),
-                vs.track_id, output.coast_active ? 1 : 0, vs.confidence,
-                vs.center_pixel_x, vs.center_pixel_y, vs.velocity_pixel_x,
-                vs.velocity_pixel_y, vs.bbox_w, vs.bbox_h,
-                vs.consecutive_detected_frames, vs.consecutive_missed_frames,
-                age_ms, snapshot.distance_valid ? 1 : 0,
-                snapshot.distance_valid ? snapshot.target_distance_m : 0.0,
-                mode_code, deg_code, output.vx_mps, output.vy_mps,
-                output.vz_mps, output.yaw_rate_dps, output.beta_rel_deg,
-                output.alpha_deg, snapshot.roll_rad * kRadToDeg,
-                snapshot.pitch_rad * kRadToDeg, snapshot.yaw_rad * kRadToDeg,
-                snapshot.velocity_x_mps, snapshot.velocity_y_mps,
-                snapshot.velocity_z_mps);
-        }
-        if (!output.valid) {
-            return std::nullopt;
-        }
-
-        common::ControlIntent intent;
-        intent.header.sequence = ++intent_sequence_;
-        intent.header.source_time_ms = now_ms;
-        intent.header.receive_time_ms = now_ms;
-        intent.header.valid_for_ms = intent_valid_for_ms_;
-        intent.header.source_id = 1;
-        intent.header.health = 1;
-        // 速度输出已是局部 NED（机体系→NED 旋转在控制律内完成），
-        // FlightController 不再做二次旋转。
-        intent.header.frame_id = kFrameLocalNed;
-        intent.control_source = 1;  // 1=视觉
-        intent.valid_until_ms = now_ms + intent_valid_for_ms_;
-        switch (output.mode) {
-            case control::ControlMode::kVelocityHeading:
-                intent.type = common::ControlIntentType::kVelocityHeading;
-                intent.target_x = static_cast<float>(output.vx_mps);
-                intent.target_y = static_cast<float>(output.vy_mps);
-                intent.target_z = static_cast<float>(output.vz_mps);
-                intent.yaw_deg = static_cast<float>(output.yaw_deg);
-                intent.yaw_rate_dps = static_cast<float>(output.yaw_rate_dps);
-                intent.reason_code = common::kControlIntentReasonRequestControl |
-                                     kReasonVisualTracking;
-                return intent;
-            case control::ControlMode::kBrakeHover:
-                // 判丢零速刹车（§6.4）：速度分量保持零（ControlIntent 默认值）
-                intent.type = common::ControlIntentType::kBrakeHover;
-                intent.reason_code = common::kControlIntentReasonRequestControl |
-                                     kReasonVisualBrake;
-                return intent;
-            case control::ControlMode::kDegradedHold:
-                break;  // valid=true 时不应出现；防御：不发布
-        }
-        return std::nullopt;
-    }
-
-    /// 热备份核对（设计 §2.4）：S7 期间每秒核对卡尔曼状态年龄
-    /// （`TargetState.header.receive_time_ms` 年龄是否超出其自报有效期窗
-    /// `valid_for_ms`——生产者声明的"数据允许使用的最长时间"，与 S5 意图门禁
-    /// `HasFreshEstimate` 同一口径；无快照、valid=false 亦视为断粮）。
-    /// 进入 S7 后立即核对一次，此后每秒一次；断粮 → 节流 WARN + 返回告警位
-    /// （不退出 S7：S7 去留由四条收口路径决定，热备份告警只提示"假备份"风险）。
-    uint32_t EvaluateHotBackup(uint64_t now_ms) {
-        if (CurrentState() != common::MissionState::kVisualTracking) {
-            hot_backup_starved_ = false;
-            return 0;
-        }
-        if (hot_backup_check_ms_ != 0 &&
-            now_ms - hot_backup_check_ms_ < kHotBackupCheckIntervalMs) {
-            return hot_backup_starved_ ? kWarningHotBackupStarved : 0;
-        }
-        hot_backup_check_ms_ = now_ms;
-        hot_backup_starved_ = !HasFreshEstimate(now_ms);
-        if (hot_backup_starved_) {
-            const uint64_t count = ++hot_backup_starved_count_;
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN(
-                    "S7 热备份断粮: 卡尔曼状态年龄超窗（估计无效/超龄/未收到），"
-                    "不退出 S7 count={}",
-                    count);
-            }
-        }
-        return hot_backup_starved_ ? kWarningHotBackupStarved : 0;
+        last_intent_control_source_ = decision.intent->control_source;
     }
 
     // ---- 通用拦截设备（Task 10：MAV_CMD_DO_SET_ACTUATOR 命令窄接口） ----
@@ -4961,8 +4126,6 @@ private:
     std::optional<common::FlightStateSnapshot> latest_flight_;
     std::optional<common::HealthStatus> latest_health_;
     std::optional<common::TargetState> latest_estimated_;
-    std::optional<common::VisualTargetStatus> latest_visual_status_;
-    std::optional<common::StereoTargetDistance> latest_distance_;
     /// 最新一条 65014（DrainInputs 写入，EvaluateAssignmentEntry 处理后清空）。
     std::optional<common::MissionAssignment> latest_assignment_;
     /// 已接受的分配副本（Task 5）：S3/S4 中止时 latest_assignment_ 已清空，
@@ -5008,33 +4171,10 @@ private:
 
     /// 控制意图有效期（构造注入，与 controller.intent_timeout 对齐）。
     const uint64_t intent_valid_for_ms_;
-    /// 交接判据配置与阈值（构造注入，全部来自 config.json handover/visual_tracking 节）。
+    /// 交接判据配置（构造注入，供到点等待追踪器与日志使用）。
     const config::HandoverConfig handover_;
-    const uint64_t handover_timeout_ms_;
-    const int64_t visual_stale_ms_;
-    const int64_t distance_stale_ms_;
-    /// 视觉跟踪控制律配置拷贝与主控律（Task 9；仅决策线程访问，遵循控制律
-    /// 单线程约定。控制律内部超龄阈值取 tracking.control.*，生产与状态机侧
-    /// visual_stale/distance_stale 同源注入）。
-    const control::TrackingConfig tracking_config_;
-    std::unique_ptr<control::IVisualControlLaw> visual_law_;
-    /// 标定内参换算器与视场半角（构造期固化；热路径零分配）。
-    control::PixelToAngle azimuth_converter_;
-    control::PixelToAngle elevation_converter_;
-    double fow_half_left_deg_ = 0.0;
-    double fow_half_right_deg_ = 0.0;
-    double fow_half_up_deg_ = 0.0;
-    double fow_half_down_deg_ = 0.0;
-    /// 交接层独立迟滞计数（仅决策线程访问；与 VisualTargetMonitor 内部
-    /// acquire_lock_frames 判据是两套口径，不得混用）。
-    uint64_t consecutive_lock_frames_ = 0;
-    uint64_t consecutive_lost_frames_ = 0;
-    std::optional<uint64_t> last_counted_locked_frame_;  ///< 去重：最近计数的锁定帧序号
-    uint64_t s6_lock_baseline_ = 0;  ///< S6 进入时的锁定计数（S6→S7 需再推进）
-    uint64_t s6_entered_ms_ = 0;     ///< S6 进入时刻（驻留超时基准）
-    uint64_t s7_entered_ms_ = 0;     ///< S7 进入时刻（伺服未启动超时基准）
-    /// S7 测距失效计时起始时刻（nullopt=测距未失效；恢复有效即清零）
-    std::optional<uint64_t> distance_lost_since_ms_;
+    /// S5~S7 视觉交接与视觉伺服制导独立模块。
+    VisualHandoverCoordinator visual_handover_;
     bool estimation_inputs_active_ = false;  ///< 估计/视觉/测距输入组已成功订阅
     /// 位置类意图来源（Task 9 起含 S6 冻结续发与 S7 首拍过渡续发；
     /// 2026-10-22 增 kHold：S5 目标失效时的原地保持）：
@@ -5065,25 +4205,13 @@ private:
     /// 上述记忆的采样时刻（控制拍时间轴，ms）。用于新鲜度校验：过期即丢弃，
     /// 防止跨架次/中止后交接冻结到旧坐标（2026-12-03 P2-2）。
     uint64_t last_s5_position_target_ms_ = 0;
-    /// S7 段内是否已发出首条视觉意图（冻结续发的收口条件）。
-    bool s7_servo_started_ = false;
-    /// S7 本拍是否实际发出视觉伺服意图（背离告警位 kWarningServoSuspended
-    /// 的判定依据；EvaluateVisualServoIntent 每拍置位，离开 S7 不再更新）。
-    bool servo_intent_active_ = false;
-    /// 视觉伺服降级停发计数（节流日志）与最近降级原因。
-    uint64_t servo_degraded_count_ = 0;
-    control::DegradedReason last_degraded_reason_ = control::DegradedReason::kNone;
-    /// 最近一拍 S7 距离通道 PID 三项分解（2026-12-04；整定/排查用）。
-    control::PidTerms last_visual_distance_terms_{};
-    /// 热备份核对（Task 9）：上次核对时刻、断粮状态与断粮计数（节流日志）。
-    uint64_t hot_backup_check_ms_ = 0;
-    bool hot_backup_starved_ = false;
-    uint64_t hot_backup_starved_count_ = 0;
     /// 拦截设备配置（构造注入，actuator 配置节同源；装机确认前为默认值）。
     const config::ActuatorConfig actuator_config_;
     /// 拦截入口/授权与返航配置（构造注入；JSON interception/return_home 节）。
     const config::InterceptionConfig interception_;
     const config::ReturnHomeConfig return_home_;
+    /// S12 返航制导与起飞原点锚定独立模块。
+    ReturnHomeGuidance return_home_guidance_;
     /// 降落两段配置（landing 节，2026-11-17 P2；构造注入）。
     /// `enabled=false` 是回滚开关（S13 直接 AUTO.LAND）；是否真能发控制由
     /// `command_sender_` 是否注入决定，不再另设装配门禁字段。
@@ -5118,8 +4246,6 @@ private:
     MissionAssignmentTracker assignment_tracker_;
     /// 自动起飞与爬升时序独立模块（S3/S4）。
     TakeoffSupervisor takeoff_supervisor_;
-    /// S12 返航制导与起飞原点锚定独立模块。
-    ReturnHomeGuidance return_home_guidance_;
     /// 起飞中止后 PX4 状态不确定（断连/离地状态不明）：per-boot 锁存，
     /// availability=unavailable 且新分配回 not_ready，直到 Start() 复位。
     bool takeoff_unavailable_latched_ = false;
@@ -5152,8 +4278,6 @@ private:
     bool airborne_offboard_observed_ = false;
     bool return_px4_takeover_ = false;      ///< 空中/S12 中 PX4 离开 Offboard（停止争控）
     bool mission_end_logged_ = false;       ///< S14 结束日志只打一次
-    uint64_t handover_diag_last_ms_ = 0;           ///< 1Hz S5→S6 交接门禁诊断节流
-    uint64_t s7_diag_last_ms_ = 0;                 ///< 1Hz S7 视觉跟踪摘要节流
     uint64_t intent_sequence_ = 0;
     uint64_t last_intent_publish_ms_ = 0;
     /// 最近一次发布意图的控制来源（0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），
@@ -5163,7 +4287,6 @@ private:
     // ---- 引导点一阶低通（approach.guide_lowpass_ms，2026-11-02）----
     // 旧位置引导点低通状态已随 ApplyApproachPolicy 删除（2026-11-11）。
     std::optional<common::TargetState> last_intent_target_;  ///< 上次发布意图对应的目标内容
-    std::optional<common::StereoTargetDistance> last_valid_distance_;  ///< S7 控制律最近有效测距缓存（防单帧闪断）
 
     common::Topic<common::ControlIntent> intent_output_;
     common::Topic<common::MissionStatus> status_output_;
