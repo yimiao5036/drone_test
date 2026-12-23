@@ -178,6 +178,7 @@ add_library(drone_state_machine STATIC
     src/state_machine/fence_guard.cpp
     src/state_machine/gcs_net_fire.cpp
     src/state_machine/interception_device.cpp
+    src/state_machine/landing_supervisor.cpp
     src/state_machine/mission_assignment.cpp
     src/state_machine/mission_state_machine.cpp
     src/state_machine/preflight_gate.cpp)
@@ -707,6 +708,22 @@ if(BUILD_TESTING)
         endif()
 
         drone_discover_gtest(fence_guard_test state_machine pbt fast)
+
+        # S13 两段降落协调器独立单元测试 + Stateful PBT（0ms 无线程）
+        add_executable(landing_supervisor_test
+            tests/state_machine/landing_supervisor_test.cpp)
+        target_link_libraries(landing_supervisor_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(landing_supervisor_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(landing_supervisor_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(landing_supervisor_test state_machine pbt fast)
 
         # 串口测试：使用 Linux 伪终端验证 poll 超时、双向收发与重启，不依赖真实硬件
         add_executable(serial_port_test tests/communication/serial_port_test.cpp)
