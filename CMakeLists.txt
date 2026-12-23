@@ -175,6 +175,7 @@ target_link_libraries(drone_communication PRIVATE spdlog::spdlog)
 add_library(drone_state_machine STATIC
     src/state_machine/battery_guard.cpp
     src/state_machine/estimator_guard.cpp
+    src/state_machine/estimator_recovery.cpp
     src/state_machine/fence_guard.cpp
     src/state_machine/gcs_net_fire.cpp
     src/state_machine/interception_device.cpp
@@ -724,6 +725,22 @@ if(BUILD_TESTING)
         endif()
 
         drone_discover_gtest(landing_supervisor_test state_machine pbt fast)
+
+        # 估计器保护处置与悬停自愈协调器独立单元测试 + Stateful PBT（0ms 无线程）
+        add_executable(estimator_recovery_test
+            tests/state_machine/estimator_recovery_test.cpp)
+        target_link_libraries(estimator_recovery_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(estimator_recovery_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(estimator_recovery_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(estimator_recovery_test state_machine pbt fast)
 
         # 串口测试：使用 Linux 伪终端验证 poll 超时、双向收发与重启，不依赖真实硬件
         add_executable(serial_port_test tests/communication/serial_port_test.cpp)
