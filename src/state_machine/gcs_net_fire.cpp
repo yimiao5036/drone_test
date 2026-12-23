@@ -104,17 +104,24 @@ void GcsNetFire::Stop() {
 }
 
 void GcsNetFire::Loop() {
-    while (running_.load(std::memory_order_acquire)) {
-        // 先刷新飞行状态：判定"落地且未解锁"必须用最新快照。
+    const auto drain_flight_state = [this]() {
         if (flight_state_subscription_.IsOpen()) {
             while (auto state = flight_state_subscription_.TryTake()) {
                 latest_state_ = **state;
             }
         }
+    };
+
+    while (running_.load(std::memory_order_acquire)) {
+        // 先刷新飞行状态：判定"落地且未解锁"必须用最新快照。
+        drain_flight_state();
 
         const uint64_t now_ms = MonotonicMs();
         if (command_subscription_.IsOpen()) {
             while (auto command = command_subscription_.TryTake()) {
+                // 处理指令前再次排空飞行状态，避免两个 TryTake 之间的并发窗口
+                // 让刚到达的最新飞行状态被错过、误报 kFlightStateStale。
+                drain_flight_state();
                 // 2026-12-03 P2-2：每条指令各自取时钟。此前整批共用循环开头那一次
                 // `now_ms` 采样：突发积压时后几条实际已过期，却仍按更早的时刻做
                 // `kCommandStale` 判定（判据被削弱成"只要入队时没超时就算有效"），

@@ -6,6 +6,28 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# ---- 可选验证构建开关（全部默认 OFF，不影响常规/板端构建） ----
+option(DRONE_ENABLE_ASAN_UBSAN
+       "启用 AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(DRONE_ENABLE_TSAN
+       "启用 ThreadSanitizer（与 DRONE_ENABLE_ASAN_UBSAN 互斥）" OFF)
+option(DRONE_ENABLE_COVERAGE
+       "为项目自身静态库启用 gcov/lcov 覆盖率插桩" OFF)
+if(DRONE_ENABLE_ASAN_UBSAN AND DRONE_ENABLE_TSAN)
+    message(FATAL_ERROR "DRONE_ENABLE_ASAN_UBSAN 与 DRONE_ENABLE_TSAN 不能同时开启")
+endif()
+if(NOT MSVC)
+    if(DRONE_ENABLE_ASAN_UBSAN)
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=address,undefined)
+        message(STATUS "验证开关: ASan + UBSan 已启用")
+    elseif(DRONE_ENABLE_TSAN)
+        add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=thread)
+        message(STATUS "验证开关: TSan 已启用")
+    endif()
+endif()
+
 add_library(drone_common INTERFACE)
 target_include_directories(drone_common INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -151,11 +173,13 @@ target_link_libraries(drone_communication PRIVATE spdlog::spdlog)
 
 # ---- state_machine 模块（任务状态机接口） ----
 add_library(drone_state_machine STATIC
+    src/state_machine/battery_guard.cpp
     src/state_machine/estimator_guard.cpp
     src/state_machine/gcs_net_fire.cpp
     src/state_machine/interception_device.cpp
     src/state_machine/mission_assignment.cpp
-    src/state_machine/mission_state_machine.cpp)
+    src/state_machine/mission_state_machine.cpp
+    src/state_machine/preflight_gate.cpp)
 target_include_directories(drone_state_machine PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(drone_state_machine PUBLIC cxx_std_17)
@@ -226,6 +250,23 @@ target_link_libraries(drone_application PUBLIC
     drone_state_machine
     drone_health
     spdlog::spdlog)
+
+if(DRONE_ENABLE_COVERAGE AND NOT MSVC)
+    foreach(_cov_lib IN ITEMS
+            drone_video
+            drone_video_transmission
+            drone_perception
+            drone_communication
+            drone_state_machine
+            drone_control_core
+            drone_health
+            drone_config
+            drone_application)
+        target_compile_options(${_cov_lib} PRIVATE --coverage -O0 -g)
+        target_link_options(${_cov_lib} PUBLIC --coverage)
+    endforeach()
+    message(STATUS "验证开关: gcov/lcov 覆盖率插桩已启用（仅项目源码）")
+endif()
 
 add_executable(drone_control
     main.cpp
@@ -322,9 +363,38 @@ if(BUILD_TESTING)
     # 自身不在 GoogleTest 覆盖内，而这类断言曾连漏两次（2026-10-14 终审 Critical
     # = S7 伺服/刹车意图被原因码过滤误丢），故抽成纯函数并纳入 ctest 回归。
     add_test(NAME px4_link_smoke_selftest COMMAND px4_link_smoke --selftest)
+    set_tests_properties(px4_link_smoke_selftest PROPERTIES LABELS "tools;fast")
+
+    # SITL/实飞日志时序安全不变量验收器自检（纯 stdlib，无外部依赖）
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_FOUND)
+        add_test(NAME safety_trace_checker_selftest
+                 COMMAND ${Python3_EXECUTABLE}
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tools/analysis/safety_trace_checker.py"
+                         --selftest)
+        set_tests_properties(safety_trace_checker_selftest
+                             PROPERTIES LABELS "tools;fast")
+    endif()
 
     find_package(GTest QUIET)
     if(GTest_FOUND)
+        include(GoogleTest)
+        # 统一注册 GTest 并打上 CTest 分层标签（模块标签 + fast/slow/pbt），
+        # 支持 `ctest -L fast -j$(nproc)` / `ctest -L state_machine -j$(nproc)`。
+        # 通过 TEST_LIST + TEST_INCLUDE_FILES 注入多标签，避免 gtest_discover_tests
+        # 内部两轮分号展开破坏 LABELS 列表。
+        function(drone_discover_gtest target)
+            set(_labels "${ARGN}")
+            gtest_discover_tests(${target} TEST_LIST "${target}_TESTS")
+            set(_label_file "${CMAKE_CURRENT_BINARY_DIR}/${target}_labels.cmake")
+            file(WRITE "${_label_file}"
+                "if(DEFINED ${target}_TESTS)\n"
+                "  set_tests_properties(\${${target}_TESTS} PROPERTIES LABELS \"${_labels}\")\n"
+                "endif()\n")
+            set_property(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" APPEND
+                PROPERTY TEST_INCLUDE_FILES "${_label_file}")
+        endfunction()
+
         add_executable(topic_test tests/common/topic_test.cpp)
         target_link_libraries(topic_test PRIVATE drone_common GTest::gtest_main)
         if(MSVC)
@@ -333,8 +403,7 @@ if(BUILD_TESTING)
             target_compile_options(topic_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(topic_test)
+        drone_discover_gtest(topic_test common fast)
 
         add_executable(latency_statistics_test tests/common/latency_statistics_test.cpp)
         target_link_libraries(latency_statistics_test PRIVATE drone_common GTest::gtest_main)
@@ -343,8 +412,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(latency_statistics_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(latency_statistics_test)
+        drone_discover_gtest(latency_statistics_test common fast)
 
         add_executable(video_frame_test tests/video/video_frame_test.cpp)
         target_link_libraries(video_frame_test PRIVATE drone_common GTest::gtest_main)
@@ -354,8 +422,7 @@ if(BUILD_TESTING)
             target_compile_options(video_frame_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(video_frame_test)
+        drone_discover_gtest(video_frame_test video fast)
 
         add_executable(video_frame_pool_test tests/video/video_frame_pool_test.cpp)
         target_link_libraries(video_frame_pool_test PRIVATE drone_common drone_video GTest::gtest_main)
@@ -365,8 +432,7 @@ if(BUILD_TESTING)
             target_compile_options(video_frame_pool_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(video_frame_pool_test)
+        drone_discover_gtest(video_frame_pool_test video fast)
 
         add_executable(drm_nv12_transfer_test tests/video/drm_nv12_transfer_test.cpp)
         target_link_libraries(drm_nv12_transfer_test PRIVATE
@@ -376,8 +442,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(drm_nv12_transfer_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(drm_nv12_transfer_test)
+        drone_discover_gtest(drm_nv12_transfer_test video fast)
 
         # 解码器软解测试：用 libx264 编码测试码流，验证 VideoDecoder 输出 NV12 帧
         add_executable(video_decoder_test tests/video/video_decoder_test.cpp)
@@ -389,8 +454,7 @@ if(BUILD_TESTING)
             target_compile_options(video_decoder_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(video_decoder_test)
+        drone_discover_gtest(video_decoder_test video slow)
 
         # 双目拆分测试：SBS 全幅→左右目 NV12 裁剪、元数据语义、丢帧与错误计数
         add_executable(stereo_frame_splitter_test tests/video/stereo_frame_splitter_test.cpp)
@@ -401,8 +465,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(stereo_frame_splitter_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(stereo_frame_splitter_test)
+        drone_discover_gtest(stereo_frame_splitter_test video fast)
 
         # UVC 接收器测试：配置校验、设备不存在错误路径与生命周期（采集正确性板上验收）
         add_executable(uvc_camera_receiver_test tests/video/uvc_camera_receiver_test.cpp)
@@ -413,8 +476,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(uvc_camera_receiver_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(uvc_camera_receiver_test)
+        drone_discover_gtest(uvc_camera_receiver_test video fast)
 
         # 视觉跟踪控制律测试（自 visual_track_control 移植 + 内参/影子新增用例）
         foreach(control_test IN ITEMS
@@ -440,12 +502,28 @@ if(BUILD_TESTING)
             else()
                 target_compile_options(${control_test} PRIVATE -Wall -Wextra -Wpedantic)
             endif()
-            include(GoogleTest)
-            gtest_discover_tests(${control_test})
+            if(control_test STREQUAL "flight_controller_link_contract_test" OR
+               control_test STREQUAL "visual_tracking_shadow_test")
+                drone_discover_gtest(${control_test} control slow)
+            else()
+                drone_discover_gtest(${control_test} control fast)
+            endif()
         endforeach()
         # 跨模块契约用例需要真实 Px4Link（PTY 伪终端对端），额外链接通信模块。
         target_link_libraries(flight_controller_link_contract_test PRIVATE
             drone_communication)
+
+        # 控制律与围栏几何安全不变量随机测试（PBT）
+        add_executable(control_safety_pbt_test
+            tests/control/control_safety_pbt_test.cpp)
+        target_link_libraries(control_safety_pbt_test PRIVATE
+            drone_common drone_control_core spdlog::spdlog GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(control_safety_pbt_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(control_safety_pbt_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        drone_discover_gtest(control_safety_pbt_test control pbt fast)
 
         # 骨架冒烟测试：验证各部件接口抽象与占位实现可构造、可启停
         add_executable(stub_smoke_test tests/skeleton/stub_smoke_test.cpp)
@@ -466,8 +544,7 @@ if(BUILD_TESTING)
             target_compile_options(stub_smoke_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(stub_smoke_test)
+        drone_discover_gtest(stub_smoke_test skeleton fast)
 
         # 健康管理测试：数据源注册、新鲜度超时/恢复、位汇总和生命周期
         add_executable(health_manager_test tests/health/health_manager_test.cpp)
@@ -482,8 +559,7 @@ if(BUILD_TESTING)
             target_compile_options(health_manager_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(health_manager_test)
+        drone_discover_gtest(health_manager_test health slow)
 
         # 任务状态机测试：验证地面站目标进入GPS_APPROACH影子状态且不输出控制意图
         add_executable(mission_state_machine_test
@@ -499,8 +575,7 @@ if(BUILD_TESTING)
             target_compile_options(mission_state_machine_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(mission_state_machine_test)
+        drone_discover_gtest(mission_state_machine_test state_machine slow)
 
         # 估计器健康判据（P1）：跳变/交叉校验/传感器健康位/锁存与未上锁不判
         add_executable(estimator_guard_test
@@ -516,8 +591,7 @@ if(BUILD_TESTING)
             target_compile_options(estimator_guard_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(estimator_guard_test)
+        drone_discover_gtest(estimator_guard_test state_machine fast)
 
         # 通用拦截设备内部时序测试：触发 ACK 保持、复位 ACK/稳定、故障与重试
         add_executable(interception_device_test
@@ -533,8 +607,7 @@ if(BUILD_TESTING)
             target_compile_options(interception_device_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(interception_device_test)
+        drone_discover_gtest(interception_device_test state_machine fast)
 
         # 地面站直控发射服务：门禁拒绝、受理→完成回执、command_id 幂等与冷却
         add_executable(gcs_net_fire_test
@@ -550,8 +623,7 @@ if(BUILD_TESTING)
             target_compile_options(gcs_net_fire_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(gcs_net_fire_test)
+        drone_discover_gtest(gcs_net_fire_test state_machine slow)
 
         # 任务分配助手测试：接受/阶段迁移/一次上电/中止/目标过滤/result 重发
         add_executable(mission_assignment_test
@@ -567,8 +639,7 @@ if(BUILD_TESTING)
             target_compile_options(mission_assignment_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(mission_assignment_test)
+        drone_discover_gtest(mission_assignment_test state_machine fast)
 
         # 到点/到点后视觉未识别等待计时测试：迟滞、保持门槛、
         # 告警与中止阈值、视觉锁定清零（2026-11-05，S5 到点不告警）
@@ -585,8 +656,40 @@ if(BUILD_TESTING)
             target_compile_options(handover_wait_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(handover_wait_test)
+        drone_discover_gtest(handover_wait_test state_machine fast)
+
+        # 基于安全不变量的随机状态测试（Stateful PBT）：覆盖 EstimatorGuard、
+        # SinglePwmInterceptionDevice、MissionAssignmentTracker 与 HandoverWaitTracker
+        add_executable(state_machine_pbt_test
+            tests/state_machine/state_machine_pbt_test.cpp)
+        target_link_libraries(state_machine_pbt_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(state_machine_pbt_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(state_machine_pbt_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(state_machine_pbt_test state_machine pbt fast)
+
+        # 起飞前门禁与电池守卫独立单元测试 + Stateful PBT（0ms 无线程）
+        add_executable(preflight_battery_guard_test
+            tests/state_machine/preflight_battery_guard_test.cpp)
+        target_link_libraries(preflight_battery_guard_test PRIVATE
+            drone_common
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(preflight_battery_guard_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(preflight_battery_guard_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+
+        drone_discover_gtest(preflight_battery_guard_test state_machine pbt fast)
 
         # 串口测试：使用 Linux 伪终端验证 poll 超时、双向收发与重启，不依赖真实硬件
         add_executable(serial_port_test tests/communication/serial_port_test.cpp)
@@ -598,8 +701,7 @@ if(BUILD_TESTING)
             target_compile_options(serial_port_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(serial_port_test)
+        drone_discover_gtest(serial_port_test communication fast)
 
         # 通信传输测试：UDP 双向数据报、动态学习对端和配置校验（供 PX4 SITL）
         add_executable(communication_transport_test
@@ -612,8 +714,7 @@ if(BUILD_TESTING)
             target_compile_options(communication_transport_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(communication_transport_test)
+        drone_discover_gtest(communication_transport_test communication fast)
 
         # MAVLink 字节流测试：验证 v1/v2、半包、粘包、坏 CRC 恢复和实例隔离
         add_executable(mavlink_handler_test tests/communication/mavlink_handler_test.cpp)
@@ -625,8 +726,7 @@ if(BUILD_TESTING)
             target_compile_options(mavlink_handler_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(mavlink_handler_test)
+        drone_discover_gtest(mavlink_handler_test communication fast)
 
         # PX4 链路基础测试：PTY 串口、本机/PX4 心跳、连接超时、快照发布与重启
         add_executable(px4_link_test tests/communication/px4_link_test.cpp)
@@ -638,8 +738,7 @@ if(BUILD_TESTING)
             target_compile_options(px4_link_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(px4_link_test)
+        drone_discover_gtest(px4_link_test communication slow)
 
         # 地面站链路测试：PTY串口、MAVLink 2遥测、GCS心跳、TIMESYNC与重启
         add_executable(ground_station_link_test
@@ -652,8 +751,7 @@ if(BUILD_TESTING)
             target_compile_options(ground_station_link_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(ground_station_link_test)
+        drone_discover_gtest(ground_station_link_test communication slow)
 
         # 正式主程序配置测试：生产配置解析和控制安全门禁
         add_executable(config_test tests/config/config_test.cpp)
@@ -666,8 +764,7 @@ if(BUILD_TESTING)
             target_compile_options(config_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(config_test)
+        drone_discover_gtest(config_test config fast)
 
         # 单一高度出口纯类型测试（2026-11-18 P5）：AboveTakeoffM() 的退化链
         # （雷达 AGL → 气压 AGL → EKF 差分）、RadarAglM() 的各类拒绝原因与
@@ -681,8 +778,7 @@ if(BUILD_TESTING)
             target_compile_options(height_source_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(height_source_test)
+        drone_discover_gtest(height_source_test common fast)
 
         # YOLO 后处理纯函数测试：量化解码、NMS、letterbox 逆变换（开发机可跑）
         add_executable(yolo_postprocess_test tests/perception/yolo_postprocess_test.cpp)
@@ -694,8 +790,7 @@ if(BUILD_TESTING)
             target_compile_options(yolo_postprocess_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(yolo_postprocess_test)
+        drone_discover_gtest(yolo_postprocess_test perception fast)
 
         # YOLO 检测器测试：注入 Mock 后端验证线程/发布/统计（不依赖硬件）
         add_executable(yolo_detector_test tests/perception/yolo_detector_test.cpp)
@@ -707,8 +802,7 @@ if(BUILD_TESTING)
             target_compile_options(yolo_detector_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(yolo_detector_test)
+        drone_discover_gtest(yolo_detector_test perception fast)
 
         # 单目标估计第一阶段：WGS84→NED、线性卡尔曼和地面站/PX4影子接线。
         add_executable(target_estimator_test
@@ -721,8 +815,7 @@ if(BUILD_TESTING)
             target_compile_options(target_estimator_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(target_estimator_test)
+        drone_discover_gtest(target_estimator_test perception slow)
 
         # 多目标视觉追踪核心（自 target_tracker/ 移植，2026-12-04）
         add_executable(kalman_box_filter_test
@@ -734,8 +827,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(kalman_box_filter_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(kalman_box_filter_test)
+        drone_discover_gtest(kalman_box_filter_test perception fast)
 
         add_executable(tracklet_test
             tests/perception/tracklet_test.cpp)
@@ -746,8 +838,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(tracklet_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(tracklet_test)
+        drone_discover_gtest(tracklet_test perception fast)
 
         add_executable(target_tracker_test
             tests/perception/target_tracker_test.cpp)
@@ -758,8 +849,7 @@ if(BUILD_TESTING)
         else()
             target_compile_options(target_tracker_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        include(GoogleTest)
-        gtest_discover_tests(target_tracker_test)
+        drone_discover_gtest(target_tracker_test perception fast)
 
         # 单目标视觉稳定性判定：帧级观测驱动的锁定/丢失影子状态机
         add_executable(visual_target_monitor_test
@@ -772,8 +862,7 @@ if(BUILD_TESTING)
             target_compile_options(visual_target_monitor_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(visual_target_monitor_test)
+        drone_discover_gtest(visual_target_monitor_test perception fast)
 
         # 主目标视觉轨迹与双目测距同帧同框绑定：多候选/换轨/预测复用/时效
         add_executable(primary_target_range_binder_test
@@ -786,8 +875,7 @@ if(BUILD_TESTING)
             target_compile_options(primary_target_range_binder_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(primary_target_range_binder_test)
+        drone_discover_gtest(primary_target_range_binder_test perception fast)
 
         # 双目测距纯算法核心：StereoRangerConfig 校验 + 贪心匹配器
         add_executable(stereo_ranger_core_test
@@ -802,8 +890,7 @@ if(BUILD_TESTING)
             target_compile_options(stereo_ranger_core_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(stereo_ranger_core_test)
+        drone_discover_gtest(stereo_ranger_core_test perception fast)
 
         # 双目测距组件壳：帧/检测批次配对 + 发布语义 + 摘要日志
         add_executable(stereo_ranger_test
@@ -818,8 +905,7 @@ if(BUILD_TESTING)
             target_compile_options(stereo_ranger_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(stereo_ranger_test)
+        drone_discover_gtest(stereo_ranger_test perception fast)
 
         # 视觉观测 → 局部 NED 纯函数转换（轴置换/姿态 RPY/mount 外参）
         add_executable(visual_ned_converter_test
@@ -832,8 +918,7 @@ if(BUILD_TESTING)
             target_compile_options(visual_ned_converter_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(visual_ned_converter_test)
+        drone_discover_gtest(visual_ned_converter_test perception fast)
 
         # 叠加器测试：验证 NV12 帧 + 检测 → 标注帧（不依赖硬件）
         add_executable(frame_compositor_test tests/video/frame_compositor_test.cpp)
@@ -845,8 +930,7 @@ if(BUILD_TESTING)
             target_compile_options(frame_compositor_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(frame_compositor_test)
+        drone_discover_gtest(frame_compositor_test video slow)
 
         # 图传发送器测试：注入 Mock 编码后端验证线程/计数（不依赖真实 RTSP）
         add_executable(video_sender_test tests/video_transmission/video_sender_test.cpp)
@@ -858,8 +942,7 @@ if(BUILD_TESTING)
             target_compile_options(video_sender_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(video_sender_test)
+        drone_discover_gtest(video_sender_test video_transmission fast)
 
         # 编码后端开发机集成验证：软件编码 NV12→本地 MPEG-TS 文件
         add_executable(video_encoder_integration_test
@@ -872,8 +955,7 @@ if(BUILD_TESTING)
             target_compile_options(video_encoder_integration_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(video_encoder_integration_test)
+        drone_discover_gtest(video_encoder_integration_test video_transmission slow)
 
         # 主程序集成装配回归：裁剪配置（探针场景）下构造不得段错误
         add_executable(drone_application_test
@@ -886,8 +968,7 @@ if(BUILD_TESTING)
             target_compile_options(drone_application_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
 
-        include(GoogleTest)
-        gtest_discover_tests(drone_application_test)
+        drone_discover_gtest(drone_application_test application fast)
     else()
         message(STATUS "GoogleTest not found; topic tests will not be built")
     endif()

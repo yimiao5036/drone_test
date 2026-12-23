@@ -52,7 +52,9 @@
 #include "control/visual_control_law.h"
 #include "perception/geodetic_converter.h"
 #include "perception/target_estimator.h"
+#include "state_machine/battery_guard.h"
 #include "state_machine/estimator_guard.h"
+#include "state_machine/preflight_gate.h"
 #include "state_machine/handover_wait.h"
 #include "state_machine/interception_device.h"
 #include "state_machine/mission_assignment.h"
@@ -286,15 +288,7 @@ constexpr uint64_t kRebootRetryIntervalMs = 1000;
 /// 位 0~9 已被围栏/目标/执行器/伺服等占用，本项是 2026-11-17 P4b 新增。
 /// 仅机载侧在重启等待期间置位，回到 S2 后自然清除。
 constexpr uint32_t kWarningPx4RebootTimeout = 1U << 10U;
-/// 65013 告警位 bit11/bit12（2026-11-18 H 项，起飞前门禁）：
-/// - bit11：关键传感器健康位持续掉线（地面待命期间亮；飞行中由 P3 接管）；
-/// - bit12：振动超过 `preflight_gate.vibration_warn_mps2`（**只告警**，不影响受理）。
-constexpr uint32_t kWarningPreflightSensorUnhealthy = 1U << 11U;
-constexpr uint32_t kWarningVibrationHigh = 1U << 12U;
-/// 65013 告警位 bit13（2026-11-18 P5）：雷达不可用——仅在
-/// `radar.preflight_required=true`（地面待命期间）置位。飞行中雷达掉数据
-/// **不置该位**：那时高度出口已经退化到 EKF，属设计内的降级，不是故障。
-constexpr uint32_t kWarningRadarUnavailable = 1U << 13U;
+// bit11~bit13 起飞前门禁告警位与关键传感器掩码统一定义于 preflight_gate.h。
 /// 65013 告警位 bit14（2026-11-19 P7'）：估计器降级已锁存。
 ///
 /// 为什么必须报：P7' 起"两路高度缓慢分歧"走 ②' 级——**不切模式**（仍是 Offboard），
@@ -302,14 +296,6 @@ constexpr uint32_t kWarningRadarUnavailable = 1U << 13U;
 /// **看不出是估计器降级**，操作员会误判成飞机没收到指令。
 /// 只在本机已注入命令接口且 `estimator_degraded_` 锁存时置位（只读运行不置）。
 constexpr uint32_t kWarningEstimatorDegraded = 1U << 14U;
-/// 起飞前门禁关注的关键传感器位（MAV_SYS_STATUS_SENSOR_*，与 EstimatorGuard 同口径，
-/// 不含 GPS：GNSS 丢失属精度下降，不属"传感器坏了"）。这里不引 mavlink 头，
-/// 避免状态机库把 third_party 的 SYSTEM include 传播给所有依赖方。
-constexpr uint32_t kPreflightCriticalSensorMask =
-    (1U << 0) |   // 3D_GYRO
-    (1U << 1) |   // 3D_ACCEL
-    (1U << 2) |   // 3D_MAG
-    (1U << 21);   // AHRS
 /// 重置准入的"已落地"近似判据（设计 §6.1）：PX4 `landed` 证据缺失时，相对高度
 /// ≤ 该值视为在地面。**只在 landed_state_valid=false 时使用**——它是兜底，
 /// 不能替代 PX4 的 land detector。
@@ -581,10 +567,11 @@ public:
           estimator_guard_(ToEstimatorThresholds(config.estimator_guard)),
           estimator_guard_enabled_(config.estimator_guard.enabled),
           mission_(config.mission),
-          preflight_gate_(config.preflight_gate),
+          preflight_gate_(config.preflight_gate, config.radar),
           radar_(config.radar),
           fence_(config.fence),
           takeoff_(config.takeoff),
+          battery_guard_(config.takeoff.battery_low_debounce),
           approach_(config.approach),
           approach_law_(config.approach.speed_law, config.max_speed_mps),
           expected_interceptor_type_(config.expected_interceptor_type),
@@ -718,11 +705,11 @@ public:
         SPDLOG_INFO(
             "起飞前门禁: 传感器健康={}（hold={}ms，关键位=陀螺|加速度计|磁罗盘|AHRS）"
             " 振动告警={:.1f}m/s² 阻断={:.1f}m/s²（0=只告警不阻断） hold={}ms",
-            preflight_gate_.require_sensor_health ? "启用" : "关闭",
-            preflight_gate_.sensor_health_hold.count(),
-            preflight_gate_.vibration_warn_mps2,
-            preflight_gate_.vibration_block_mps2,
-            preflight_gate_.vibration_hold.count());
+            preflight_gate_.Config().require_sensor_health ? "启用" : "关闭",
+            preflight_gate_.Config().sensor_health_hold.count(),
+            preflight_gate_.Config().vibration_warn_mps2,
+            preflight_gate_.Config().vibration_block_mps2,
+            preflight_gate_.Config().vibration_hold.count());
         // 雷达（2026-11-18 P5）：把"高度源到底用不用雷达、要不要拿它卡起飞"说清楚。
         // 硬件未到位时 enabled=false，本行只是复述配置，不改变任何行为。
         SPDLOG_INFO(
@@ -884,8 +871,7 @@ public:
         return_origin_ref_lon_1e7_ = 0;
         return_use_wgs84_reproject_ = false;
         // 电池守卫复位（Task 8）：中止锁存与防抖计时清空。
-        battery_abort_latched_ = false;
-        battery_low_since_ms_.reset();
+        battery_guard_.Reset();
         // 目标等待/丢失看门狗与地面站取消（Task 10）复位。
         mission_abort_latched_ = false;
         // 围栏越界中止锁存：重置后重新允许一次越界中止；高度带迟滞状态同清。
@@ -970,20 +956,8 @@ public:
         // 延迟终态回执（§11.6 E 项）：重置/新一轮任务不继承上一轮的待补回执，
         // 否则会在新任务的 S14 补一条属于旧 command_id 的 65021。
         deferred_return_ack_.reset();
-        // 起飞前门禁（H 项）：锁存与计时清零，新一轮任务从当前遥测重新评估。
-        preflight_sensor_unhealthy_mask_ = 0;
-        preflight_sensor_unhealthy_since_ms_ = 0;
-        preflight_sensor_blocked_ = false;
-        preflight_missing_mag_warned_ = false;
-        preflight_sensor_status_missing_warned_ = false;
-        preflight_sensor_status_missing_since_ms_ = 0;
-        preflight_vibration_since_ms_ = 0;
-        preflight_vibration_warned_ = false;
-        preflight_vibration_blocked_ = false;
-        preflight_vibration_peak_mps2_ = 0.0;
-        // 雷达门禁同样按任务复位（2026-11-18 P5）：锁存不跨轮次。
-        preflight_radar_unavailable_since_ms_ = 0;
-        preflight_radar_blocked_ = false;
+        // 起飞前门禁（H 项 / P5 雷达门禁）：锁存与计时统一按任务复位。
+        preflight_gate_.Reset();
     }
 
     /// 停止工作线程并释放订阅。幂等，不关闭输出Topic，便于主程序按统一顺序停机。
@@ -2542,231 +2516,18 @@ private:
     /// 告警位。带 hold 的原因是上电瞬间与 S1 自检期间健康位会短暂抖动，单帧不拒。
     ///
     /// **判据口径**（不要误读）：
-    /// - 传感器：`SYS_STATUS` 里 `present` 置位但 `health` 清零的关键位（陀螺/
-    ///   加速度计/磁罗盘/AHRS）。能抓"缺磁/无数据/磁故障"；**抓不到"未校准"**
-    ///   ——校准状态不是健康位，那类由 PX4 在 ARM 时拒绝，我们把 STATUSTEXT 记下来。
-    /// - 振动：`VIBRATION.vibration_z`（加速度计高频指标，m/s/s）。**不来自磁力计**，
-    ///   所以它不构成"振动污染罗盘"的机制；默认只告警（维护者 2026-11-18 裁决）。
+    /// 起飞前门禁每拍委托：交独立模块 PreflightGate 维护传感器/振动/雷达锁存，
+    /// 返回 65013 告警位（bit11/bit12/bit13）。
     uint32_t EvaluatePreflightGate(uint64_t now_ms) {
+        if (!latest_flight_.has_value()) {
+            return 0;
+        }
         const common::MissionState state = CurrentState();
         const bool on_ground = state == common::MissionState::kBoot ||
                                state == common::MissionState::kSelfCheck ||
                                state == common::MissionState::kReady ||
                                state == common::MissionState::kDisarmed;
-        if (!on_ground || !latest_flight_.has_value()) {
-            return 0;
-        }
-        const common::FlightStateSnapshot& flight = *latest_flight_;
-        uint32_t warnings = 0;
-
-        // ---- 传感器健康 ----
-        uint32_t unhealthy = 0;
-        if (preflight_gate_.require_sensor_health) {
-            if (!flight.sensors_status_valid) {
-                // 收不到 SYS_STATUS：什么都不能断言，清掉锁存、只告警一次。
-                // （真正的传感器故障由 PX4 在 ARM 时拒绝，见 ValidateAssignment 注释）
-                preflight_sensor_unhealthy_mask_ = 0;
-                preflight_sensor_unhealthy_since_ms_ = 0;
-                preflight_sensor_blocked_ = false;
-                // 刚连上飞控的头一两拍一定还没收到 SYS_STATUS（心跳先到），
-                // 那段不算"缺流"——等满 2 s 仍然没有才告警，否则每次开机都刷一条误导。
-                if (preflight_sensor_status_missing_since_ms_ == 0) {
-                    preflight_sensor_status_missing_since_ms_ = now_ms;
-                }
-                if (!preflight_sensor_status_missing_warned_ &&
-                    ElapsedMs(now_ms, preflight_sensor_status_missing_since_ms_) >=
-                        2000U) {
-                    preflight_sensor_status_missing_warned_ = true;
-                    SPDLOG_WARN(
-                        "起飞前门禁: 连续 2s 未收到 SYS_STATUS，传感器健康门禁暂不生效"
-                        "（ARM 时仍由 PX4 自己的预检兜底）");
-                }
-            } else {
-                preflight_sensor_status_missing_since_ms_ = 0;
-                preflight_sensor_status_missing_warned_ = false;
-                const uint32_t critical_present =
-                    flight.sensors_present & kPreflightCriticalSensorMask;
-                unhealthy = critical_present & ~flight.sensors_health;
-                preflight_sensor_unhealthy_mask_ = unhealthy;
-            }
-        }
-        if (unhealthy == 0U) {
-            preflight_sensor_unhealthy_since_ms_ = 0;
-            if (preflight_sensor_blocked_) {
-                preflight_sensor_blocked_ = false;
-                SPDLOG_INFO("起飞前门禁: 关键传感器健康位恢复，允许接受任务分配");
-            }
-            preflight_missing_mag_warned_ = false;
-        } else {
-            if (preflight_sensor_unhealthy_since_ms_ == 0) {
-                preflight_sensor_unhealthy_since_ms_ = now_ms;
-            }
-            if (!preflight_sensor_blocked_ &&
-                ElapsedMs(now_ms, preflight_sensor_unhealthy_since_ms_) >=
-                    static_cast<uint64_t>(
-                        preflight_gate_.sensor_health_hold.count())) {
-                preflight_sensor_blocked_ = true;
-                SPDLOG_ERROR(
-                    "起飞前门禁: 关键传感器健康位持续掉线（掩码=0x{:x}，position={}）"
-                    "→ 拒绝新的任务分配（65015 reason=23 kSensorUnhealthy）。"
-                    "常见原因：罗盘未接线/驱动不报数/磁故障；未校准不在本判据内",
-                    unhealthy, SensorMaskText(unhealthy));
-            }
-            if (preflight_sensor_blocked_) {
-                warnings |= kWarningPreflightSensorUnhealthy;
-            }
-        }
-        // 完全没有磁罗盘（SYS_HAS_MAG=0 的装配）：不拒绝，但必须说清后果——
-        // PX4 不会做磁力计预检，估计器没有航向观测，航向只能靠 GPS 航迹。
-        if (flight.sensors_status_valid && (flight.sensors_present & (1U << 2)) == 0U) {
-            if (!preflight_missing_mag_warned_) {
-                preflight_missing_mag_warned_ = true;
-                SPDLOG_WARN(
-                    "起飞前门禁: SYS_STATUS 未声明磁罗盘（SYS_HAS_MAG=0？）——"
-                    "PX4 不会做磁力计预检，估计器无航向观测；如非有意配置请检查罗盘");
-            }
-        }
-
-        // ---- 振动（默认只告警） ----
-        if (flight.vibration_valid) {
-            const double vibration_z = static_cast<double>(flight.vibration_z);
-            preflight_vibration_peak_mps2_ =
-                std::max(preflight_vibration_peak_mps2_, vibration_z);
-            const bool above_warn = preflight_gate_.vibration_warn_mps2 > 0.0 &&
-                                    vibration_z >= preflight_gate_.vibration_warn_mps2;
-            const bool above_block =
-                preflight_gate_.vibration_block_mps2 > 0.0 &&
-                vibration_z >= preflight_gate_.vibration_block_mps2;
-            if (!above_warn && !above_block) {
-                preflight_vibration_since_ms_ = 0;
-                preflight_vibration_peak_mps2_ = 0.0;
-                if (preflight_vibration_blocked_ || preflight_vibration_warned_) {
-                    preflight_vibration_blocked_ = false;
-                    preflight_vibration_warned_ = false;
-                    SPDLOG_INFO("起飞前门禁: 振动回落到告警阈值以下");
-                }
-            } else {
-                if (preflight_vibration_since_ms_ == 0) {
-                    preflight_vibration_since_ms_ = now_ms;
-                }
-                const bool held =
-                    ElapsedMs(now_ms, preflight_vibration_since_ms_) >=
-                    static_cast<uint64_t>(preflight_gate_.vibration_hold.count());
-                // 位与日志都按 hold 判定（单帧尖峰不该让地面站闪红）：
-                // `vibration_hold` 的语义是"超阈值要持续多久才算数"，位与告警一致。
-                if (held && above_warn) {
-                    warnings |= kWarningVibrationHigh;
-                }
-                if (held && !preflight_vibration_warned_) {
-                    preflight_vibration_warned_ = true;
-                    SPDLOG_WARN(
-                        "起飞前门禁: 振动 {:.2f} m/s² 超过告警阈值 {:.2f}（加速度计高频指标，"
-                        "非磁力计）——建议检查桨平衡/电机轴承/减振，本项默认只告警不阻断",
-                        vibration_z, preflight_gate_.vibration_warn_mps2);
-                }
-                if (held && above_block && !preflight_vibration_blocked_) {
-                    preflight_vibration_blocked_ = true;
-                    SPDLOG_ERROR(
-                        "起飞前门禁: 振动 {:.2f} m/s² 超过阻断阈值 {:.2f}→ 拒绝新的任务分配"
-                        "（65015 reason=24 kVibrationHigh）。把 "
-                        "preflight_gate.vibration_block_mps2 设为 0 可回到只告警",
-                        vibration_z, preflight_gate_.vibration_block_mps2);
-                }
-            }
-        }
-        // ---- 雷达可用性（2026-11-18 P5；只在 radar.preflight_required 时硬判） ----
-        // 判据是**雷达链路活着**（`common::RadarAlive`：收到过数据且时效内），
-        // **不判读数量程**：落在地上的下视测距必然在盲区（TFmini-S 最小 0.4 m，
-        // 装机后离地 0.1~0.2 m），拿"读数量程有效"当起飞门禁等于任何时刻都拒绝起飞。
-        // 也不用 `SYS_STATUS.LASER_POSITION`——本版 PX4 的
-        // `mavlink/streams/SYS_STATUS.hpp` 根本不填 bit8，那个位永远是 0
-        // （2026-11-18 核对源码后修正设计稿，见 config.h 的 RadarConfig）。
-        // "PX4 侧是否要求装测距"由参数 `SYS_HAS_NUM_DIST` 管：缺测距时 PX4 自己会
-        // 拒绝解锁（`Preflight Fail: Distance Sensor 0 missing`）。
-        if (radar_.preflight_required) {
-            const bool radar_ok = common::RadarAlive(
-                flight, now_ms, static_cast<uint64_t>(radar_.stale.count()));
-            if (radar_ok) {
-                preflight_radar_unavailable_since_ms_ = 0;
-                if (preflight_radar_blocked_) {
-                    preflight_radar_blocked_ = false;
-                    SPDLOG_INFO("起飞前门禁: 雷达恢复报数，允许接受任务分配");
-                }
-            } else {
-                if (preflight_radar_unavailable_since_ms_ == 0) {
-                    preflight_radar_unavailable_since_ms_ = now_ms;
-                }
-                // 观察期内**不打日志**：刚连上飞控时第一帧 DISTANCE_SENSOR 还没到
-                // （与 H 项"未收到 SYS_STATUS"同一个坑），开机就刷 WARN 只会误导现场。
-                if (!preflight_radar_blocked_ &&
-                    ElapsedMs(now_ms, preflight_radar_unavailable_since_ms_) >=
-                        static_cast<uint64_t>(
-                            preflight_gate_.sensor_health_hold.count())) {
-                    preflight_radar_blocked_ = true;
-                    SPDLOG_ERROR(
-                        "起飞前门禁: 雷达持续不报数（≥{}ms，判据=收到过 DISTANCE_SENSOR "
-                        "且时效≤{}ms，不判量程）→ 拒绝新的任务分配"
-                        "（65015 reason=25 kRadarUnavailable）。检查：接线/供电、"
-                        "PX4 驱动是否起来（`dmesg`/`distance_sensor` 实例）、"
-                        "`SYS_HAS_NUM_DIST`；radar.preflight_required=false 可关掉该门禁",
-                        preflight_gate_.sensor_health_hold.count(),
-                        radar_.stale.count());
-                }
-                if (preflight_radar_blocked_) {
-                    warnings |= kWarningRadarUnavailable;
-                }
-            }
-        }
-        return warnings;
-    }
-
-    /// 传感器掩码 → 可读文本（仅用于拒绝/告警日志，避免现场查位定义）。
-    static std::string SensorMaskText(uint32_t mask) {
-        std::string text;
-        const auto append = [&text](const char* name) {
-            if (!text.empty()) {
-                text += '|';
-            }
-            text += name;
-        };
-        if ((mask & (1U << 0U)) != 0U) append("陀螺");
-        if ((mask & (1U << 1U)) != 0U) append("加速度计");
-        if ((mask & (1U << 2U)) != 0U) append("磁罗盘");
-        if ((mask & (1U << 21U)) != 0U) append("AHRS");
-        return text.empty() ? "无" : text;
-    }
-
-    /// PX4 低电参数是否可用于自动起飞门禁（设计 §9.2）：
-    /// BAT_LOW_THR 有效且落在 (0,100)，COM_LOW_BAT_ACT 有效且为 0
-    /// （Warning Only；其余动作由 PX4 自行执行，机载不再叠加处置）。
-    static bool BatteryParametersReady(
-        const common::FlightStateSnapshot& flight) {
-        return flight.battery_low_threshold_valid &&
-               flight.low_battery_action_valid &&
-               flight.battery_low_threshold_pct > 0.f &&
-               flight.battery_low_threshold_pct < 100.f &&
-               flight.low_battery_action == 0;
-    }
-
-    /// 电池遥测是否可用：电压/剩余量有效且百分比为有限值（不伪造 0）。
-    static bool BatteryTelemetryReady(
-        const common::FlightStateSnapshot& flight) {
-        return flight.battery_valid && flight.battery_remaining_valid &&
-               std::isfinite(flight.battery_remaining_pct);
-    }
-
-    /// 剩余电量是否严格高于 PX4 低电阈值。调用方须先确认参数与遥测有效。
-    static bool BatteryAboveThreshold(
-        const common::FlightStateSnapshot& flight) {
-        return BatteryTelemetryReady(flight) &&
-               flight.battery_remaining_pct > flight.battery_low_threshold_pct;
-    }
-
-    /// 自动分配/起飞的总电池门禁：参数可判定 + 遥测有效 + 高于阈值。
-    static bool BatteryGuardReady(const common::FlightStateSnapshot& flight) {
-        return BatteryParametersReady(flight) &&
-               BatteryTelemetryReady(flight) &&
-               BatteryAboveThreshold(flight);
+        return preflight_gate_.Update(*latest_flight_, now_ms, on_ground);
     }
 
     /// 65014 分配字段预检（不改变任何状态）。返回 kNone 表示字段与当前
@@ -2835,65 +2596,18 @@ private:
             !flight.home_valid) {
             return common::MissionAssignmentReason::kPreflightFailed;
         }
-        // 电池门禁（设计 §9.2，Task 8）：唯一来源是 PX4 BAT_LOW_THR /
-        // COM_LOW_BAT_ACT 参数与电池遥测；机载不设本地百分比阈值。
-        // 参数缺失/非法与遥测失效分开回执，便于地面站定位。
-        if (!BatteryParametersReady(flight)) {
-            return common::MissionAssignmentReason::kBatteryConfigUnknown;
-        }
-        if (!BatteryTelemetryReady(flight)) {
-            return common::MissionAssignmentReason::kBatteryTelemetryInvalid;
-        }
-        if (!BatteryAboveThreshold(flight)) {
-            return common::MissionAssignmentReason::kBatteryLow;
+        // 电池门禁（设计 §9.2，Task 8）：委托 BatteryGuard 统一判定。
+        if (const auto battery_reason = BatteryGuard::CheckAssignment(flight);
+            battery_reason != common::MissionAssignmentReason::kNone) {
+            return battery_reason;
         }
         // 设备故障：任务故障终态或拦截设备故障时不允许接受新分配。
         if (mission_faulted_ ||
             (intercept_device_ != nullptr && intercept_device_->Faulted())) {
             return common::MissionAssignmentReason::kMissionFault;
         }
-        // 起飞前门禁（2026-11-18 H 项）：传感器健康是硬门禁，振动按配置可硬可软。
-        // 只看"已经持续成立的锁存状态"（由 EvaluatePreflightGate 每拍维护），
-        // 单帧抖动不会因此拒绝一次合法分配。
-        if (preflight_gate_.require_sensor_health) {
-            if (!flight.sensors_status_valid) {
-                // 没有 SYS_STATUS：**无法校验**，只告警不拒绝。理由：真正的传感器
-                // 故障 PX4 一定会在 ARM 时拒绝（ARM ACK 非 ACCEPTED → 现在回
-                // kPreflightFailed 并打印 PX4 的 STATUSTEXT）；而拿"收不到 SYS_STATUS"
-                // 当拒绝理由，会把一条遥测流配置问题变成全队禁飞——正是 P4b 要修的那类坑。
-                SPDLOG_WARN(
-                    "任务指令（分配预检）: 未收到 SYS_STATUS，本次跳过传感器健康门禁"
-                    "（PX4 仍会在 ARM 时做自己的预检）");
-            } else if (preflight_sensor_blocked_) {
-                SPDLOG_WARN(
-                    "任务指令（分配预检）: 关键传感器健康位持续掉线（掩码=0x{:x} 已持续≥{}ms），"
-                    "拒绝分配（kSensorUnhealthy）",
-                    preflight_sensor_unhealthy_mask_,
-                    preflight_gate_.sensor_health_hold.count());
-                return common::MissionAssignmentReason::kSensorUnhealthy;
-            }
-        }
-        if (preflight_gate_.vibration_block_mps2 > 0.0 &&
-            preflight_vibration_blocked_) {
-            SPDLOG_WARN(
-                "任务指令（分配预检）: 振动 {:.2f} m/s² 超过阻断阈值 {:.2f}（已持续≥{}ms），"
-                "拒绝分配（kVibrationHigh）",
-                preflight_vibration_peak_mps2_,
-                preflight_gate_.vibration_block_mps2,
-                preflight_gate_.vibration_hold.count());
-            return common::MissionAssignmentReason::kVibrationHigh;
-        }
-        // 雷达门禁（2026-11-18 P5）：装雷达且要求硬判时，雷达不报数就不放行。
-        // 同样只看 `EvaluatePreflightGate` 维护的锁存，不在这里重新判一帧。
-        // 判据是"链路活着"而不是"读数在量程内"（地面上就在盲区，见该函数注释）。
-        if (radar_.preflight_required && preflight_radar_blocked_) {
-            SPDLOG_WARN(
-                "任务指令（分配预检）: 雷达持续不报数（已≥{}ms），"
-                "拒绝分配（kRadarUnavailable）",
-                preflight_gate_.sensor_health_hold.count());
-            return common::MissionAssignmentReason::kRadarUnavailable;
-        }
-        return common::MissionAssignmentReason::kNone;
+        // 起飞前门禁（2026-11-18 H/P5 项）：委托 PreflightGate 只读已锁存门禁。
+        return preflight_gate_.CheckAssignment(flight);
     }
 
     /// 任务分配入口（2026-10-22）。
@@ -2977,8 +2691,7 @@ private:
                 // 早已清空，65015 aborted 必须用这份副本。
                 accepted_assignment_ = assignment;
                 // 新任务重新武装电池守卫（地面低电中止后恢复再分配的路径）。
-                battery_abort_latched_ = false;
-                battery_low_since_ms_.reset();
+                battery_guard_.Reset();
                 // 目标看门狗与中止锁存按任务复位（一次任务只中止一次）。
                 mission_abort_latched_ = false;
                 // 围栏中止锁存同样按任务复位：上一任务的越界中止不得让新区域
@@ -3314,90 +3027,24 @@ private:
         }
     }
 
-    // ---- 飞行中电池守卫（Task 8，2026-10-22） ----
+    // ---- 飞行中电池守卫（Task 8，委托独立模块 BatteryGuard） ----
 
-    /// 电池守卫生效阶段：S3/S4 与 S5~S10。S11 起由拦截完成/返航链处置；
-    /// S12/S13/S14/S16 不重复触发（一次任务只中止一次）。
-    static bool BatteryGuardActiveState(common::MissionState state) {
-        switch (state) {
-            case common::MissionState::kArming:
-            case common::MissionState::kTakeoff:
-            case common::MissionState::kGpsApproach:
-            case common::MissionState::kVisualHandover:
-            case common::MissionState::kVisualTracking:
-            case common::MissionState::kObstacleHold:
-            case common::MissionState::kInterceptReady:
-            case common::MissionState::kInterceptExecuting:
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    /// 飞行中电池守卫（每决策拍）：遥测失效立即中止；电池有效且
-    /// pct <= BAT_LOW_THR 连续 `takeoff.battery_low_debounce` 后中止。
-    /// 恢复高于阈值即清零防抖计时。机载不设本地百分比阈值。
     void EvaluateBatteryGuard(uint64_t now_ms) {
-        // 影子装配（未注入命令接口）没有真实任务与控制权：S5 影子验证
-        // 路径保持既有语义，电池守卫不中止/不迁移。
-        if (command_sender_ == nullptr) {
-            battery_low_since_ms_.reset();
-            return;
+        const BatteryGuardDecision decision = battery_guard_.Update(
+            CurrentState(), latest_flight_, now_ms,
+            command_sender_ != nullptr);
+        if (decision.should_abort) {
+            TriggerBatteryAbort(decision.reason, decision.detail);
         }
-        if (!BatteryGuardActiveState(CurrentState())) {
-            battery_low_since_ms_.reset();
-            return;
-        }
-        if (battery_abort_latched_) {
-            return;
-        }
-        if (!latest_flight_.has_value()) {
-            // 无飞行快照无法确认电池状态：按遥测失效处理（S3/S4 的断连
-            // 路径已先于本拍收口，这里主要覆盖 S5~S10）。
-            TriggerBatteryAbort(
-                common::MissionAssignmentReason::kBatteryTelemetryInvalid,
-                "飞行中缺少飞行状态快照");
-            return;
-        }
-        const auto& flight = *latest_flight_;
-        if (!BatteryTelemetryReady(flight)) {
-            TriggerBatteryAbort(
-                common::MissionAssignmentReason::kBatteryTelemetryInvalid,
-                "电池遥测失效（电压/剩余量无效）");
-            return;
-        }
-        // 参数在飞行中不可判定时不做低电比较（避免把未知阈值当 0），
-        // 参数有效性由 S2 预检在起飞前保证。
-        const bool low = BatteryParametersReady(flight) &&
-                         flight.battery_remaining_pct <=
-                             flight.battery_low_threshold_pct;
-        if (!low) {
-            battery_low_since_ms_.reset();
-            return;
-        }
-        if (!battery_low_since_ms_.has_value()) {
-            battery_low_since_ms_ = now_ms;
-        }
-        if (ElapsedMs(now_ms, *battery_low_since_ms_) <
-            static_cast<uint64_t>(takeoff_.battery_low_debounce.count())) {
-            return;
-        }
-        TriggerBatteryAbort(common::MissionAssignmentReason::kBatteryLow,
-                            "电池剩余电量不高于 PX4 BAT_LOW_THR");
     }
 
-    /// 电池中止统一处置（一次任务只执行一次）：
+    /// 电池中止统一处置（一次任务只执行一次，防抖与锁存由 BatteryGuard 保证）：
     /// - S3/S4：复用 AbortTakeoff（已离地 → S12；地面 → 停流/必要时
     ///   DISARM → READY）；
     /// - S5~S10：tracker AbortAirborne + 65015 aborted → S12 机载位置返航；
     ///   不走 PX4 RTL，不触发新的拦截/发射。
     void TriggerBatteryAbort(common::MissionAssignmentReason reason,
                              const char* detail) {
-        if (battery_abort_latched_) {
-            return;
-        }
-        battery_abort_latched_ = true;
-        battery_low_since_ms_.reset();
         const auto state = CurrentState();
         if (state == common::MissionState::kArming ||
             state == common::MissionState::kTakeoff) {
@@ -5283,13 +4930,13 @@ private:
         if (EstimatorFreezeActive()) {
             return common::MissionAvailability::kUnavailable;
         }
-        if (preflight_gate_.require_sensor_health && preflight_sensor_blocked_) {
+        if (preflight_gate_.BlocksAvailability()) {
             return common::MissionAvailability::kUnavailable;
         }
         // 电池门禁（Task 8）：地面参数缺失/遥测失效/不高于 BAT_LOW_THR 时
         // 不可调度。未执行空中任务，电量恢复且参数有效后自然回到 ready
         // （不锁存为 terminal）。
-        if (!BatteryGuardReady(*latest_flight_)) {
+        if (!BatteryGuard::PreFlightReady(*latest_flight_)) {
             return common::MissionAvailability::kUnavailable;
         }
         return common::MissionAvailability::kReady;
@@ -8692,30 +8339,11 @@ private:
     uint64_t last_baro_mismatch_stamp_ms_ = 0;
     /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
     const config::MissionConfig mission_;
-    /// 起飞前门禁配置（preflight_gate 节，2026-11-18 H 项；构造注入）。
-    const config::PreflightGateConfig preflight_gate_;
+    /// 起飞前门禁独立模块（传感器健康 / 振动 / 雷达报数防抖与锁存）。
+    PreflightGate preflight_gate_;
     /// 测距雷达配置（radar 节，2026-11-18 P5；构造注入）。高度出口的判据参数由
     /// `radar_.ToGateParams()` 统一生成，避免高度出口与预检门禁各用一套阈值。
     const config::RadarConfig radar_;
-    /// 传感器健康锁存（`present & ~health` 的关键位持续掉线达 hold）。只在
-    /// `EvaluatePreflightGate` 里更新，`ValidateAssignment` 只读。
-    uint32_t preflight_sensor_unhealthy_mask_ = 0;
-    uint64_t preflight_sensor_unhealthy_since_ms_ = 0;
-    bool preflight_sensor_blocked_ = false;
-    /// "未声明磁罗盘"告警只打一次（SYS_HAS_MAG=0 的有意装配不要刷屏）。
-    bool preflight_missing_mag_warned_ = false;
-    /// "收不到 SYS_STATUS"告警只打一次，并要等满 2 s 才算"缺流"（刚连上时心跳先到）。
-    bool preflight_sensor_status_missing_warned_ = false;
-    uint64_t preflight_sensor_status_missing_since_ms_ = 0;
-    /// 振动告警/阻断锁存与观察窗内峰值（m/s²，`VIBRATION.vibration_z`）。
-    uint64_t preflight_vibration_since_ms_ = 0;
-    bool preflight_vibration_warned_ = false;
-    bool preflight_vibration_blocked_ = false;
-    double preflight_vibration_peak_mps2_ = 0.0;
-    /// 雷达预检门禁状态（radar 节，2026-11-18 P5）：与上面两组同构——由
-    /// `EvaluatePreflightGate` 每拍维护，`ValidateAssignment` 只读锁存。
-    uint64_t preflight_radar_unavailable_since_ms_ = 0;
-    bool preflight_radar_blocked_ = false;
     /// PX4 重启等待锁存（原子：决策线程写，测试/SITL 线程读）。置位期间 `Evaluate()`
     /// 早返回——不发任何控制意图与命令（246 重发除外），只维护 65013。
     std::atomic<bool> px4_reboot_pending_{false};
@@ -8781,11 +8409,8 @@ private:
     /// 起飞中止后 PX4 状态不确定（断连/离地状态不明）：per-boot 锁存，
     /// availability=unavailable 且新分配回 not_ready，直到 Start() 复位。
     bool takeoff_unavailable_latched_ = false;
-    /// 飞行中电池中止锁存（Task 8）：一次任务只中止/回 65015 一次；
-    /// 接受新分配或 Start() 时复位。
-    bool battery_abort_latched_ = false;
-    /// 低电防抖起点（nullopt=当前不低电/不在守卫生效阶段）。
-    std::optional<uint64_t> battery_low_since_ms_;
+    /// 飞行中电池守卫独立模块（低电防抖与单次中止锁存）。
+    BatteryGuard battery_guard_;
     /// 目标看门狗（Task 10）：一次任务只中止一次；Accept/Start 复位。
     bool mission_abort_latched_ = false;
     uint64_t target_wait_started_ms_ = 0;  ///< S5 入口时刻（等待目标基准）

@@ -9,6 +9,7 @@
 tools/
 ├── README.md            # 本索引
 ├── check_docs.py        # 仓库文档基线与链接一致性检查（提交前必跑）
+├── verify.sh            # 分层/按改动精准测试、ASan/TSan 与 gcov 覆盖率一键入口
 ├── probes/              # C++ 探针/性能基准与板端硬件探测
 ├── sitl/                # PX4 SITL 验收装置与协议验收脚本
 ├── gcs/                 # 地面站实机通信测试工具（HM30/UDP）
@@ -24,6 +25,7 @@ tools/
 | 工具 | 运行环境 | 用途 | 常用命令 |
 |---|---|---|---|
 | [`check_docs.py`](check_docs.py) | WSL2 / Python 3 | 检查测试基线数字、Markdown 相对链接与改动文档提示（提交前必跑） | `python3 tools/check_docs.py` / `--changed` |
+| [`verify.sh`](verify.sh) | WSL2 Ubuntu 24.04 | 按 git 改动精准测试、分层快测/PBT、全量并行门禁、ASan+UBSan、TSan 与 gcov 行/分支覆盖率体检 | `./tools/verify.sh --changed` / `--fast` / `--pbt` / `--full` / `--asan` / `--tsan` / `--coverage` |
 
 ## 2. C++ 探针、基准与硬件探测（`probes/`）
 
@@ -63,6 +65,7 @@ tools/
 | 工具 | 配套文档 | 用途 |
 |---|---|---|
 | [`analysis/visual_log_report.py`](analysis/visual_log_report.py) | — | 视觉与控制律遥测 CSV（`logs/*_visual.csv`）离线分析 |
+| [`analysis/safety_trace_checker.py`](analysis/safety_trace_checker.py) | — | SITL/实飞主日志（`*.log`）与 `*_visual.csv` 时序安全不变量自动验收器（含裕度输出与 `--selftest`，纳入 `ctest`） |
 | [`analysis/tune_report.py`](analysis/tune_report.py) | [`analysis/tune_report.md`](analysis/tune_report.md) | 读取 `px4_link_smoke --sitl-stage4-tune` CSV，输出三通道整定 PASS/FAIL 表 |
 | [`analysis/feedforward_report.py`](analysis/feedforward_report.py) | [`analysis/feedforward_report.md`](analysis/feedforward_report.md) | 读取 `px4_link_smoke --sitl-stage4-feedforward` CSV，统计前馈 A/B 稳态滞后 |
 | [`analysis/track3d_report.py`](analysis/track3d_report.py) | — | 读取 `--tune-script track3d` 生成的 CSV，画中文六联图（3D轨迹/前向距离环反馈与真实斜距/东西+航向/南北/高度/目标速度变化）；WSL matplotlib |

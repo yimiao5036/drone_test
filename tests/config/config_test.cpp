@@ -2,6 +2,8 @@
 #include <fstream>
 #include <string>
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -36,7 +38,12 @@ void CopyRectifyMatricesBeside(const std::filesystem::path& config_path) {
 }
 
 std::filesystem::path WriteTemporaryConfig(json value, const char* name) {
-    const auto path = std::filesystem::temp_directory_path() / name;
+    // 按进程 PID 隔离临时目录，防止 ctest -j 并行执行多个 ConfigTest 进程时
+    // 同时读写/删除 /tmp/stereo_rectify_uvc_1280x720.json 产生竞争。
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("drone_config_test_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::create_directories(dir);
+    const auto path = dir / name;
     std::ofstream output(path);
     output << value.dump(2);
     output.close();

@@ -229,15 +229,16 @@ EstimatorGuardResult EstimatorGuard::Update(
     // 3) PX4 文本告警（消费独立缓冲 warn_statustext_*，绝不被 INFO/NOTICE 覆盖）。
     //    2026-12-14 信号分级：自由文本只作为 L1 可疑证据（只记录+告警，不抢控制）。
     //    真正硬故障由下面的 ESTIMATOR_STATUS 故障位/核心可用位、局部位置超时与
-    //    单拍跳变等结构化输入判 L2；同一拍若结构化硬故障命中，后者会直接升级 L2。
+    //    单拍跳变等结构化输入判 L2；这里只记 L1 不提前 return，确保同一拍若
+    //    命中结构化硬故障能当拍直接升级 L2（PBT 2026-12-23 修复）。
     if (state.warn_statustext_valid &&
         state.warn_statustext_time_ms > statustext_checked_ms_) {
         statustext_checked_ms_ = state.warn_statustext_time_ms;
         if (state.warn_statustext_severity <= kSeverityWarning &&
             HasEstimatorKeyword(state.warn_statustext_text)) {
-            return HitWarning(EstimatorIssue::kStatustext, now_ms,
-                              static_cast<double>(state.warn_statustext_severity),
-                              HeightCompareSource::kNone);
+            HitWarning(EstimatorIssue::kStatustext, now_ms,
+                       static_cast<double>(state.warn_statustext_severity),
+                       HeightCompareSource::kNone);
         }
     }
 

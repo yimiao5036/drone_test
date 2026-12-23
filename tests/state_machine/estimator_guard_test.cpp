@@ -681,8 +681,7 @@ TEST(EstimatorGuardTest, RearmAfterRecovery保留告警水位旧文本不重复�
 
     auto warning = NormalState(1100);
     warning.estimator_status_valid = true;
-    warning.estimator_flags =
-        static_cast<uint16_t>(kEstimatorFlagRequiredCore | kEstimatorFlagAccelError);
+    warning.estimator_flags = kEstimatorFlagRequiredCore;
     warning.warn_statustext_valid = true;
     warning.warn_statustext_severity = 4;  // WARNING
     warning.warn_statustext_text =
@@ -691,8 +690,10 @@ TEST(EstimatorGuardTest, RearmAfterRecovery保留告警水位旧文本不重复�
     const auto l1 = guard.Update(warning, 1100, true);
     ASSERT_EQ(l1.severity, EstimatorSeverity::kHeightWarning);
     ASSERT_EQ(l1.issue, EstimatorIssue::kStatustext);
-    // 下一拍旧文本水位已消费，结构化 ACCEL_ERROR 仍命中并把 L1 升级为 L2。
+    // 下一拍结构化 ACCEL_ERROR 命中，把 L1 升级为 L2。
     auto fault_frame = warning;
+    fault_frame.estimator_flags =
+        static_cast<uint16_t>(kEstimatorFlagRequiredCore | kEstimatorFlagAccelError);
     fault_frame.local_position_time_ms = 1120;
     const auto fault = guard.Update(fault_frame, 1120, true);
     ASSERT_EQ(fault.severity, EstimatorSeverity::kFault);
@@ -807,6 +808,27 @@ TEST(EstimatorGuardTest, 已确认落地待上锁窗口不因着地冲击触发L
     air_jump.landed_state_valid = false;
     air_jump.local_z_m = 0.f;
     EXPECT_TRUE(air_guard.Update(air_jump, 2040, /*armed=*/true).degraded);
+}
+
+// 回归（2026-12-23，PBT 检出）：同一拍同时收到 L1 自由文本告警与 L2 结构化
+// ACCEL_ERROR/核心可用位丢失时，当拍必须直接升至 L2，不得被 L1 提前返回遮蔽。
+TEST(EstimatorGuardTest, SameTickWarnStatustextDoesNotMaskL2HardFault) {
+    EstimatorGuard guard;
+    ASSERT_FALSE(guard.Update(NormalState(1000), 1000, true).degraded);
+
+    auto both = NormalState(1050);
+    both.warn_statustext_valid = true;
+    both.warn_statustext_severity = 4;
+    both.warn_statustext_text = "[ekf2] estimator primary switched";
+    both.warn_statustext_time_ms = 1050;
+    both.estimator_status_valid = true;
+    both.estimator_flags =
+        static_cast<uint16_t>(kEstimatorFlagRequiredCore | kEstimatorFlagAccelError);
+
+    const auto res = guard.Update(both, 1050, /*armed=*/true);
+    EXPECT_TRUE(res.degraded);
+    EXPECT_EQ(res.severity, EstimatorSeverity::kFault);
+    EXPECT_EQ(res.issue, EstimatorIssue::kEstimatorFlag);
 }
 
 }  // namespace

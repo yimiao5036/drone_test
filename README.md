@@ -128,10 +128,19 @@ drone_test/
 # 主工程构建与全量验证
 cmake -S . -B build
 cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure     # 最新基线见 docs/README.md
-python3 tools/check_docs.py                    # 文档基线/链接检查
-./build/drone_control                          # 生成 logs/0001_xxx.log
+ctest --test-dir build -j$(nproc) --output-on-failure  # 最新基线见 docs/README.md
+python3 tools/check_docs.py                            # 文档基线/链接检查
+./build/drone_control                                  # 生成 logs/0001_xxx.log
 ./build/drone_control --config /路径/config.json
+
+# 日常分层提速与质量体检（WSL2 Ubuntu 24.04）
+./tools/verify.sh --changed            # 按 git 改动自动推导受影响模块并并行测试
+./tools/verify.sh --fast               # 仅跑 fast 分层测试（含 PBT，约 8s）
+./tools/verify.sh --pbt                # 仅跑基于安全不变量的随机状态测试（约 0.7s）
+./tools/verify.sh --module state_machine
+./tools/verify.sh --asan pbt,state_machine,control
+./tools/verify.sh --tsan common,communication,health
+./tools/verify.sh --coverage pbt       # 输出 gcov 行覆盖率与分支命中明细
 
 # 运行单个测试（二选一）
 ctest --test-dir build -R <测试名> --output-on-failure
@@ -156,6 +165,7 @@ cd tools/web平台 && npm run dev
 - [`px4_link_smoke`](tools/probes/px4_link_smoke.md)：PX4 串口冒烟 / SITL 分级测试（G4 拆桨台架 `--bench-stage4-controller --bench-ack-props-off`）
 - `video_latency_probe`：视频链路延迟探针（文档见 [`tools/probes/video_latency_probe.md`](tools/probes/video_latency_probe.md)）
 - `tools/analysis/visual_log_report.py`：视觉与控制律遥测 CSV（`*_visual.csv`）离线分析脚本
+- `tools/analysis/safety_trace_checker.py`：SITL/实飞日志与 `*_visual.csv` 时序安全不变量自动验收器（含 `--selftest`）
 - [`tools/README.md`](tools/README.md)：完整工具索引（`probes/`、`sitl/`、`gcs/`、`analysis/`、`evidence/`、`camera_calibration/`）
 
 ## 文档入口
