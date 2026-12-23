@@ -17,7 +17,7 @@
 - **尊重模块状态边界**：改动前必须确认目标模块当前状态（正式 / 观测 / 预留 / Stub / 独立 / 阻塞），不得把规划能力当成已实现；`TargetEstimator`、`VisualTargetMonitor`、`StereoRanger` 属于观测模块，不直接输出控制；`VisualTrackingShadow` 永不接真实控制器。
 - **飞行与发射安全红线**：
   - 未经维护者明确确认，不得在仓库默认配置中开启 `interception.enabled` 或 `actuator.gcs_fire_enabled`；
-  - 严禁破坏估计器降级切 `AUTO.LOITER(HOLD)` 冻结任务的保护逻辑，严禁在 S13b 机载侧主动发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)` 上锁；
+  - 严禁上层主动发 `DO_SET_MODE(HOLD)` 干预 PX4 底层估计器保护（估计器重置与故障保护交由 PX4 原生处理，上层仅做纯观测、旧基准防残留与被动跟随），严禁在 S13b 机载侧主动发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)` 上锁；
   - 硬件/拆桨台架命令（如 `px4_link_smoke --bench-stage4-controller`）严禁在装桨状态下执行。
 - **目录与子工程边界**：`target_tracker/`、`visual_track_control/`、`stereo_depth/`、`videoPart/`、`yolo_pt/` 均不接入主应用 `DroneApplication`，保持各自独立边界。
 

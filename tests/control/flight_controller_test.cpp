@@ -2045,4 +2045,159 @@ TEST(FlightControllerP1Test, AirborneOffboardReentryBootstrapOnlyInHoldMode) {
     EXPECT_EQ(controller.Authority(), ControlAuthority::kActive);
 }
 
+// 回归（2026-12-23 分层架构修复）：PX4 EKF2 发生高度/水平单拍跳变重置时，
+// FlightController 必须立即重锚定引导点并暂停发送重置前旧基准意图与前馈，
+// 绝不把重置前的旧高度发给 PX4 导致剧烈下压砸地；收到重置后的新意图后再平滑推进。
+TEST(FlightControllerTest, EkfLocalPositionJumpReanchorsGuideAndSuppressesStaleIntent) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+    config.position_guide_speed_mps = 4.0;
+    config.position_guide_vz_mps = 1.0;
+    config.enable_position_velocity_feedforward = true;
+
+    common::Topic<common::ControlIntent> intents;
+    MockPx4Link px4_link;
+    FlightController controller(config);
+    controller.SetInput(intents);
+    controller.SetPx4LinkSource(&px4_link);
+    auto output = controller.SetpointOutput().Subscribe(64);
+
+    uint64_t now_ms = 2000;
+    auto make_snap = [](uint64_t stamp, float x, float y, float z, float vz) {
+        auto s = MakeOffboardSnapshot();
+        s.local_position_time_valid = true;
+        s.local_position_time_ms = stamp;
+        s.local_x_m = x;
+        s.local_y_m = y;
+        s.local_z_m = z;
+        s.vz_mps = vz;
+        return s;
+    };
+    auto make_intent = [](uint64_t seq, uint64_t src_ms, uint64_t valid_until,
+                          float tx, float ty, float tz, float ff_vz) {
+        common::ControlIntent i;
+        i.header.sequence = seq;
+        i.header.source_time_ms = src_ms;
+        i.header.receive_time_ms = src_ms;
+        i.type = common::ControlIntentType::kPositionGuide;
+        i.control_source = 0;
+        i.reason_code = common::kControlIntentReasonRequestControl | 7U;
+        i.target_x = tx;
+        i.target_y = ty;
+        i.target_z = tz;
+        i.max_speed_mps = 1.0f;
+        i.feedforward_vz_mps = ff_vz;
+        i.feedforward_valid_mask = common::kVelocityValidDown;
+        i.valid_until_ms = valid_until;
+        return i;
+    };
+
+    // 1) 正常爬升基线：local_z=-5.0m，意图目标 -6.0m，前馈 -0.5m/s。
+    px4_link.SetState(make_snap(now_ms, 0.f, 0.f, -5.0f, -0.5f));
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    make_intent(1, now_ms, now_ms + 300,
+                                                0.f, 0.f, -6.0f, -0.5f)))
+                    .accepted);
+    controller.TestTick(now_ms);
+    auto sp1 = output.TryTake();
+    ASSERT_TRUE(sp1.has_value());
+    EXPECT_TRUE((*sp1)->valid);
+    EXPECT_NEAR((*sp1)->z, -5.05f, 1e-3f);
+    EXPECT_EQ(controller.LocalPositionJumpReanchorCount(), 0U);
+
+    // 2) EKF 高度单拍重置：local_z 从 -5.0m 突跳至 -10.5m（Δz=5.5m），
+    //    此时控制器里缓存的仍是跳变前 seq=1（target_z=-6.0m，比当前低 4.5m！）。
+    //    控制器必须重锚定到 -10.5m 且清空前馈，绝不输出 -6.0m 下压砸地。
+    now_ms += 50;
+    px4_link.SetState(make_snap(now_ms, 0.f, 0.f, -10.5f, -0.5f));
+    controller.TestTick(now_ms);
+    auto sp_jump = output.TryTake();
+    ASSERT_TRUE(sp_jump.has_value());
+    EXPECT_TRUE((*sp_jump)->valid);
+    EXPECT_EQ(controller.LocalPositionJumpReanchorCount(), 1U);
+    EXPECT_NEAR((*sp_jump)->z, -10.5f, 1e-3f)
+        << "EKF 高度重置当拍必须重锚定到当前新高度 -10.5m，绝不能下发旧基准 -6.0m";
+    EXPECT_EQ((*sp_jump)->feedforward_valid_mask, 0U)
+        << "EKF 跳变保持拍必须清空速度前馈";
+
+    // 3) 下一拍收到跳变之后生成的新意图（seq=2, source_time_ms=now_ms+50, target_z=-11.5m）：
+    //    从重锚定的 -10.5m 按限速平滑推进，不出现旧基准台阶。
+    now_ms += 50;
+    px4_link.SetState(make_snap(now_ms, 0.f, 0.f, -10.5f, 0.f));
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    make_intent(2, now_ms, now_ms + 300,
+                                                0.f, 0.f, -11.5f, -0.5f)))
+                    .accepted);
+    controller.TestTick(now_ms);
+    auto sp_resume = output.TryTake();
+    ASSERT_TRUE(sp_resume.has_value());
+    EXPECT_TRUE((*sp_resume)->valid);
+    EXPECT_NEAR((*sp_resume)->z, -10.55f, 1e-3f);
+    EXPECT_EQ((*sp_resume)->feedforward_valid_mask, common::kVelocityValidDown);
+}
+
+// 回归（2026-12-23）：状态机发布单次撤控意图（type=kNone, reason_code bit31=0）后，
+// FlightController 必须在 1 拍内退出 ACTIVE / BOOTSTRAP 并发布 valid=false，
+// 不拖着旧意图续发 intent_timeout(300ms)，且不计错误。
+TEST(FlightControllerTest, RevokeControlIntentDropsAuthorityToIdleInOneTick) {
+    auto config = MakeControllerConfig();
+    config.period = 50ms;
+    config.intent_timeout = 300ms;
+
+    common::Topic<common::ControlIntent> intents;
+    MockPx4Link px4_link;
+    FlightController controller(config);
+    controller.SetInput(intents);
+    controller.SetPx4LinkSource(&px4_link);
+    auto output = controller.SetpointOutput().Subscribe(64);
+
+    uint64_t now_ms = 3000;
+    px4_link.SetState(MakeOffboardSnapshot());
+    common::ControlIntent active_intent;
+    active_intent.header.sequence = 1;
+    active_intent.header.source_time_ms = now_ms;
+    active_intent.header.receive_time_ms = now_ms;
+    active_intent.type = common::ControlIntentType::kPositionGuide;
+    active_intent.control_source = 0;
+    active_intent.target_z = -5.f;
+    active_intent.reason_code = common::kControlIntentReasonRequestControl | 7U;
+    active_intent.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    active_intent))
+                    .accepted);
+    controller.TestTick(now_ms);
+    ASSERT_EQ(controller.Authority(), ControlAuthority::kActive);
+    auto sp_active = output.TryTake();
+    ASSERT_TRUE(sp_active.has_value());
+    EXPECT_TRUE((*sp_active)->valid);
+
+    // 仅过 50ms（远小于 300ms intent_timeout）发布撤控意图（bit31=0）：当拍立刻停发！
+    now_ms += 50;
+    common::ControlIntent revoke;
+    revoke.header.sequence = 2;
+    revoke.header.source_time_ms = now_ms;
+    revoke.header.receive_time_ms = now_ms;
+    revoke.type = common::ControlIntentType::kNone;
+    revoke.control_source = 2;
+    revoke.reason_code = 0U;
+    revoke.valid_until_ms = now_ms + 300;
+    ASSERT_TRUE(intents.Publish(std::make_shared<const common::ControlIntent>(
+                                    revoke))
+                    .accepted);
+    controller.TestTick(now_ms);
+    EXPECT_EQ(controller.Authority(), ControlAuthority::kIdle);
+    auto sp_stop = output.TryTake();
+    ASSERT_TRUE(sp_stop.has_value());
+    EXPECT_FALSE((*sp_stop)->valid) << "撤控当拍必须立即输出 valid=false 停流";
+    EXPECT_EQ(controller.ErrorCount(), 0U);
+    EXPECT_EQ(controller.RejectedIntentCount(), 0U);
+
+    // 后续拍保持 IDLE 且不再输出设定值
+    now_ms += 50;
+    controller.TestTick(now_ms);
+    EXPECT_EQ(controller.Authority(), ControlAuthority::kIdle);
+    EXPECT_FALSE(output.TryTake().has_value());
+}
+
 }  // namespace drone::control

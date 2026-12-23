@@ -1597,15 +1597,15 @@ TEST(ConfigTest, RadarStaleTooSmallRejected) {
     std::filesystem::remove(path);
 }
 
-// 估计器降级判据（estimator_guard 节，2026-11-25 重构）：整节缺席时全部回退
-// EstimatorGuardThresholds 默认值，且默认开启（enabled 是唯一回滚开关）。
+// 估计器异常观测配置（estimator_guard 节，2026-12-23 分层架构重构）：整节缺席时全部回退
+// 默认值，且默认关闭（enabled=false；显式置 true 仅开启纯观测日志，不主动抢控或冻结）。
 TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
     json value = ReadSourceConfig();
     value.erase("estimator_guard");
     const auto path =
         WriteTemporaryConfig(value, "drone_config_estimator_guard_default.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_TRUE(config.estimator_guard.enabled);
+    EXPECT_FALSE(config.estimator_guard.enabled);
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 2.0);
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_speed_margin_m, 0.1);
     EXPECT_DOUBLE_EQ(config.estimator_guard.xy_jump_m, 2.0);
@@ -1635,7 +1635,7 @@ TEST(ConfigTest, EstimatorGuardDefaultsWhenSectionMissing) {
 TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaultsAndIgnoreLegacyEscape) {
     json value = ReadSourceConfig();
     json partial = json::object();
-    partial["enabled"] = false;
+    partial["enabled"] = true;
     partial["z_jump_m"] = 1.2;
     partial["radar_height_mismatch_m"] = 1.8;
     // 老配置残留键应静默忽略，即使值越界也不报错。
@@ -1647,7 +1647,7 @@ TEST(ConfigTest, EstimatorGuardPartialOverridesKeepDefaultsAndIgnoreLegacyEscape
     const auto path =
         WriteTemporaryConfig(value, "drone_config_estimator_guard_partial.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_FALSE(config.estimator_guard.enabled);
+    EXPECT_TRUE(config.estimator_guard.enabled);
     EXPECT_DOUBLE_EQ(config.estimator_guard.z_jump_m, 1.2);
     EXPECT_DOUBLE_EQ(config.estimator_guard.radar_height_mismatch_m, 1.8);
     // 未写的键仍是默认值。

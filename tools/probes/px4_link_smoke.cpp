@@ -7720,6 +7720,11 @@ int RunStage4Tune(drone::communication::Px4Link& link, const std::string& config
     // 在 SITL 里看不出任何差别（2026-11-18 发现并补齐）。
     mission_config.preflight_gate = app.preflight_gate;
     mission_config.radar = app.radar;
+    mission_config.estimator_guard = app.estimator_guard;
+    if (options.sitl_inject_ekf_statustext) {
+        // 信号分级/纯观测专项：即使生产默认关闭，本专项显式开启纯观测以验证 L1 观测记录且不抢控。
+        mission_config.estimator_guard.enabled = true;
+    }
     // 围栏：65018 专项必须显式启用，且不落盘（只验证在线下发与钳制）；其余剧本关闭。
     mission_config.fence = app.fence;
     if (tune_script == TuneScript::kFenceViolation ||
@@ -8142,6 +8147,11 @@ int RunStage4Mission(drone::communication::Px4Link& link, const std::string& con
     // 开关在 SITL 里毫无差别（2026-11-18 补齐）。
     mission_config.preflight_gate = app.preflight_gate;
     mission_config.radar = app.radar;
+    mission_config.estimator_guard = app.estimator_guard;
+    if (options.sitl_inject_ekf_statustext) {
+        // 信号分级/纯观测专项：即使生产默认关闭，本专项显式开启纯观测以验证 L1 观测记录且不抢控。
+        mission_config.estimator_guard.enabled = true;
+    }
     // 围栏（2026-10-29）：圆形兜底删除后，G3 的"围栏外目标被钳制"证据改由
     // 多边形承担——启用围栏并让状态机按 fence.default_* 以 Home 为中心生成
     // kMissionFenceRadiusM 的默认方形区域，控制器据此钳制位置意图。

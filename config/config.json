@@ -112,7 +112,8 @@
         "descend_target_ag_m": 1.2
     },
     "estimator_guard": {
-        "enabled": true
+        "_comment": "2026-12-23 分层架构重构：已下线机载主动抢控切 HOLD 与任务冻结，默认关闭；显式置 true 仅开启纯观测日志，不干预 PX4 底层。",
+        "enabled": false
     },
     "radar": {
         "enabled": true,

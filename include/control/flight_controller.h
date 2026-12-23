@@ -176,6 +176,8 @@ public:
     uint64_t FenceClampedCount() const;
     /// 位置前馈因非有限值/未知掩码位被丢弃的轴次累计计数（P3）。
     uint64_t FeedforwardDroppedCount() const;
+    /// 局部坐标系单拍跳变（疑似 EKF 重置）触发引导点重锚定累计计数（2026-12-23）。
+    uint64_t LocalPositionJumpReanchorCount() const;
     /// 注入 PX4 链路只读快照源（控制权门禁与 Home 围栏数据源）；
     /// 未注入时授权链恒不通过，控制器保持 IDLE 影子运行。
     void SetPx4LinkSource(const communication::IPx4Link* link);

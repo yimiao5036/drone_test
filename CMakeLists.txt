@@ -817,6 +817,7 @@ if(BUILD_TESTING)
         target_link_libraries(state_machine_full_pbt_test PRIVATE
             drone_common
             drone_state_machine
+            drone_control_core
             spdlog::spdlog
             GTest::gtest_main)
         if(MSVC)

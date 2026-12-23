@@ -84,6 +84,14 @@ bool ShouldLogThrottled(uint64_t count) {
 constexpr double kGuideCatchUpDeadbandM = 0.05;
 /// 引导点剩余段最短长度（m）：段太短时几乎已贴目标，前移无意义且会放大除法误差。
 constexpr double kGuideCatchUpMinSpanM = 0.10;
+/// 局部坐标系单拍跳变重锚定阈值（2026-12-23 分层架构修复）：
+/// 当 PX4 EKF2 发生高度/水平重置导致 `LOCAL_POSITION_NED` 单拍大幅跳变时，
+/// 控制器立即重锚定引导点并抑制重置前旧基准意图与前馈，避免旧坐标把飞机下压砸地。
+constexpr double kLocalPosJumpZThresholdM = 2.0;
+constexpr double kLocalPosJumpXyThresholdM = 3.0;
+constexpr double kLocalPosJumpMarginM = 0.5;
+constexpr double kLocalPosJumpMaxVzMps = 6.0;
+constexpr double kLocalPosJumpMaxVxyMps = 15.0;
 
 /// 意图字段有限性检查：数值通道全部 std::isfinite，NaN/Inf 直接拒绝。
 /// 注意：位置前馈字段刻意不在此检查——前馈是可选增强项，坏值应在
@@ -222,6 +230,9 @@ public:
     uint64_t FenceClampedCount() const { return fence_clamped_count_.load(); }
     uint64_t FeedforwardDroppedCount() const {
         return feedforward_dropped_count_.load();
+    }
+    uint64_t LocalPositionJumpReanchorCount() const {
+        return local_pos_jump_reanchor_count_.load();
     }
 
     ControlAuthority Authority() const {
@@ -593,6 +604,9 @@ private:
         authority_.store(next, std::memory_order_release);
         if (next == ControlAuthority::kIdle) {
             state_machine_requested_ = false;
+            prev_local_pos_valid_ = false;
+            prev_local_pos_time_ms_ = 0;
+            ekf_jump_hold_active_ = false;
         }
         SPDLOG_WARN("飞行控制器控制权迁移: {} -> {} ({})", AuthorityName(previous),
                     AuthorityName(next), reason);
@@ -710,6 +724,7 @@ private:
         vy_slew_.Reset(0.0);
         vz_slew_.Reset(0.0);
         guide_valid_ = false;  // 刹车后位置引导点失效，恢复时从实际位置起步
+        ekf_jump_hold_active_ = false;
         last_output_ = setpoint;  // 零速也是速度式输出，供无扰衔接起点判定
         Publish(std::move(setpoint), now_ms);
     }
@@ -725,6 +740,7 @@ private:
         vy_slew_.Reset(0.0);
         vz_slew_.Reset(0.0);
         guide_valid_ = false;  // 位置引导点失效：下次恢复从实际位置重新起步
+        ekf_jump_hold_active_ = false;
         last_output_ = setpoint;
         Publish(std::move(setpoint), now_ms);
     }
@@ -870,6 +886,82 @@ private:
     /// Home 冻结，H = 起飞时刻飞机的局部坐标，位置意图与围栏随之偏移 H）。
     /// 影响与处置见 include/control/flight_controller.md「Home 漂移对控制的
     /// 影响」一节。
+    /// 检测 PX4 `LOCAL_POSITION_NED` 单拍大幅跳变（疑似 EKF 高度/水平基准重置）：
+    /// 命中时立即把位置引导点重锚定到当前位置，并标记 `ekf_jump_hold_active_` 以阻止
+    /// 跳变前生成的旧基准意图继续下发给 PX4。
+    void ObserveLocalPositionJump(const common::FlightStateSnapshot& state) {
+        if (!state.local_position_valid || !state.local_position_time_valid ||
+            state.local_position_time_ms == 0) {
+            return;
+        }
+        const double cur_x = static_cast<double>(state.local_x_m);
+        const double cur_y = static_cast<double>(state.local_y_m);
+        const double cur_z = static_cast<double>(state.local_z_m);
+        const double cur_vx = std::isfinite(state.vx_mps)
+                                  ? static_cast<double>(state.vx_mps)
+                                  : 0.0;
+        const double cur_vy = std::isfinite(state.vy_mps)
+                                  ? static_cast<double>(state.vy_mps)
+                                  : 0.0;
+        const double cur_vz = std::isfinite(state.vz_mps)
+                                  ? static_cast<double>(state.vz_mps)
+                                  : 0.0;
+        if (prev_local_pos_valid_ &&
+            state.local_position_time_ms > prev_local_pos_time_ms_) {
+            const double dt_s =
+                static_cast<double>(state.local_position_time_ms -
+                                    prev_local_pos_time_ms_) /
+                1000.0;
+            if (dt_s > 0.0 && dt_s <= 2.0) {
+                const double dz = std::fabs(cur_z - prev_local_z_);
+                const double vz =
+                    std::min(std::fabs(prev_local_vz_), kLocalPosJumpMaxVzMps);
+                const bool z_jumped =
+                    dz > kLocalPosJumpZThresholdM &&
+                    dz > vz * dt_s + kLocalPosJumpMarginM;
+                const double dxy =
+                    std::hypot(cur_x - prev_local_x_, cur_y - prev_local_y_);
+                const double vxy = std::min(
+                    std::hypot(prev_local_vx_, prev_local_vy_),
+                    kLocalPosJumpMaxVxyMps);
+                const bool xy_jumped =
+                    dxy > kLocalPosJumpXyThresholdM &&
+                    dxy > vxy * dt_s + kLocalPosJumpMarginM;
+                if (z_jumped || xy_jumped) {
+                    guide_x_ = cur_x;
+                    guide_y_ = cur_y;
+                    guide_z_ = cur_z;
+                    guide_valid_ = true;
+                    ekf_jump_hold_active_ = true;
+                    ekf_jump_local_time_ms_ = state.local_position_time_ms;
+                    if (latest_intent_.has_value()) {
+                        ekf_jump_intent_seq_ = latest_intent_->header.sequence;
+                        ekf_jump_intent_stamp_ms_ =
+                            latest_intent_->header.receive_time_ms;
+                    } else {
+                        ekf_jump_intent_seq_ = 0;
+                        ekf_jump_intent_stamp_ms_ = 0;
+                    }
+                    const uint64_t count = ++local_pos_jump_reanchor_count_;
+                    if (ShouldLogThrottled(count)) {
+                        SPDLOG_WARN(
+                            "飞行控制器检测到局部坐标基准跳变（疑似EKF重置），已重锚定引导点并暂停旧基准意图: "
+                            "dz={:.2f}m dxy={:.2f}m dt={:.3f}s 新位置=({:.2f},{:.2f},{:.2f}) 累计={}",
+                            dz, dxy, dt_s, cur_x, cur_y, cur_z, count);
+                    }
+                }
+            }
+        }
+        prev_local_pos_valid_ = true;
+        prev_local_pos_time_ms_ = state.local_position_time_ms;
+        prev_local_x_ = cur_x;
+        prev_local_y_ = cur_y;
+        prev_local_z_ = cur_z;
+        prev_local_vx_ = cur_vx;
+        prev_local_vy_ = cur_vy;
+        prev_local_vz_ = cur_vz;
+    }
+
     void PublishPosition(const common::ControlIntent& intent, uint64_t now_ms) {
         const auto state = px4_link_ != nullptr
                                ? px4_link_->LatestState()
@@ -878,9 +970,30 @@ private:
             RejectIntent("位置意图无 Home 基准(home_valid=false)，拒绝");
             return;
         }
+        ObserveLocalPositionJump(state);
         double target_x = intent.target_x;
         double target_y = intent.target_y;
         double target_z = intent.target_z;
+        bool ekf_jump_hold_this_tick = false;
+        if (ekf_jump_hold_active_) {
+            const bool intent_predates_jump =
+                (intent.header.source_time_ms > 0 &&
+                 intent.header.source_time_ms < ekf_jump_local_time_ms_) ||
+                (intent.header.sequence == ekf_jump_intent_seq_ &&
+                 intent.header.receive_time_ms == ekf_jump_intent_stamp_ms_);
+            if (intent_predates_jump && state.local_position_valid) {
+                target_x = static_cast<double>(state.local_x_m);
+                target_y = static_cast<double>(state.local_y_m);
+                target_z = static_cast<double>(state.local_z_m);
+                guide_x_ = target_x;
+                guide_y_ = target_y;
+                guide_z_ = target_z;
+                guide_valid_ = true;
+                ekf_jump_hold_this_tick = true;
+            } else {
+                ekf_jump_hold_active_ = false;
+            }
+        }
         // 多边形围栏（2026-10-29）：围栏只有一种——地面站划定的多边形。
         // 圆形兜底围栏（max_radius_m/max_altitude_m）已随维护者裁决删除：
         // 区域无效（顶点 < 3）或未注入时不做水平/高度钳制，此时由状态机
@@ -1000,7 +1113,7 @@ private:
             const uint32_t guide_reason = intent.reason_code & 0xFFU;
             const bool ff_active =
                 config_.enable_position_velocity_feedforward &&
-                !fence_target_clamped;
+                !fence_target_clamped && !ekf_jump_hold_this_tick;
             const bool has_horiz_ff =
                 ff_active &&
                 ((intent.feedforward_valid_mask &
@@ -1166,7 +1279,8 @@ private:
         float ff_vy = 0.f;
         float ff_vz = 0.f;
         uint8_t ff_mask = 0;
-        if (config_.enable_position_velocity_feedforward && !fence_target_clamped) {
+        if (config_.enable_position_velocity_feedforward &&
+            !fence_target_clamped && !ekf_jump_hold_this_tick) {
             ff_mask = intent.feedforward_valid_mask & common::kVelocityValidAll;
             if ((intent.feedforward_valid_mask & ~common::kVelocityValidAll) != 0) {
                 const uint64_t count = ++feedforward_dropped_count_;
@@ -1319,6 +1433,19 @@ private:
     /// 引导点"机身超前后前移"累计次数（仅周期线程写，节流日志用）。
     uint64_t guide_catch_up_count_ = 0;
     uint64_t guide_z_catch_up_count_ = 0;
+    /// 局部坐标跳变（疑似 EKF 重置）检测与旧基准意图抑制状态（仅周期线程写）。
+    bool prev_local_pos_valid_ = false;
+    uint64_t prev_local_pos_time_ms_ = 0;
+    double prev_local_x_ = 0.0;
+    double prev_local_y_ = 0.0;
+    double prev_local_z_ = 0.0;
+    double prev_local_vx_ = 0.0;
+    double prev_local_vy_ = 0.0;
+    double prev_local_vz_ = 0.0;
+    bool ekf_jump_hold_active_ = false;
+    uint64_t ekf_jump_local_time_ms_ = 0;
+    uint64_t ekf_jump_intent_seq_ = 0;
+    uint64_t ekf_jump_intent_stamp_ms_ = 0;
     uint64_t setpoint_sequence_ = 0;
     bool state_machine_requested_ = false;  ///< 状态机显式请求锁存（reason_code bit31）
     uint64_t coast_since_ms_ = 0;           ///< 本次 COAST 进入时刻
@@ -1338,6 +1465,7 @@ private:
     /// 位置目标被多边形水平/高度钳制，供现场确认钳制是否真的在生效。
     std::atomic<uint64_t> fence_clamped_count_{0};
     std::atomic<uint64_t> feedforward_dropped_count_{0};
+    std::atomic<uint64_t> local_pos_jump_reanchor_count_{0};
 
     // 限幅流水线状态（仅周期线程访问；成员声明在 config_ 之后，
     // 保证初始化顺序正确）。slew 初值 0：天然实现首条指令突变抑制（S6）。
@@ -1393,6 +1521,10 @@ uint64_t FlightController::FenceClampedCount() const {
 
 uint64_t FlightController::FeedforwardDroppedCount() const {
     return impl_->FeedforwardDroppedCount();
+}
+
+uint64_t FlightController::LocalPositionJumpReanchorCount() const {
+    return impl_->LocalPositionJumpReanchorCount();
 }
 
 void FlightController::SetPx4LinkSource(const communication::IPx4Link* link) {

@@ -148,7 +148,6 @@ constexpr uint32_t kReasonLandingDescent = 12;
 /// 估计器悬停自愈复核通过后的空中 Offboard 恢复保持意图低位原因码（13，2026-12-10）：
 /// 搭配 kControlIntentReasonRequestControl | kControlIntentReasonOffboardReentry，
 /// 仅在 PX4 处于 AUTO.LOITER(HOLD 4/3) 时预发悬停流以安全切回 Offboard(6/0) 执行 S12 返航。
-constexpr uint32_t kReasonEstimatorRecover = 13;
 /// `height_mismatch_m == 0` 仅观测模式下，空中解锁态真气压 AGL 与 EKF 相对高度偏差告警阈值（m）。
 constexpr double kBaroMismatchObsThresholdM = 3.0;
 /// MAVLink 命令号/模式编码（状态机不引 MAVLink 头，与 Px4Link/工具同源）。
@@ -392,7 +391,7 @@ public:
             landing_.handover_alt_tolerance_m, landing_.handover_vz_mps,
             landing_.handover_horizontal_m, landing_.handover_hold.count(),
             landing_.descent_timeout.count());
-        // 估计器保护（2026-11-25 重构 + 2026-12-10 严谨判据与悬停自愈返航 + 2026-12-11 气压仅观测）：
+        // 估计器观测配置（2026-12-23 分层架构重构：已下线主动抢控切 HOLD 与任务冻结）：
         std::string baro_guard_desc;
         if (estimator_recovery_.Thresholds().height_mismatch_m > 0.0) {
             char buf[64] = {};
@@ -402,16 +401,15 @@ public:
                               estimator_recovery_.Thresholds().height_mismatch_hold_ms));
             baro_guard_desc = buf;
         } else {
-            baro_guard_desc = "真气压不一致=仅观测（0=不切HOLD）";
+            baro_guard_desc = "真气压不一致=仅观测（0）";
         }
         SPDLOG_INFO(
             "估计器保护配置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
             "雷达不一致>{:.2f}m@Home{:.0f}m内 {} 局部位置超时>{}ms "
-            "故障位掩码=0x{:x} 必选可用位掩码=0x{:x} "
-            "自愈返航={} 上限={}次 复核={}ms/总窗={}ms）",
+            "故障位掩码=0x{:x} 必选可用位掩码=0x{:x}）",
             estimator_recovery_.Enabled()
-                ? "启用（L1可疑只记录告警不抢控制；仅 L2硬故障置 bit14、切 AUTO.LOITER(HOLD 4/3)+核对ACK，悬停复核通过后按起飞WGS84重投影返航）"
-                : "关闭（回滚开关 estimator_guard.enabled=false：判据不跑）",
+                ? "纯观测（已下线主动切HOLD与任务冻结，仅记录观测日志，交由PX4底层保护）"
+                : "关闭（estimator_guard.enabled=false，分层架构默认不干预底层）",
             estimator_recovery_.Thresholds().z_jump_m,
             estimator_recovery_.Thresholds().xy_jump_m,
             estimator_recovery_.Thresholds().radar_height_mismatch_m,
@@ -419,11 +417,7 @@ public:
             baro_guard_desc,
             estimator_recovery_.Thresholds().local_position_stale_ms,
             estimator_recovery_.Thresholds().bad_estimator_flag_mask,
-            estimator_recovery_.Thresholds().required_estimator_flag_mask,
-            estimator_guard_cfg_.auto_recover_return ? "自动" : "地面站确认",
-            estimator_guard_cfg_.max_recover_attempts,
-            estimator_guard_cfg_.recover_verify_hold.count(),
-            estimator_guard_cfg_.recover_verify_timeout.count());
+            estimator_recovery_.Thresholds().required_estimator_flag_mask);
         // 重置动作（2026-11-17 P4b）：把"重置会不会重启飞控"在启动日志里说清楚——
         // 现场按重置按钮前必须先知道飞控要断 20~30 s。
         SPDLOG_INFO(
@@ -608,10 +602,13 @@ public:
     /// 不动状态机当前状态与启动专属计数（transition_count_ 等），也不碰任何
     /// 遥测链路；调用方负责随后迁移状态并发布状态快照。
     void ResetSortieState() {
+        // 若上一轮仍在发布控制意图，重置时立即单次撤控，避免控制器继续持有旧意图。
+        PublishRevokeControlIntent(NowMs(), "任务重置撤控");
         // 控制权记录随本轮任务一起清空（2026-11-18）：否则重置后 `intent_valid_for`
         // 窗口内 `control_authority` 还可能短暂报 1，地面站会看到"刚重置就在控"。
         last_intent_publish_ms_ = 0;
         last_intent_control_source_ = 0;
+        control_intent_active_ = false;
         // 交接层迟滞计数与去重记忆统一复位，新一轮任务不得沿用旧帧计数。
         ResetHandoverHysteresis();
         visual_handover_.ResetSortie();
@@ -1219,42 +1216,6 @@ private:
         return estimator_recovery_.Enabled() && EstimatorDegraded();
     }
 
-    /// 格式化当前三路高度（雷达 / 真气压 / EKF）用于估计器保护日志排障。
-    std::string FormatThreeHeights(const common::FlightStateSnapshot& flight,
-                                   uint64_t now_ms) const {
-        auto fmt = [](const std::optional<double>& value) -> std::string {
-            if (!value.has_value()) {
-                return "N/A";
-            }
-            char buf[32] = {};
-            std::snprintf(buf, sizeof(buf), "%.2fm", *value);
-            return std::string(buf);
-        };
-        const auto radar_agl =
-            common::RadarAglM(flight, now_ms, radar_.ToGateParams());
-        const auto baro_agl = common::BaroAboveTakeoffM(flight);
-        const auto ekf_agl = common::EkfAboveTakeoffLockedM(flight);
-        return "雷达=" + fmt(radar_agl) + " 真气压=" + fmt(baro_agl) +
-               " EKF=" + fmt(ekf_agl);
-    }
-
-    /// 格式化 PX4 `ESTIMATOR_STATUS(230)` 标志位与归一化新息检验比（供保护与观测日志排查）。
-    static std::string FormatEstimatorDiag(
-        const common::FlightStateSnapshot& flight) {
-        if (!flight.estimator_status_valid) {
-            return "est=N/A";
-        }
-        char buf[128] = {};
-        std::snprintf(buf, sizeof(buf),
-                      "flags=0x%x ratios(v=%.2f ph=%.2f pv=%.2f mag=%.2f)",
-                      static_cast<unsigned int>(flight.estimator_flags),
-                      flight.estimator_vel_ratio,
-                      flight.estimator_pos_horiz_ratio,
-                      flight.estimator_pos_vert_ratio,
-                      flight.estimator_mag_ratio);
-        return std::string(buf);
-    }
-
     /// 当前位置是否处于平坦起降区（起飞/降落段或水平距起飞点 ≤ radar_compare_near_home_m）。
     /// 远离 Home 巡航/追击经过非平坦外场地形时返回 false，避免雷达 AGL vs EKF ATO 误报 L1。
     bool IsNearTakeoffOrLanding(const common::FlightStateSnapshot& flight) const {
@@ -1303,73 +1264,7 @@ private:
         return common::EkfAboveTakeoffLockedM(flight);
     }
 
-    /// 发布空中 Offboard 恢复悬停意图（bit31|bit30）。
-    void PublishEstimatorRecoverHoldIntent(uint64_t now_ms, float x, float y,
-                                           float z) {
-        common::ControlIntent intent;
-        intent.header.sequence = ++intent_sequence_;
-        intent.header.source_time_ms = now_ms;
-        intent.header.receive_time_ms = now_ms;
-        intent.header.valid_for_ms = intent_valid_for_ms_;
-        intent.header.source_id = 1;
-        intent.header.health = 1;
-        intent.header.frame_id = kFrameLocalNed;
-        intent.control_source = 0;
-        intent.type = common::ControlIntentType::kPositionGuide;
-        intent.target_x = x;
-        intent.target_y = y;
-        intent.target_z = z;
-        intent.max_speed_mps = static_cast<float>(return_home_.climb_rate_mps);
-        intent.valid_until_ms = now_ms + intent_valid_for_ms_;
-        intent.reason_code = common::kControlIntentReasonRequestControl |
-                             common::kControlIntentReasonOffboardReentry |
-                             kReasonEstimatorRecover;
-        last_intent_publish_ms_ = now_ms;
-        last_intent_control_source_ = intent.control_source;
-        (void)intent_output_.Publish(
-            std::make_shared<const common::ControlIntent>(std::move(intent)));
-    }
-
-    /// 自愈切回 Offboard(6/0) 后按起飞点 WGS84 重投影切入 S12 返航。
-    void CompleteEstimatorRecoveryToReturnHome(
-        const common::FlightStateSnapshot& flight, bool triggered_by_gcs) {
-        return_home_guidance_.EnableWgs84Reproject();
-        mission_abort_latched_ = true;
-        StopPositionIntent("估计器悬停自愈返航");
-        ResetTargetHold();
-        return_home_guidance_.ResetReturnPhase();
-        return_px4_takeover_ = false;
-
-        const auto prev_state = CurrentState();
-        const auto abort_reason =
-            triggered_by_gcs
-                ? common::MissionAssignmentReason::kCancelledByGcs
-                : common::MissionAssignmentReason::kMissionFault;
-        if (prev_state != common::MissionState::kReturnHome &&
-            assignment_tracker_.HasActiveAssignment()) {
-            assignment_tracker_.AbortAirborne();
-            RememberTakeoffAbort(abort_reason);
-        }
-        const auto target_xy = ReturnHorizontalTarget();
-        SPDLOG_WARN(
-            "估计器自愈返航启动（已用额度 {}/{}，触发={}）: Offboard(6/0) 已恢复，"
-            "起飞WGS84重投影目标=({:.2f},{:.2f}) 当前=({:.2f},{:.2f},{:.2f}) → S12 返航",
-            estimator_recovery_.RecoverCount(),
-            estimator_guard_cfg_.max_recover_attempts,
-            triggered_by_gcs ? "地面站65020" : "自动",
-            target_xy.has_value() ? static_cast<double>(target_xy->north_m) : 0.0,
-            target_xy.has_value() ? static_cast<double>(target_xy->east_m) : 0.0,
-            static_cast<double>(flight.local_x_m),
-            static_cast<double>(flight.local_y_m),
-            static_cast<double>(flight.local_z_m));
-        if (prev_state != common::MissionState::kReturnHome) {
-            TransitionTo(common::MissionState::kReturnHome,
-                         "估计器悬停复核自愈通过，按起飞点WGS84重投影返航");
-            PublishTakeoffAbortAck(abort_reason);
-        }
-    }
-
-    /// 估计器保护统一处置入口（委托独立模块 EstimatorRecovery）。
+    /// 估计器异常纯观测入口（委托独立模块 EstimatorRecovery，2026-12-23 已下线主动抢控与冻结）。
     void EvaluateEstimatorGuard(uint64_t now_ms) {
         if (!estimator_recovery_.Enabled() || !latest_flight_.has_value()) {
             return;
@@ -1384,29 +1279,7 @@ private:
         input.ekf_alt_for_recovery = EkfAboveTakeoffForRecovery(flight);
         input.command_sender = command_sender_;
         input.now_ms = now_ms;
-        const EstimatorRecoveryDecision decision =
-            estimator_recovery_.Step(input);
-        if (decision.publish_reentry_hold_intent) {
-            PublishEstimatorRecoverHoldIntent(now_ms, decision.hold_x_m,
-                                              decision.hold_y_m,
-                                              decision.hold_z_m);
-        }
-        if (decision.completed_recovery_to_return_home) {
-            CompleteEstimatorRecoveryToReturnHome(flight,
-                                                  decision.triggered_by_gcs);
-            return;
-        }
-        if (decision.transition_landing_to_disarmed) {
-            TransitionTo(
-                common::MissionState::kDisarmed,
-                "估计器保护冻结期间 PX4 已确认 landed + disarmed，任务结束");
-            if (!mission_end_logged_) {
-                mission_end_logged_ = true;
-                SPDLOG_INFO(
-                    "任务结束: S14 DISARMED（估计器保护冻结期间收口），拦截结果={}",
-                    interception_fired_ ? "已发射" : "未发射");
-            }
-        }
+        (void)estimator_recovery_.Step(input);
     }
 
     /// PX4 重启等待（委托独立模块 ManualCommandRouter）。
@@ -2199,33 +2072,12 @@ private:
                                              decision.ack_reason);
                 }
                 return;
-            case ManualCommandAction::kTryEstimatorGcsRecover: {
-                EstimatorRecoveryDecision gcs_decision;
-                if (latest_flight_.has_value() &&
-                    estimator_recovery_.BeginGcsTriggeredOffboard(
-                        now_ms, *latest_flight_, &gcs_decision)) {
-                    manual_command_router_.RecordExecutedCommandId(
-                        command.command_id);
-                    manual_command_router_.RememberDeferredReturnAck(command);
-                    SPDLOG_WARN(
-                        "任务指令（主动返航）已受理（估计器悬停复核已通过，开始重进 Offboard 返航）"
-                        " command_id={} state={}",
-                        command.command_id, static_cast<int>(state));
-                    PublishMissionCommandAck(
-                        command, common::MissionCommandResult::kAccepted,
-                        common::MissionCommandReason::kNone);
-                    if (gcs_decision.publish_reentry_hold_intent) {
-                        PublishEstimatorRecoverHoldIntent(
-                            now_ms, gcs_decision.hold_x_m,
-                            gcs_decision.hold_y_m, gcs_decision.hold_z_m);
-                    }
-                    return;
-                }
+            case ManualCommandAction::kTryEstimatorGcsRecover:
+                // 2026-12-23 已下线估计器冻结与空中 Offboard 重入，此分支不再可达。
                 PublishMissionCommandAck(
                     command, common::MissionCommandResult::kRejected,
                     common::MissionCommandReason::kMissionFault);
                 return;
-            }
             case ManualCommandAction::kContinueReturnHome:
                 return_home_guidance_.ResetStallWatch();
                 PublishMissionCommandAck(command, decision.ack_result,
@@ -2533,6 +2385,8 @@ private:
             PublishTakeoffAbortAck(reason);
             return;
         }
+        // 地面中止：立即单次撤控，让 FlightController 1 拍内退出 kBootstrap 并停流。
+        PublishRevokeControlIntent(NowMs(), "起飞地面中止撤控");
         // armed 位可能滞后于 400 ACK（心跳/遥测刷新周期）：ACK 已 accepted
         // 时同样按已解锁处置，补发一次 DISARM，避免地面中止把飞机留在 armed。
         if (landed_known && landed &&
@@ -2600,6 +2454,7 @@ private:
             MissionStateName(state), flight.armed, flight.flight_mode,
             flight.flight_sub_mode);
         StopPositionIntent("任务中飞手/PX4 接管或已上锁，停发意图");
+        PublishRevokeControlIntent(NowMs(), "任务中飞手/PX4 接管或已上锁撤控");
         visual_handover_.ClearServoActive();
         last_intent_publish_ms_ = 0;
         ResetTargetHold();
@@ -2669,6 +2524,7 @@ private:
         intent.valid_until_ms = now_ms + intent_valid_for_ms_;
         (void)intent_output_.Publish(
             std::make_shared<const common::ControlIntent>(intent));
+        control_intent_active_ = true;
         last_intent_publish_ms_ = now_ms;
         last_intent_control_source_ = intent.control_source;
     }
@@ -2984,6 +2840,34 @@ private:
         return HasFreshEstimate(now_ms);
     }
 
+    /// 单次边沿撤控：向 FlightController 显式发布一条不带 bit31（RequestControl=0）的
+    /// 空意图（type=kNone, reason_code=0），使控制器在 1 拍内（≤50ms）立即退出
+    /// ACTIVE/BOOTSTRAP/COAST 并输出 valid=false，不再拖着旧意图续发 intent_timeout(300ms)。
+    /// 仅在确实发布过有效控制意图（control_intent_active_=true）时触发一次，不周期刷发。
+    void PublishRevokeControlIntent(uint64_t now_ms, const char* reason) {
+        if (!control_intent_active_) {
+            return;
+        }
+        control_intent_active_ = false;
+        last_intent_publish_ms_ = 0;
+        common::ControlIntent revoke;
+        revoke.header.sequence = ++intent_sequence_;
+        revoke.header.source_time_ms = now_ms;
+        revoke.header.receive_time_ms = now_ms;
+        revoke.header.valid_for_ms = intent_valid_for_ms_;
+        revoke.header.source_id = 1;
+        revoke.header.health = 1;
+        revoke.header.frame_id = kFrameLocalNed;
+        revoke.type = common::ControlIntentType::kNone;
+        revoke.control_source = 2;  // 安全/停控
+        revoke.reason_code = 0U;    // bit31=0 显式撤销控制权，低字节 0 不计入任务意图轨迹
+        revoke.valid_until_ms = now_ms + intent_valid_for_ms_;
+        (void)intent_output_.Publish(
+            std::make_shared<const common::ControlIntent>(std::move(revoke)));
+        SPDLOG_INFO("状态机已发布即时撤控意图: reason={}",
+                    reason != nullptr ? reason : "");
+    }
+
     /// 组装并发布位置引导意图（S5/S6 引导与 S12 返航共用）。
     /// 高度无效时 pos_z 为 NaN（合法语义）：原样透传，由 FlightController
     /// 有限性门禁拒绝，状态机侧不得改成 0。
@@ -3021,6 +2905,7 @@ private:
         intent.valid_until_ms = now_ms + intent_valid_for_ms_;
         (void)intent_output_.Publish(
             std::make_shared<const common::ControlIntent>(intent));
+        control_intent_active_ = true;
         last_intent_publish_ms_ = now_ms;
         last_intent_control_source_ = intent.control_source;
 
@@ -3062,6 +2947,7 @@ private:
         decision.intent->header.sequence = ++intent_sequence_;
         (void)intent_output_.Publish(
             std::make_shared<const common::ControlIntent>(*decision.intent));
+        control_intent_active_ = true;
         last_intent_publish_ms_ = now_ms;
         last_intent_control_source_ = decision.intent->control_source;
     }
@@ -3148,6 +3034,8 @@ private:
             return;
         }
         mission_faulted_ = true;
+        // 任务故障停控：立即单次撤控，不拖着旧意图等待 300ms 超龄。
+        PublishRevokeControlIntent(NowMs(), "任务故障撤控");
         // 起飞段（S3/S4）发生任务故障：先按实际是否离地收口 tracker 并回
         // 65015 aborted(mission_fault)，再迁移 S16（故障为终态，控制意图停发）。
         AbortTakeoffForMissionFault(reason);
@@ -3240,6 +3128,7 @@ private:
             return_home_guidance_.Step(input);
         if (decision.px4_takeover) {
             return_px4_takeover_ = true;
+            PublishRevokeControlIntent(now_ms, "S12 返航 PX4 接管撤控");
         }
         if (decision.has_intent) {
             PublishReturnHomeIntent(decision.intent, now_ms);
@@ -3305,6 +3194,9 @@ private:
             const LandingStepDecision decision = landing_supervisor_.Step(input);
             if (decision.intent.has_value()) {
                 PublishLandingIntent(*decision.intent, now_ms);
+            } else {
+                // S13b 已确认 AUTO.LAND / PX4 接管 / 意图不可用：立即单次撤控停发。
+                PublishRevokeControlIntent(now_ms, "S13 降落停发撤控");
             }
             if (decision.transition_to_disarmed) {
                 TransitionTo(common::MissionState::kDisarmed,
@@ -3679,6 +3571,7 @@ private:
     bool airborne_offboard_observed_ = false;
     bool return_px4_takeover_ = false;      ///< 空中/S12 中 PX4 离开 Offboard（停止争控）
     bool mission_end_logged_ = false;       ///< S14 结束日志只打一次
+    bool control_intent_active_ = false;    ///< 当前是否处于持续发控状态（用于边沿单次撤控）
     uint64_t intent_sequence_ = 0;
     uint64_t last_intent_publish_ms_ = 0;
     /// 最近一次发布意图的控制来源（0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），

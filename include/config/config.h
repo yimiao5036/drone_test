@@ -271,21 +271,17 @@ struct LandingConfig {
     void Validate() const;
 };
 
-/// 估计器保护配置（estimator_guard 节，2026-12-14 信号分级：L0 观测 / L1 可疑 / L2 硬故障）。
+/// 估计器异常观测配置（estimator_guard 节，2026-12-23 分层架构重构：已下线主动抢控）。
 ///
-/// 由 `MissionStateMachine` 每拍把飞行快照和雷达门禁参数喂给 `EstimatorGuard`：
-/// - L1（`kHeightWarning`）：低空雷达优先（|雷达 AGL − EKF| > `radar_height_mismatch_m`），
-///   无雷达回退真气压（`ALTITUDE.altitude_monotonic`，|真气压 AGL − EKF| > `height_mismatch_m`）
-///   持续 `height_mismatch_hold`；另含带 EKF/estimator 关键字的 WARN 自由文本。
-///   L1 **只记录+告警，不抢控制**，期间继续评估 L2 判据、命中则升级；
-/// - L2（`kFault`）：`ESTIMATOR_STATUS.flags`（ACCEL_ERROR / 核心可用位丢失）、
-///   `local_position_stale`、单拍跳变。
-/// 仅 L2 触发后置 65013 bit14、发 `DO_SET_MODE(AUTO.LOITER 4/3)`（HOLD 悬停，与飞控
-/// `COM_OBL_RC_ACT=5` 同向对齐，核对 ACK/模式）、停发一切控制意图并冻结任务。
-/// **`enabled=false` 是唯一回滚开关**。
+/// 职责边界（2026-12-23 维护者裁决）：
+/// - 底层（PX4 EKF2 / Commander）掌握原始传感器、协方差与原生 failsafe，估计器重置与故障
+///   保护交由 PX4 自主处理；上层不再根据降频后的 MAVLink 摘要主动发 `DO_SET_MODE(HOLD)`
+///   抢控，也不再执行任务冻结、悬停复核或空中重进 Offboard。
+/// - `enabled` 默认 `false`；显式设为 `true` 时仅作纯观测日志与严重度记录（L0/L1/L2 均
+///   不切模式、不置 65013 bit14、不停发/不冻结任务），为后续按分层方式设计新故障方案保留观测数据。
 struct EstimatorGuardConfig {
-    /// 总开关（回滚开关）。false = 判据不跑。
-    bool enabled = true;
+    /// 纯观测总开关。默认 false；true = 仅记录观测日志与严重度，绝不主动抢控或冻结任务。
+    bool enabled = false;
 
     // ---- L2 单拍跳变判据 ----
     /// 单拍 z 跳变门限（m）。2026-12-10 放宽至 2.0 m：避免普通 GNSS（2m CEP）低空切入
