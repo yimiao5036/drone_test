@@ -42,12 +42,12 @@
 #include "communication/ground_station_link.h"
 #include "communication/px4_link.h"
 #include "config/zone_store.h"
-#include "control/approach_speed_law.h"
 #include "control/fence_geometry.h"
 #include "control/rate_limiter.h"
 #include "control/staleness_checker.h"
 #include "perception/geodetic_converter.h"
 #include "perception/target_estimator.h"
+#include "state_machine/approach_guidance_coordinator.h"
 #include "state_machine/battery_guard.h"
 #include "state_machine/estimator_guard.h"
 #include "state_machine/estimator_recovery.h"
@@ -78,13 +78,6 @@ using namespace std::chrono_literals;
 constexpr auto kDecisionPeriod = 100ms;
 /// MissionStatus周期回传间隔。状态切换会立即发布，周期发布用于地面站持续显示。
 constexpr uint64_t kStatusPublishIntervalMs = 500;
-/// 围栏停止点预测/贴边保持的输出下限（m/s）：控制器把 max_speed_mps=0
-/// 解释为"未填相位上限"并回退硬上限（10m/s），预测/保持收敛到 0 时
-/// 必须抬到小正数。
-constexpr double kGuideHoldMinCapMps = 0.1;
-/// 停止点预测的最小速度（m/s）：低于该速度时速度方向噪声大、刹停距离≈0，
-/// 不启用预测，交给几何保持/第一重判定。
-constexpr double kFencePredictMinSpeedMps = 0.5;
 /// 预测允许速度低于该值时按"贴边悬停"处理（视觉速度意图清零）。
 constexpr double kFenceHoldSpeedMps = 0.15;
 /// MissionStatus有效期，地面站可据此判断状态回传是否过期。
@@ -142,9 +135,6 @@ constexpr uint64_t kIntentRepublishIntervalMs = 100;
 constexpr uint32_t kReasonGroundStationTask = 7;
 /// 拦截后返航位置意图低位原因码（8 在 0~7 规划语义之外；S11~S14 V1 口径）。
 constexpr uint32_t kReasonReturnHome = 8;
-/// 目标失效"原地保持"位置意图低位原因码（9）：目标取 PX4 当前局部位置、
-/// 不携带前馈；目标恢复后回到编码 7（地面站任务）。
-constexpr uint32_t kReasonTargetHold = 9;
 /// 围栏越界中止位置意图低位原因码（10，紧接保持码；S12 返航时仍用 8）。
 constexpr uint32_t kReasonFenceViolation = 10;
 /// 目标出区保持位置意图低位原因码（11）：目标 NED 在围栏外，保持点=进入点
@@ -161,9 +151,6 @@ constexpr uint32_t kReasonLandingDescent = 12;
 constexpr uint32_t kReasonEstimatorRecover = 13;
 /// `height_mismatch_m == 0` 仅观测模式下，空中解锁态真气压 AGL 与 EKF 相对高度偏差告警阈值（m）。
 constexpr double kBaroMismatchObsThresholdM = 3.0;
-/// 目标恢复迟滞：连续 N 个决策拍看到新鲜估计才退出保持（防抖动来回切换；
-/// 100ms 决策周期下 N=3 即 300ms，与控制器的意图超龄门限同量级）。
-constexpr uint32_t kHoldReleaseFreshFrames = 3;
 /// MAVLink 命令号/模式编码（状态机不引 MAVLink 头，与 Px4Link/工具同源）。
 constexpr uint16_t kMavCmdDoSetMode = 176;          // MAV_CMD_DO_SET_MODE
 constexpr uint16_t kMavCmdComponentArmDisarm = 400; // MAV_CMD_COMPONENT_ARM_DISARM
@@ -213,12 +200,6 @@ constexpr uint8_t kFrameLocalNed = 3;
 constexpr double kClimbHandoverMeters = 0.20;
 /// 弧度 → 度换算（视线角与视场半角比较统一用度，与配置项单位一致）。
 constexpr double kRadToDeg = 57.29577951308232;
-/// S5 位置意图记忆的有效窗口（2026-12-03 P2-2）。
-/// `last_s5_position_target_` 只在 S5 每拍刷新；若任务中止后重进 S5，交接判据
-/// 有可能在首拍、即 `EvaluatePositionIntent` 之前就满足（判据先于意图发布），
-/// 那时记忆里还是上一次任务的位置。超过该窗口按"无记忆"处理，回退到估计点
-/// 兜底，避免交接瞬间把飞机拉回旧坐标。控制周期 50ms，取 10 拍余量。
-constexpr uint64_t kS5IntentMemoValidMs = 500;
 
 /// 返回当前进程单调时钟毫秒，用于内部Topic时间戳和新鲜度判断。
 uint64_t MonotonicMs() {
@@ -346,7 +327,9 @@ public:
           takeoff_supervisor_(config.takeoff),
           battery_guard_(config.takeoff.battery_low_debounce),
           approach_(config.approach),
-          approach_law_(config.approach.speed_law, config.max_speed_mps),
+          approach_guidance_(ApproachGuidanceConfig{
+              config.approach, config.max_speed_mps, config.fence,
+              config.takeoff}),
           expected_interceptor_type_(config.expected_interceptor_type),
           test_hooks_enabled_(config.test_hooks_enabled) {
         // 执行器配置构造期兜底校验：single_pwm 实现最终以
@@ -657,10 +640,7 @@ public:
         mission_abort_latched_ = false;
         // 围栏越界中止锁存与高度带迟滞复位（委托 FenceGuard）。
         fence_guard_.ResetSortie();
-        target_wait_started_ms_ = 0;
-        assigned_target_acquired_ = false;
-        target_lost_since_ms_.reset();
-        ResetTargetHold();
+        approach_guidance_.ResetSortie();
         last_cancel_action_ms_.reset();
         // 拦截后返航段状态复位：不得沿用上一轮发射/返航记忆。
         interception_fired_ = false;
@@ -1022,8 +1002,6 @@ private:
         // （S16）时也要能观测到 EKF 故障，否则事后无法解释"为什么先切了模式"。
         EvaluateEstimatorGuard(now_ms);
         uint32_t warnings = 0;
-        // 预测越界告警按拍重算（2026-11-12 复审三轮）：S5/S6/S7 任一路径置位。
-        fence_predicted_breach_ = false;
         // 拦截设备每拍推进（ACK/保持/复位/稳定时序全在设备内）。
         // 故障或已处于 S16：只维护告警位与状态发布，本拍跳过一切任务控制
         // 逻辑（位置/伺服/返航/降落意图全部停发）。
@@ -1069,13 +1047,8 @@ private:
         if (!HasNavigationForGps()) {
             warnings |= kWarningNavigationUnavailable;
         }
-        // 目标保持累计时长（2026-10-22）：目标失效期间保持意图维持控制流，
-        // 按决策拍累计；仅在“上一拍处于保持”时累加，恢复引导的间隙不计入。
-        if (last_evaluate_ms_ != 0 && now_ms > last_evaluate_ms_ &&
-            position_intent_source_ == PositionIntentSource::kHold) {
-            target_hold_accumulated_ms_ += now_ms - last_evaluate_ms_;
-        }
-        last_evaluate_ms_ = now_ms;
+        // 每拍清零预测越界位并累计 S5 目标保持时长（委托 ApproachGuidanceCoordinator）。
+        approach_guidance_.BeginTick(now_ms);
         const bool target_fresh = HasFreshGroundTarget(now_ms);
         const auto state = CurrentState();
         if (state == common::MissionState::kSelfCheck && HasNavigationForGps()) {
@@ -1180,7 +1153,7 @@ private:
             EvaluatePositionIntent(now_ms);
             // 告警位：S5 目标失效原地保持中（地面站可显示“悬停等待目标”）；
             // 保持意图仍带 bit31 控制权请求，离开 S5/S12 接管后自然清除。
-            if (position_intent_source_ == PositionIntentSource::kHold) {
+            if (approach_guidance_.TargetHoldActive()) {
                 warnings |= kWarningTargetHold;
             }
             EvaluateVisualServoIntent(now_ms);
@@ -1220,7 +1193,7 @@ private:
         if (mission_faulted_) {
             warnings |= kWarningActuatorFault;
         }
-        if (fence_predicted_breach_) {
+        if (approach_guidance_.FencePredictedBreach()) {
             warnings |= kWarningPredictedFenceBreach;
         }
         if (fence_guard_.TargetOutsideHoldActive() &&
@@ -1661,10 +1634,7 @@ private:
                 // 围栏中止锁存同样按任务复位：上一任务的越界中止不得让新区域
                 // 在新任务中失去效力（A-09）。
                 fence_guard_.ClearAbortLatched();
-                target_wait_started_ms_ = 0;
-                assigned_target_acquired_ = false;
-                target_lost_since_ms_.reset();
-                ResetTargetHold();
+                approach_guidance_.ResetForNewAssignment();
                 // 记录起飞原点（局部 NED），保证 tracker 阶段与状态机一致。
                 const auto& flight = *latest_flight_;
                 assignment_tracker_.BeginTakeoff(
@@ -2040,37 +2010,15 @@ private:
         PublishTakeoffAbortAck(reason);
     }
 
-    // ---- S5 目标等待/丢失看门狗（Task 10，设计 §7.5） ----
+    // ---- S5 目标等待/丢失看门狗（委托独立模块 ApproachGuidanceCoordinator） ----
 
-    /// S5 入口初始化（TransitionTo 调用）：仅在控制任务下启用（影子模式
-    /// 保持既有 S5 行为，不因目标缺失自动中止）。
     void BeginTargetWatchdog(uint64_t now_ms) {
-        target_lost_since_ms_.reset();
-        ResetTargetHold();
-        if (command_sender_ == nullptr) {
-            target_wait_started_ms_ = 0;
-            assigned_target_acquired_ = false;
-            return;
-        }
-        target_wait_started_ms_ = now_ms;
-        assigned_target_acquired_ = false;
-        SPDLOG_INFO("S5 目标看门狗启动: target_id={} wait_timeout={}ms "
-                    "lost_timeout={}ms hold_max={}ms",
-                    assignment_tracker_.TargetId(),
-                    takeoff_.target_wait_timeout.count(),
-                    takeoff_.target_lost_timeout.count(),
-                    takeoff_.target_hold_max.count());
+        approach_guidance_.BeginTargetWatchdog(
+            now_ms, command_sender_ != nullptr, assignment_tracker_.TargetId());
     }
 
-    /// 目标保持簿记复位（per-S5 语义：S5 入口与中止时调用）。
-    /// 累计保持时长按“本次 S5”收口，不跨 S5 循环累计。
     void ResetTargetHold() {
-        target_hold_started_ms_.reset();
-        target_hold_accumulated_ms_ = 0;
-        target_hold_count_ = 0;
-        fresh_estimate_streak_ = 0;
-        hold_logged_ = false;
-        last_evaluate_ms_ = 0;
+        approach_guidance_.ResetTargetHold();
     }
 
     /// 每决策拍（仅 S5、仅控制任务）：未获得匹配目标超过 target_wait_timeout，
@@ -2174,7 +2122,7 @@ private:
     bool EvaluateGuideOutsideFence() {
         return fence_guard_.EvaluateGuideOutside(
             CurrentState(), mission_abort_latched_, guide_point_valid_,
-            guide_point_, &guide_edge_hold_);
+            guide_point_, approach_guidance_.GuideEdgeHoldPtr());
     }
 
     /// 视觉是否已锁定：状态为 LOCKED 且视觉状态消息未超龄（与 S6 进入判据
@@ -2184,49 +2132,16 @@ private:
     }
 
     void EvaluateTargetWatchdog(uint64_t now_ms) {
-        if (command_sender_ == nullptr) {
-            return;  // 影子模式不启用
-        }
-        if (CurrentState() != common::MissionState::kGpsApproach) {
-            return;
-        }
-        if (mission_abort_latched_) {
-            return;
-        }
-        if (HasFreshAssignedTarget(now_ms)) {
-            assigned_target_acquired_ = true;
-            target_lost_since_ms_.reset();
-            return;
-        }
-        // 目标当前不可用：累计保持超限即收口（目标恢复后正在引导时不得因历史
-        // 累计立刻中止；下一次不可用时才按累计上限中止）。
-        if (target_hold_accumulated_ms_ >=
-            static_cast<uint64_t>(takeoff_.target_hold_max.count())) {
-            AbortForTargetWatchdog(
-                assigned_target_acquired_
-                    ? common::MissionAssignmentReason::kTargetLost
-                    : common::MissionAssignmentReason::kTargetWaitTimeout,
-                "目标保持累计超时（target_hold_max_ms）");
-            return;
-        }
-        if (!assigned_target_acquired_) {
-            if (ElapsedMs(now_ms, target_wait_started_ms_) >=
-                static_cast<uint64_t>(
-                    takeoff_.target_wait_timeout.count())) {
-                AbortForTargetWatchdog(
-                    common::MissionAssignmentReason::kTargetWaitTimeout,
-                    "起飞后等待分配目标超时");
-            }
-            return;
-        }
-        if (!target_lost_since_ms_.has_value()) {
-            target_lost_since_ms_ = now_ms;
-        }
-        if (ElapsedMs(now_ms, *target_lost_since_ms_) >=
-            static_cast<uint64_t>(takeoff_.target_lost_timeout.count())) {
-            AbortForTargetWatchdog(
-                common::MissionAssignmentReason::kTargetLost,
-                "已获得目标持续失效超时");
+        TargetWatchdogInput input;
+        input.state = CurrentState();
+        input.command_sender_bound = command_sender_ != nullptr;
+        input.mission_abort_latched = mission_abort_latched_;
+        input.has_fresh_assigned_target = HasFreshAssignedTarget(now_ms);
+        input.now_ms = now_ms;
+        const TargetWatchdogDecision decision =
+            approach_guidance_.StepTargetWatchdog(input);
+        if (decision.should_abort) {
+            AbortForTargetWatchdog(decision.reason, decision.detail);
         }
     }
 
@@ -2431,7 +2346,7 @@ private:
             return;
         }
         mission_abort_latched_ = true;
-        target_lost_since_ms_.reset();
+        approach_guidance_.ClearTargetLostTimer();
         StopPositionIntent("目标等待/丢失超时中止任务");
         ResetTargetHold();
         assignment_tracker_.AbortAirborne();
@@ -2523,7 +2438,8 @@ private:
         target.z = fence_guard_.TargetOutsideHoldZM();
         target.frame_id = kFrameLocalNed;
         PublishPositionIntent(target, now_ms, kReasonTargetOutsideFence);
-        position_intent_source_ = PositionIntentSource::kTargetOutsideHold;
+        approach_guidance_.MarkExternalHoldSource(
+            PositionIntentSource::kTargetOutsideHold);
     }
 
     /// 围栏保持意图：以 PX4 当前局部位置为设定点（原因码 10），无前馈。
@@ -2540,7 +2456,8 @@ private:
         target.frame_id = kFrameLocalNed;
         PublishPositionIntent(target, now_ms, kReasonFenceViolation);
         // 2026-12-03 P2-2：独立的来源标记，不污染 S5 目标失效保持的簿记与告警位。
-        position_intent_source_ = PositionIntentSource::kFenceHold;
+        approach_guidance_.MarkExternalHoldSource(
+            PositionIntentSource::kFenceHold);
     }
 
     /// 控制线程只读快照（FlightController 位置意图钳制用）。
@@ -2950,244 +2867,43 @@ private:
         }
     }
 
-    /// 位置类意图发布总入口（阶段四 Task 7/9）：
-    /// - S5（GPS_APPROACH）：估计新鲜 → 发布/重发 kPositionGuide 意图；估计失效
-    ///   → 停发，超龄收口由 FlightController 意图超时门禁（intent_timeout）接管；
-    /// - S6（VISUAL_HANDOVER）：逐拍续发进入时刻冻结的最后位置目标
-    ///   （valid_until 滚动续期，设计 §2.1 冻结 + §2.5 无扰衔接：避免交接期意图
-    ///   超龄 → 控制器 COAST 刹车 → 再起步的"交接点先刹停"）；
-    /// - S7：首条视觉速度意图发出前仍续发冻结意图（伺服首拍降级时不留意图
-    ///   缺口），发出后停发（视觉链接管）。
+    /// 位置类意图发布总入口（委托独立模块 ApproachGuidanceCoordinator）。
     void EvaluatePositionIntent(uint64_t now_ms) {
-        if (!estimation_inputs_active_) {
-            return;
-        }
-        switch (CurrentState()) {
-            case common::MissionState::kGpsApproach:
-                EvaluateEstimateGuidedIntent(now_ms);
-                return;
-            case common::MissionState::kVisualHandover:
-                PublishFrozenHandoverIntent(now_ms);
-                return;
-            case common::MissionState::kVisualTracking:
-                if (!visual_handover_.S7ServoStarted() &&
-                    frozen_position_target_.has_value()) {
-                    PublishFrozenHandoverIntent(now_ms);
-                    return;
-                }
-                StopPositionIntent("视觉伺服接续");
-                return;
-            default:
-                StopPositionIntent("离开位置引导段");
-                return;
+        ApproachPositionInput input;
+        input.state = CurrentState();
+        input.estimation_inputs_active = estimation_inputs_active_;
+        input.command_sender_bound = command_sender_ != nullptr;
+        input.s7_servo_started = visual_handover_.S7ServoStarted();
+        input.assigned_target_id = assignment_tracker_.TargetId();
+        input.has_fresh_estimate = HasFreshEstimate(now_ms);
+        input.latest_estimated =
+            latest_estimated_.has_value() ? &(*latest_estimated_) : nullptr;
+        input.latest_flight =
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
+        input.fence_polygon = LatestFencePolygon();
+        input.now_ms = now_ms;
+        const ApproachPositionOutput out =
+            approach_guidance_.StepPositionIntent(input);
+        if (out.publish_intent) {
+            PublishPositionIntent(out.target, now_ms, out.reason_low);
         }
     }
 
-    /// S5 估计引导意图（2026-10-22 目标保持改造）：
-    /// - 估计新鲜：连续 `kHoldReleaseFreshFrames` 拍确认后回到估计引导
-    ///   （恢复迟滞，防目标在门限附近抖动导致保持/引导频繁切换）；
-    /// - 估计失效但控制任务在位且 PX4 局部位置有效：发“原地保持”意图
-    ///   （目标=PX4 当前局部位置，原因码 9，无前馈）——目标过期也绝不发旧目标，
-    ///   但控制流不断，PX4 不会在 S5 看门狗前按 Offboard 丢失兜底接管；
-    /// - 连局部位置都不可用：停发，刹停语义仍归 FlightController 意图超时门禁。
-    void EvaluateEstimateGuidedIntent(uint64_t now_ms) {
-        if (HasFreshEstimate(now_ms)) {
-            if (fresh_estimate_streak_ < kHoldReleaseFreshFrames) {
-                ++fresh_estimate_streak_;
-            }
-            if (position_intent_source_ == PositionIntentSource::kHold &&
-                fresh_estimate_streak_ < kHoldReleaseFreshFrames &&
-                HoldAllowed()) {
-                // 恢复确认中：继续保持，避免抖动切换。
-                PublishHoldIntent(now_ms);
-                return;
-            }
-            ReleaseHoldIfActive("目标恢复", now_ms);
-            PublishEstimateGuidedIntent(*latest_estimated_, now_ms);
-            return;
-        }
-        fresh_estimate_streak_ = 0;
-        if (HoldAllowed()) {
-            PublishHoldIntent(now_ms);
-            return;
-        }
-        ReleaseHoldIfActive("目标失效且无有效局部位置", now_ms);
-        if (position_intent_source_ != PositionIntentSource::kNone) {
-            position_intent_source_ = PositionIntentSource::kNone;
-            last_intent_target_.reset();
-            const uint64_t count = ++intent_stale_count_;
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN("GPS_APPROACH 位置引导意图停止: 估计无效或超龄 count={}",
-                            count);
-            }
-        }
-    }
-
-    /// 是否允许“原地保持”：仅控制任务（影子保持既有停发语义）、仅 S5、
-    /// 且 PX4 连接与局部位置有效（保持目标必须来自真实位置，不能猜）。
-    bool HoldAllowed() const {
-        if (command_sender_ == nullptr) {
-            return false;
-        }
-        if (CurrentState() != common::MissionState::kGpsApproach) {
-            return false;
-        }
-        if (!latest_flight_.has_value()) {
-            return false;
-        }
-        const auto& flight = *latest_flight_;
-        return flight.connected && flight.local_position_valid;
-    }
-
-    /// 发布“原地保持”位置意图：目标是 PX4 当前局部位置（绝不使用过期目标），
-    /// 原因码 9、无前馈；每决策拍发布（10Hz，满足控制器 300ms 意图超龄门禁）。
-    void PublishHoldIntent(uint64_t now_ms) {
-        const auto& flight = *latest_flight_;
-        if (!hold_logged_) {
-            hold_logged_ = true;
-            target_hold_started_ms_ = now_ms;
-            ++target_hold_count_;
-            SPDLOG_INFO(
-                "S5 目标失效，进入原地保持: target_id={} hold=({:.2f},{:.2f},{:.2f}) "
-                "reason={} accumulated_ms={}",
-                assignment_tracker_.TargetId(),
-                static_cast<double>(flight.local_x_m),
-                static_cast<double>(flight.local_y_m),
-                static_cast<double>(flight.local_z_m), kReasonTargetHold,
-                target_hold_accumulated_ms_);
-        }
-        PositionIntentTarget target;
-        target.x = flight.local_x_m;
-        target.y = flight.local_y_m;
-        target.z = flight.local_z_m;
-        target.frame_id = kFrameLocalNed;
-        PublishPositionIntent(target, now_ms, kReasonTargetHold);
-        position_intent_source_ = PositionIntentSource::kHold;
-        last_intent_target_.reset();  // 保持意图不做内容节流比较
-    }
-
-    /// 退出保持：记录保持时长并复位本次保持簿记；累计时长保留到本次 S5 结束
-    /// （`target_hold_max` 按本次 S5 累计收口）。
-    void ReleaseHoldIfActive(const char* reason, uint64_t now_ms) {
-        if (position_intent_source_ != PositionIntentSource::kHold) {
-            return;
-        }
-        const uint64_t held_ms =
-            target_hold_started_ms_.has_value() && now_ms >= *target_hold_started_ms_
-                ? now_ms - *target_hold_started_ms_
-                : 0;
-        SPDLOG_INFO(
-            "S5 原地保持结束: {} held_ms={} hold_count={} accumulated_ms={}",
-            reason, held_ms, target_hold_count_, target_hold_accumulated_ms_);
-        position_intent_source_ = PositionIntentSource::kNone;
-        last_intent_target_.reset();
-        target_hold_started_ms_.reset();
-        hold_logged_ = false;
-        fresh_estimate_streak_ = 0;
-    }
-
-    /// 冻结最后位置目标（S5→S6 进入时调用，设计 §2.1）：取进入时刻最后一条
-    /// S5 位置意图（速度律的 p_ref 锚点），而不是目标估计点——目标点会把
-    /// 位置环拉向目标本身，交接瞬间产生数米级跳变。
     void FreezeHandoverTarget(uint64_t now_ms) {
-        // 2026-12-03 P2-2：记忆必须新鲜（见 kS5IntentMemoValidMs 说明）。过期即
-        // 丢弃，走下面的估计点兜底——宁可保守起跳，也不能拉回上一次任务的坐标。
-        if (last_s5_position_target_.has_value() &&
-            (last_s5_position_target_ms_ == 0 ||
-             now_ms < last_s5_position_target_ms_ ||
-             now_ms - last_s5_position_target_ms_ > kS5IntentMemoValidMs)) {
-            SPDLOG_WARN("S5 位置意图记忆过期（{}ms），交接冻结改用估计点兜底",
-                        now_ms >= last_s5_position_target_ms_
-                            ? now_ms - last_s5_position_target_ms_
-                            : last_s5_position_target_ms_ - now_ms);
-            last_s5_position_target_.reset();
-            last_s5_position_target_ms_ = 0;
-        }
-        if (last_s5_position_target_.has_value()) {
-            frozen_position_target_ = *last_s5_position_target_;
-            // P3 决策保持：S6 只冻结位置/航向，不带 S5 速度前馈，避免固定
-            // 位置目标 + 持续前馈越过交接点；速度由 S7 接管。
-            frozen_position_target_->feedforward_vx_mps = 0.f;
-            frozen_position_target_->feedforward_vy_mps = 0.f;
-            frozen_position_target_->feedforward_vz_mps = 0.f;
-            frozen_position_target_->feedforward_valid_mask = 0;
-            frozen_position_target_->max_speed_mps = 2.0f;
-            SPDLOG_INFO(
-                "交接冻结最后位置目标: pos=({:.2f},{:.2f},{:.2f}) frame_id={}",
-                static_cast<double>(frozen_position_target_->x),
-                static_cast<double>(frozen_position_target_->y),
-                static_cast<double>(frozen_position_target_->z),
-                frozen_position_target_->frame_id);
-            return;
-        }
-        // 兜底：没有 S5 意图记忆（测试直接进 S6 等）时用估计点、保守限速。
-        if (!latest_estimated_.has_value()) {
-            return;
-        }
-        PositionIntentTarget target;
-        target.x = latest_estimated_->pos_x_m;
-        target.y = latest_estimated_->pos_y_m;
-        target.z = latest_estimated_->pos_z_m;
-        target.frame_id = latest_estimated_->header.frame_id;
-        target.max_speed_mps = 2.0f;
-        ApplyHeadingToward(target, static_cast<double>(target.x),
-                           static_cast<double>(target.y));
-        frozen_position_target_ = target;
-        SPDLOG_INFO("交接冻结最后位置目标（兜底估计点）: pos=({:.2f},{:.2f},{:.2f})",
-                    static_cast<double>(target.x),
-                    static_cast<double>(target.y),
-                    static_cast<double>(target.z));
+        approach_guidance_.FreezeHandoverTarget(
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr,
+            latest_estimated_.has_value() ? &(*latest_estimated_) : nullptr,
+            now_ms);
     }
 
-    /// S6/S7 过渡期冻结位置意图续发：valid_until 逐拍滚动（不做内容节流，
-    /// 续期必须发生在每拍），内容固定为进入时刻冻结的 p_ref/航向。
-    void PublishFrozenHandoverIntent(uint64_t now_ms) {
-        if (!frozen_position_target_.has_value()) {
-            return;  // 防御：未冻结（不应发生，进入 S6 必有 S5 意图或估计快照）
-        }
-        if (position_intent_source_ != PositionIntentSource::kFrozen) {
-            position_intent_source_ = PositionIntentSource::kFrozen;
-            last_intent_target_.reset();  // 内容节流记忆失效（来源已切换）
-            SPDLOG_INFO("交接冻结位置意图续发: 滚动续期直至视觉伺服接续");
-        }
-        // 交接驻留期也要按当前速度方向重算预测限速（2026-11-12 复审三轮）：
-        // 冻结的是"目标点"，飞机仍在动，旧 cap 不能沿用整个交接窗口。
-        PositionIntentTarget target = *frozen_position_target_;
-        if (const common::FencePolygonNed polygon = LatestFencePolygon();
-            polygon.valid()) {
-            if (const auto cap = PredictiveFenceSpeedCap(polygon)) {
-                target.max_speed_mps = std::min(
-                    target.max_speed_mps, static_cast<float>(*cap));
-            }
-        }
-        PublishPositionIntent(target, now_ms);
-    }
-
-    /// 停止位置类意图发布（离开位置引导段/交接段）；幂等。
     void StopPositionIntent(const char* reason) {
-        if (position_intent_source_ == PositionIntentSource::kNone) {
-            return;
-        }
-        if (position_intent_source_ == PositionIntentSource::kHold) {
-            // 保持被其它路径（中止/切段）打断：走统一的保持退出日志与簿记复位。
-            ReleaseHoldIfActive(reason, NowMs());
-            return;
-        }
-        position_intent_source_ = PositionIntentSource::kNone;
-        last_intent_target_.reset();
-        SPDLOG_INFO("位置引导意图停止: {}", reason);
+        approach_guidance_.StopPositionIntent(reason, NowMs());
     }
 
-    /// 复位交接段状态（委托 VisualHandoverCoordinator 并清空冻结目标与 S5 速度律）。
+    /// 复位交接段状态（委托 VisualHandoverCoordinator 与 ApproachGuidanceCoordinator）。
     void ResetHandoverHysteresis() {
         visual_handover_.ResetHandoverSegment();
-        if (frozen_position_target_.has_value()) {
-            SPDLOG_INFO("交接段收口: 停止冻结位置续发/视觉伺服意图");
-        }
-        frozen_position_target_.reset();
-        last_s5_position_target_.reset();
-        last_s5_position_target_ms_ = 0;
-        approach_law_.Reset();
+        approach_guidance_.ResetHandoverSegment();
     }
 
     /// 交接判据总入口（委托独立模块 VisualHandoverCoordinator）。
@@ -3216,14 +2932,7 @@ private:
                              decision.transition_reason);
                 return;
             case HandoverStepAction::kFallbackToGpsApproach:
-                // 视觉协调器内部已复位交接迟滞与控制律，此处同步清理冻结位置与接近律。
-                if (frozen_position_target_.has_value()) {
-                    SPDLOG_INFO("交接段收口: 停止冻结位置续发/视觉伺服意图");
-                }
-                frozen_position_target_.reset();
-                last_s5_position_target_.reset();
-                last_s5_position_target_ms_ = 0;
-                approach_law_.Reset();
+                approach_guidance_.ResetHandoverSegment();
                 TransitionTo(common::MissionState::kGpsApproach,
                              decision.transition_reason);
                 return;
@@ -3273,358 +2982,6 @@ private:
     /// 控制路径的 target_id 过滤在 HasFreshEstimate 内生效。
     bool HasFreshAssignedTarget(uint64_t now_ms) const {
         return HasFreshEstimate(now_ms);
-    }
-
-    /// 位置型意图的组装输入（S5 估计引导 / S6 冻结续发共用）。
-    /// 前馈字段只对 S5 生效；S6 构造时保持 mask=0、前馈值=0（P3 冻结决策）。
-    struct PositionIntentTarget {
-        float x = 0.f;
-        float y = 0.f;
-        float z = 0.f;
-        uint8_t frame_id = 0;
-        float feedforward_vx_mps = 0.f;
-        float feedforward_vy_mps = 0.f;
-        float feedforward_vz_mps = 0.f;
-        uint8_t feedforward_valid_mask = 0;
-        /// 航向（2026-10-29，返航机头朝飞行方向）：yaw_valid=false 表示不指定
-        /// 航向（PX4 保持原机头平移）；true 时 yaw_deg 为 NED 航向角（0=正北，
-        /// 顺时针为正）。历史 `yaw_deg != 0` 约定无法表达正北，必须走显式位。
-        bool yaw_valid = false;
-        float yaw_deg = 0.f;
-        /// 相位速率上限（2026-11-02 P0-2）：0 = 不限制（沿用控制器硬上限）。
-        /// FlightController 对位置型意图按此上限从当前位置向目标推进（位置
-        /// 引导限速），对速度型意图作为额外限幅。S5/S6 填接近段上限，S12
-        /// 不填（返航有自己的速度参数）。
-        float max_speed_mps = 0.f;
-    };
-
-    /// 机头指向给定局部 NED 点（0=正北，顺时针为正）。目标过近时保持原机头，
-    /// 避免末端原地打转；无有效局部位置时不指定航向。
-    void ApplyHeadingToward(PositionIntentTarget& target, double px, double py) {
-        if (!latest_flight_.has_value() ||
-            !latest_flight_->local_position_valid) {
-            return;
-        }
-        const double dn = px - static_cast<double>(latest_flight_->local_x_m);
-        const double de = py - static_cast<double>(latest_flight_->local_y_m);
-        if (std::hypot(dn, de) < 0.5) {
-            return;
-        }
-        target.yaw_valid = true;
-        target.yaw_deg = static_cast<float>(
-            std::atan2(de, dn) * 180.0 / 3.14159265358979323846);
-    }
-
-    /// 发布 S5 估计引导位置意图。节流纪律：内容无变化按 10Hz 上限重发
-    /// （意图是周期语义，FlightController 50ms 周期消费）；内容变化立即发。
-    void PublishEstimateGuidedIntent(const common::TargetState& target,
-                                     uint64_t now_ms) {
-        // 前馈逐轴归一化：只保留“有效位 + 值有限”的轴；其余轴清零，
-        // 避免无效 KF 值污染内容比较或下发。S6 不走本函数（冻结段无前馈）。
-        PositionIntentTarget position_target;
-        position_target.x = target.pos_x_m;
-        position_target.y = target.pos_y_m;
-        position_target.z = target.pos_z_m;
-        position_target.frame_id = target.header.frame_id;
-        const uint8_t target_ff_mask =
-            target.velocity_valid_mask & common::kVelocityValidAll;
-        if ((target_ff_mask & common::kVelocityValidNorth) != 0 &&
-            std::isfinite(target.vel_x_mps)) {
-            position_target.feedforward_vx_mps = target.vel_x_mps;
-            position_target.feedforward_valid_mask |= common::kVelocityValidNorth;
-        }
-        if ((target_ff_mask & common::kVelocityValidEast) != 0 &&
-            std::isfinite(target.vel_y_mps)) {
-            position_target.feedforward_vy_mps = target.vel_y_mps;
-            position_target.feedforward_valid_mask |= common::kVelocityValidEast;
-        }
-        if ((target_ff_mask & common::kVelocityValidDown) != 0 &&
-            std::isfinite(target.vel_z_mps)) {
-            position_target.feedforward_vz_mps = target.vel_z_mps;
-            position_target.feedforward_valid_mask |= common::kVelocityValidDown;
-        }
-        // 接近段速度律（2026-11-11 起 S5 唯一引导方式）：直接产出
-        // (p_ref, v_ref)，位置环只做速度指令的兜底锚点。
-        if (!target.valid || target.header.frame_id != kFrameLocalNed ||
-            !std::isfinite(target.pos_x_m) || !std::isfinite(target.pos_y_m) ||
-            !latest_flight_.has_value() ||
-            !latest_flight_->local_position_valid) {
-            const uint64_t count = ++approach_law_skip_count_;
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN("S5 速度律跳过：目标/局部位置无效 count={}", count);
-            }
-            return;
-        }
-        {
-            control::ApproachInput law_input;
-            law_input.own_valid = true;
-            law_input.target_valid = true;
-            law_input.own_n_m = static_cast<double>(latest_flight_->local_x_m);
-            law_input.own_e_m = static_cast<double>(latest_flight_->local_y_m);
-            law_input.own_d_m = static_cast<double>(latest_flight_->local_z_m);
-            law_input.own_vn_mps = std::isfinite(latest_flight_->vx_mps)
-                                       ? static_cast<double>(latest_flight_->vx_mps)
-                                       : 0.0;
-            law_input.own_ve_mps = std::isfinite(latest_flight_->vy_mps)
-                                       ? static_cast<double>(latest_flight_->vy_mps)
-                                       : 0.0;
-            law_input.own_vd_mps = std::isfinite(latest_flight_->vz_mps)
-                                       ? static_cast<double>(latest_flight_->vz_mps)
-                                       : 0.0;
-            law_input.target_n_m = static_cast<double>(target.pos_x_m);
-            law_input.target_e_m = static_cast<double>(target.pos_y_m);
-            law_input.target_d_m =
-                std::isfinite(target.pos_z_m)
-                    ? static_cast<double>(target.pos_z_m)
-                    : law_input.own_d_m;
-            law_input.target_vn_mps = std::isfinite(target.vel_x_mps)
-                                          ? static_cast<double>(target.vel_x_mps)
-                                          : 0.0;
-            law_input.target_ve_mps = std::isfinite(target.vel_y_mps)
-                                          ? static_cast<double>(target.vel_y_mps)
-                                          : 0.0;
-            law_input.target_vd_mps =
-                std::isfinite(target.vel_z_mps)
-                    ? static_cast<double>(target.vel_z_mps)
-                    : 0.0;
-            // 时延补偿用“观测时刻”而不是发布时刻：TargetState.last_observed_ms
-            // 是最近一次有效观测的单调时钟，header.receive_time_ms 只是估计器
-            // 本拍发布时刻（10Hz 刷屏时几乎等于 now，会把时延补偿吃掉）。
-            law_input.target_sample_ms = static_cast<std::int64_t>(
-                target.last_observed_ms > 0 ? target.last_observed_ms
-                                            : target.header.receive_time_ms);
-            const control::ApproachOutput law_out = approach_law_.Update(
-                law_input, static_cast<std::int64_t>(now_ms));
-            if (law_out.valid) {
-                position_target.x = static_cast<float>(law_out.ref_n_m);
-                position_target.y = static_cast<float>(law_out.ref_e_m);
-                position_target.z = static_cast<float>(law_out.ref_d_m);
-                position_target.feedforward_vx_mps =
-                    static_cast<float>(law_out.v_n_mps);
-                position_target.feedforward_vy_mps =
-                    static_cast<float>(law_out.v_e_mps);
-                position_target.feedforward_vz_mps =
-                    static_cast<float>(law_out.v_d_mps);
-                position_target.feedforward_valid_mask =
-                    common::kVelocityValidAll;
-                // 位置引导限速至少覆盖本拍期望速度，并留 0.5 m/s 余量让
-                // 引导点能追上目标；控制器仍有 position_guide_speed_mps 硬上限。
-                const double law_speed =
-                    std::hypot(law_out.v_n_mps, law_out.v_e_mps);
-                position_target.max_speed_mps = static_cast<float>(
-                    std::max(law_speed, 0.5));
-                ApplyHeadingToward(position_target, target.pos_x_m,
-                                   target.pos_y_m);
-                // 贴边保持（2026-11-12）：目标跑出区域时，把引导点钳到边界内
-                // 并清空速度前馈，飞机停在边界内侧——而不是让控制器逐拍钳制、
-                // 前馈继续朝外顶出"边界来回冲"（§17.10.4 的极限环）。
-                ApplyGuideEdgeHold(position_target, target);
-                if (now_ms - approach_diag_last_ms_ >= 1000) {
-                    approach_diag_last_ms_ = now_ms;
-                    SPDLOG_INFO(
-                        "S5 速度律: d={:.2f}m |v_ref|={:.2f} max_speed={:.2f} "
-                        "phase={} ref=({:.2f},{:.2f},{:.2f}) own=({:.2f},{:.2f},"
-                        "{:.2f}) v_own=({:.2f},{:.2f},{:.2f})",
-                        law_out.distance_m, law_speed,
-                        static_cast<double>(position_target.max_speed_mps),
-                        control::ApproachPhaseName(law_out.phase),
-                        static_cast<double>(position_target.x),
-                        static_cast<double>(position_target.y),
-                        static_cast<double>(position_target.z),
-                        static_cast<double>(latest_flight_->local_x_m),
-                        static_cast<double>(latest_flight_->local_y_m),
-                        static_cast<double>(latest_flight_->local_z_m),
-                        static_cast<double>(latest_flight_->vx_mps),
-                        static_cast<double>(latest_flight_->vy_mps),
-                        static_cast<double>(latest_flight_->vz_mps));
-                }
-                if (!approach_speed_law_logged_) {
-                    approach_speed_law_logged_ = true;
-                    SPDLOG_INFO(
-                        "S5 接近速度律启动: target_id={} d={:.2f}m closing={:.2f}m/s "
-                        "phase={} ref=({:.2f},{:.2f},{:.2f}) v=({:.2f},{:.2f},"
-                        "{:.2f})",
-                        target.target_id, law_out.distance_m,
-                        law_out.closing_mps,
-                        control::ApproachPhaseName(law_out.phase),
-                        static_cast<double>(position_target.x),
-                        static_cast<double>(position_target.y),
-                        static_cast<double>(position_target.z),
-                        static_cast<double>(position_target.feedforward_vx_mps),
-                        static_cast<double>(position_target.feedforward_vy_mps),
-                        static_cast<double>(position_target.feedforward_vz_mps));
-                }
-            } else {
-                const uint64_t count = ++approach_law_skip_count_;
-                if (ShouldLogThrottled(count)) {
-                    SPDLOG_WARN("S5 速度律输出无效（输入不完整）count={}", count);
-                }
-                return;
-            }
-        }
-        if (position_intent_source_ != PositionIntentSource::kEstimate) {
-            SPDLOG_INFO(
-                "GPS_APPROACH 位置引导意图启动: target_id={} pos=({:.2f},{:.2f},{:.2f}) "
-                "ff_mask=0x{:02x} ff=({:.2f},{:.2f},{:.2f})",
-                target.target_id, static_cast<double>(target.pos_x_m),
-                static_cast<double>(target.pos_y_m),
-                static_cast<double>(target.pos_z_m),
-                position_target.feedforward_valid_mask,
-                static_cast<double>(position_target.feedforward_vx_mps),
-                static_cast<double>(position_target.feedforward_vy_mps),
-                static_cast<double>(position_target.feedforward_vz_mps));
-            position_intent_source_ = PositionIntentSource::kEstimate;
-        }
-        last_s5_position_target_ = position_target;
-        last_s5_position_target_ms_ = now_ms;
-        PublishPositionIntent(position_target, now_ms);
-        last_intent_target_ = target;
-    }
-
-    /// 围栏停止点预测（2026-11-12 复审三轮，维护者裁决）：
-    ///   p_stop = own + v̂ · (v·guard_reaction_s + v²/(2·guard_decel_mps2))
-    /// 沿**实测速度方向**取到边界的首个交点，若刹停点越过边界（含
-    /// `boundary_margin_m` 余量）则返回本拍允许速度；否则 `nullopt`（不限速）。
-    /// - 速度 < `kFencePredictMinSpeedMps` 不启用（方向噪声大、刹停距离≈0）；
-    /// - `guard_decel_mps2=0` 关闭预测（回退仅几何保持）；
-    /// - 返回值已抬到 `kGuideHoldMinCapMps`：0 在控制器里是"未填上限"。
-    /// 一旦返回限速即置 `fence_predicted_breach_`（bit8）。
-    std::optional<double> PredictiveFenceSpeedCap(
-        const common::FencePolygonNed& polygon) {
-        if (fence_.guard_decel_mps2 <= 0.0 || !latest_flight_.has_value() ||
-            !latest_flight_->local_position_valid) {
-            return std::nullopt;
-        }
-        const auto& flight = *latest_flight_;
-        const double vx = std::isfinite(flight.vx_mps) ? flight.vx_mps : 0.0;
-        const double vy = std::isfinite(flight.vy_mps) ? flight.vy_mps : 0.0;
-        const double speed = std::hypot(vx, vy);
-        if (speed < kFencePredictMinSpeedMps) {
-            return std::nullopt;
-        }
-        const common::Vec2Ned own{static_cast<double>(flight.local_x_m),
-                                  static_cast<double>(flight.local_y_m)};
-        const common::Vec2Ned direction{vx / speed, vy / speed};
-        const double boundary_m = control::fence::RayDistanceToBoundary(
-            polygon.vertices, own, direction);
-        if (!std::isfinite(boundary_m)) {
-            return std::nullopt;
-        }
-        const double margin = std::max(0.0, fence_.boundary_margin_m);
-        const double usable = boundary_m - margin;
-        const double stop_m = control::fence::StopDistance(
-            speed, fence_.guard_decel_mps2, fence_.guard_reaction_s);
-        if (usable > 0.0 && stop_m <= usable) {
-            return std::nullopt;
-        }
-        const double allowed = control::fence::AllowedSpeedForStop(
-            usable, fence_.guard_decel_mps2, fence_.guard_reaction_s);
-        fence_predicted_breach_ = true;
-        // 现场可观测（节流：首次 + 每 100 次）：0121 里只能从 max_speed 变化
-        // 反推预测是否介入，加上这条日志后可直接核对速度/距边界/余量。
-        const uint64_t count = ++fence_predict_count_;
-        if (ShouldLogThrottled(count)) {
-            SPDLOG_WARN(
-                "围栏停止点预测: 速度={:.2f}m/s 允许={:.2f}m/s 距边界={:.2f}m "
-                "余量={:.1f}m 累计={}",
-                speed, allowed, boundary_m, margin, count);
-        }
-        return std::max(allowed, kGuideHoldMinCapMps);
-    }
-
-    /// 贴边保持（2026-11-12，维护者裁决："贴边保持 + 告警、不中止"）。
-    ///
-    /// 现场问题：目标飞出区域后，S5 速度律仍按目标生成参考点与朝外的速度前馈，
-    /// 控制器只把**位置**拉回边界、前馈被逐拍清零又逐拍恢复 —— 飞机在边界两侧
-    /// 波动几米（0119/0120 日志 `own` 在边界 ±7m 摆动），第三次越界凑满 1.5s
-    /// 防抖就中止返航。
-    ///
-    /// 本函数在**制导层**收口（2026-11-12 复审三轮，维护者裁决"两级越界判断"）：
-    ///   ① **停止点预测限速**：沿实测速度方向预测刹停点
-    ///      `p + v̂·(v·τ + v²/(2a))`，越过边界（含 margin）就把位置引导速度压到
-    ///      允许值 `−aτ + √((aτ)² + 2a·(d − margin))`——10 m/s 的物理刹停距离
-    ///      约 17 m，等贴到边界才把限速从 10 砸到 0.5 守不住；
-    ///   ② 参考点距边界不足 `boundary_margin_m` 时把位置目标钳到多边形内；
-    ///   ③ 清空速度前馈与前馈掩码（不再朝外顶）；
-    ///   ④ 位置引导限速取 `min(当前, 0.5)`（贴边微调；预测可能已压得更低）；
-    ///   ⑤ 抬 `kWarningGuideOutsideFence` 告警，**不改变任务状态、不中止**。
-    /// 目标重新回到区域内、且距边界超过 `guide_hold_release_m` 后自动解除
-    /// （滞回，避免目标贴边时保持/跟随反复切换）。
-    ///
-    /// 预测与几何保持解耦：只要预测刹停点会越界就限速，不等参考点出界；
-    /// `fence.guard_decel_mps2=0` 关闭预测（回退纯几何保持）。
-    ///
-    /// 本函数只在 S5 生成；S6 冻结续发在 `PublishFrozenHandoverIntent()` 里
-    /// **每拍按当前速度重算**预测 cap（不沿用旧值）；S7/S9/S10 的速度意图在
-    /// `EvaluateVisualServoIntent()` 里单独做预测限速/贴边悬停；S12 返航目标
-    /// 就是 HOME，不经过本函数。`guide_hold_enabled=false` 时完全不做处理。
-    void ApplyGuideEdgeHold(PositionIntentTarget& position_target,
-                            const common::TargetState& target) {
-        if (!fence_.guide_hold_enabled) {
-            return;
-        }
-        const common::FencePolygonNed polygon = LatestFencePolygon();
-        if (!polygon.valid()) {
-            guide_edge_hold_ = false;
-            return;
-        }
-        const double margin = std::max(0.0, fence_.boundary_margin_m);
-        // ① 停止点预测限速（2026-11-12 复审三轮）：沿**实测速度方向**预测
-        //    刹停位置，越过边界（含 margin）时把位置引导速度压到允许值。
-        //    与"参考点是否被挡住"解耦——等参考点出界才刹车已经太晚。
-        if (const auto cap = PredictiveFenceSpeedCap(polygon)) {
-            position_target.max_speed_mps = std::min(
-                position_target.max_speed_mps, static_cast<float>(*cap));
-        }
-        const common::Vec2Ned ref{static_cast<double>(position_target.x),
-                                  static_cast<double>(position_target.y)};
-        const double signed_distance =
-            control::fence::SignedDistanceToBoundary(polygon.vertices, ref);
-        // ② 进入：参考点距边界不足 boundary_margin_m（界内侧预警带与界外都算
-        // "被围栏挡住"）；解除：参考点回到界内且距边界超过释放滞回。两者之间
-        // 保持当前状态（滞回）。
-        // 解除阈值取 max(margin, release)：配置的释放滞回低于进入余量时，
-        // 保持/跟随会在 [release, margin) 区间每拍反复切换（没有滞回），
-        // 实现按不产生振荡的下限收口（2026-11-12 复审）。
-        const double release_m = std::max(margin, fence_.guide_hold_release_m);
-        const bool engaged_now = guide_edge_hold_
-                                     ? signed_distance < release_m
-                                     : signed_distance < margin;
-        if (!engaged_now) {
-            if (guide_edge_hold_) {
-                guide_edge_hold_ = false;
-                SPDLOG_INFO("S5 贴边保持解除: 目标回界内 zone={}/{} 距边界={:.2f}m",
-                            polygon.zone_id, polygon.version, signed_distance);
-            }
-            return;
-        }
-        // ②③④ 制导层钳制：位置拉回边界内、前馈清零、限速降为贴边微调。
-        // 限速取 min：停止点预测可能已经把 cap 压得比 0.5 更低，不能覆盖回去。
-        const common::Vec2Ned clamped = control::fence::ClampIntoPolygon(
-            polygon.vertices, ref, margin);
-        position_target.x = static_cast<float>(clamped.north_m);
-        position_target.y = static_cast<float>(clamped.east_m);
-        position_target.feedforward_vx_mps = 0.f;
-        position_target.feedforward_vy_mps = 0.f;
-        position_target.feedforward_vz_mps = 0.f;
-        position_target.feedforward_valid_mask = 0;
-        position_target.max_speed_mps =
-            std::min(position_target.max_speed_mps, 0.5f);
-        if (!guide_edge_hold_) {
-            guide_edge_hold_ = true;
-            const uint64_t count = ++guide_edge_hold_count_;
-            SPDLOG_WARN(
-                "S5 贴边保持: 目标越出区域 target_id={} 目标=({:.2f},{:.2f}) "
-                "引导钳到=({:.2f},{:.2f}) zone={}/{} 距边界={:.2f}m "
-                "—— 保持贴边不中止任务，目标回界内后自动恢复",
-                target.target_id, static_cast<double>(target.pos_x_m),
-                static_cast<double>(target.pos_y_m), clamped.north_m,
-                clamped.east_m, polygon.zone_id, polygon.version,
-                signed_distance);
-            if (ShouldLogThrottled(count)) {
-                SPDLOG_WARN("S5 贴边保持累计进入次数={}", count);
-            }
-        }
     }
 
     /// 组装并发布位置引导意图（S5/S6 引导与 S12 返航共用）。
@@ -3693,7 +3050,8 @@ private:
         input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
         if (const common::FencePolygonNed polygon = LatestFencePolygon();
             polygon.valid()) {
-            input.fence_speed_cap_mps = PredictiveFenceSpeedCap(polygon);
+            input.fence_speed_cap_mps =
+                approach_guidance_.PredictiveFenceSpeedCap(polygon, input.flight);
         }
         input.fence_hold_speed_mps = kFenceHoldSpeedMps;
         input.now_ms = now_ms;
@@ -4222,13 +3580,6 @@ private:
     const config::FenceConfig fence_;
     FenceGuard fence_guard_;
     uint64_t mission_command_ack_count_ = 0;  ///< 65021 回执累计（节流日志用）
-    /// 贴边保持（2026-11-12）：目标跑出区域后，S5/S6 引导点被围栏挡住时，
-    /// 改为"贴边保持 + 告警"，不中止任务；目标回到区域内足够远才解除。
-    bool guide_edge_hold_ = false;
-    uint64_t guide_edge_hold_count_ = 0;  ///< 进入贴边保持的累计次数（节流日志）
-    /// 本拍围栏停止点预测是否已介入（S5/S6/S7 任一路径置位；bit8）。
-    bool fence_predicted_breach_ = false;
-    uint64_t fence_predict_count_ = 0;  ///< 预测限速日志节流计数
 
     std::atomic<bool> running_{false};
     std::thread worker_;
@@ -4263,35 +3614,6 @@ private:
     /// S5~S7 视觉交接与视觉伺服制导独立模块。
     VisualHandoverCoordinator visual_handover_;
     bool estimation_inputs_active_ = false;  ///< 估计/视觉/测距输入组已成功订阅
-    /// 位置类意图来源（Task 9 起含 S6 冻结续发与 S7 首拍过渡续发；
-    /// 2026-10-22 增 kHold：S5 目标失效时的原地保持）：
-    /// kNone=未发布，kEstimate=S5 估计引导，kFrozen=S6/S7 冻结续发，
-    /// kHold=S5 目标失效保持（目标=PX4 当前局部位置，原因码 9）。
-    enum class PositionIntentSource {
-        kNone,
-        kEstimate,
-        kFrozen,
-        kHold,
-        kTargetOutsideHold,  ///< 目标出区保持（bit5 不置位，与目标失效保持区分）
-        /// 围栏越界"原地保持"（2026-12-03 P2-2 拆出）。此前复用了 `kHold`，
-        /// 于是围栏保持会被当成 S5 目标失效保持：告警位 bit5 误置、
-        /// `target_hold_accumulated_ms_` 把围栏保持时长算进 S5 目标保持统计、
-        /// 退出时还会打一条"S5 原地保持结束"的日志，排查时完全对不上。
-        kFenceHold,
-    };
-    PositionIntentSource position_intent_source_ = PositionIntentSource::kNone;
-    /// S5 接近速度律启动日志一次性标记（每进程只打一次，避免热路径刷屏）。
-    bool approach_speed_law_logged_ = false;
-    /// S5 速度律输入无效/输出无效的节流计数。
-    uint64_t approach_law_skip_count_ = 0;
-    /// S5 速度律 1Hz 诊断日志计时（d/v_ref/max_speed/phase/自机状态）。
-    uint64_t approach_diag_last_ms_ = 0;
-    /// S5→S6 冻结的最后位置目标（进入时刻的估计快照；交接段结束清空）。
-    std::optional<PositionIntentTarget> frozen_position_target_;  ///< S6/S7 冻结的 p_ref/航向
-    std::optional<PositionIntentTarget> last_s5_position_target_;  ///< 最后一条 S5 位置意图（交接冻结用）
-    /// 上述记忆的采样时刻（控制拍时间轴，ms）。用于新鲜度校验：过期即丢弃，
-    /// 防止跨架次/中止后交接冻结到旧坐标（2026-12-03 P2-2）。
-    uint64_t last_s5_position_target_ms_ = 0;
     /// 拦截设备配置（构造注入，actuator 配置节同源；装机确认前为默认值）。
     const config::ActuatorConfig actuator_config_;
     /// 拦截入口/授权与返航配置（构造注入；JSON interception/return_home 节）。
@@ -4323,9 +3645,8 @@ private:
     const config::TakeoffConfig takeoff_;
     /// 接近段相位策略（approach 节，2026-11-02）：S5/S6 速率上限、预测提前量。
     const config::ApproachConfig approach_;
-    /// S5 接近段速度律（approach.speed_law 节，2026-11-11）：打开后由本律
-    /// 产出 (p_ref, v_ref)，关闭时保留旧的位置引导点 + 固定提前行为。
-    control::ApproachSpeedLaw approach_law_;
+    /// S5 接近制导、贴边保持、目标失效保持与看门狗独立模块。
+    ApproachGuidanceCoordinator approach_guidance_;
     /// 本机拦截功能类别（ground_station.aircraft_component_id 同源）。
     const uint8_t expected_interceptor_type_;
     /// 任务分配生命周期助手（一次上电一次任务、重复 id 回执、原点记录）。
@@ -4340,17 +3661,6 @@ private:
     BatteryGuard battery_guard_;
     /// 目标看门狗（Task 10）：一次任务只中止一次；Accept/Start 复位。
     bool mission_abort_latched_ = false;
-    uint64_t target_wait_started_ms_ = 0;  ///< S5 入口时刻（等待目标基准）
-    bool assigned_target_acquired_ = false;  ///< 本次 S5 是否已获得匹配目标
-    std::optional<uint64_t> target_lost_since_ms_;  ///< 目标持续失效起点
-    /// 目标保持（2026-10-22）：S5 目标失效时以 PX4 当前局部位置续流，
-    /// 避免 PX4 在 10s 看门狗前按 Offboard 丢失兜底（→ Position → RTL）接管。
-    std::optional<uint64_t> target_hold_started_ms_;  ///< 本次保持起点（诊断）
-    uint64_t target_hold_accumulated_ms_ = 0;  ///< 本次 S5 累计保持时长
-    uint64_t target_hold_count_ = 0;           ///< 本次 S5 保持进入次数
-    uint32_t fresh_estimate_streak_ = 0;       ///< 连续新鲜估计拍数（恢复迟滞）
-    uint64_t last_evaluate_ms_ = 0;            ///< 上一决策拍（累计计时）
-    bool hold_logged_ = false;                 ///< 本次保持已打印（进入日志一次）
     /// 最近一次执行的取消动作时刻（500ms 内不重复下发命令）。
     std::optional<uint64_t> last_cancel_action_ms_;
     /// 测试钩子开关（构造注入，默认 false）：门控 ForceStateForTest / StepOnceForTest。
@@ -4374,10 +3684,6 @@ private:
     /// 最近一次发布意图的控制来源（0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），
     /// 65013 `control_source` 直接用它（2026-11-18 起，之前恒发 0）。
     uint8_t last_intent_control_source_ = 0;
-    uint64_t intent_stale_count_ = 0;
-    // ---- 引导点一阶低通（approach.guide_lowpass_ms，2026-11-02）----
-    // 旧位置引导点低通状态已随 ApplyApproachPolicy 删除（2026-11-11）。
-    std::optional<common::TargetState> last_intent_target_;  ///< 上次发布意图对应的目标内容
 
     common::Topic<common::ControlIntent> intent_output_;
     common::Topic<common::MissionStatus> status_output_;
