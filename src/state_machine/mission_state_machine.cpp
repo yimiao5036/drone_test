@@ -21,12 +21,15 @@
  */
 #include "state_machine/mission_state_machine.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -34,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <spdlog/spdlog.h>
 
@@ -652,14 +656,8 @@ public:
         preflight_gate_.Reset();
     }
 
-    /// 停止工作线程并释放订阅。幂等，不关闭输出Topic，便于主程序按统一顺序停机。
-    void Stop() {
-        const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-        const bool was_manual = manual_stepping_;
-        manual_stepping_ = false;
-        if (!was_running && !was_manual) {
-            return;
-        }
+    /// 释放全部输入订阅（调用方保证无工作线程访问这些订阅）。
+    void ResetSubscriptions() {
         ground_target_subscription_.Reset();
         flight_subscription_.Reset();
         health_subscription_.Reset();
@@ -669,9 +667,24 @@ public:
         estimated_subscription_.Reset();
         visual_status_subscription_.Reset();
         distance_subscription_.Reset();
-        if (worker_.joinable()) {
-            worker_.join();
+    }
+
+    /// 停止工作线程并释放订阅。幂等，不关闭输出Topic，便于主程序按统一顺序停机。
+    /// 顺序固定为：先置停并唤醒工作线程 → join 等其退出 → 再释放订阅与清测试单步标志，
+    /// 避免主线程与工作线程并发读写订阅对象/`manual_stepping_`（TSan 数据竞争）。
+    void Stop() {
+        const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+        if (!was_running && !manual_stepping_) {
+            return;
         }
+        if (was_running) {
+            test_hook_cv_.notify_all();
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+        }
+        manual_stepping_ = false;
+        ResetSubscriptions();
         if (was_running) {
             SPDLOG_INFO("任务状态机停止");
         }
@@ -841,7 +854,12 @@ public:
                 "拒绝强制状态迁移");
             return;
         }
-        TransitionTo(state, "测试入口强制迁移");
+        // 后台工作线程运行时必须把迁移投递到决策线程执行并同步等待（见
+        // RunOnWorkerForTest）：测试线程直接调 TransitionTo/PublishStatus 会与
+        // 决策线程的 Evaluate 并发读写状态机成员（TSan 数据竞争）。
+        RunOnWorkerForTest([this, state] {
+            TransitionTo(state, "测试入口强制迁移");
+        });
     }
 
     void SeedAcceptedAssignmentForTest(
@@ -852,24 +870,28 @@ public:
                 "拒绝预置任务分配");
             return;
         }
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (!assignment_tracker_.Accept(assignment, NowMs())) {
-            RecordError("预置任务分配被 tracker 拒绝（已存在有效分配）");
-            return;
-        }
-        assignment_tracker_.RememberResult(
-            assignment.assignment_id,
-            common::MissionAssignmentResult::kAccepted,
-            common::MissionAssignmentReason::kNone);
-        accepted_assignment_ = assignment;
-        if (latest_flight_.has_value()) {
-            const auto& flight = *latest_flight_;
-            assignment_tracker_.BeginTakeoff(flight.local_x_m, flight.local_y_m,
-                                            flight.local_z_m, NowMs());
-            RememberTakeoffOrigin(flight);
-        }
-        SPDLOG_INFO("测试钩子：已预置任务分配 id={} target={}（仅用于验证 65015 链路）",
-                    assignment.assignment_id, assignment.target_id);
+        // 与 ForceStateForTest 同理：预置分配会改写 assignment_tracker_ /
+        // 返航原点等决策线程独占状态，后台线程运行时统一交给决策线程执行。
+        RunOnWorkerForTest([this, assignment] {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!assignment_tracker_.Accept(assignment, NowMs())) {
+                RecordError("预置任务分配被 tracker 拒绝（已存在有效分配）");
+                return;
+            }
+            assignment_tracker_.RememberResult(
+                assignment.assignment_id,
+                common::MissionAssignmentResult::kAccepted,
+                common::MissionAssignmentReason::kNone);
+            accepted_assignment_ = assignment;
+            if (latest_flight_.has_value()) {
+                const auto& flight = *latest_flight_;
+                assignment_tracker_.BeginTakeoff(flight.local_x_m, flight.local_y_m,
+                                                flight.local_z_m, NowMs());
+                RememberTakeoffOrigin(flight);
+            }
+            SPDLOG_INFO("测试钩子：已预置任务分配 id={} target={}（仅用于验证 65015 链路）",
+                        assignment.assignment_id, assignment.target_id);
+        });
     }
 
     common::MissionState CurrentState() const {
@@ -888,6 +910,60 @@ public:
     }
 
 private:
+    /// 测试钩子投递到决策线程执行的动作（按投递序号回执，供调用方同步等待）。
+    struct PendingTestTask {
+        uint64_t sequence = 0;
+        std::function<void()> action;
+    };
+
+    /// 把测试钩子动作投递到决策线程并同步等待其执行完毕：
+    /// - 后台工作线程运行中：入队并唤醒决策线程，阻塞到该任务执行完（保持
+    ///   ForceStateForTest 等钩子"返回即已生效"的同步语义）；
+    /// - 无线程单步模式（StartManualForTest）或尚未启动：当前线程直接执行；
+    /// - 在决策线程自身调用（防御）：直接执行，避免自锁。
+    /// 目的：所有会改写状态机成员进行状态发布（PublishStatus/FenceGuard 等）
+    /// 的测试钩子与 Evaluate/WorkerLoop 串行执行在同一决策线程上，消除测试
+    /// 线程与决策线程之间的数据竞争。
+    void RunOnWorkerForTest(std::function<void()> action) {
+        if (!running_.load(std::memory_order_acquire) || manual_stepping_ ||
+            std::this_thread::get_id() == worker_.get_id()) {
+            action();
+            return;
+        }
+        std::unique_lock<std::mutex> lock(test_hook_mutex_);
+        PendingTestTask task;
+        task.sequence = ++test_hook_request_seq_;
+        task.action = std::move(action);
+        const uint64_t sequence = task.sequence;
+        pending_test_tasks_.push_back(std::move(task));
+        lock.unlock();
+        test_hook_cv_.notify_all();
+        lock.lock();
+        test_hook_done_cv_.wait(lock, [this, sequence] {
+            return test_hook_applied_seq_ >= sequence ||
+                   !running_.load(std::memory_order_acquire);
+        });
+    }
+
+    /// 决策线程消费测试钩子任务队列并执行（WorkerLoop 每轮开头调用）。
+    void ApplyPendingTestTasks() {
+        std::vector<PendingTestTask> tasks;
+        {
+            std::lock_guard<std::mutex> lock(test_hook_mutex_);
+            tasks.swap(pending_test_tasks_);
+        }
+        for (auto& task : tasks) {
+            task.action();
+            {
+                std::lock_guard<std::mutex> lock(test_hook_mutex_);
+                if (task.sequence > test_hook_applied_seq_) {
+                    test_hook_applied_seq_ = task.sequence;
+                }
+            }
+            test_hook_done_cv_.notify_all();
+        }
+    }
+
     /// 当前单调时间戳（ms）：无线程单步测试返回步进时钟，否则优先自定义时钟，默认 steady_clock。
     uint64_t NowMs() const {
         if (manual_stepping_) {
@@ -904,10 +980,19 @@ private:
     void WorkerLoop() {
         TransitionTo(common::MissionState::kSelfCheck, "初始化完成");
         while (running_.load(std::memory_order_acquire)) {
+            // 测试钩子任务（ForceStateForTest / SeedAcceptedAssignmentForTest）
+            // 统一在决策线程执行，与 Evaluate 共用同一线程串行访问状态机成员。
+            ApplyPendingTestTasks();
             DrainInputs();
             Evaluate(NowMs());
-            std::this_thread::sleep_for(kDecisionPeriod);
+            std::unique_lock<std::mutex> lock(test_hook_mutex_);
+            test_hook_cv_.wait_for(lock, kDecisionPeriod, [this] {
+                return !pending_test_tasks_.empty() ||
+                       !running_.load(std::memory_order_acquire);
+            });
         }
+        // 退出前兜底消费尚未执行的测试任务，唤醒等待中的调用方，避免永久阻塞。
+        ApplyPendingTestTasks();
     }
 
     /// 抽干各输入队列，只保留最新快照。状态判断必须基于同一周期的不可变快照。
@@ -3476,6 +3561,14 @@ private:
 
     std::atomic<bool> running_{false};
     std::thread worker_;
+    /// 测试钩子跨线程投递队列：让 ForceStateForTest / SeedAcceptedAssignmentForTest
+    /// 在决策线程上串行执行（见 RunOnWorkerForTest），消除测试线程与决策线程竞争。
+    mutable std::mutex test_hook_mutex_;
+    std::condition_variable test_hook_cv_;
+    std::condition_variable test_hook_done_cv_;
+    std::vector<PendingTestTask> pending_test_tasks_;
+    uint64_t test_hook_request_seq_ = 0;
+    uint64_t test_hook_applied_seq_ = 0;
     mutable std::mutex state_mutex_;
     common::MissionState state_ = common::MissionState::kBoot;
     uint64_t state_entered_ms_ = 0;

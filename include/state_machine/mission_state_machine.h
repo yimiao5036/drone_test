@@ -317,6 +317,8 @@ public:
     /// 经命令窄接口发出**捕网触发命令（动作不可逆）**。因此本函数要求构造配置
     /// `MissionStateMachineConfig::test_hooks_enabled=true`；默认 false（生产装配
     /// 语义：`DroneApplication` 不置位）时**直接拒绝并记 ERROR，不产生任何迁移**。
+    /// 线程语义：后台工作线程运行时，迁移会自动投递到决策线程执行并同步等待完成
+    /// （保留"返回即已生效"的同步语义，同时避免测试线程与决策线程并发访问状态机）。
     void ForceStateForTest(common::MissionState state);
 
     /// **SITL 专用钩子**：预置一份「已接受」的任务分配（等价于 S2 收到 65014
@@ -329,6 +331,7 @@ public:
     /// **风险与门控**：与 `ForceStateForTest` 同样要求
     /// `MissionStateMachineConfig::test_hooks_enabled=true`（生产装配不置位），
     /// 否则记 ERROR 并拒绝，不改变任何状态。
+    /// 线程语义：后台工作线程运行时，预置动作同样在决策线程上同步执行。
     void SeedAcceptedAssignmentForTest(const common::MissionAssignment& assignment);
 
     /// 可注入单调时钟源（仅测试入口使用；返回单调递增毫秒，未注入时走 steady_clock）。

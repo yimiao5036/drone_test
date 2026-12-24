@@ -17,6 +17,8 @@
 #include <memory>
 #include <thread>
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 
 #include "video/video_frame_pool.h"
@@ -40,7 +42,11 @@ protected:
         pool_ = std::make_shared<video::VideoFramePool>(4, tmpl);
     }
 
-    std::string OutputPath() const { return "/tmp/video_encoder_itest.ts"; }
+    /// 每个测试进程独立输出文件：ctest 并行时同套件多个用例是不同进程，
+    /// 共用固定路径会在断言 fopen 前被其他用例 remove 掉（ASan/TSan 下更易命中）。
+    std::string OutputPath() const {
+        return "/tmp/video_encoder_itest_" + std::to_string(::getpid()) + ".ts";
+    }
 
     std::shared_ptr<video::VideoFramePool> pool_;
 };

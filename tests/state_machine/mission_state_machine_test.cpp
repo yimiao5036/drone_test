@@ -1,3 +1,4 @@
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -538,13 +539,18 @@ public:
     uint64_t UpdateCount() const override { return 0; }
     uint64_t VisualUpdateCount() const override { return 0; }
     uint64_t ErrorCount() const override { return 0; }
-    double LastVisualInnovationM() const override { return innovation_m_; }
+    double LastVisualInnovationM() const override {
+        return innovation_m_.load(std::memory_order_relaxed);
+    }
 
-    void SetInnovation(double value) { innovation_m_ = value; }
+    // 测试主线程注入、决策线程读取（LastVisualInnovationM），必须原子访问（TSan）。
+    void SetInnovation(double value) {
+        innovation_m_.store(value, std::memory_order_relaxed);
+    }
 
 private:
     common::Topic<common::TargetState> output_;
-    double innovation_m_ = std::numeric_limits<double>::quiet_NaN();
+    std::atomic<double> innovation_m_{std::numeric_limits<double>::quiet_NaN()};
 };
 
 /// 交接测试默认配置：交接阈值取小值（lock=3、exit=6、超时 2s、测距失效 3s）
