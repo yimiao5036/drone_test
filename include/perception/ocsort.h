@@ -67,7 +67,8 @@ struct TrackSnapshot {
     int hit_streak = 0;
     int age = 0;
     int time_since_update = 0;
-    bool mature = false;     ///< time_since_update==0 && hit_streak>=min_hits
+    bool confirmed = false;  ///< 是否曾连续命中达到 min_hits（确认后才允许 BYTE 续命与 1 帧重连）
+    bool mature = false;     ///< time_since_update==0 && confirmed && hit_streak>=min_hits
     bool predicted = false;  ///< 本帧处于 coasting（time_since_update>0）
     int cls_id = 0;
     std::array<double, 2> velocity{0.0, 0.0};     ///< OCM 归一化方向 [dy, dx]
@@ -100,6 +101,7 @@ private:
         int time_since_update = 0;
         int hits = 0;
         int hit_streak = 0;
+        bool confirmed = false;
         int age = 0;
         double confidence = 0.0;
         int cls_id = 0;

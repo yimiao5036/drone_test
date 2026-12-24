@@ -190,34 +190,128 @@ TEST(OcSortTest, ByteLowScoreCanExtendTrackButCannotCreateOne) {
     EXPECT_EQ(no_byte_tracker.ActiveCount(), 0);
 }
 
-TEST(OcSortTest, MinHitsControlsMaturityButEarlyFramesStillOutput) {
+TEST(OcSortTest, MinHitsControlsMaturityAndOnlyConfirmedTracksOutput) {
     OcSortConfig config = BaseOcSortConfig();
     config.min_hits = 3;
     OcSort tracker(config);
 
-    auto outputs = tracker.Update({MakeDetection(20, 20, 60, 60, 0.8)});
-    ASSERT_EQ(outputs.size(), 1u);
-    ASSERT_EQ(tracker.Snapshots().size(), 1u);
-    EXPECT_FALSE(tracker.Snapshots()[0].mature);
-    EXPECT_EQ(tracker.Snapshots()[0].hit_streak, 0);
-    EXPECT_NEAR(tracker.Snapshots()[0].score, -1.0, 1e-12);
-    EXPECT_NEAR(tracker.Snapshots()[0].raw_confidence, 0.8, 1e-12);
-
-    for (int frame = 2; frame <= 4; ++frame) {
-        outputs = tracker.Update({MakeDetection(20, 20, 60, 60, 0.8)});
-        ASSERT_EQ(outputs.size(), 1u);
+    // 帧 1~2 未满 min_hits=3：未确认、不对外输出，处于起批态（ACQUIRING）。
+    for (int frame = 1; frame <= 2; ++frame) {
+        const auto outputs = tracker.Update({MakeDetection(20, 20, 60, 60, 0.8)});
+        EXPECT_TRUE(outputs.empty());
         ASSERT_EQ(tracker.Snapshots().size(), 1u);
         const TrackSnapshot& snapshot = tracker.Snapshots()[0];
-        if (frame < 4) {
-            EXPECT_FALSE(snapshot.mature);
-            EXPECT_EQ(snapshot.hit_streak, frame - 1);
-        } else {
-            EXPECT_TRUE(snapshot.mature);
-            EXPECT_EQ(snapshot.hit_streak, 3);
-            EXPECT_EQ(snapshot.hits, 3);
-            EXPECT_NEAR(snapshot.score, 0.8, 1e-12);
+        EXPECT_FALSE(snapshot.confirmed);
+        EXPECT_FALSE(snapshot.mature);
+        EXPECT_EQ(snapshot.hit_streak, frame);
+        EXPECT_EQ(snapshot.hits, frame);
+        EXPECT_NEAR(snapshot.score, 0.8, 1e-12);
+    }
+
+    // 第 3 帧连续高分命中达到 min_hits=3：确认并成熟，开始对外输出。
+    const auto outputs = tracker.Update({MakeDetection(20, 20, 60, 60, 0.8)});
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_EQ(outputs[0].id, 1);
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    const TrackSnapshot& snapshot = tracker.Snapshots()[0];
+    EXPECT_TRUE(snapshot.confirmed);
+    EXPECT_TRUE(snapshot.mature);
+    EXPECT_EQ(snapshot.hit_streak, 3);
+    EXPECT_EQ(snapshot.hits, 3);
+}
+
+TEST(OcSortTest, ByteLowScoreCannotMatureUnconfirmedBackgroundGlitch) {
+    // 复现 0049 日志背景误锁：静止背景单帧跳到 0.36 >= det_thresh(0.35)，随后连续
+    // 多帧低分 0.15~0.28。未确认轨迹禁止被 BYTE 续命，必须永远不能成熟锁定。
+    OcSortConfig config = BaseOcSortConfig();
+    config.det_thresh = 0.35;
+    config.low_det_thresh = 0.10;
+    config.min_hits = 3;
+    OcSort tracker(config);
+
+    auto out = tracker.Update({MakeDetection(510, 340, 600, 386, 0.36)});
+    EXPECT_TRUE(out.empty());
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_FALSE(tracker.Snapshots()[0].confirmed);
+
+    for (int i = 0; i < 10; ++i) {
+        out = tracker.Update({MakeDetection(510, 340, 600, 386, 0.22)});
+        EXPECT_TRUE(out.empty());
+        for (const auto& s : tracker.Snapshots()) {
+            EXPECT_FALSE(s.confirmed);
+            EXPECT_FALSE(s.mature);
         }
     }
+}
+
+TEST(OcSortTest, ConfirmedTrackReconnectsInSingleFrameAfterBriefMiss) {
+    // 复现 0049 日志重连卡死：min_hits=3 确认锁定后漏检 2 帧，随后只需 1 帧命中
+    // （高分或 BYTE 低分）即刻恢复对外输出，不再强迫重凑 3 帧。
+    OcSortConfig config = BaseOcSortConfig();
+    config.det_thresh = 0.35;
+    config.min_hits = 3;
+    OcSort tracker(config);
+    LockStateMachine fsm(LockStateMachineConfig{});
+
+    for (int i = 0; i < 3; ++i) {
+        const auto out = tracker.Update({MakeDetection(400, 300, 500, 400, 0.7)});
+        fsm.Update(out, tracker.Snapshots(), 1280, 720);
+    }
+    ASSERT_EQ(fsm.State(), LockState::kLocked);
+    ASSERT_EQ(fsm.LockedId(), 1);
+
+    // 漏检 2 帧进入 COASTING
+    for (int i = 0; i < 2; ++i) {
+        const auto out = tracker.Update({});
+        EXPECT_EQ(fsm.Update(out, tracker.Snapshots(), 1280, 720),
+                  LockState::kCoasting);
+    }
+
+    // 第 1 帧 BYTE 低分重现即立刻恢复 LOCKED，无需等满 3 帧
+    const auto reacquired =
+        tracker.Update({MakeDetection(404, 302, 504, 402, 0.18)});
+    ASSERT_EQ(reacquired.size(), 1u);
+    EXPECT_EQ(reacquired[0].id, 1);
+    EXPECT_EQ(fsm.Update(reacquired, tracker.Snapshots(), 1280, 720),
+              LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 1);
+    EXPECT_EQ(fsm.LostFrames(), 0);
+}
+
+TEST(OcSortTest, CoastingFreezesScaleVelocityAndDampsCenterDrift) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 20;
+    OcSort tracker(config);
+
+    // 连续 4 帧快速向右下方移动并迅速放大，建立明显 (vx, vy, vs)
+    tracker.Update({MakeDetection(200, 200, 300, 280, 0.8)});
+    tracker.Update({MakeDetection(220, 215, 340, 310, 0.8)});
+    tracker.Update({MakeDetection(240, 230, 380, 340, 0.8)});
+    tracker.Update({MakeDetection(260, 245, 420, 370, 0.8)});
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    const OcSortBox before_coast = tracker.Snapshots()[0].state_box;
+    const double area_before = before_coast.width() * before_coast.height();
+
+    // 连续 15 帧 Coasting：第 1 帧之后面积速度冻结，框面积不持续暴涨，速度显著衰减
+    double area_after_first = 0.0;
+    for (int miss = 1; miss <= 15; ++miss) {
+        tracker.Update({});
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        const OcSortBox& sb = tracker.Snapshots()[0].state_box;
+        if (miss == 1) {
+            area_after_first = sb.width() * sb.height();
+        } else {
+            EXPECT_NEAR(sb.width() * sb.height(), area_after_first, 1.0)
+                << "Coasting 期间面积应冻结不再膨胀 (miss=" << miss << ")";
+        }
+    }
+    const TrackSnapshot& last = tracker.Snapshots()[0];
+    EXPECT_LT(std::fabs(last.kf_velocity[0]), 1.0)
+        << "长 Coasting 后水平像素速度应衰减收敛，不得无阻尼飞出画面";
+    EXPECT_LT(std::fabs(last.kf_velocity[1]), 1.0);
+    EXPECT_LT(last.state_box.center_x() - before_coast.center_x(), 120.0);
+    EXPECT_GT(area_after_first, area_before);
 }
 
 TEST(OcSortTest, OruKeepsIdAcrossMissingFramesAndRecoversVelocity) {
@@ -474,6 +568,7 @@ TEST(YoloObservationAdapterTest, TargetClassMinusOneKeepsAllClassesAndFallback) 
 TEST(OcSortSessionTest, MainObservationToOcSortToLockStateMachine) {
     OcSortSessionConfig config;
     config.ocsort = BaseOcSortConfig();
+    config.ocsort.min_hits = 2;
     config.lock.max_lost_frames = 3;
     config.lock.trail_length = 30;
     config.adapter.target_class_id = 0;

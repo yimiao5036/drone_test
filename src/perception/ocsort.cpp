@@ -76,8 +76,16 @@ std::size_t OcSort::MaxObservationCacheSize() const {
 
 void OcSort::PredictAll() {
     for (Track& track : tracks_) {
-        // 面积速度会把面积推成非正时先清零，避免下一帧出现负面积。
-        if (track.kf.State()[6] + track.kf.State()[2] <= 0.0) {
+        // 已进入 Coasting（time_since_update > 0）的轨迹：冻结面积变化率 vs=0
+        // 防止预测框持续膨胀，并对中心像素速度做阻尼衰减（每帧 ×0.75），避免长 Coast
+        // 期间预测框飞出画面。重连时 KalmanFilter7::Unfreeze() 会恢复冻结前状态做 ORU
+        // 回放，不影响恢复后的真实速度估计。
+        if (track.time_since_update > 0) {
+            track.kf.MutableState()[4] *= 0.75;
+            track.kf.MutableState()[5] *= 0.75;
+            track.kf.MutableState()[6] = 0.0;
+        } else if (track.kf.State()[6] + track.kf.State()[2] <= 0.0) {
+            // 面积速度会把面积推成非正时先清零，避免下一帧出现负面积。
             track.kf.MutableState()[6] = 0.0;
         }
         track.kf.Predict();
@@ -147,6 +155,9 @@ void OcSort::TrackUpdate(Track& track, const OcSortDetection& detection) {
     track.time_since_update = 0;
     ++track.hits;
     ++track.hit_streak;
+    if (track.hit_streak >= config_.min_hits) {
+        track.confirmed = true;
+    }
     track.confidence = detection.conf;
     track.cls_id = detection.cls_id;
     track.kf.Update(BoxToZ(box));
@@ -156,8 +167,14 @@ OcSort::Track OcSort::CreateTrack(const OcSortDetection& detection) {
     Track track;
     track.id = next_id_++;
     track.kf.Initiate(detection.box());
-    // 与官方 OC-SORT KalmanBoxTracker 构造一致：创建时不写 last_observation，
-    // 也不把创建帧检测放入 observations。
+    // 创建帧本身就是第 1 次高分命中，min_hits=3 即连续 3 帧高分命中确认（不再多等 1 帧）；
+    // 同时写入首帧 last_observation/observations，供第 2 帧起参与 OCM 与 OCR。
+    track.hits = 1;
+    track.hit_streak = 1;
+    track.confirmed = (track.hit_streak >= config_.min_hits);
+    track.last_observation = detection.box();
+    track.has_last_observation = true;
+    track.observations[0] = detection.box();
     track.confidence = detection.conf;
     track.cls_id = detection.cls_id;
     return track;
@@ -319,11 +336,11 @@ OcSort::AssociationResult OcSort::Associate(
 std::vector<TrackOutput> OcSort::CollectOutputs() const {
     std::vector<TrackOutput> outputs;
     for (auto it = tracks_.rbegin(); it != tracks_.rend(); ++it) {
-        if (it->time_since_update != 0) {
-            continue;
-        }
-        if (!(it->hit_streak >= config_.min_hits ||
-              frame_count_ <= config_.min_hits)) {
+        // 只对外输出“已确认且本帧实测命中”的轨迹：
+        // - 未确认轨迹不会提前对外输出；
+        // - 已确认（含已锁定）轨迹漏检后只要重新命中 1 帧立即输出，无需再重凑 min_hits 帧，
+        //   避免已锁定目标短时漏检恢复后被卡死在 COASTING。
+        if (it->time_since_update != 0 || !it->confirmed) {
             continue;
         }
         const OcSortBox box = it->has_last_observation
@@ -363,7 +380,8 @@ void OcSort::BuildSnapshots() {
         snapshot.hit_streak = track.hit_streak;
         snapshot.age = track.age;
         snapshot.time_since_update = track.time_since_update;
-        snapshot.mature = track.time_since_update == 0 &&
+        snapshot.confirmed = track.confirmed;
+        snapshot.mature = track.time_since_update == 0 && track.confirmed &&
                           track.hit_streak >= config_.min_hits;
         snapshot.cls_id = track.cls_id;
         snapshot.velocity = track.velocity;
@@ -434,51 +452,61 @@ std::vector<TrackOutput> OcSort::Update(
         }
     }
 
-    // BYTE：低分框仅与未匹配的存活轨迹二次关联（只续命、不新建轨迹）。
+    // BYTE：低分框仅与“已确认（confirmed）”的未匹配存活轨迹二次关联：
+    // 既让已锁定真目标在运动模糊低分时续命不断锁，又杜绝“1 帧背景误检 + 若干低分噪声”
+    // 把未确认假目标抬进成熟并锁死背景。
     if (config_.use_byte && !low.empty() &&
         !association.unmatched_trks.empty()) {
+        std::vector<int> byte_track_indices;
         std::vector<OcSortBox> unmatched_track_boxes;
+        byte_track_indices.reserve(association.unmatched_trks.size());
         unmatched_track_boxes.reserve(association.unmatched_trks.size());
         for (const int track_index : association.unmatched_trks) {
+            if (!tracks_[static_cast<std::size_t>(track_index)].confirmed) {
+                continue;
+            }
+            byte_track_indices.push_back(track_index);
             unmatched_track_boxes.push_back(
                 predicted_boxes[static_cast<std::size_t>(track_index)]);
         }
-        const std::vector<std::vector<double>> similarity =
-            ComputeOcSortSimilarityMatrix(config_.asso_metric,
-                                          DetectionBoxes(low),
-                                          unmatched_track_boxes);
-        double max_similarity = 0.0;
-        for (const auto& row : similarity) {
-            for (const double value : row) {
-                max_similarity = std::max(max_similarity, value);
-            }
-        }
-        if (!similarity.empty() && max_similarity > config_.iou_threshold) {
-            std::vector<std::vector<double>> cost(
-                low.size(),
-                std::vector<double>(unmatched_track_boxes.size(), 0.0));
-            for (std::size_t i = 0; i < cost.size(); ++i) {
-                for (std::size_t j = 0; j < cost[i].size(); ++j) {
-                    cost[i][j] = -similarity[i][j];
+        if (!byte_track_indices.empty()) {
+            const std::vector<std::vector<double>> similarity =
+                ComputeOcSortSimilarityMatrix(config_.asso_metric,
+                                              DetectionBoxes(low),
+                                              unmatched_track_boxes);
+            double max_similarity = 0.0;
+            for (const auto& row : similarity) {
+                for (const double value : row) {
+                    max_similarity = std::max(max_similarity, value);
                 }
             }
-            const std::vector<int> assignment = LinearAssignment(cost);
-            std::vector<int> matched_tracks;
-            for (std::size_t i = 0; i < assignment.size(); ++i) {
-                const int trk_local = assignment[i];
-                if (trk_local < 0 ||
-                    similarity[i][static_cast<std::size_t>(trk_local)] <
-                        config_.iou_threshold) {
-                    continue;
+            if (!similarity.empty() && max_similarity > config_.iou_threshold) {
+                std::vector<std::vector<double>> cost(
+                    low.size(),
+                    std::vector<double>(unmatched_track_boxes.size(), 0.0));
+                for (std::size_t i = 0; i < cost.size(); ++i) {
+                    for (std::size_t j = 0; j < cost[i].size(); ++j) {
+                        cost[i][j] = -similarity[i][j];
+                    }
                 }
-                const int track_index =
-                    association.unmatched_trks[static_cast<std::size_t>(trk_local)];
-                TrackUpdate(tracks_[static_cast<std::size_t>(track_index)],
-                            low[i]);
-                matched_tracks.push_back(track_index);
-            }
-            if (!matched_tracks.empty()) {
-                RemoveAndSort(association.unmatched_trks, matched_tracks);
+                const std::vector<int> assignment = LinearAssignment(cost);
+                std::vector<int> matched_tracks;
+                for (std::size_t i = 0; i < assignment.size(); ++i) {
+                    const int trk_local = assignment[i];
+                    if (trk_local < 0 ||
+                        similarity[i][static_cast<std::size_t>(trk_local)] <
+                            config_.iou_threshold) {
+                        continue;
+                    }
+                    const int track_index =
+                        byte_track_indices[static_cast<std::size_t>(trk_local)];
+                    TrackUpdate(tracks_[static_cast<std::size_t>(track_index)],
+                                low[i]);
+                    matched_tracks.push_back(track_index);
+                }
+                if (!matched_tracks.empty()) {
+                    RemoveAndSort(association.unmatched_trks, matched_tracks);
+                }
             }
         }
     }

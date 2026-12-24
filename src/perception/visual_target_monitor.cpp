@@ -454,7 +454,7 @@ struct VisualTargetMonitor::Impl {
             frame_sequence = observation.frame_sequence;
             ++detected_observation_count;
             ++window_detected_count;
-            consecutive_detected = acquiring->hits + 1;
+            consecutive_detected = std::max(1, acquiring->hit_streak);
             consecutive_missed = 0;
             smoothed_cx = acquiring->state_box.center_x();
             smoothed_cy = acquiring->state_box.center_y();

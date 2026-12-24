@@ -103,6 +103,7 @@ struct StereoRanger::Impl {
 
     std::atomic<std::uint64_t> batch_count{0};
     std::atomic<std::uint64_t> published_count{0};
+    std::atomic<std::uint64_t> valid_published_count{0};
     std::atomic<std::uint64_t> frame_miss_count{0};
     std::atomic<std::uint64_t> error_count{0};
 
@@ -316,6 +317,7 @@ struct StereoRanger::Impl {
                 msg.cluster_points = range.cluster_points;
                 msg.clipped = range.clipped;
                 msg.valid = true;
+                ++valid_published_count;
                 if (distance_sample_count == 0) {
                     distance_min_m = range.z_m;
                     distance_max_m = range.z_m;
@@ -463,7 +465,7 @@ struct StereoRanger::Impl {
         last_summary_ms = now_ms;
         const std::uint64_t frames = core.ProcessedFrameCount();
         const std::uint64_t matched = core.MatchedFrameCount();
-        const std::uint64_t available = core.AvailableCount();
+        const std::uint64_t available = valid_published_count.load();
         const std::uint64_t published = published_count.load();
         const std::uint64_t skipped = core.SkippedFrameCount();
         const std::uint64_t clipped = core.ClippedCount();
