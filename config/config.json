@@ -85,7 +85,7 @@
         "max_accel_mps2": 3.0,
         "enable_position_velocity_feedforward": true,
         "velocity_altitude_guard_enabled": true,
-        "velocity_altitude_max_above_takeoff_m": 15.0,
+        "velocity_altitude_max_above_takeoff_m": 25.0,
         "velocity_altitude_min_above_takeoff_m": 0.5,
         "velocity_altitude_margin_m": 0.5,
         "velocity_altitude_brake_fraction": 0.5,
