@@ -611,16 +611,24 @@ struct FrameCompositor::Impl {
                 now_ms >= bound_receive_ms &&
                 static_cast<std::uint64_t>(now_ms - bound_receive_ms) <=
                     config.bound_distance_stale_ms;
+            // 双目测距（settle 50ms + 匹配 ~25ms）天然比 YOLO/OC-SORT 晚 1~3 帧到达：
+            // PrimaryTargetRangeBinder 已严格完成同帧同框绑定并标注 track_id；图传展示侧
+            // 在同 track_id、valid=true、未超 bound_distance_stale_ms 且帧序滞后在允许范围内
+            // 即视为有效距离并标绿显示，避免异步流水线下图传长期误显 D--。
+            const bool bound_seq_aligned =
+                latest_bound_distance.frame_sequence <=
+                    latest_visual_status.frame_sequence &&
+                (latest_visual_status.frame_sequence -
+                 latest_bound_distance.frame_sequence) <=
+                    config.max_detection_frame_lag;
             const bool bound_valid =
                 has_bound_distance && latest_bound_distance.valid &&
-                bound_fresh &&
+                bound_fresh && bound_seq_aligned &&
                 std::isfinite(latest_bound_distance.forward_distance_m) &&
                 latest_bound_distance.forward_distance_m > 0.f &&
                 has_visual_status && latest_visual_status.track_id >= 0 &&
                 latest_bound_distance.track_id ==
-                    static_cast<std::uint32_t>(latest_visual_status.track_id) &&
-                latest_bound_distance.frame_sequence ==
-                    latest_visual_status.frame_sequence;
+                    static_cast<std::uint32_t>(latest_visual_status.track_id);
             const Nv12Color color =
                 predicted ? kBoxTrackPredicted
                           : (bound_valid ? kBoxTrackGreen : kBoxRed);
@@ -640,8 +648,15 @@ struct FrameCompositor::Impl {
                     has_visual_status && latest_visual_status.track_id >= 0
                         ? latest_visual_status.track_id
                         : 0;
+                const float clamped_conf =
+                    std::isfinite(primary->confidence)
+                        ? std::clamp(primary->confidence, 0.0f, 1.0f)
+                        : 0.0f;
+                const int conf_pct =
+                    static_cast<int>(clamped_conf * 100.0f + 0.5f);
                 const std::string text =
                     "T" + std::to_string(track_id) + " " +
+                    std::to_string(conf_pct) + "% " +
                     (predicted ? "PRED " : "") + distance_buf;
                 DrawLabelBadge(surface, w, primary->bbox_x, primary->bbox_y,
                                config.box_line_thickness, text,

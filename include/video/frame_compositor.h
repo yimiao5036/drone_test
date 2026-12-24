@@ -87,7 +87,8 @@ public:
     /// 仅在未绑定追踪状态输入时，回退绘制原始 DetectionResult 框（兼容独立探针）。
     void SetVisualStatusInput(common::Topic<common::VisualTargetStatus>& status);
     /// 绑定主目标距离输入主题（PrimaryTargetRangeBinder::BoundDistanceOutput()，可选）。
-    /// 仅在距离有效且与当前主轨迹同 track_id、同实测帧时，主框叠加已采用的 D 值并变绿。
+    /// 当距离有效、同 track_id、未超 bound_distance_stale_ms 且帧序滞后不超过
+    /// max_detection_frame_lag（兼容双目 50~100ms 异步绑定延迟）时，实测主框变绿并显示米数。
     void SetBoundDistanceInput(common::Topic<common::StereoTargetDistance>& distance);
 
     // ---- 输出 ----

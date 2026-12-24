@@ -726,5 +726,84 @@ TEST_F(FrameCompositorTest, SearchingOrLostVisualStatusDrawsNoRawBoxes) {
     compositor.Stop();
 }
 
+TEST_F(FrameCompositorTest,
+       AsyncLaggedBoundDistanceStillTurnsGreenAndRendersConfidencePercent) {
+    // 宽度 192 以容纳 "T7 85% 1.25M" 标签底栏（scale=1）
+    video::VideoFrameInfo wide_tmpl;
+    wide_tmpl.width = 192;
+    wide_tmpl.height = 64;
+    wide_tmpl.hor_stride = 192;
+    wide_tmpl.ver_stride = 64;
+    wide_tmpl.format = video::PixelFormat::kYuv420SpNv12;
+    auto wide_pool = std::make_shared<video::VideoFramePool>(4, wide_tmpl);
+
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = true;
+    config.text_scale = 1;
+    config.box_line_thickness = 2;
+    config.max_detection_frame_lag = 10;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    common::Topic<common::StereoTargetDistance> bound_distance;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetVisualStatusInput(visual_status);
+    compositor.SetBoundDistanceInput(bound_distance);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    (void)wide_pool->Acquire();  // seq=1
+    (void)wide_pool->Acquire();  // seq=2
+    auto frame3 = wide_pool->Acquire();  // seq=3
+    ASSERT_TRUE(frame3.Valid());
+    const std::uint64_t seq3 = frame3.Info().sequence;
+    std::memset(frame3.Data(), 128, wide_pool->SlotSize());
+
+    common::VisualTargetStatus st;
+    st.state = common::VisualTargetState::kLocked;
+    st.valid = true;
+    st.track_id = 7;
+    st.frame_sequence = seq3;
+    st.observation_frame_sequence = seq3;
+    st.center_pixel_x = 40.f;
+    st.center_pixel_y = 40.f;
+    st.bbox_w = 20.f;
+    st.bbox_h = 20.f;
+    st.confidence = 0.85f;
+    (void)visual_status.Emplace(st);
+
+    // 模拟双目比 YOLO 晚 2 帧（seq1 vs seq3，但在允许滞后与新鲜度窗内，同 track_id=7）
+    common::StereoTargetDistance dist;
+    dist.frame_sequence = seq3 - 2u;
+    dist.track_id = 7;
+    dist.valid = true;
+    dist.forward_distance_m = 1.25f;
+    dist.header.receive_time_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    (void)bound_distance.Emplace(dist);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame3));
+    auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg.has_value());
+    const auto& annotated = **msg;
+
+    // 框左上角在 (30,30)：应为绿色 (Y=145)
+    const std::size_t box_px = 30u * annotated.Info().hor_stride + 30u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[box_px]), 145u)
+        << "双目异步晚 2 帧但同轨新鲜的有效距离应正常显示绿框";
+
+    // 标签 "T7 85% 1.25M"：scale=1 位于 y=[19,30)、x=[30, ...)；
+    // 第 6 个字符 '%'（索引 5）起点 x=30+3+5*6=63，首行 bit4=1 在 (63,21) 为高亮白字 Y=235。
+    const std::size_t pct_px = 21u * annotated.Info().hor_stride + 63u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[pct_px]), 235u)
+        << "主轨迹标签应包含 YOLO 置信度百分比（如 T7 85% 1.25M）";
+    compositor.Stop();
+}
+
 }  // namespace
 }  // namespace drone::video
