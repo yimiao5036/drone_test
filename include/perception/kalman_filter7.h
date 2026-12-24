@@ -1,0 +1,76 @@
+#pragma once
+
+// =============================================================================
+// kalman_filter7.h —— OC-SORT 7 维恒定速度卡尔曼滤波器（含 ORU）
+//
+// 自 oc_sort_pc/include/ocsort_pc/kalman_filter7.h 移植至主工程，并针对机载
+// 长时运行加固为 O(1) 常量内存：
+//   - 状态 x = [cx, cy, s, r, vx, vy, vs]，观测 z = [cx, cy, s, r]；
+//   - Joseph 形式协方差更新保证数值正定；
+//   - 失联 Freeze() 仅保存冻结快照与最近实测观测，重连 Unfreeze() 按精确间隔步数
+//     回放虚拟轨迹（ORU），数学语义与完整 history 列表逐位等价，避免长飞内存增长。
+// =============================================================================
+
+#include <array>
+#include <cstddef>
+#include <optional>
+
+#include "perception/ocsort_geometry.h"
+
+namespace drone::perception {
+
+using KfState = std::array<double, 7>;
+using KfMeasurement = std::array<double, 4>;
+
+class KalmanFilter7 {
+public:
+    KalmanFilter7();
+
+    /// 用首次观测初始化滤波状态与 P/Q/R。
+    void Initiate(const OcSortBox& box);
+
+    /// x = F x；P = F P F^T + Q。
+    void Predict();
+
+    /// 有观测更新；失联恢复时自动触发 ORU unfreeze 虚拟轨迹回放。
+    void Update(const KfMeasurement& z);
+
+    /// 本帧无观测：推进缺失步数，首次缺失时 Freeze 保存状态。
+    void UpdateMissing();
+
+    const KfState& State() const { return x_; }
+    KfState& MutableState() { return x_; }
+    bool Observed() const { return observed_; }
+
+private:
+    using Matrix7 = std::array<std::array<double, 7>, 7>;
+    using Matrix4 = std::array<std::array<double, 4>, 4>;
+
+    struct SavedState {
+        KfState x{};
+        Matrix7 p{};
+        bool observed = false;
+        std::optional<KfMeasurement> last_observed;
+    };
+
+    void Freeze();
+    void Unfreeze(const KfMeasurement& current_z);
+    void ApplyMeasurement(const KfMeasurement& z);
+
+    KfState x_{};
+    Matrix7 p_{};
+    Matrix7 q_{};
+    Matrix4 r_{};
+    bool observed_ = false;
+    std::optional<KfMeasurement> last_observed_;
+    std::size_t steps_since_last_observed_ = 0;
+    std::optional<SavedState> saved_state_;
+};
+
+/// [x1, y1, x2, y2] → z = [cx, cy, s, r]。
+KfMeasurement BoxToZ(const OcSortBox& box);
+
+/// 状态 → [x1, y1, x2, y2]。
+OcSortBox StateToBox(const KfState& x);
+
+}  // namespace drone::perception

@@ -1,0 +1,14 @@
+{
+    "_comment": "SITL 3D 可见目标跟踪演示专用配置：继承生产 config.json，控制/追踪/交接参数与生产逐项同源（含 S5 standoff=arrival_radius-0.1=2.0m、S7 d_exp_m=2.0m、航向/垂直积分增益0.0）。仅覆盖仿真环境必需项：PX4 走 UDP、关闭实物雷达及其起飞前门禁；不得用于真实飞机。",
+    "extends": "config.json",
+    "px4": {
+        "transport": "udp",
+        "serial": {
+            "baud_rate": 115200
+        }
+    },
+    "radar": {
+        "enabled": false,
+        "preflight_required": false
+    }
+}

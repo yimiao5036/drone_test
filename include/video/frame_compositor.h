@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "common/latency_statistics.h"
 #include "common/topic.h"
 #include "common/types.h"
 #include "video/video_frame.h"
@@ -36,14 +37,18 @@ namespace drone::video {
 struct CompositorConfig {
     std::size_t pool_capacity = 8;     ///< 输出标注帧内存池容量（槽位数）
     std::uint32_t stride_alignment = 64;  ///< 输出帧水平 stride 像素对齐
-    int box_line_thickness = 2;        ///< 检测框线宽（像素）
+    int box_line_thickness = 3;        ///< 检测框线宽（像素）
     bool draw_text = true;             ///< 是否绘制类型 + 置信度文字
-    int text_scale = 1;                ///< 文字放大倍数（每字符像素 = 5*scale x 7*scale）
+    int text_scale = 2;                ///< 文字放大倍数（每字符像素 = 5*scale x 7*scale）
     /// 类别名称表：数组下标即 class_id；越界或空名称显示 OBJ。
     /// 内置点阵支持 ASCII 字母/数字/空格/.-%，小写会自动转大写。
     std::vector<std::string> class_names{"UAV", "OBS"};
     /// 当前解码帧比最近检测帧领先超过该数量时清除旧框；25fps 下默认约 400ms。
     std::uint64_t max_detection_frame_lag = 10;
+    /// 绑定主目标距离标签独立时效（毫秒）：超过后即使帧序号仍相同，也按 D-- 展示，
+    /// 不让停更的旧有效距离在画面上继续显示成绿色已绑定。默认与 distance_stale=500ms 对齐。
+    std::uint64_t bound_distance_stale_ms = 500;
+    bool collect_detailed_latency = true;  ///< 中间阶段延迟统计；false=只留ingress→标注输出链（探针首尾模式）
 };
 
 /// 视频帧叠加器。
@@ -72,6 +77,19 @@ public:
     void SetDecodedInput(common::Topic<FrameHandle>& decoded);
     /// 绑定检测结果输入主题（IYoloDetector::DetectionOutput()）。
     void SetDetectionInput(common::Topic<common::DetectionResult>& detection);
+    /// 绑定追踪器状态输入主题（VisualTargetMonitor::StatusOutput()，基于 OC-SORT）。
+    /// 一旦绑定，图传画面只叠加 OC-SORT 追踪输出（ACQUIRING/LOCKED/COASTING），
+    /// 不再绘制原始 YOLO 候选黄框：
+    ///   - 实测且同帧同轨已绑定有效距离：绿色；
+    ///   - 实测未绑定距离（含 ACQUIRING）：红色；
+    ///   - COASTING 纯预测：洋红；
+    ///   - SEARCHING / LOST：不叠加框。
+    /// 仅在未绑定追踪状态输入时，回退绘制原始 DetectionResult 框（兼容独立探针）。
+    void SetVisualStatusInput(common::Topic<common::VisualTargetStatus>& status);
+    /// 绑定主目标距离输入主题（PrimaryTargetRangeBinder::BoundDistanceOutput()，可选）。
+    /// 当距离有效、同 track_id、未超 bound_distance_stale_ms 且帧序滞后不超过
+    /// max_detection_frame_lag（兼容双目 50~100ms 异步绑定延迟）时，实测主框变绿并显示米数。
+    void SetBoundDistanceInput(common::Topic<common::StereoTargetDistance>& distance);
 
     // ---- 输出 ----
     /// 标注帧输出主题：video::FrameHandle（NV12，叠加检测框/文字后）。
@@ -84,6 +102,9 @@ public:
     std::uint64_t DroppedFrameCount() const;
     /// 累计错误次数。
     std::uint64_t ErrorCount() const;
+    common::LatencySummary InputQueueLatency() const;
+    common::LatencySummary ComposeLatency() const;
+    common::LatencySummary IngressToAnnotatedLatency() const;
 
 private:
     struct Impl;

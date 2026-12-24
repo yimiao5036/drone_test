@@ -1,15 +1,3792 @@
 /**
  * @file mission_state_machine.cpp
- * @brief IMissionStateMachine 骨架占位实现
+ * @brief MissionStateMachine 安全影子实现（阶段四：位置意图 + 交接判据 + S7 视觉伺服 + 通用拦截设备）
  *
- * 骨架期仅保证生命周期可运行与装配验证；业务逻辑（S0~S16 状态转移规则、
- * 控制意图生成）在实现期按状态机设计文档接入。
+ * 默认只接入地面站目标与飞行状态，发布 MissionStatus 供链路验证；
+ * 经 SetEstimationInputs 绑定估计/视觉/测距输入后，GPS_APPROACH 状态发布
+ * kPositionGuide 控制意图（带 bit31 控制权请求位）；再经
+ * SetEstimationDiagnostics 注入估计器诊断后，交接判据（handover 配置节）生效：
+ * S5→S6（LOCKED 连续帧/测距有效/视场余量/创新门限）→ S7 验证、S6 超时回 S5、
+ * S7 退出迟滞。S6 驻留期续发进入时刻冻结的最后位置目标（防意图超龄 →
+ * 控制器刹车 → 再起步）；S7 由内部视觉伺服协作者（经 IVisualControlLaw
+ * 接口，当前实现 TrackingControlLaw）
+ * 发布 control_source=1 的速度意图（输出已是局部 NED），短期 LOST 按控制律
+ * 判丢语义映射为零速刹车意图。是否真正输出由 FlightController 授权链与
+ * enable_control 装配门禁决定。
+ * 阶段四 Task 10：注入命令窄接口后，进入 S10（INTERCEPT_EXECUTING）经
+ * IInterceptionDevice 通用拦截接口发起一次动作，复位由设备在触发 ACK 后自行
+ * 计时完成（离开拦截序列不补发复位）；当前 single_pwm（kPulse）实现
+ * 发送 MAV_CMD_DO_SET_ACTUATOR（PWM 微秒 → -1..1 归一化），后续多发/干扰/
+ * 撞击实现通过 actuator.type 工厂切换，状态机不感知具体机构。
  */
 #include "state_machine/mission_state_machine.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdio>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
 #include <spdlog/spdlog.h>
 
+#include "common/logger.h"
+
+#include "communication/ground_station_link.h"
+#include "communication/px4_link.h"
+#include "config/zone_store.h"
+#include "control/fence_geometry.h"
+#include "control/rate_limiter.h"
+#include "control/staleness_checker.h"
+#include "perception/geodetic_converter.h"
+#include "perception/target_estimator.h"
+#include "state_machine/approach_guidance_coordinator.h"
+#include "state_machine/battery_guard.h"
+#include "state_machine/estimator_guard.h"
+#include "state_machine/estimator_recovery.h"
+#include "state_machine/fence_guard.h"
+#include "state_machine/landing_supervisor.h"
+#include "state_machine/manual_command_router.h"
+#include "state_machine/preflight_gate.h"
+#include "state_machine/return_home_guidance.h"
+#include "state_machine/takeoff_supervisor.h"
+#include "state_machine/visual_handover_coordinator.h"
+#include "state_machine/handover_wait.h"
+#include "state_machine/interception_device.h"
+#include "state_machine/mission_assignment.h"
+
 namespace drone::state_machine {
+namespace {
+
+// 当前实现默认是安全影子状态机：只消费目标/飞行/健康快照并发布 MissionStatus，
+// 不生成真实 ControlIntent，也不连接 PX4 控制输出。所有决策运行在独立线程中。
+// 绑定估计/视觉/测距输入后，S5 开始发布位置引导意图（EvaluatePositionIntent），
+// S6 续发冻结位置目标，S7 由伺服协作者发布速度意图
+// （EvaluateVisualServoIntent → BuildVisualIntent）。
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+/// 状态机工作周期。当前影子阶段只做状态/新鲜度判断，100ms足够且不会造成CPU压力。
+constexpr auto kDecisionPeriod = 100ms;
+/// MissionStatus周期回传间隔。状态切换会立即发布，周期发布用于地面站持续显示。
+constexpr uint64_t kStatusPublishIntervalMs = 500;
+/// 预测允许速度低于该值时按"贴边悬停"处理（视觉速度意图清零）。
+constexpr double kFenceHoldSpeedMps = 0.15;
+/// MissionStatus有效期，地面站可据此判断状态回传是否过期。
+constexpr uint64_t kStatusValidForMs = 1000;
+/// 告警位：尚未收到满足GPS引导要求的PX4导航快照。
+constexpr uint32_t kWarningNavigationUnavailable = 1U << 0U;
+/// 告警位：已经进入GPS_APPROACH影子状态，但最新目标超过剩余有效期。
+constexpr uint32_t kWarningGroundTargetStale = 1U << 1U;
+/// 告警位：VISUAL_TRACKING 期间热备份断粮（卡尔曼状态年龄超窗，设计 §2.4）。
+/// 只提示"假备份"风险，不触发退出（退出由 S7 四条收口路径决定）。
+constexpr uint32_t kWarningHotBackupStarved = 1U << 2U;
+/// 告警位：VISUAL_TRACKING 期间本拍未发出视觉伺服意图——伺服尚未启动
+/// （S6/S7 过渡期仍在续发冻结位置意图）或控制律降级停发（姿态/视觉超龄，
+/// 控制器意图超时门禁接手刹停）。标注"S7 报告状态与实际控制输出背离"，
+/// 供地面站观测（65013 全量下发；Web UI 渲染待补。T9 评审裁决 I2，
+/// 阶段四 Task 12 落地）。
+constexpr uint32_t kWarningServoSuspended = 1U << 3U;
+/// 告警位：拦截设备故障（ACK 超时/非 ACCEPTED/PX4 断连/入队超时）。
+/// 状态机进入 S16 FAILSAFE：停发一切控制意图、取消待发命令、不重试/不补发
+/// 复位，交 PX4/遥控处置。地面站 65013 全量下发，Web UI 渲染待补。
+constexpr uint32_t kWarningActuatorFault = 1U << 4U;
+/// 告警位：S5 目标失效后处于"原地保持"（不发过期目标，只发 PX4 当前位置）。
+/// 地面站可据此显示"悬停等待目标"；累计保持超过 `takeoff.target_hold_max_ms`
+/// 会中止任务并转 S12 返航（65013 全量下发，Web UI 渲染待补）。
+constexpr uint32_t kWarningTargetHold = 1U << 5U;
+/// 告警位：已到点但视觉迟迟未锁定（2026-11-05，S5 到点不告警）。
+/// 判据见 state_machine/handover_wait.h：水平/垂直进入 handover.arrival_* 半径
+/// 且地速足够小并保持 arrival_hold_ms 之后，视觉未锁定累计超过
+/// handover.visual_wait_warn_ms 即置位。本告警只提示不处置；
+/// 只有 handover.visual_wait_abort_ms 非 0 时才由同一判据中止任务
+/// （现场默认 0，交地面站人工决定返航）。
+constexpr uint32_t kWarningHandoverNoVisual = 1U << 6U;
+/// 告警位：本拍发布的位置引导点落在围栏多边形之外（2026-11-05，围栏钳制无提示）。
+/// FlightController 会把越界的设定值按 `controller.fence_margin_m` 回拉到边界
+/// （src/control/flight_controller.cpp:791），于是目标跑到区域外时飞机会贴着边界
+/// 悬停——原来的状态机对此一无所知（65019 只报"接近边界"、65013 无对应位），
+/// 地面站看起来就像"任务卡住了"。本告警只提示"引导点被围栏挡住"，不改变动作。
+constexpr uint32_t kWarningGuideOutsideFence = 1U << 7U;
+/// 告警位 bit8：**围栏停止点预测**判定按当前速度方向刹停会越界（2026-11-12
+/// 复审三轮）。只提示"围栏制动/贴边保持已介入"，与 bit7（引导点已经在界外）
+/// 区分；实际越界处置仍由 EvaluateFenceGuard 的深度容差 + 防抖决定。
+constexpr uint32_t kWarningPredictedFenceBreach = 1U << 8U;
+/// 告警位 bit9：**目标出区保持**（2026-11-13，维护者裁决）。目标 NED 位置
+/// 落在围栏多边形外时立即停止追击、位置保持（区内保持进入点；区外钳回边界内
+/// 飞回），**不中止任务、不执行 return/land**。与 bit7（引导点/贴边）、bit8
+/// （停止点预测）区分。
+constexpr uint32_t kWarningTargetOutsideFence = 1U << 9U;
+/// 到点判据的"停稳"地速门限（m/s）：设计 §4.2 冻结值，不做配置键。
+constexpr double kHandoverArrivalSpeedMps = 0.5;
+/// 意图重发上限（10Hz）：意图是周期语义，FlightController 50ms 周期消费；
+/// 内容无变化时按该间隔重发，内容变化立即发。
+constexpr uint64_t kIntentRepublishIntervalMs = 100;
+/// 位置引导意图低位原因码：地面站任务下发（docs/数据接口文档.md §3.5 编码 7），
+/// 与 bit31 控制权请求位正交叠加。
+constexpr uint32_t kReasonGroundStationTask = 7;
+/// 拦截后返航位置意图低位原因码（8 在 0~7 规划语义之外；S11~S14 V1 口径）。
+constexpr uint32_t kReasonReturnHome = 8;
+/// 围栏越界中止位置意图低位原因码（10，紧接保持码；S12 返航时仍用 8）。
+constexpr uint32_t kReasonFenceViolation = 10;
+/// 目标出区保持位置意图低位原因码（11）：目标 NED 在围栏外，保持点=进入点
+/// 或钳回边界内；不中止任务。
+constexpr uint32_t kReasonTargetOutsideFence = 11;
+/// S13a 机载受控下降位置意图低位原因码（12，2026-11-17 降落与估计器保护 P2）：
+/// 目标=Home 水平 + 相对高度 descend_target_ag_m，垂直速度由 max_speed_mps 限制。
+/// 设计稿写"types.h"，实际沿用本文件既有的低位原因码常量集中定义（7~11 均在
+/// 此），避免同一枚举分散两处；docs/数据接口文档.md §3.5 同步登记该码。
+constexpr uint32_t kReasonLandingDescent = 12;
+/// 估计器悬停自愈复核通过后的空中 Offboard 恢复保持意图低位原因码（13，2026-12-10）：
+/// 搭配 kControlIntentReasonRequestControl | kControlIntentReasonOffboardReentry，
+/// 仅在 PX4 处于 AUTO.LOITER(HOLD 4/3) 时预发悬停流以安全切回 Offboard(6/0) 执行 S12 返航。
+/// `height_mismatch_m == 0` 仅观测模式下，空中解锁态真气压 AGL 与 EKF 相对高度偏差告警阈值（m）。
+constexpr double kBaroMismatchObsThresholdM = 3.0;
+/// MAVLink 命令号/模式编码（状态机不引 MAVLink 头，与 Px4Link/工具同源）。
+constexpr uint16_t kMavCmdDoSetMode = 176;          // MAV_CMD_DO_SET_MODE
+constexpr uint16_t kMavCmdComponentArmDisarm = 400; // MAV_CMD_COMPONENT_ARM_DISARM
+constexpr float kMavModeFlagCustomModeEnabled = 1.0F;
+constexpr float kPx4MainModeOffboard = 6.0F;
+constexpr float kPx4SubModeOffboard = 0.0F;
+constexpr float kPx4MainModeAuto = 4.0F;
+/// 估计器保护统一让权模式（2026-11-25 重构裁决 D6）：PX4 `AUTO.LOITER`（HOLD 悬停，
+/// main=4, sub=3）。不吃遥控器油门杆、不要求 RC 在线，与飞控 `COM_OBL_RC_ACT=5`
+/// 同向对齐。
+constexpr float kPx4SubModeAutoLoiter = 3.0F;
+constexpr float kPx4SubModeAutoLand = 6.0F;
+/// 估计器降级时切 AUTO.LOITER(HOLD) 的基础重试上限：仅在入队失败或未确认切入 HOLD
+/// （COMMAND_ACK accepted 或模式快照 4/3）时按 `return_home.command_retry` 有限重试；
+/// 确认后立即停止发送。仅 L2 硬故障进入此处置；L1 可疑只记录告警，不发切模式命令。
+constexpr uint64_t kEstimatorModeMaxAttempts = 3;
+/// 降级冻结期间的存活摘要周期：冻结后日志会安静下来，现场需要能确认
+/// "机载还活着、仍在等飞手接管"，又不至于刷屏。
+constexpr uint64_t kEstimatorFreezeDiagIntervalMs = 10000;
+/// 65013 告警位 bit10：PX4 重启超时（`mission.reboot_timeout` 内飞控没回来）。
+/// 位 0~9 已被围栏/目标/执行器/伺服等占用，本项是 2026-11-17 P4b 新增。
+/// 仅机载侧在重启等待期间置位，回到 S2 后自然清除。
+constexpr uint32_t kWarningPx4RebootTimeout = 1U << 10U;
+// bit11~bit13 起飞前门禁告警位与关键传感器掩码统一定义于 preflight_gate.h。
+/// 65013 告警位 bit14（2026-11-19 P7'）：估计器降级已锁存。
+///
+/// 为什么必须报：P7' 起"两路高度缓慢分歧"走 ②' 级——**不切模式**（仍是 Offboard），
+/// 只是停发意图并做有界爬升。此时地面站上只看到"在线、悬停、控制权=0"，
+/// **看不出是估计器降级**，操作员会误判成飞机没收到指令。
+/// 只在本机已注入命令接口且 `estimator_degraded_` 锁存时置位（只读运行不置）。
+constexpr uint32_t kWarningEstimatorDegraded = 1U << 14U;
+constexpr uint8_t kPx4FlightMainModeOffboard = 6;
+constexpr uint8_t kPx4FlightSubModeOffboard = 0;
+constexpr uint8_t kPx4FlightMainModeAuto = 4;
+constexpr uint8_t kPx4FlightSubModeAutoLoiter = 3;
+constexpr uint8_t kPx4FlightSubModeAutoLand = 6;
+/// PX4 手动接管主模式（MANUAL=1 / ALTCTL=2 / POSCTL=3 / ACRO=5 / STABILIZED=7）：
+/// 飞手已切入手动模式时，L2 硬故障也不得再发切 HOLD 与飞手争控。
+bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
+    return main_mode == 1U || main_mode == 2U || main_mode == 3U ||
+           main_mode == 5U || main_mode == 7U;
+}
+/// 局部 NED 坐标系编码（types.h 文件头约定：3=局部NED）。
+constexpr uint8_t kFrameLocalNed = 3;
+/// S4 爬升：距目标高度小于该值即从速度型切回位置保持（末段收敛）。
+/// 与到达判据容差取较大者，避免切回位置时离目标仍太远。
+constexpr double kClimbHandoverMeters = 0.20;
+/// 弧度 → 度换算（视线角与视场半角比较统一用度，与配置项单位一致）。
+constexpr double kRadToDeg = 57.29577951308232;
+
+/// 返回当前进程单调时钟毫秒，用于内部Topic时间戳和新鲜度判断。
+uint64_t MonotonicMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now().time_since_epoch())
+            .count());
+}
+
+/// 异常/诊断日志节流规则：第1次与每满100次打印一次，避免周期线程刷屏。
+bool ShouldLogThrottled(uint64_t count) {
+    return count == 1 || count % 100 == 0;
+}
+
+/// 浮点内容比较：NaN 与 NaN 视为相等（高度无效时 pos_z_m 恒为 NaN，
+/// 不得因此被当成"内容变化"每拍立即重发）。
+bool FloatContentEqual(float a, float b) {
+    return a == b || (std::isnan(a) && std::isnan(b));
+}
+
+/// 任务状态枚举转中文可读名称，供状态转移日志定位。
+const char* MissionStateName(common::MissionState state) {
+    switch (state) {
+        case common::MissionState::kBoot:
+            return "BOOT";
+        case common::MissionState::kSelfCheck:
+            return "SELF_CHECK";
+        case common::MissionState::kReady:
+            return "READY";
+        case common::MissionState::kArming:
+            return "ARMING";
+        case common::MissionState::kTakeoff:
+            return "TAKEOFF";
+        case common::MissionState::kGpsApproach:
+            return "GPS_APPROACH";
+        case common::MissionState::kVisualHandover:
+            return "VISUAL_HANDOVER";
+        case common::MissionState::kVisualTracking:
+            return "VISUAL_TRACKING";
+        case common::MissionState::kObstacleHold:
+            return "OBSTACLE_HOLD";
+        case common::MissionState::kInterceptReady:
+            return "INTERCEPT_READY";
+        case common::MissionState::kInterceptExecuting:
+            return "INTERCEPT_EXECUTING";
+        case common::MissionState::kPostIntercept:
+            return "POST_INTERCEPT";
+        case common::MissionState::kReturnHome:
+            return "RETURN_HOME";
+        case common::MissionState::kLanding:
+            return "LANDING";
+        case common::MissionState::kDisarmed:
+            return "DISARMED";
+        case common::MissionState::kManualOverride:
+            return "MANUAL_OVERRIDE";
+        case common::MissionState::kFailsafe:
+            return "FAILSAFE";
+        case common::MissionState::kCount:
+            return "COUNT";
+    }
+    return "UNKNOWN";
+}
+
+/// 把任务状态映射为简洁阶段号，便于地面站还没有完整枚举表时显示。
+uint8_t TaskPhase(common::MissionState state) {
+    return static_cast<uint8_t>(state);
+}
+
+/// 配置节 → 判据阈值（**唯一转换点**）：`config::EstimatorGuardConfig` 只承载
+/// JSON 参数，`EstimatorGuardThresholds` 是判据模块的入参，两处字段一一对应。
+/// 放在这里而不是让判据模块依赖 config：`estimator_guard` 是纯函数模块，保持
+/// 只依赖 `common/types.h` 才能在任意上下文（含 13 条判据单测）复用。
+EstimatorGuardThresholds ToEstimatorThresholds(
+    const config::EstimatorGuardConfig& cfg) {
+    EstimatorGuardThresholds thresholds;
+    thresholds.z_jump_m = cfg.z_jump_m;
+    thresholds.z_jump_speed_margin_m = cfg.z_jump_speed_margin_m;
+    thresholds.xy_jump_m = cfg.xy_jump_m;
+    thresholds.xy_jump_speed_margin_m = cfg.xy_jump_speed_margin_m;
+    thresholds.height_mismatch_m = cfg.height_mismatch_m;
+    thresholds.radar_height_mismatch_m = cfg.radar_height_mismatch_m;
+    thresholds.height_mismatch_hold_ms =
+        static_cast<uint64_t>(cfg.height_mismatch_hold.count());
+    thresholds.local_position_stale_ms =
+        static_cast<uint64_t>(cfg.local_position_stale.count());
+    thresholds.bad_estimator_flag_mask = cfg.bad_estimator_flag_mask;
+    thresholds.required_estimator_flag_mask = cfg.required_estimator_flag_mask;
+    return thresholds;
+}
+
+}  // namespace
+
+/// MissionStateMachine的实际状态与线程实现，隐藏在PIMPL中保持头文件稳定。
+class MissionStateMachine::Impl final {
+public:
+    explicit Impl(const MissionStateMachineConfig& config)
+        : intent_valid_for_ms_(
+              static_cast<uint64_t>(config.intent_valid_for.count())),
+          handover_(config.handover),
+          visual_handover_(VisualHandoverConfig{
+              config.handover, config.visual_stale.count(),
+              config.distance_stale.count(),
+              static_cast<uint64_t>(config.intent_valid_for.count()),
+              config.tracking, config.visual_profile}),
+          actuator_config_(config.actuator),
+          interception_(config.interception),
+          return_home_(config.return_home),
+          return_home_guidance_(
+              config.return_home,
+              static_cast<uint64_t>(kDecisionPeriod.count())),
+          landing_(config.landing),
+          landing_supervisor_(config.landing, config.radar,
+                              config.return_home.command_retry),
+          estimator_guard_cfg_(config.estimator_guard),
+          estimator_recovery_(config.estimator_guard, config.radar,
+                              config.takeoff.bootstrap_lead,
+                              config.return_home.command_retry),
+          mission_(config.mission),
+          manual_command_router_(config.mission),
+          preflight_gate_(config.preflight_gate, config.radar),
+          radar_(config.radar),
+          fence_(config.fence),
+          fence_guard_(config.fence),
+          takeoff_(config.takeoff),
+          takeoff_supervisor_(config.takeoff),
+          battery_guard_(config.takeoff.battery_low_debounce),
+          approach_(config.approach),
+          approach_guidance_(ApproachGuidanceConfig{
+              config.approach, config.max_speed_mps, config.fence,
+              config.takeoff}),
+          expected_interceptor_type_(config.expected_interceptor_type),
+          test_hooks_enabled_(config.test_hooks_enabled) {
+        // 执行器配置构造期兜底校验：single_pwm 实现最终以
+        // `params[net_channel-1]` 索引固定 7 元素数组，程序化构造的越界
+        // channel（如 8）即 UB。配置加载期（`LoadAppConfig`）已校验，此处
+        // 对程序化构造 fail-fast，先例见 FlightController 构造期 period 防御。
+        config.actuator.Validate();
+        // 拦截入口与返航配置构造期兜底（程序化构造非法值 fail-fast）。
+        config.interception.Validate();
+        config.return_home.Validate();
+        // 降落两段配置构造期兜底（landing 节，2026-11-17 P2）：交段高度/降速/
+        // 低速档/容差/超时关系非法时直接抛异常，不允许带病进入自动降落。
+        config.landing.Validate();
+        // 估计器降级判据阈值构造期兜底（estimator_guard 节，2026-11-17 P3）：
+        // 阈值错了就是漏报或误报，程序化构造的非法值一律 fail-fast。
+        config.estimator_guard.Validate();
+        // 重置动作配置兜底（mission 节，2026-11-17 P4b）：超时/重试次数/最小间隔
+        // 非法时直接抛异常，不允许带病重启飞控。
+        config.mission.Validate();
+        // 起飞前门禁配置兜底（preflight_gate 节，2026-11-18 H 项）：这些值直接
+        // 决定"能不能起飞"，写错一个数量级就是恒拒绝或恒放行，必须 fail-fast。
+        config.preflight_gate.Validate();
+        // 雷达配置兜底（radar 节，2026-11-18 P5）：质量门槛/时效/两开关的组合
+        // 非法时 fail-fast——它决定"用哪个高度下降"，写错就是降错高度。
+        config.radar.Validate();
+        // 自动起飞时序配置构造期兜底（takeoff 节，2026-10-22）：
+        // 高度/爬升率/各超时关系非法时直接抛异常，不允许带病起飞。
+        config.takeoff.Validate();
+        // 接近段相位策略兜底（approach 节，2026-11-02）。
+        config.approach.Validate();
+        if (config.interception.enabled && !config.return_home.enabled) {
+            throw std::invalid_argument(
+                "interception.enabled=true 时 return_home.enabled 必须为 true"
+                "（发射后必须有返航收口）");
+        }
+        SPDLOG_INFO(
+            "任务状态机创建: intent_valid_for_ms={} "
+            "handover(enter_s6_lock_frames={} exit_lost_frames={} timeout_ms={} "
+            "fow_margin_deg={:.1f} innovation_gate_m={:.1f}) "
+            "fov_half(L={:.2f}/R={:.2f} U={:.2f}/D={:.2f}deg) servo_profile={} servo={:.1f}Hz",
+            intent_valid_for_ms_, handover_.enter_s6_lock_frames,
+            handover_.exit_lost_frames, handover_.timeout.count(),
+            handover_.fow_margin_deg, handover_.innovation_gate_m,
+            visual_handover_.FowHalfLeftDeg(),
+            visual_handover_.FowHalfRightDeg(),
+            visual_handover_.FowHalfUpDeg(),
+            visual_handover_.FowHalfDownDeg(),
+            control::VisualProfileName(visual_handover_.VisualProfile()),
+            config.tracking.control.frequency_hz);
+        // 降落两段（2026-11-25 重构）：启动日志打印生效参数。
+        SPDLOG_INFO(
+            "降落两段配置: {}（descend_target={:.2f}m 主降速={:.2f}m/s "
+            "低速档={:.2f}m/s@<={:.1f}m 交段容差={:.2f}m/垂速{:.2f}m/s/"
+            "水平{:.2f}m 保持={}ms 超时={}ms，S13b 不主动发 DISARM）",
+            landing_.enabled
+                ? "启用（S13a 机载下降 → S13b 交 PX4 AUTO.LAND）"
+                : "关闭（回滚开关 landing.enabled=false：S13 直接 AUTO.LAND）",
+            landing_.descend_target_ag_m, landing_.descend_speed_mps,
+            landing_.descend_slow_speed_mps, landing_.descend_slow_zone_m,
+            landing_.handover_alt_tolerance_m, landing_.handover_vz_mps,
+            landing_.handover_horizontal_m, landing_.handover_hold.count(),
+            landing_.descent_timeout.count());
+        // 估计器观测配置（2026-12-23 分层架构重构：已下线主动抢控切 HOLD 与任务冻结）：
+        std::string baro_guard_desc;
+        if (estimator_recovery_.Thresholds().height_mismatch_m > 0.0) {
+            char buf[64] = {};
+            std::snprintf(buf, sizeof(buf), "真气压不一致>%.2fm@%llums",
+                          estimator_recovery_.Thresholds().height_mismatch_m,
+                          static_cast<unsigned long long>(
+                              estimator_recovery_.Thresholds().height_mismatch_hold_ms));
+            baro_guard_desc = buf;
+        } else {
+            baro_guard_desc = "真气压不一致=仅观测（0）";
+        }
+        SPDLOG_INFO(
+            "估计器保护配置: {}（z跳变>{:.2f}m xy跳变>{:.2f}m "
+            "雷达不一致>{:.2f}m@Home{:.0f}m内 {} 局部位置超时>{}ms "
+            "故障位掩码=0x{:x} 必选可用位掩码=0x{:x}）",
+            estimator_recovery_.Enabled()
+                ? "纯观测（已下线主动切HOLD与任务冻结，仅记录观测日志，交由PX4底层保护）"
+                : "关闭（estimator_guard.enabled=false，分层架构默认不干预底层）",
+            estimator_recovery_.Thresholds().z_jump_m,
+            estimator_recovery_.Thresholds().xy_jump_m,
+            estimator_recovery_.Thresholds().radar_height_mismatch_m,
+            estimator_guard_cfg_.radar_compare_near_home_m,
+            baro_guard_desc,
+            estimator_recovery_.Thresholds().local_position_stale_ms,
+            estimator_recovery_.Thresholds().bad_estimator_flag_mask,
+            estimator_recovery_.Thresholds().required_estimator_flag_mask);
+        // 重置动作（2026-11-17 P4b）：把"重置会不会重启飞控"在启动日志里说清楚——
+        // 现场按重置按钮前必须先知道飞控要断 20~30 s。
+        SPDLOG_INFO(
+            "重置动作配置: {}（超时={}ms 246重发={}次 最小间隔={}ms）",
+            mission_.reset_reboot_px4
+                ? "清状态 + 重启 PX4（发 246 param1=1，S1 等飞控回来）"
+                : "回滚：只清状态不重启（reset_reboot_px4=false，直接回 S2）",
+            mission_.reboot_timeout.count(), mission_.reboot_retry,
+            mission_.reboot_min_interval.count());
+        // 起飞前门禁（2026-11-18 H 项）：地面这一层的判据与阈值也印出来，
+        // 现场排"为什么拒绝起飞/为什么只告警"时不必翻 config.json。
+        SPDLOG_INFO(
+            "起飞前门禁: 传感器健康={}（hold={}ms，关键位=陀螺|加速度计|磁罗盘|AHRS）"
+            " 振动告警={:.1f}m/s² 阻断={:.1f}m/s²（0=只告警不阻断） hold={}ms",
+            preflight_gate_.Config().require_sensor_health ? "启用" : "关闭",
+            preflight_gate_.Config().sensor_health_hold.count(),
+            preflight_gate_.Config().vibration_warn_mps2,
+            preflight_gate_.Config().vibration_block_mps2,
+            preflight_gate_.Config().vibration_hold.count());
+        // 雷达（2026-11-18 P5）：把"高度源到底用不用雷达、要不要拿它卡起飞"说清楚。
+        // 硬件未到位时 enabled=false，本行只是复述配置，不改变任何行为。
+        SPDLOG_INFO(
+            "测距雷达: {}（高度源={} signal_quality门槛={}（0=不判） 时效>{}ms "
+            "预检门禁={}）",
+            radar_.enabled ? "启用（高度出口优先用雷达 AGL）"
+                           : "关闭（回滚开关 radar.enabled=false：只剩 EKF）",
+            radar_.enabled ? "雷达AGL → EKF差分（裸气压仅交叉校验/诊断）"
+                           : "只用 EKF差分（气压只做交叉校验）",
+            static_cast<int>(radar_.min_signal_quality), radar_.stale.count(),
+            radar_.preflight_required ? "硬判（受理 65014 前要求雷达在报数）"
+                                      : "关（不拿雷达卡起飞）");
+    }
+
+    ~Impl() {
+        Stop();
+        SPDLOG_INFO("任务状态机销毁");
+    }
+
+    /// 启动状态机工作线程。输入Topic必须已绑定，避免运行期出现空订阅。
+    bool Start() {
+        if (running_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (manual_stepping_) {
+            RecordError("任务状态机已处于无线程单步测试模式，禁止同时 Start()");
+            return false;
+        }
+        const uint64_t now_ms = NowMs();
+        if (!InitializeSubscriptionsAndState(now_ms)) {
+            return false;
+        }
+        running_.store(true, std::memory_order_release);
+        worker_ = std::thread([this] { WorkerLoop(); });
+        SPDLOG_INFO("任务状态机启动");
+        return true;
+    }
+
+    /// 无线程单步测试启动：复用同一初始化路径但不启动工作线程（需 test_hooks_enabled=true）。
+    bool StartManualForTest(uint64_t initial_now_ms) {
+        if (!test_hooks_enabled_) {
+            RecordError(
+                "未启用测试钩子（MissionStateMachineConfig::test_hooks_enabled=false）："
+                "拒绝启动无线程单步模式");
+            return false;
+        }
+        if (running_.load(std::memory_order_acquire) || manual_stepping_) {
+            return true;
+        }
+        manual_stepping_ = true;
+        step_clock_ms_ = initial_now_ms;
+        if (!InitializeSubscriptionsAndState(initial_now_ms)) {
+            manual_stepping_ = false;
+            return false;
+        }
+        TransitionTo(common::MissionState::kSelfCheck, "初始化完成");
+        return true;
+    }
+
+    /// 注入自定义单调时钟（需 test_hooks_enabled=true，运行前调用）。
+    void SetClockForTest(MissionStateMachine::ClockSource clock) {
+        if (!test_hooks_enabled_) {
+            RecordError(
+                "未启用测试钩子（MissionStateMachineConfig::test_hooks_enabled=false）："
+                "拒绝注入时钟");
+            return;
+        }
+        if (running_.load(std::memory_order_acquire) || manual_stepping_) {
+            RecordError("运行中禁止修改时钟源");
+            return;
+        }
+        clock_source_ = std::move(clock);
+    }
+
+    /// 无线程单步推进一拍（DrainInputs + Evaluate，所有内部时钟读数同步为 now_ms）。
+    void StepOnceForTest(uint64_t now_ms) {
+        if (!test_hooks_enabled_ || !manual_stepping_ ||
+            running_.load(std::memory_order_acquire)) {
+            RecordError("StepOnceForTest 仅允许在 StartManualForTest 模式下调用");
+            return;
+        }
+        step_clock_ms_ = now_ms;
+        DrainInputs();
+        Evaluate(now_ms);
+    }
+
+    /// 启动与无线程单步测试共用的订阅绑定、围栏装载与架次复位逻辑。
+    bool InitializeSubscriptionsAndState(uint64_t now_ms) {
+        if (ground_target_topic_ == nullptr || flight_topic_ == nullptr ||
+            health_topic_ == nullptr) {
+            RecordError("任务状态机启动失败: 输入Topic未绑定");
+            return false;
+        }
+
+        // 估计/视觉/测距三个输入是一组：部分绑定视为装配错误，按未绑定处理
+        // （保持影子行为），避免 S5 意图只依据部分观测链。
+        const bool any_estimation_bound = estimated_topic_ != nullptr ||
+                                          visual_status_topic_ != nullptr ||
+                                          distance_topic_ != nullptr;
+        const bool all_estimation_bound = estimated_topic_ != nullptr &&
+                                          visual_status_topic_ != nullptr &&
+                                          distance_topic_ != nullptr;
+        if (any_estimation_bound && !all_estimation_bound) {
+            RecordError("估计/视觉/测距输入必须三者同时绑定；本次按未绑定处理（保持影子）");
+        }
+        // 交接判据的创新门限需要估计器诊断接口（LastVisualInnovationM）。
+        // 未注入时 S5 位置意图照常发布，但交接不放行（保持 GPS_APPROACH）：
+        // 无法核验"视觉锁定与卡尔曼航迹是否同一目标"就不允许切进视觉末段。
+        if (all_estimation_bound && estimator_diagnostics_ == nullptr) {
+            RecordError(
+                "未注入估计器诊断接口：交接判据不评估，保持GPS_APPROACH（防错锁伪目标）");
+        }
+
+        try {
+            ground_target_subscription_ = ground_target_topic_->Subscribe(4);
+            flight_subscription_ = flight_topic_->Subscribe(2);
+            health_subscription_ = health_topic_->Subscribe(2);
+            // 任务分配输入可选：未绑定时不订阅（保持既有影子行为，
+            // 不影响任何既有测试/装配）。
+            if (assignment_topic_ != nullptr) {
+                assignment_subscription_ = assignment_topic_->Subscribe(4);
+            }
+            // 围栏区域输入可选：未绑定时只用启动缓存（config/zone.json）。
+            if (fence_topic_ != nullptr) {
+                fence_subscription_ = fence_topic_->Subscribe(2);
+            }
+            // 地面站任务指令输入可选：未绑定时不处理 65020。
+            if (mission_command_topic_ != nullptr) {
+                mission_command_subscription_ = mission_command_topic_->Subscribe(2);
+            }
+            if (all_estimation_bound) {
+                estimated_subscription_ = estimated_topic_->Subscribe(2);
+                visual_status_subscription_ = visual_status_topic_->Subscribe(2);
+                // 容量 8：同一节拍内可能连续发布多框/多帧测距，避免后续 valid=false 挤掉有效测距。
+                distance_subscription_ = distance_topic_->Subscribe(8);
+                estimation_inputs_active_ = true;
+            }
+        } catch (const std::exception& error) {
+            RecordError(std::string("任务状态机订阅输入失败: ") + error.what());
+            return false;
+        }
+
+        // 围栏区域缓存装载（委托独立模块 FenceGuard）。
+        fence_guard_.LoadCachedZone();
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            state_ = common::MissionState::kBoot;
+            state_entered_ms_ = now_ms;
+            transition_count_ = 0;
+            active_warning_bits_ = 0;
+        }
+        // 单次任务状态复位（per-sortie）：启动与 65020「重置任务状态」指令共用
+        // 同一份清单，避免两处漂移（只清一半锁存会导致重置后仍拒绝分配）。
+        ResetSortieState();
+        manual_command_router_.ResetForStart();
+        PublishStatus(now_ms);
+        return true;
+    }
+
+    /// 单次任务（per-sortie）状态复位：启动时与 65020「重置任务状态」指令共用
+    /// 同一份清单，避免两处漂移（只清一半锁存会导致重置后仍拒绝分配）。
+    /// 不动状态机当前状态与启动专属计数（transition_count_ 等），也不碰任何
+    /// 遥测链路；调用方负责随后迁移状态并发布状态快照。
+    void ResetSortieState() {
+        // 若上一轮仍在发布控制意图，重置时立即单次撤控，避免控制器继续持有旧意图。
+        PublishRevokeControlIntent(NowMs(), "任务重置撤控");
+        // 控制权记录随本轮任务一起清空（2026-11-18）：否则重置后 `intent_valid_for`
+        // 窗口内 `control_authority` 还可能短暂报 1，地面站会看到"刚重置就在控"。
+        last_intent_publish_ms_ = 0;
+        last_intent_control_source_ = 0;
+        control_intent_active_ = false;
+        // 交接层迟滞计数与去重记忆统一复位，新一轮任务不得沿用旧帧计数。
+        ResetHandoverHysteresis();
+        visual_handover_.ResetSortie();
+        // 任务故障标志复位：不得沿用上一轮 S16 记忆（执行器本体若已处于终态
+        // 故障仍由执行器自身拒绝动作，需人工/维护处置）。
+        // 注意：65020 重置指令在 mission_faulted_=true 时直接拒绝，所以这条
+        // 复位实际只对启动路径生效（S16 仍需人工处置后重启）。
+        mission_faulted_ = false;
+        // 任务分配状态复位：一次上电一次空中任务的语义原以 Start 为界，现在也
+        // 以「重置」为界——重置后重新允许分配，分配历史与原点不得沿用上一轮。
+        assignment_tracker_ = MissionAssignmentTracker{};
+        latest_assignment_.reset();
+        accepted_assignment_.reset();
+        assignment_receive_count_ = 0;
+        assignment_reject_count_ = 0;
+        assignment_duplicate_count_ = 0;
+        // 自动起飞时序复位（Task 5，委托 TakeoffSupervisor）：重新允许调度。
+        takeoff_supervisor_.Reset();
+        takeoff_unavailable_latched_ = false;
+        // 返航制导与起飞原点锚定统一复位（委托 ReturnHomeGuidance）。
+        return_home_guidance_.Reset();
+        return_px4_takeover_ = false;
+        // 电池守卫复位（Task 8）：中止锁存与防抖计时清空。
+        battery_guard_.Reset();
+        // 目标等待/丢失看门狗与地面站取消（Task 10）复位。
+        mission_abort_latched_ = false;
+        // 围栏越界中止锁存与高度带迟滞复位（委托 FenceGuard）。
+        fence_guard_.ResetSortie();
+        approach_guidance_.ResetSortie();
+        last_cancel_action_ms_.reset();
+        // 拦截后返航段状态复位：不得沿用上一轮发射/返航记忆。
+        interception_fired_ = false;
+        airborne_offboard_observed_ = false;
+        landing_supervisor_.Reset();
+        mission_end_logged_ = false;
+        // 估计器保护与悬停自愈协调器统一复位（委托 EstimatorRecovery）。
+        estimator_recovery_.Reset();
+        // 65020 延迟终态回执与 PX4 246 重启等待状态统一复位（委托 ManualCommandRouter）。
+        manual_command_router_.ResetSortie();
+        // 起飞前门禁（H 项 / P5 雷达门禁）：锁存与计时统一按任务复位。
+        preflight_gate_.Reset();
+    }
+
+    /// 释放全部输入订阅（调用方保证无工作线程访问这些订阅）。
+    void ResetSubscriptions() {
+        ground_target_subscription_.Reset();
+        flight_subscription_.Reset();
+        health_subscription_.Reset();
+        assignment_subscription_.Reset();
+        fence_subscription_.Reset();
+        mission_command_subscription_.Reset();
+        estimated_subscription_.Reset();
+        visual_status_subscription_.Reset();
+        distance_subscription_.Reset();
+    }
+
+    /// 停止工作线程并释放订阅。幂等，不关闭输出Topic，便于主程序按统一顺序停机。
+    /// 顺序固定为：先置停并唤醒工作线程 → join 等其退出 → 再释放订阅与清测试单步标志，
+    /// 避免主线程与工作线程并发读写订阅对象/`manual_stepping_`（TSan 数据竞争）。
+    void Stop() {
+        const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
+        if (!was_running && !manual_stepping_) {
+            return;
+        }
+        if (was_running) {
+            test_hook_cv_.notify_all();
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+        }
+        manual_stepping_ = false;
+        ResetSubscriptions();
+        if (was_running) {
+            SPDLOG_INFO("任务状态机停止");
+        }
+    }
+
+    bool IsRunning() const { return running_.load(std::memory_order_acquire); }
+
+    /// PX4 重启等待是否进行中（线程安全读取；供外层转发与测试/SITL 断言）。
+    bool Px4RebootPending() const {
+        return manual_command_router_.Px4RebootPending();
+    }
+
+    /// 最近一拍 S7 距离通道 PID 三项分解（2026-12-04；整定/排查用）。
+    /// 只有 S7 决策线程写，外部在整定装置里按 20Hz 读，属"最新值诊断"，
+    /// 与 Topic 快照同样不做严格同步。
+    const control::PidTerms& LastVisualDistancePidTerms() const {
+        return visual_handover_.LastVisualDistanceTerms();
+    }
+
+    /// 估计器降级是否已锁存（线程安全读取；供外层转发与测试/SITL 断言）。
+    /// 只有"判据命中 + 已注入命令接口"才为 true：只读运行只告警不冻结，恒为 false。
+    bool EstimatorDegraded() const {
+        return estimator_recovery_.Degraded();
+    }
+
+    /// 当前锁存的估计器保护级别（线程安全读取；测试/SITL 断言）。
+    EstimatorSeverity EstimatorGuardSeverity() const {
+        return estimator_recovery_.Severity();
+    }
+
+    /// 绑定输入Topic。必须在Start前调用；运行中重新绑定会破坏订阅一致性，因此拒绝。
+    void SetInputs(common::Topic<common::GroundStationTarget>& ground_target,
+                   common::Topic<common::FlightStateSnapshot>& flight,
+                   common::Topic<common::HealthStatus>& health) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许重新绑定输入Topic");
+            return;
+        }
+        ground_target_topic_ = &ground_target;
+        flight_topic_ = &flight;
+        health_topic_ = &health;
+    }
+
+    /// 绑定估计/视觉/测距输入（三者一组）。必须在Start前调用；未绑定时
+    /// GPS_APPROACH 不出控制意图，保持影子行为。
+    void SetEstimationInputs(common::Topic<common::TargetState>& estimated,
+                             common::Topic<common::VisualTargetStatus>& visual_status,
+                             common::Topic<common::StereoTargetDistance>& distance) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许重新绑定估计输入Topic");
+            return;
+        }
+        estimated_topic_ = &estimated;
+        visual_status_topic_ = &visual_status;
+        distance_topic_ = &distance;
+    }
+
+    /// 注入 PX4 命令窄接口。仅 enable_control=true 装配期调用；当前阶段只持有，
+    /// 供后续 ARM/执行机构命令使用，不参与意图发布判定。
+    void SetCommandSender(communication::IPx4CommandSender* sender) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许注入 PX4 命令接口");
+            return;
+        }
+        command_sender_ = sender;
+        intercept_device_.reset();
+        if (sender != nullptr) {
+            intercept_device_ = CreateInterceptionDevice(actuator_config_, sender);
+        }
+        SPDLOG_INFO("任务状态机 PX4 命令接口已注入: sender={} device_type={}",
+                    static_cast<const void*>(sender),
+                    intercept_device_ ? intercept_device_->Type() : "disabled");
+    }
+
+    /// 绑定任务分配输入 Topic（65014）。必须在 Start 前调用；未绑定时
+    /// 不订阅、不处理分配，既有影子行为保持不变。
+    void SetAssignmentInput(common::Topic<common::MissionAssignment>& assignment) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许重新绑定任务分配输入Topic");
+            return;
+        }
+        assignment_topic_ = &assignment;
+    }
+
+    /// 绑定围栏区域输入 Topic（65018）。必须在 Start 前调用；未绑定时只用
+    /// 启动缓存（config/zone.json）。
+    void SetFenceInput(common::Topic<common::FenceZone>& zone) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许重新绑定围栏区域输入Topic");
+            return;
+        }
+        fence_topic_ = &zone;
+        SPDLOG_INFO("任务状态机围栏区域输入已绑定: enabled={} cache={}",
+                    fence_.enabled, fence_.zone_cache_path);
+    }
+
+    /// 绑定地面站任务指令输入 Topic（65020）。必须在 Start 前调用；未绑定时
+    /// 不处理任何任务指令。
+    void SetMissionCommandInput(common::Topic<common::MissionCommand>& command) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许重新绑定任务指令输入Topic");
+            return;
+        }
+        mission_command_topic_ = &command;
+        SPDLOG_INFO("任务状态机任务指令输入已绑定（65020 返航/重置/关机/重启）");
+    }
+
+    /// 注入机载生命周期回调（65020 type=3 整机关机 / type=4 重启机载程序）。
+    /// 必须在 Start 前调用；未注入时拒绝受理对应指令，避免假受理。
+    void SetHostLifecycleCallback(
+        MissionStateMachine::HostLifecycleCallback callback) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许修改机载生命周期回调");
+            return;
+        }
+        host_lifecycle_callback_ = std::move(callback);
+        SPDLOG_INFO("任务状态机机载生命周期回调已注入: bound={}",
+                    static_cast<bool>(host_lifecycle_callback_));
+    }
+
+    common::HostLifecycleAction PendingHostLifecycleAction() const {
+        return manual_command_router_.PendingHostLifecycleAction();
+    }
+
+    /// 围栏多边形只读快照（FlightController 位置意图钳制用；线程安全）。
+    common::FencePolygonNed LatestFencePolygon() const {
+        return fence_guard_.LatestPolygon();
+    }
+
+    /// 注入目标估计器诊断接口（交接创新门限的数据来源）。必须在Start前调用；
+    /// 未注入时交接判据不评估（保持影子 S5 行为）。
+    void SetEstimationDiagnostics(const perception::ITargetEstimator* estimator) {
+        if (running_.load(std::memory_order_acquire)) {
+            RecordError("任务状态机运行中不允许注入估计器诊断接口");
+            return;
+        }
+        estimator_diagnostics_ = estimator;
+        SPDLOG_INFO("任务状态机估计器诊断接口已注入: estimator={}",
+                    static_cast<const void*>(estimator));
+    }
+
+    common::Topic<common::ControlIntent>& IntentOutput() { return intent_output_; }
+    common::Topic<common::MissionStatus>& StatusOutput() { return status_output_; }
+    common::Topic<common::MissionAssignmentAck>& AssignmentAckOutput() {
+        return assignment_ack_output_;
+    }
+    common::Topic<common::FenceStatus>& FenceStatusOutput() {
+        return fence_status_output_;
+    }
+
+    // 65022 区域回读输出（地面站比对本地定义与机载实况）。
+    common::Topic<common::FenceZone>& FenceZoneReportOutput() {
+        return fence_zone_report_output_;
+    }
+    common::Topic<common::MissionCommandAck>& MissionCommandAckOutput() {
+        return mission_command_ack_output_;
+    }
+
+    /// 测试入口：强制提交一次状态迁移（与生产路径共用 TransitionTo 统一挂点；
+    /// 进入/离开动作由决策线程在 Evaluate 末段评估）。
+    /// 门控：`test_hooks_enabled=false`（默认，生产装配语义）时拒绝并记 ERROR——
+    /// 强推到拦截状态会在 enable_control=true 装配下发出不可逆的捕网触发命令。
+    void ForceStateForTest(common::MissionState state) {
+        if (!test_hooks_enabled_) {
+            RecordError(
+                "未启用测试钩子（MissionStateMachineConfig::test_hooks_enabled=false）："
+                "拒绝强制状态迁移");
+            return;
+        }
+        // 后台工作线程运行时必须把迁移投递到决策线程执行并同步等待（见
+        // RunOnWorkerForTest）：测试线程直接调 TransitionTo/PublishStatus 会与
+        // 决策线程的 Evaluate 并发读写状态机成员（TSan 数据竞争）。
+        RunOnWorkerForTest([this, state] {
+            TransitionTo(state, "测试入口强制迁移");
+        });
+    }
+
+    void SeedAcceptedAssignmentForTest(
+        const common::MissionAssignment& assignment) {
+        if (!test_hooks_enabled_) {
+            RecordError(
+                "未启用测试钩子（MissionStateMachineConfig::test_hooks_enabled=false）："
+                "拒绝预置任务分配");
+            return;
+        }
+        // 与 ForceStateForTest 同理：预置分配会改写 assignment_tracker_ /
+        // 返航原点等决策线程独占状态，后台线程运行时统一交给决策线程执行。
+        RunOnWorkerForTest([this, assignment] {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!assignment_tracker_.Accept(assignment, NowMs())) {
+                RecordError("预置任务分配被 tracker 拒绝（已存在有效分配）");
+                return;
+            }
+            assignment_tracker_.RememberResult(
+                assignment.assignment_id,
+                common::MissionAssignmentResult::kAccepted,
+                common::MissionAssignmentReason::kNone);
+            accepted_assignment_ = assignment;
+            if (latest_flight_.has_value()) {
+                const auto& flight = *latest_flight_;
+                assignment_tracker_.BeginTakeoff(flight.local_x_m, flight.local_y_m,
+                                                flight.local_z_m, NowMs());
+                RememberTakeoffOrigin(flight);
+            }
+            SPDLOG_INFO("测试钩子：已预置任务分配 id={} target={}（仅用于验证 65015 链路）",
+                        assignment.assignment_id, assignment.target_id);
+        });
+    }
+
+    common::MissionState CurrentState() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return state_;
+    }
+
+    uint64_t TransitionCount() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return transition_count_;
+    }
+
+    uint64_t ErrorCount() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return error_count_;
+    }
+
+private:
+    /// 测试钩子投递到决策线程执行的动作（按投递序号回执，供调用方同步等待）。
+    struct PendingTestTask {
+        uint64_t sequence = 0;
+        std::function<void()> action;
+    };
+
+    /// 把测试钩子动作投递到决策线程并同步等待其执行完毕：
+    /// - 后台工作线程运行中：入队并唤醒决策线程，阻塞到该任务执行完（保持
+    ///   ForceStateForTest 等钩子"返回即已生效"的同步语义）；
+    /// - 无线程单步模式（StartManualForTest）或尚未启动：当前线程直接执行；
+    /// - 在决策线程自身调用（防御）：直接执行，避免自锁。
+    /// 目的：所有会改写状态机成员进行状态发布（PublishStatus/FenceGuard 等）
+    /// 的测试钩子与 Evaluate/WorkerLoop 串行执行在同一决策线程上，消除测试
+    /// 线程与决策线程之间的数据竞争。
+    void RunOnWorkerForTest(std::function<void()> action) {
+        if (!running_.load(std::memory_order_acquire) || manual_stepping_ ||
+            std::this_thread::get_id() == worker_.get_id()) {
+            action();
+            return;
+        }
+        std::unique_lock<std::mutex> lock(test_hook_mutex_);
+        PendingTestTask task;
+        task.sequence = ++test_hook_request_seq_;
+        task.action = std::move(action);
+        const uint64_t sequence = task.sequence;
+        pending_test_tasks_.push_back(std::move(task));
+        lock.unlock();
+        test_hook_cv_.notify_all();
+        lock.lock();
+        test_hook_done_cv_.wait(lock, [this, sequence] {
+            return test_hook_applied_seq_ >= sequence ||
+                   !running_.load(std::memory_order_acquire);
+        });
+    }
+
+    /// 决策线程消费测试钩子任务队列并执行（WorkerLoop 每轮开头调用）。
+    void ApplyPendingTestTasks() {
+        std::vector<PendingTestTask> tasks;
+        {
+            std::lock_guard<std::mutex> lock(test_hook_mutex_);
+            tasks.swap(pending_test_tasks_);
+        }
+        for (auto& task : tasks) {
+            task.action();
+            {
+                std::lock_guard<std::mutex> lock(test_hook_mutex_);
+                if (task.sequence > test_hook_applied_seq_) {
+                    test_hook_applied_seq_ = task.sequence;
+                }
+            }
+            test_hook_done_cv_.notify_all();
+        }
+    }
+
+    /// 当前单调时间戳（ms）：无线程单步测试返回步进时钟，否则优先自定义时钟，默认 steady_clock。
+    uint64_t NowMs() const {
+        if (manual_stepping_) {
+            return step_clock_ms_;
+        }
+        if (clock_source_) {
+            return clock_source_();
+        }
+        return MonotonicMs();
+    }
+
+    /// 状态机主循环：先进入SELF_CHECK，再按周期抽取最新输入并执行影子状态推进。
+    // 工作线程启动后先离开 BOOT 进入 SELF_CHECK；随后每个周期使用最新输入做一次决策。
+    void WorkerLoop() {
+        TransitionTo(common::MissionState::kSelfCheck, "初始化完成");
+        while (running_.load(std::memory_order_acquire)) {
+            // 测试钩子任务（ForceStateForTest / SeedAcceptedAssignmentForTest）
+            // 统一在决策线程执行，与 Evaluate 共用同一线程串行访问状态机成员。
+            ApplyPendingTestTasks();
+            DrainInputs();
+            Evaluate(NowMs());
+            std::unique_lock<std::mutex> lock(test_hook_mutex_);
+            test_hook_cv_.wait_for(lock, kDecisionPeriod, [this] {
+                return !pending_test_tasks_.empty() ||
+                       !running_.load(std::memory_order_acquire);
+            });
+        }
+        // 退出前兜底消费尚未执行的测试任务，唤醒等待中的调用方，避免永久阻塞。
+        ApplyPendingTestTasks();
+    }
+
+    /// 抽干各输入队列，只保留最新快照。状态判断必须基于同一周期的不可变快照。
+    // 每个决策周期先抽干输入队列，只保留最新快照，避免旧目标或旧飞行状态积压。
+    void DrainInputs() {
+        while (auto message = ground_target_subscription_.TryTake()) {
+            latest_ground_target_ = **message;
+            const uint64_t count = ++target_receive_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_INFO("状态机收到地面站目标: boot={} seq={} target_id={} valid_for_ms={} age_ms={} count={}",
+                            latest_ground_target_->ground_station_boot_id,
+                            latest_ground_target_->update_seq,
+                            latest_ground_target_->target_id,
+                            latest_ground_target_->header.valid_for_ms,
+                            latest_ground_target_->transport_age_ms, count);
+            }
+        }
+        while (auto message = flight_subscription_.TryTake()) {
+            latest_flight_ = **message;
+        }
+        while (auto message = health_subscription_.TryTake()) {
+            latest_health_ = **message;
+        }
+        while (auto message = estimated_subscription_.TryTake()) {
+            latest_estimated_ = **message;
+        }
+        while (auto message = visual_status_subscription_.TryTake()) {
+            visual_handover_.OnVisualStatus(**message);
+        }
+        while (auto message = distance_subscription_.TryTake()) {
+            visual_handover_.OnStereoDistance(**message);
+        }
+        // 任务分配（65014）：队列里只保留最新一条，由 EvaluateAssignmentEntry
+        // 在 S2 处理一次后清空（每条消息只回一条 65015，不按决策周期重发）。
+        while (auto message = assignment_subscription_.TryTake()) {
+            latest_assignment_ = **message;
+            const uint64_t count = ++assignment_receive_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_INFO("状态机收到任务分配: assignment_id={} target_id={} "
+                            "type={} flags=0x{:02x} valid_for_ms={} count={}",
+                            latest_assignment_->assignment_id,
+                            latest_assignment_->target_id,
+                            latest_assignment_->interceptor_type,
+                            latest_assignment_->flags,
+                            latest_assignment_->valid_for_ms, count);
+            }
+        }
+        // 围栏区域（65018，2026-10-29）：只保留最新一条，内容变化即时落盘
+        // 缓存并重建 NED 多边形（区域是"共享快照"，不做逐条回执）。
+        while (auto message = fence_subscription_.TryTake()) {
+            ApplyFenceZone(**message);
+        }
+        // 地面站任务指令（65020，2026-10-29）：只保留最新一条，由
+        // EvaluateMissionCommand 处理一次并回 65021（每条指令一条回执）。
+        while (auto message = mission_command_subscription_.TryTake()) {
+            latest_mission_command_ = **message;
+        }
+    }
+
+    /// 根据当前状态、飞行快照和目标新鲜度推进影子状态，并周期发布MissionStatus。
+    // 影子决策：SELF_CHECK 等待导航就绪，READY 等待新鲜目标，GPS_APPROACH 只做告警维护。
+    // 这里刻意不生成控制意图，真实 ARM/TAKEOFF/导航流程需经过后续安全门禁。
+    void Evaluate(uint64_t now_ms) {
+        // PX4 重启等待（2026-11-17 P4b，设计 §6.3）：处置期间本机**不发任何控制
+        // 意图与命令**（246 重发除外），也不推进任何任务逻辑；只维护 65013 与
+        // 等待判据。放在最前面：飞控正在重启时，任何 setpoint 都可能被正在初始化的
+        // PX4 当成有效输入（COM_OF_LOSS/Offboard 兜底语义此时不可预测）。
+        if (manual_command_router_.Px4RebootPending()) {
+            EvaluatePx4RebootWait(now_ms);
+            // 重启期间仍然逐条回 65021（否则地面站会以为丢包而狂重发）：此时
+            // 重置类指令走"已在 S1 → kCompleted"，返航类走"未起飞 → kNotAirborne"，
+            // 都不会发出任何命令。
+            EvaluateMissionCommand(now_ms);
+            uint32_t reboot_warnings = 0;
+            if (manual_command_router_.Px4RebootTimeoutActive()) {
+                reboot_warnings |= kWarningPx4RebootTimeout;
+            }
+            if (!HasNavigationForGps()) {
+                reboot_warnings |= kWarningNavigationUnavailable;
+            }
+            SetWarnings(reboot_warnings);
+            if (now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+                PublishStatus(now_ms);
+            }
+            return;
+        }
+        // 估计器降级判据（2026-11-17 P3，设计 §5）：每拍先喂快照。命中即锁存、
+        // 切 POSCTL、停发意图并冻结推进。放在最前面是有意的——拦截设备故障
+        // （S16）时也要能观测到 EKF 故障，否则事后无法解释"为什么先切了模式"。
+        EvaluateEstimatorGuard(now_ms);
+        uint32_t warnings = 0;
+        // 拦截设备每拍推进（ACK/保持/复位/稳定时序全在设备内）。
+        // 故障或已处于 S16：只维护告警位与状态发布，本拍跳过一切任务控制
+        // 逻辑（位置/伺服/返航/降落意图全部停发）。
+        if (UpdateInterceptionDevice(now_ms)) {
+            // 故障态也要逐条回 65021：否则地面站的「重置」永远等不到回执，
+            // 只能猜"是不是链路断了"（P4b 起重置是唯一的恢复入口，不能失联）。
+            EvaluateMissionCommand(now_ms);
+            SetWarnings(kWarningActuatorFault);
+            if (now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+                PublishStatus(now_ms);
+            }
+            return;
+        }
+
+        // 估计器保护冻结（2026-11-25 重构）：L1/L2 命中后本拍起**不再发布任何控制意图**，
+        // 也不再推进任何任务动作（不返航、不进 S13、不自动降落、不上锁），只保持 65013
+        // bit14 与 65020 重置入口（落地 disarm 后可重置）。
+        if (EstimatorFreezeActive()) {
+            EvaluateMissionCommand(now_ms);
+            warnings |= kWarningEstimatorDegraded;
+            if (!HasNavigationForGps()) {
+                warnings |= kWarningNavigationUnavailable;
+            }
+            SetWarnings(warnings);
+            const uint8_t cur_freeze_stage =
+                static_cast<uint8_t>(estimator_recovery_.FreezeStage());
+            const uint8_t cur_recover_count = static_cast<uint8_t>(
+                std::min<uint32_t>(estimator_recovery_.RecoverCount(), 255U));
+            const bool freeze_meta_changed =
+                cur_freeze_stage != last_published_freeze_stage_ ||
+                cur_recover_count != last_published_recover_count_;
+            if (freeze_meta_changed ||
+                now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+                PublishStatus(now_ms);
+            }
+            return;
+        }
+
+        // 起飞前门禁（2026-11-18 H 项）：地面待命期间评估传感器健康与振动，
+        // 结果锁存给 65014 预检（`ValidateAssignment`），这里只把告警位并进本拍。
+        // 放在 S1→S2 与分配入口之前：同一拍受理的分配用的就是刚评估出的结论。
+        warnings |= EvaluatePreflightGate(now_ms);
+        if (!HasNavigationForGps()) {
+            warnings |= kWarningNavigationUnavailable;
+        }
+        // 每拍清零预测越界位并累计 S5 目标保持时长（委托 ApproachGuidanceCoordinator）。
+        approach_guidance_.BeginTick(now_ms);
+        const bool target_fresh = HasFreshGroundTarget(now_ms);
+        const auto state = CurrentState();
+        if (state == common::MissionState::kSelfCheck && HasNavigationForGps()) {
+            TransitionTo(common::MissionState::kReady, "PX4导航快照满足GPS引导前置条件");
+        } else if (state == common::MissionState::kReady && target_fresh &&
+                   HasNavigationForGps() && command_sender_ == nullptr) {
+            // 安全影子阶段（未注入命令接口）只验证GPS目标进入状态链路；
+            // 不执行ARMING/TAKEOFF，不输出控制。注入命令接口后 65010 目标
+            // 不得单独把 S2 推到 S5：必须由 65014 分配经 S2 预检进入 S3。
+            TransitionTo(common::MissionState::kGpsApproach,
+                         "收到有效地面站目标，进入GPS_APPROACH影子验证");
+        } else if (state == common::MissionState::kGpsApproach && !target_fresh) {
+            warnings |= kWarningGroundTargetStale;
+            const uint64_t count = ++target_stale_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN("GPS_APPROACH影子状态目标过期: count={}", count);
+            }
+        }
+
+        // S2 READY → S3 分配入口（2026-10-22）：只在 kReady 处理 65014。
+        // 迁移当拍即生效，后续交接/意图评估按新状态（ARMING）执行。
+        EvaluateAssignmentEntry(now_ms);
+
+        // S3 解锁/Offboard 与 S4 自动爬升（Task 5，2026-10-22）：放在分配入口
+        // 之后、交接/目标/拦截逻辑之前。S3/S4 期间上述逻辑按状态判定均不参与
+        // （交接只认 S5/S6/S7，拦截只认 S7/S9/S10）；中止当拍即停止发布起飞
+        // 意图，不留下持续控制流。
+        EvaluateTakeoffSequence(now_ms);
+
+        // 电池守卫（Task 8）：放在起飞时序之后、交接/拦截之前。飞行中低电/
+        // 遥测失效当拍中止到 S12，后续拦截入口（S7/S9/S10）不再有机会发射。
+        EvaluateBatteryGuard(now_ms);
+
+        // 地面站任务指令（65020，2026-10-29 主动返航）：放在电池守卫之后、
+        // 围栏守卫之前——人工指令优先于几何事件，且中止后围栏守卫因状态已离开
+        // 任务态自然跳过。指令只对空中任务态生效（S3~S11）。
+        EvaluateMissionCommand(now_ms);
+
+        // 空中任务段（S5/S6/S7/S9/S10）飞手接管/失锁监测（2026-12-03 P0-7）：
+        // 飞手在空中切手动或飞控离开 Offboard/上锁时立刻停发 bit31 控制意图并退入
+        // 被动降落监控，避免 10 Hz 续发意图抢控或在 S10 切手动后仍发射捕网。
+        EvaluateAirborneTakeoverGuard();
+
+        // 围栏守卫（2026-10-29）：电池之后、目标看门狗之前——越界是几何安全
+        // 事件，优先级低于电池中止、高于目标看门狗；当拍中止后后续判定自然跳过。
+        EvaluateFenceGuard(now_ms);
+
+        // S5 目标等待/丢失看门狗（Task 10，设计 §7.5）：只在控制任务 S5 生效。
+        // 超时当拍中止到 S12 并停发位置引导；后续状态判定自然跳过交接/拦截。
+        EvaluateTargetWatchdog(now_ms);
+
+        // 到点后视觉未识别（2026-11-05）：与目标看门狗独立的提示判据——
+        // 目标以 5Hz 持续送达时看门狗永不启动，需单独观测"已到点但没锁定"。
+        // 只抬告警位（bit6），自动化处置由 visual_wait_abort_ms 决定（默认关）。
+        if (EvaluateHandoverWait(now_ms).warn) {
+            warnings |= kWarningHandoverNoVisual;
+        }
+
+        // 引导点被围栏挡住（2026-11-05）：目标跑出区域时控制器把设定值钳到
+        // 边界，飞机贴边悬停；EvaluateFenceGuard 只看飞机自身位置，看不到这件
+        // 事。这里抬 bit7 提示，动作仍由围栏守卫决定。
+        if (EvaluateGuideOutsideFence()) {
+            warnings |= kWarningGuideOutsideFence;
+        }
+
+        // 目标出区保持（2026-11-13）：保持期间**不再发**接近/冻结/视觉伺服
+        // 意图，只发保持意图——否则会"先发全速引导、再发保持"，既依赖控制器
+        // 消费顺序，也会让 PublishIntent 的首次日志每拍刷屏。
+        //
+        // 2026-12-03 P2-2：门控范围同时扩到**交接/拦截判定**。此前只有意图发布
+        // 被门控，`EvaluateHandover`/`EvaluateInterceptSequence` 仍按原条件推进：
+        // 目标在区外、飞机贴边悬停，S7 的退出判据（测距失效/视觉丢失）一满足就
+        // 退回 S5，S5 又因"估计目标存在"重新走 S5→S6→S7，形成约 3s 一次的
+        // `S5→S6→S7→S5` 状态振荡，65013 状态报文随之抖动、返航段被反复打断。
+        // 出区保持的语义是"冻结追击、不推进任务"，交接/拦截判定必须一起冻结。
+        const bool target_outside_hold =
+            fence_guard_.TargetOutsideHoldActive() &&
+            FenceGuard::IsTargetOutsideHoldState(CurrentState());
+        if (!target_outside_hold) {
+            // 交接评估先于意图发布：S5→S6→S7 迁移当拍即改变位置/视觉意图分支
+            // （S5 位置引导 → S6 冻结续发 → S7 视觉伺服，见各函数的当拍收口）。
+            EvaluateHandover(now_ms);
+            // S9/S10 入口（2026-10-19）：S7 条件满足→S9；自动授权→S10。
+            // 放在位置/伺服意图之前，迁移当拍即可按新状态发布（S9/S10 继续伺服）。
+            EvaluateInterceptSequence(now_ms);
+        }
+        // S9→S10 迁移当拍触发捕网（有连接证据才触发；入队失败下拍重试，
+        // 超过 fire_timeout 判故障）。本判定只作用于 S9/S10，出区保持只在
+        // S5/S6/S7 生效，两者状态不相交，故不受上面的门控影响。
+        MaybeExecuteInterception(now_ms);
+        if (mission_faulted_) {
+            // 同上：故障态保留 65020 处理入口（重置/返航都回 kRejected/kMissionFault）。
+            EvaluateMissionCommand(now_ms);
+            SetWarnings(kWarningActuatorFault);
+            if (now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+                PublishStatus(now_ms);
+            }
+            return;
+        }
+
+        if (!target_outside_hold) {
+            EvaluatePositionIntent(now_ms);
+            // 告警位：S5 目标失效原地保持中（地面站可显示“悬停等待目标”）；
+            // 保持意图仍带 bit31 控制权请求，离开 S5/S12 接管后自然清除。
+            if (approach_guidance_.TargetHoldActive()) {
+                warnings |= kWarningTargetHold;
+            }
+            EvaluateVisualServoIntent(now_ms);
+            // 围栏"保持"动作（区域动作=hold）：越界未中止时，位置意图改为原地
+            // 保持（原因码 10），并压过同拍的 S5 引导与 S7 伺服输出。
+            if (fence_guard_.HoldActive()) {
+                PublishFenceHoldIntent(now_ms);
+            }
+        } else {
+            // 本拍不跑视觉伺服：按"未发伺服"处理，但 bit3 由下面的条件排除
+            // （保持是主动策略，不是伺服降级/停发）。
+            visual_handover_.ClearServoActive();
+        }
+        if (target_outside_hold) {
+            PublishTargetOutsideHoldIntent(now_ms);
+        }
+        // 告警位：S7 报告状态与实际控制输出背离标注（T9 评审裁决 I2）——本拍
+        // 未发出视觉伺服意图：伺服尚未启动（S6/S7 过渡期仍在续发冻结位置意图）
+        // 或控制律降级停发（姿态/视觉超龄 → 控制器意图超时门禁接手刹停）。
+        // 状态按当拍（迁移后）判定；离开 S7 即不置位。
+        if (CurrentState() == common::MissionState::kVisualTracking &&
+            !visual_handover_.ServoIntentActive() && !target_outside_hold) {
+            warnings |= kWarningServoSuspended;
+        }
+        // 热备份核对（Task 9）：S7 期间每秒核对卡尔曼状态年龄，断粮置告警位。
+        if (visual_handover_.EvaluateHotBackup(
+                CurrentState(), HasFreshEstimate(now_ms), now_ms)) {
+            warnings |= kWarningHotBackupStarved;
+        }
+        // 单发拦截结束（S10→S11→S12）与返航/降落（S11~S14，2026-10-19）。
+        // 顺序：先完成拦截判定，再执行返航/降落；S12 的位置意图在本拍最后发布。
+        EvaluateInterceptionCompletion();
+        EvaluateReturnHome(now_ms);
+        EvaluateLandingAndDisarm(now_ms);
+
+        // 本拍任一评估触发的故障：保留 bit4（其余告警不再覆盖故障位）。
+        if (mission_faulted_) {
+            warnings |= kWarningActuatorFault;
+        }
+        if (approach_guidance_.FencePredictedBreach()) {
+            warnings |= kWarningPredictedFenceBreach;
+        }
+        if (fence_guard_.TargetOutsideHoldActive() &&
+            FenceGuard::IsTargetOutsideHoldState(CurrentState())) {
+            warnings |= kWarningTargetOutsideFence;
+        }
+        SetWarnings(warnings);
+        const uint8_t cur_freeze_stage =
+            static_cast<uint8_t>(estimator_recovery_.FreezeStage());
+        const uint8_t cur_recover_count = static_cast<uint8_t>(
+            std::min<uint32_t>(estimator_recovery_.RecoverCount(), 255U));
+        const bool freeze_meta_changed =
+            cur_freeze_stage != last_published_freeze_stage_ ||
+            cur_recover_count != last_published_recover_count_;
+        if (freeze_meta_changed ||
+            now_ms - last_status_publish_ms_ >= kStatusPublishIntervalMs) {
+            PublishStatus(now_ms);
+        }
+    }
+
+    /// 冻结是否生效：判据开启且已锁存降级。
+    bool EstimatorFreezeActive() const {
+        return estimator_recovery_.Enabled() && EstimatorDegraded();
+    }
+
+    /// 当前位置是否处于平坦起降区（起飞/降落段或水平距起飞点 ≤ radar_compare_near_home_m）。
+    /// 远离 Home 巡航/追击经过非平坦外场地形时返回 false，避免雷达 AGL vs EKF ATO 误报 L1。
+    bool IsNearTakeoffOrLanding(const common::FlightStateSnapshot& flight) const {
+        const auto state = CurrentState();
+        if (state == common::MissionState::kTakeoff ||
+            state == common::MissionState::kLanding) {
+            return true;
+        }
+        if (estimator_guard_cfg_.radar_compare_near_home_m <= 0.0 ||
+            !flight.local_position_valid) {
+            return false;
+        }
+        const auto home_xy = ReturnHorizontalTarget();
+        if (!home_xy.has_value()) {
+            return false;
+        }
+        const double dist_m = std::hypot(
+            static_cast<double>(flight.local_x_m) -
+                static_cast<double>(home_xy->north_m),
+            static_cast<double>(flight.local_y_m) -
+                static_cast<double>(home_xy->east_m));
+        return dist_m <= estimator_guard_cfg_.radar_compare_near_home_m;
+    }
+
+    /// 悬停复核与返航高度用的 EKF 相对起飞高度（m，向上为正）。
+    /// 起飞基准有效时统一走 `EkfAboveTakeoffLockedM`：Px4Link 已在 GPS_GLOBAL_ORIGIN
+    /// 海拔变化时同步平移 takeoff_ref_local_z_m，与 S12/S13a/围栏/EstimatorGuard
+    /// 共用同一基准，不再按锚点差异切换公式（避免 1mm 变化引起目标台阶）。
+    /// 仅未锁起飞基准（如空中重连）时用起飞 WGS84 重投影后的地面 local_z 兜底。
+    std::optional<double> EkfAboveTakeoffForRecovery(
+        const common::FlightStateSnapshot& flight) const {
+        if (!flight.local_position_valid) {
+            return std::nullopt;
+        }
+        if (flight.takeoff_ref_valid) {
+            return common::EkfAboveTakeoffLockedM(flight);
+        }
+        if (const auto& origin_wgs84 = return_home_guidance_.OriginWgs84();
+            origin_wgs84.has_value() && flight.ned_ref_valid) {
+            const double anchor_alt_m =
+                static_cast<double>(flight.ned_ref_alt_mm) * 1e-3;
+            const double ground_local_z =
+                anchor_alt_m - origin_wgs84->altitude_m;
+            return ground_local_z - static_cast<double>(flight.local_z_m);
+        }
+        return common::EkfAboveTakeoffLockedM(flight);
+    }
+
+    /// 估计器异常纯观测入口（委托独立模块 EstimatorRecovery，2026-12-23 已下线主动抢控与冻结）。
+    void EvaluateEstimatorGuard(uint64_t now_ms) {
+        if (!estimator_recovery_.Enabled() || !latest_flight_.has_value()) {
+            return;
+        }
+        const common::FlightStateSnapshot& flight = *latest_flight_;
+        const auto cur_state = CurrentState();
+        EstimatorRecoveryInput input;
+        input.flight = &flight;
+        input.mission_state = cur_state;
+        input.mission_state_name = MissionStateName(cur_state);
+        input.near_takeoff_or_landing = IsNearTakeoffOrLanding(flight);
+        input.ekf_alt_for_recovery = EkfAboveTakeoffForRecovery(flight);
+        input.command_sender = command_sender_;
+        input.now_ms = now_ms;
+        (void)estimator_recovery_.Step(input);
+    }
+
+    /// PX4 重启等待（委托独立模块 ManualCommandRouter）。
+    void EvaluatePx4RebootWait(uint64_t now_ms) {
+        Px4RebootStepInput input;
+        input.px4_connected =
+            latest_flight_.has_value() && latest_flight_->connected;
+        input.has_navigation_for_gps = HasNavigationForGps();
+        if (latest_flight_.has_value()) {
+            const auto& flight = *latest_flight_;
+            input.px4_armed = flight.armed;
+            if (flight.landed_state_valid) {
+                input.px4_on_ground = flight.landed;
+            } else if (const auto agl = RelativeAltitudeAgl(flight);
+                       agl.has_value()) {
+                input.px4_on_ground = *agl <= kManualCommandResetGroundAltM;
+            } else {
+                input.px4_on_ground = false;
+            }
+        }
+        input.command_sender = command_sender_;
+        input.now_ms = now_ms;
+        const Px4RebootStepDecision decision =
+            manual_command_router_.StepPx4RebootWait(input);
+        if (decision.transition_to_ready) {
+            TransitionTo(common::MissionState::kReady,
+                         decision.transition_reason);
+        }
+    }
+
+    /// 相对高度（相对起飞点/Home 基准，向上为正）。不可用时返回 nullopt——
+    /// 调用方**不得**用 0 代替（"不知道高度"≠"在地面"）。
+    std::optional<double> RelativeAltitudeAgl(
+        const common::FlightStateSnapshot& flight) const {
+        if (!flight.local_position_valid) {
+            return std::nullopt;
+        }
+        const auto base_z = common::RelativeAltitudeBaseZ(flight);
+        if (!base_z.has_value() || !std::isfinite(static_cast<double>(flight.local_z_m))) {
+            return std::nullopt;
+        }
+        return *base_z - static_cast<double>(flight.local_z_m);
+    }
+
+    /// 起飞前门禁评估（2026-11-18 H 项，设计 §11.6 H）。
+    ///
+    /// 只在**地面待命**状态（BOOT/SELF_CHECK/READY/DISARMED）评估：飞行中的传感器
+    /// 退化由 P3 `EstimatorGuard` 处置，这里不重复。评估结果锁存给 65014 预检用
+    /// （`preflight_sensor_blocked_` / `preflight_vibration_blocked_`），并返回 65013
+    /// 告警位。带 hold 的原因是上电瞬间与 S1 自检期间健康位会短暂抖动，单帧不拒。
+    ///
+    /// **判据口径**（不要误读）：
+    /// 起飞前门禁每拍委托：交独立模块 PreflightGate 维护传感器/振动/雷达锁存，
+    /// 返回 65013 告警位（bit11/bit12/bit13）。
+    uint32_t EvaluatePreflightGate(uint64_t now_ms) {
+        if (!latest_flight_.has_value()) {
+            return 0;
+        }
+        const common::MissionState state = CurrentState();
+        const bool on_ground = state == common::MissionState::kBoot ||
+                               state == common::MissionState::kSelfCheck ||
+                               state == common::MissionState::kReady ||
+                               state == common::MissionState::kDisarmed;
+        return preflight_gate_.Update(*latest_flight_, now_ms, on_ground);
+    }
+
+    /// 65014 分配字段预检（不改变任何状态）。返回 kNone 表示字段与当前
+    /// 预检条件全部通过；否则返回 65015 的具体 reason（设计 §5.4/§7.2）。
+    /// 注意：调用方必须先处理重复 assignment_id（WasHandled），再做本检查。
+    common::MissionAssignmentReason ValidateAssignment(
+        const common::MissionAssignment& assignment, uint64_t now_ms) const {
+        // 协议版本：当前固定 1。
+        if (assignment.protocol_version !=
+            communication::kMissionAssignmentProtocolVersion) {
+            return common::MissionAssignmentReason::kUnsupportedVersion;
+        }
+        // flags：只允许已知位，且必须带 bit0（授权自动起飞）。
+        if ((assignment.flags &
+             static_cast<uint8_t>(~communication::kMissionAssignKnownFlagsMask)) !=
+            0U) {
+            return common::MissionAssignmentReason::kInvalidMessage;
+        }
+        if ((assignment.flags & communication::kMissionAssignFlagAuthorized) == 0U) {
+            return common::MissionAssignmentReason::kInvalidMessage;
+        }
+        if (assignment.target_id == 0U) {
+            return common::MissionAssignmentReason::kInvalidMessage;
+        }
+        // 拦截功能类别必须与本机一致（25=捕网，26=火箭）。
+        if (assignment.interceptor_type != expected_interceptor_type_) {
+            return common::MissionAssignmentReason::kUnsupportedInterceptorType;
+        }
+        // 围栏区域一致性（2026-10-29）：委托 FenceGuard 校验。
+        if (!fence_guard_.MatchesAssignmentZone(assignment.zone_id,
+                                                assignment.zone_version)) {
+            return common::MissionAssignmentReason::kZoneMismatch;
+        }
+        // 分配有效期：按本机收到时刻 + valid_for_ms 判定；0 或已过期均非法。
+        if (assignment.valid_for_ms == 0U || assignment.received_ms == 0U ||
+            now_ms > assignment.received_ms + assignment.valid_for_ms) {
+            return common::MissionAssignmentReason::kInvalidMessage;
+        }
+        // 控制路径：未注入命令接口（影子装配）或估计输入未绑定时不得起飞。
+        if (command_sender_ == nullptr) {
+            return common::MissionAssignmentReason::kControlDisabled;
+        }
+        if (!estimation_inputs_active_) {
+            return common::MissionAssignmentReason::kPreflightFailed;
+        }
+        // 起飞中止后 PX4 状态不确定（断连/离地状态不明等）：置一次性
+        // 不可调度标志，新分配回 not_ready，不允许错误地回到 ready。
+        if (takeoff_unavailable_latched_) {
+            return common::MissionAssignmentReason::kNotReady;
+        }
+        // PX4 连接与地面/未 armed/导航前置条件（设计 §7.2）。
+        if (!latest_flight_.has_value() || !latest_flight_->connected) {
+            return common::MissionAssignmentReason::kPx4Disconnected;
+        }
+        const auto& flight = *latest_flight_;
+        if (!flight.landed_state_valid || !flight.landed || flight.armed) {
+            return common::MissionAssignmentReason::kPreflightFailed;
+        }
+        if (!flight.local_position_valid || !flight.attitude_valid ||
+            !flight.home_valid) {
+            return common::MissionAssignmentReason::kPreflightFailed;
+        }
+        // 电池门禁（设计 §9.2，Task 8）：委托 BatteryGuard 统一判定。
+        if (const auto battery_reason = BatteryGuard::CheckAssignment(flight);
+            battery_reason != common::MissionAssignmentReason::kNone) {
+            return battery_reason;
+        }
+        // 设备故障：任务故障终态或拦截设备故障时不允许接受新分配。
+        if (mission_faulted_ ||
+            (intercept_device_ != nullptr && intercept_device_->Faulted())) {
+            return common::MissionAssignmentReason::kMissionFault;
+        }
+        // 起飞前门禁（2026-11-18 H/P5 项）：委托 PreflightGate 只读已锁存门禁。
+        return preflight_gate_.CheckAssignment(flight);
+    }
+
+    /// 任务分配入口（2026-10-22）。
+    /// 每条 65014 只消费一次（DrainInputs 保存最新一条，处理前清空，避免按
+    /// 决策周期重复回 65015）。重复 assignment_id 在任何阶段都重发原 65015；
+    /// 新分配只在 S2 预检，非 S2 一律拒绝且不重试。
+    void EvaluateAssignmentEntry(uint64_t now_ms) {
+        if (!latest_assignment_.has_value()) {
+            return;
+        }
+        const common::MissionAssignment assignment = *latest_assignment_;
+        latest_assignment_.reset();
+
+        // 取消当前分配（flags.bit1，设计 §5.1/§7.5）：必须先于重复/普通预检
+        // 处理——取消消息不要求 bit0，且活动分配在 tracker 中已记住 accepted，
+        // 若先走 WasHandled 会把取消误当作重复分配重发 accepted。
+        if ((assignment.flags & communication::kMissionAssignFlagCancel) != 0U) {
+            HandleAssignmentCancel(assignment, now_ms);
+            return;
+        }
+
+        // 重复 assignment_id：只重发原 65015，不再预检/迁移（幂等）。
+        common::MissionAssignmentResult prior_result =
+            common::MissionAssignmentResult::kRejected;
+        common::MissionAssignmentReason prior_reason =
+            common::MissionAssignmentReason::kNone;
+        bool duplicate = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            duplicate = assignment_tracker_.WasHandled(
+                assignment.assignment_id, &prior_result, &prior_reason);
+        }
+        if (duplicate) {
+            PublishAssignmentAck(assignment, prior_result, prior_reason);
+            const uint64_t count = ++assignment_duplicate_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_INFO("重复任务分配只重发65015: assignment_id={} result={} "
+                            "reason={} count={}",
+                            assignment.assignment_id,
+                            static_cast<int>(prior_result),
+                            static_cast<int>(prior_reason), count);
+            }
+            return;
+        }
+
+        // 任务已开始（S3~S16）时收到新 assignment_id：拒绝并记录结果，
+        // 不打断当前任务；重复 id 已在上面重发原回执。
+        if (CurrentState() != common::MissionState::kReady) {
+            const auto reason = common::MissionAssignmentReason::kAlreadyAssigned;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                assignment_tracker_.RememberResult(
+                    assignment.assignment_id,
+                    common::MissionAssignmentResult::kRejected, reason);
+            }
+            PublishAssignmentAck(assignment,
+                                 common::MissionAssignmentResult::kRejected,
+                                 reason);
+            const uint64_t count = ++assignment_reject_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN("任务执行中拒绝新分配: assignment_id={} state={} count={}",
+                            assignment.assignment_id,
+                            MissionStateName(CurrentState()), count);
+            }
+            return;
+        }
+
+        auto reason = ValidateAssignment(assignment, now_ms);
+        bool accepted = false;
+        if (reason == common::MissionAssignmentReason::kNone) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            // 一次上电一次空中任务：非 kIdle 或已消耗机会时拒绝。
+            if (!assignment_tracker_.Accept(assignment, now_ms)) {
+                reason = common::MissionAssignmentReason::kAlreadyAssigned;
+            } else {
+                assignment_tracker_.RememberResult(
+                    assignment.assignment_id,
+                    common::MissionAssignmentResult::kAccepted,
+                    common::MissionAssignmentReason::kNone);
+                // 保存已接受的分配（id/target）：S3/S4 中止时 latest_assignment_
+                // 早已清空，65015 aborted 必须用这份副本。
+                accepted_assignment_ = assignment;
+                // 新任务重新武装电池守卫（地面低电中止后恢复再分配的路径）。
+                battery_guard_.Reset();
+                // 目标看门狗与中止锁存按任务复位（一次任务只中止一次）。
+                mission_abort_latched_ = false;
+                // 围栏中止锁存同样按任务复位：上一任务的越界中止不得让新区域
+                // 在新任务中失去效力（A-09）。
+                fence_guard_.ClearAbortLatched();
+                approach_guidance_.ResetForNewAssignment();
+                // 记录起飞原点（局部 NED），保证 tracker 阶段与状态机一致。
+                const auto& flight = *latest_flight_;
+                assignment_tracker_.BeginTakeoff(
+                    flight.local_x_m, flight.local_y_m, flight.local_z_m, now_ms);
+                // 同时记一份给 S12 返航用（不受 PX4 Home 经纬度漂移影响）。
+                RememberTakeoffOrigin(flight);
+                accepted = true;
+            }
+        }
+
+        if (!accepted) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                assignment_tracker_.RememberResult(
+                    assignment.assignment_id,
+                    common::MissionAssignmentResult::kRejected, reason);
+            }
+            PublishAssignmentAck(assignment,
+                                 common::MissionAssignmentResult::kRejected,
+                                 reason);
+            const uint64_t count = ++assignment_reject_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN("任务分配被拒绝: assignment_id={} target_id={} "
+                            "reason={} state={} count={}",
+                            assignment.assignment_id, assignment.target_id,
+                            static_cast<int>(reason),
+                            MissionStateName(CurrentState()), count);
+            }
+            return;  // 保持 S2；不自动重试、不消耗任务机会
+        }
+
+        // 成功：先回 accepted（tracker 已进入 kAssigned/kTakingOff，
+        // availability=assigned），再迁移 S3。S3 入口动作（176/400、
+        // 每拍 kTakeoff 原点意图）由 Task 5 实现。
+        PublishAssignmentAck(assignment,
+                             common::MissionAssignmentResult::kAccepted,
+                             common::MissionAssignmentReason::kNone);
+        SPDLOG_INFO("任务分配已接受: assignment_id={} target_id={} origin=({:.2f},"
+                    "{:.2f},{:.2f}) → S3 ARMING",
+                    assignment.assignment_id, assignment.target_id,
+                    static_cast<double>(assignment_tracker_.OriginX()),
+                    static_cast<double>(assignment_tracker_.OriginY()),
+                    static_cast<double>(assignment_tracker_.OriginZ()));
+        // 2026-12-03 P0-10：新任务受理时清空 S2 地面累计的围栏越界防抖计时，
+        // 避免地面已累计的时长在进入 S3 首拍瞬间触发越界中止。
+        fence_guard_.ResetViolationTimer();
+        TransitionTo(common::MissionState::kArming, "接受任务分配");
+    }
+
+    // ---- 65014 取消（flags.bit1，Task 10，设计 §5.1/§7.5） ----
+
+    /// 取消动作最小间隔：同一取消在 500ms 内不重复下发命令（幂等重发回执）。
+    static constexpr uint64_t kCancelCommandMinIntervalMs = 500;
+
+    /// 任务执行阶段（已离地）：S5~S13。S14/S16 为终态，不再重启返航链。
+    static bool IsAirborneMissionState(common::MissionState state) {
+        switch (state) {
+            case common::MissionState::kGpsApproach:
+            case common::MissionState::kVisualHandover:
+            case common::MissionState::kVisualTracking:
+            case common::MissionState::kObstacleHold:
+            case common::MissionState::kInterceptReady:
+            case common::MissionState::kInterceptExecuting:
+            case common::MissionState::kPostIntercept:
+            case common::MissionState::kReturnHome:
+            case common::MissionState::kLanding:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// 本机是否已实际离地：tracker 已消耗本次空中任务机会，或当前飞行快照
+    /// armed && !landed。取消处置以此决定"地面中止"还是"空中返航"。
+    bool AssignmentAirborne() const {
+        if (assignment_tracker_.ConsumedAirborneMission()) {
+            return true;
+        }
+        return latest_flight_.has_value() && latest_flight_->armed &&
+               !latest_flight_->landed;
+    }
+
+    /// 取消消息被拒绝：记住结果（重复取消重发同一拒绝回执）并发布 65015。
+    void RejectAssignmentCancel(const common::MissionAssignment& assignment,
+                                common::MissionAssignmentReason reason) {
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            assignment_tracker_.RememberResult(
+                assignment.assignment_id,
+                common::MissionAssignmentResult::kRejected, reason);
+        }
+        PublishAssignmentAck(assignment,
+                             common::MissionAssignmentResult::kRejected, reason);
+        const uint64_t count = ++assignment_reject_count_;
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_WARN("任务取消被拒绝: assignment_id={} reason={} state={} "
+                        "count={}",
+                        assignment.assignment_id, static_cast<int>(reason),
+                        MissionStateName(CurrentState()), count);
+        }
+    }
+
+    /// 处理 65014 flags.bit1。协议字段只做版本/未知位校验（取消不要求 bit0）：
+    /// - 活动分配 id 匹配：地面 → AbortTakeoff/AbortOnGround 回 READY；空中 →
+    ///   AbortAirborne + S12，65015 cancelled/aborted(cancelled_by_gcs)；
+    /// - 重复取消：重发最近结果（cancelled 结果不被 accepted 覆盖）；
+    /// - 无活动分配且 id 从未处理：rejected(not_ready)；
+    /// - 活动分配是其他 id：rejected(already_assigned)。
+    /// 取消不重启已进入 S12/S13 的返航/降落链，只记录并回执。
+    void HandleAssignmentCancel(const common::MissionAssignment& assignment,
+                                uint64_t now_ms) {
+        if (assignment.protocol_version !=
+            communication::kMissionAssignmentProtocolVersion) {
+            RejectAssignmentCancel(
+                assignment,
+                common::MissionAssignmentReason::kUnsupportedVersion);
+            return;
+        }
+        if ((assignment.flags &
+             static_cast<uint8_t>(~communication::kMissionAssignKnownFlagsMask)) !=
+            0U) {
+            RejectAssignmentCancel(
+                assignment,
+                common::MissionAssignmentReason::kInvalidMessage);
+            return;
+        }
+
+        common::MissionAssignmentResult prior_result =
+            common::MissionAssignmentResult::kRejected;
+        common::MissionAssignmentReason prior_reason =
+            common::MissionAssignmentReason::kNone;
+        bool handled = false;
+        bool has_active = false;
+        bool active_id_match = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            handled = assignment_tracker_.WasHandled(
+                assignment.assignment_id, &prior_result, &prior_reason);
+            has_active = assignment_tracker_.HasActiveAssignment();
+            active_id_match = has_active &&
+                assignment_tracker_.AssignmentId() == assignment.assignment_id;
+        }
+
+        if (active_id_match) {
+            // 该分配的取消已生效（空中取消后 tracker 仍 kReturning）：直接
+            // 重发最近结果，不再迁移/下发命令。
+            if (handled &&
+                prior_result != common::MissionAssignmentResult::kAccepted) {
+                PublishAssignmentAck(assignment, prior_result, prior_reason);
+                return;
+            }
+            // 500ms 内已执行过取消动作：不重复下发命令（含 DISARM），重发
+            // 当前取消结论。
+            if (last_cancel_action_ms_.has_value() &&
+                ElapsedMs(now_ms, *last_cancel_action_ms_) <
+                    kCancelCommandMinIntervalMs) {
+                PublishAssignmentAck(
+                    assignment,
+                    common::MissionAssignmentResult::kCancelledOrAborted,
+                    common::MissionAssignmentReason::kCancelledByGcs);
+                return;
+            }
+            last_cancel_action_ms_ = now_ms;
+            ExecuteAssignmentCancel(assignment);
+            return;
+        }
+
+        if (handled) {
+            // 已处理过：重发最终结果。已被接受但已不在活动阶段（S14/S16
+            // 终态）的分配按协议回 rejected(not_ready)（§5.5）。
+            if (prior_result != common::MissionAssignmentResult::kAccepted) {
+                PublishAssignmentAck(assignment, prior_result, prior_reason);
+                return;
+            }
+            RejectAssignmentCancel(
+                assignment, common::MissionAssignmentReason::kNotReady);
+            return;
+        }
+
+        // 未匹配当前活动分配：有活动分配说明是其他 id（already_assigned），
+        // 否则无分配/终态（not_ready）。
+        RejectAssignmentCancel(
+            assignment, has_active
+                            ? common::MissionAssignmentReason::kAlreadyAssigned
+                            : common::MissionAssignmentReason::kNotReady);
+    }
+
+    /// 执行已匹配活动分配的取消（调用方已确认 id 匹配并记录 500ms 动作时刻）。
+    void ExecuteAssignmentCancel(const common::MissionAssignment& assignment) {
+        const auto state = CurrentState();
+        const bool airborne =
+            AssignmentAirborne() || IsAirborneMissionState(state);
+
+        if (airborne) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                assignment_tracker_.AbortAirborne();
+            }
+            RememberTakeoffAbort(
+                common::MissionAssignmentReason::kCancelledByGcs);
+            SPDLOG_WARN("地面站取消任务（已离地）: assignment_id={} state={} → "
+                        "中止任务并返航",
+                        assignment.assignment_id, MissionStateName(state));
+            // 已在返航/降落链（S12~S14）：只记录并回执，不把 S13 重置回 S12。
+            if (state == common::MissionState::kReturnHome ||
+                state == common::MissionState::kLanding ||
+                state == common::MissionState::kDisarmed) {
+                PublishTakeoffAbortAck(
+                    common::MissionAssignmentReason::kCancelledByGcs);
+                return;
+            }
+            // 中止当拍停发位置引导，S12 在本拍后续接管返航意图。
+            StopPositionIntent("地面站取消任务（已离地）");
+            TransitionTo(common::MissionState::kReturnHome,
+                         "地面站取消（已离地），进入返航");
+            PublishTakeoffAbortAck(
+                common::MissionAssignmentReason::kCancelledByGcs);
+            return;
+        }
+
+        if (state == common::MissionState::kArming ||
+            state == common::MissionState::kTakeoff) {
+            // 地面 S3/S4：复用统一起飞中止（停流、必要时一次 DISARM、
+            // tracker AbortOnGround、回 READY、65015 cancelled/aborted）。
+            AbortTakeoff(common::MissionAssignmentReason::kCancelledByGcs,
+                         "地面站取消");
+            return;
+        }
+
+        // 防御路径：S2 已接受但尚未进入 S3（正常路径接受当拍即迁移 S3）。
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            assignment_tracker_.AbortOnGround();
+        }
+        RememberTakeoffAbort(
+            common::MissionAssignmentReason::kCancelledByGcs);
+        SPDLOG_WARN("地面站取消任务（地面）: assignment_id={} state={} → 保持 "
+                    "READY",
+                    assignment.assignment_id, MissionStateName(state));
+        PublishTakeoffAbortAck(
+            common::MissionAssignmentReason::kCancelledByGcs);
+    }
+
+    // ---- S3 解锁/Offboard 与 S4 自动爬升（Task 5，2026-10-22） ----
+
+    /// 单调时钟差值（无符号回绕保护：刚迁移时 now 可能早于基准）。
+    static uint64_t ElapsedMs(uint64_t now_ms, uint64_t since_ms) {
+        return now_ms >= since_ms ? now_ms - since_ms : 0;
+    }
+
+    /// 是否处于 PX4 Offboard（6/0，实际心跳模式）。
+    static bool IsPx4Offboard(const common::FlightStateSnapshot& flight) {
+        return flight.flight_mode == kPx4FlightMainModeOffboard &&
+               flight.flight_sub_mode == kPx4FlightSubModeOffboard;
+    }
+
+    /// S3/S4 起飞时序入口：每决策拍调用一次（10Hz）。
+    ///
+    /// 节拍顺序：连接/快照检查 → 实际离地记录（MarkAirborne，幂等）→
+    /// S3 模式/解锁时序或 S4 爬升推进 → 仍在起飞段则发布 kTakeoff 意图。
+    /// 中止/迁移发生在意图发布之前：故障当拍不再发布任何起飞意图。
+    void EvaluateTakeoffSequence(uint64_t now_ms) {
+        const auto state = CurrentState();
+        if (state != common::MissionState::kArming &&
+            state != common::MissionState::kTakeoff) {
+            return;
+        }
+        if (command_sender_ == nullptr) {
+            // 分配预检已要求命令接口，但强制状态/装配异常仍需兜底：不得
+            // 在无命令通道时继续起飞，也不得空指针解引用。
+            AbortTakeoff(common::MissionAssignmentReason::kControlDisabled,
+                         "S3/S4 缺少 PX4 命令接口");
+            return;
+        }
+        if (!latest_flight_.has_value()) {
+            AbortTakeoff(common::MissionAssignmentReason::kPx4Disconnected,
+                         "S3/S4 缺少飞行状态快照");
+            return;
+        }
+        const auto& flight = *latest_flight_;
+        if (!flight.connected) {
+            AbortTakeoff(common::MissionAssignmentReason::kPx4Disconnected,
+                         "S3/S4 期间 PX4 断连");
+            return;
+        }
+        // 实际离地即消耗本次上电唯一的空中任务机会（PX4 判定，不依赖
+        // 已进入 S5）。S3/S4 每拍调用，tracker 内部幂等。
+        if (flight.armed && !flight.landed) {
+            assignment_tracker_.MarkAirborne(now_ms);
+        }
+
+        TakeoffStepInput takeoff_in;
+        takeoff_in.flight = &flight;
+        takeoff_in.origin_x = assignment_tracker_.OriginX();
+        takeoff_in.origin_y = assignment_tracker_.OriginY();
+        takeoff_in.origin_z = assignment_tracker_.OriginZ();
+        takeoff_in.state_entered_ms = state_entered_ms_;
+        takeoff_in.command_sender = command_sender_;
+        takeoff_in.now_ms = now_ms;
+        const TakeoffStepDecision dec =
+            (state == common::MissionState::kArming)
+                ? takeoff_supervisor_.StepArming(takeoff_in)
+                : takeoff_supervisor_.StepClimb(takeoff_in);
+        switch (dec.outcome) {
+            case TakeoffOutcome::kEnterTakeoff:
+                TransitionTo(common::MissionState::kTakeoff,
+                             "PX4 已解锁且处于 Offboard");
+                break;
+            case TakeoffOutcome::kEnterGpsApproach:
+                assignment_tracker_.TakeoffComplete();
+                assignment_tracker_.BeginEngage();
+                TransitionTo(common::MissionState::kGpsApproach,
+                             "起飞到达任务高度");
+                break;
+            case TakeoffOutcome::kAbortTakeoff:
+                AbortTakeoff(dec.reason, dec.detail);
+                break;
+            case TakeoffOutcome::kClimbAirborneToLanding:
+                assignment_tracker_.AbortAirborne();
+                RememberTakeoffAbort(dec.reason);
+                if (dec.mark_unavailable) {
+                    takeoff_unavailable_latched_ = true;
+                }
+                return_px4_takeover_ = dec.px4_takeover;
+                TransitionTo(common::MissionState::kLanding, dec.detail);
+                PublishTakeoffAbortAck(dec.reason);
+                break;
+            case TakeoffOutcome::kContinue:
+                break;
+        }
+
+        const auto after = CurrentState();
+        if (after == common::MissionState::kArming) {
+            PublishTakeoffIntent(assignment_tracker_.OriginZ(), now_ms);
+        } else if (after == common::MissionState::kTakeoff) {
+            const TakeoffClimbIntent climb =
+                takeoff_supervisor_.ComputeClimbIntent(
+                    flight, assignment_tracker_.OriginZ());
+            PublishTakeoffIntent(climb.target_z, now_ms, climb.vz_feedforward);
+        }
+    }
+
+    // ---- 飞行中电池守卫（Task 8，委托独立模块 BatteryGuard） ----
+
+    void EvaluateBatteryGuard(uint64_t now_ms) {
+        const BatteryGuardDecision decision = battery_guard_.Update(
+            CurrentState(), latest_flight_, now_ms,
+            command_sender_ != nullptr);
+        if (decision.should_abort) {
+            TriggerBatteryAbort(decision.reason, decision.detail);
+        }
+    }
+
+    /// 电池中止统一处置（一次任务只执行一次，防抖与锁存由 BatteryGuard 保证）：
+    /// - S3/S4：复用 AbortTakeoff（已离地 → S12；地面 → 停流/必要时
+    ///   DISARM → READY）；
+    /// - S5~S10：tracker AbortAirborne + 65015 aborted → S12 机载位置返航；
+    ///   不走 PX4 RTL，不触发新的拦截/发射。
+    void TriggerBatteryAbort(common::MissionAssignmentReason reason,
+                             const char* detail) {
+        const auto state = CurrentState();
+        if (state == common::MissionState::kArming ||
+            state == common::MissionState::kTakeoff) {
+            AbortTakeoff(reason, detail);
+            return;
+        }
+        assignment_tracker_.AbortAirborne();
+        RememberTakeoffAbort(reason);
+        SPDLOG_WARN("飞行中电池中止: reason={} detail={} state={} → S12 返航",
+                    static_cast<int>(reason), detail, MissionStateName(state));
+        TransitionTo(common::MissionState::kReturnHome,
+                     "电池低电/遥测失效，中止任务并返航");
+        PublishTakeoffAbortAck(reason);
+    }
+
+    // ---- S5 目标等待/丢失看门狗（委托独立模块 ApproachGuidanceCoordinator） ----
+
+    void BeginTargetWatchdog(uint64_t now_ms) {
+        approach_guidance_.BeginTargetWatchdog(
+            now_ms, command_sender_ != nullptr, assignment_tracker_.TargetId());
+    }
+
+    void ResetTargetHold() {
+        approach_guidance_.ResetTargetHold();
+    }
+
+    /// 每决策拍（仅 S5、仅控制任务）：未获得匹配目标超过 target_wait_timeout，
+    /// 或已获得后匹配目标持续失效超过 target_lost_timeout → 中止分配、S12 返航、
+    /// 65015 aborted(target_wait_timeout/target_lost)。一次任务只中止一次。
+    /// S6/S7 的交接/视觉丢失逻辑不受本函数影响。
+    /// 目标保持（2026-10-22）：目标失效期间由原地保持意图续住控制流，本函数
+    /// 之外另有 `target_hold_max` 绝对兜底——目标反复闪烁会不断清零丢失计时，
+    /// 单靠 lost_timeout 无法收口，累计保持超限同样走中止返航。
+    /// 到点判定与"到点后视觉未识别"计时（2026-11-05）。
+    ///
+    /// 目标看门狗（EvaluateTargetWatchdog）只在目标**失效**时计时；现场 65010
+    /// 以 5Hz 持续送达时那三条计时器都不会启动，于是"飞机悬停在目标
+    /// 点上方、视觉整段 SEARCHING"既无告警也无处置。本函数用独立判据补这一段，
+    /// 与看门狗的计时互不影响。
+    ///
+    /// 生效条件（任一不满足即清计时返回空状态）：控制任务注入、当前 S5、
+    /// 分配目标估计新鲜、目标估计为局部 NED、本机局部位置有效。
+    ///
+    /// 数据来源：目标点取 `latest_estimated_`（与位置意图同帧），自身位置取
+    /// `latest_flight_->local_*`，地速取局部三轴速度合成，视觉锁定取"状态
+    /// LOCKED 且未超龄"（与 S6 进入判据同口径）。
+    HandoverWaitStatus EvaluateHandoverWait(uint64_t now_ms) {
+        if (mission_abort_latched_ || CurrentState() != common::MissionState::kGpsApproach ||
+            command_sender_ == nullptr || !HasFreshEstimate(now_ms) ||
+            !latest_flight_.has_value() || !latest_flight_->local_position_valid ||
+            !latest_estimated_.has_value() ||
+            latest_estimated_->header.frame_id != kFrameLocalNed) {
+            handover_wait_tracker_.Reset();
+            handover_wait_warn_logged_ = false;
+            return HandoverWaitStatus{};
+        }
+        const auto& flight = *latest_flight_;
+        const auto& target = *latest_estimated_;
+        const double dx = static_cast<double>(target.pos_x_m) -
+                          static_cast<double>(flight.local_x_m);
+        const double dy = static_cast<double>(target.pos_y_m) -
+                          static_cast<double>(flight.local_y_m);
+        const double dz = static_cast<double>(target.pos_z_m) -
+                          static_cast<double>(flight.local_z_m);
+        HandoverWaitSample sample;
+        sample.horizontal_m = std::sqrt(dx * dx + dy * dy);
+        sample.vertical_m = std::fabs(dz);
+        sample.ground_speed_mps = std::sqrt(static_cast<double>(flight.vx_mps) * flight.vx_mps +
+                                            static_cast<double>(flight.vy_mps) * flight.vy_mps);
+        sample.visual_locked = VisualLockedNow(now_ms);
+        const auto status = handover_wait_tracker_.Update(sample, now_ms,
+                                                          HandoverWaitParamsFromConfig());
+        if (status.warn && !handover_wait_warn_logged_) {
+            handover_wait_warn_logged_ = true;
+            SPDLOG_WARN("到点后视觉未识别: waited={}ms 水平={:.2f}m 垂直={:.2f}m 地速={:.2f}m/s",
+                        status.waited_ms, sample.horizontal_m, sample.vertical_m,
+                        sample.ground_speed_mps);
+        }
+        if (!status.warn) {
+            handover_wait_warn_logged_ = false;
+        }
+        // 自动处置阈值非 0 且已越过：按"目标等待超时"中止到 S12（与看门狗
+        // 同一收口路径），现场默认 0 时不走到这里。
+        if (status.abort) {
+            SPDLOG_WARN("到点后视觉未识别超过 visual_wait_abort_ms({}ms)，中止任务",
+                        status.waited_ms);
+            AbortForTargetWatchdog(
+                common::MissionAssignmentReason::kTargetWaitTimeout,
+                "到点后视觉未识别超时（handover.visual_wait_abort_ms）");
+        }
+        return status;
+    }
+
+    /// 组装到点判据参数：半径/保持/告警/处置四项来自 handover 配置节；
+    /// 地速门限固定为设计 §4.2 的 0.5m/s（不做配置键——它是"停稳"的物理
+    /// 口径，被调高会把"掠过目标点"误判成到点）。
+    HandoverWaitParams HandoverWaitParamsFromConfig() const {
+        HandoverWaitParams params;
+        params.arrival_radius_m = handover_.arrival_radius_m;
+        params.arrival_vertical_m = handover_.arrival_vertical_m;
+        params.arrival_speed_mps = kHandoverArrivalSpeedMps;
+        params.arrival_hold = handover_.arrival_hold_ms;
+        params.visual_warn = handover_.visual_wait_warn_ms;
+        params.visual_abort = handover_.visual_wait_abort_ms;
+        return params;
+    }
+
+    /// 本拍引导点是否被围栏挡住（2026-11-05，围栏钳制无提示）。
+    ///
+    /// 现场现象：目标跑出围栏后飞机贴着边界悬停、页面没有任何信息。根因是
+    /// FlightController 在发 setpoint 前用 `fence::ClampIntoPolygon()` 把越界
+    /// 设定值拉回边界（src/control/flight_controller.cpp:791），只打一条节流
+    /// WARN；而状态机的 `EvaluateFenceGuard` 只看**飞机自身**位置，于是这件事
+    /// 对 65013/65019 都不可见。
+    ///
+    /// 判据：处于"跟着目标飞"的 S5/S6/S7，且满足任一：
+    ///   - 本拍下发的引导点（PublishPositionIntent 记录）落在多边形外；
+    ///   - 已进入**贴边保持**（`guide_edge_hold_`，2026-11-12）。制导层钳制后
+    ///     引导点已落在界内，若不额外认这一条，告警会永久消失——而操作员恰恰
+    ///     需要知道"目标在区域外、飞机被围栏挡住"。S3/S4 的起飞点是规划好的、
+    ///     S12 的返航点是 HOME，都不该报"被围栏挡住"。
+    ///
+    /// 只抬告警位，不改变任何动作：越界处置仍由 EvaluateFenceGuard
+    /// （按飞机自身位置 + 深度容差）决定。
+    bool EvaluateGuideOutsideFence() {
+        return fence_guard_.EvaluateGuideOutside(
+            CurrentState(), mission_abort_latched_, guide_point_valid_,
+            guide_point_, approach_guidance_.GuideEdgeHoldPtr());
+    }
+
+    /// 视觉是否已锁定：状态为 LOCKED 且视觉状态消息未超龄（与 S6 进入判据
+    /// 同一视觉新鲜度阈值，避免两处对"视觉还在"给出不同答案）。
+    bool VisualLockedNow(uint64_t now_ms) const {
+        return visual_handover_.VisualLockedNow(now_ms);
+    }
+
+    void EvaluateTargetWatchdog(uint64_t now_ms) {
+        TargetWatchdogInput input;
+        input.state = CurrentState();
+        input.command_sender_bound = command_sender_ != nullptr;
+        input.mission_abort_latched = mission_abort_latched_;
+        input.has_fresh_assigned_target = HasFreshAssignedTarget(now_ms);
+        input.now_ms = now_ms;
+        const TargetWatchdogDecision decision =
+            approach_guidance_.StepTargetWatchdog(input);
+        if (decision.should_abort) {
+            AbortForTargetWatchdog(decision.reason, decision.detail);
+        }
+    }
+
+    /// 在 S14/S16 收口时补发延迟的终态回执（委托 ManualCommandRouter）。
+    void FlushDeferredMissionCommandAck(common::MissionCommandResult result,
+                                        common::MissionCommandReason reason) {
+        const auto deferred = manual_command_router_.TakeDeferredReturnAck();
+        if (!deferred.has_value()) {
+            return;
+        }
+        SPDLOG_INFO(
+            "任务指令收口: 补发 65021 type={} command_id={} result={} reason={}",
+            static_cast<int>(deferred->type), deferred->command_id,
+            static_cast<int>(result), static_cast<int>(reason));
+        PublishMissionCommandAck(*deferred, result, reason);
+    }
+
+    /// 地面站任务指令（65020）统一路由与处置（委托独立模块 ManualCommandRouter）。
+    void EvaluateMissionCommand(uint64_t now_ms) {
+        if (!latest_mission_command_.has_value()) {
+            return;
+        }
+        const common::MissionCommand command = *latest_mission_command_;
+        latest_mission_command_.reset();
+
+        const common::MissionState state = CurrentState();
+        ManualCommandInput input;
+        input.command = command;
+        input.state = state;
+        input.now_ms = now_ms;
+        input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
+        if (latest_flight_.has_value()) {
+            input.relative_alt_agl_m = RelativeAltitudeAgl(*latest_flight_);
+        }
+        input.mission_faulted = mission_faulted_;
+        input.estimator_degraded = EstimatorDegraded();
+        input.estimator_freeze_active = EstimatorFreezeActive();
+        input.estimator_freeze_stage = estimator_recovery_.FreezeStage();
+        input.takeoff_unavailable_latched = takeoff_unavailable_latched_;
+        input.has_active_assignment = assignment_tracker_.HasActiveAssignment();
+        input.consumed_airborne_mission =
+            assignment_tracker_.ConsumedAirborneMission();
+        input.assignment_terminal =
+            assignment_tracker_.Phase() == AssignmentPhase::kTerminal;
+        input.command_sender_bound = command_sender_ != nullptr;
+        input.host_lifecycle_bound = static_cast<bool>(host_lifecycle_callback_);
+
+        const ManualCommandDecision decision =
+            manual_command_router_.RouteCommand(input);
+
+        switch (decision.action) {
+            case ManualCommandAction::kReplyAckOnly:
+                if (decision.publish_ack) {
+                    PublishMissionCommandAck(command, decision.ack_result,
+                                             decision.ack_reason);
+                }
+                return;
+            case ManualCommandAction::kTryEstimatorGcsRecover:
+                // 2026-12-23 已下线估计器冻结与空中 Offboard 重入，此分支不再可达。
+                PublishMissionCommandAck(
+                    command, common::MissionCommandResult::kRejected,
+                    common::MissionCommandReason::kMissionFault);
+                return;
+            case ManualCommandAction::kContinueReturnHome:
+                return_home_guidance_.ResetStallWatch();
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            case ManualCommandAction::kAbortTakeoffForReturn: {
+                AbortTakeoff(common::MissionAssignmentReason::kCancelledByGcs,
+                             "地面站主动返航指令");
+                const bool returning =
+                    CurrentState() == common::MissionState::kReturnHome;
+                if (returning) {
+                    manual_command_router_.RememberDeferredReturnAck(command);
+                }
+                SPDLOG_WARN(
+                    "任务指令（主动返航）: 起飞阶段中止 returning={} command_id={}",
+                    returning, command.command_id);
+                PublishMissionCommandAck(
+                    command,
+                    returning ? common::MissionCommandResult::kAccepted
+                              : common::MissionCommandResult::kRejected,
+                    returning ? common::MissionCommandReason::kNone
+                              : common::MissionCommandReason::kNotAirborne);
+                return;
+            }
+            case ManualCommandAction::kAbortAirborneToReturn:
+                mission_abort_latched_ = true;
+                StopPositionIntent("地面站主动返航指令");
+                ResetTargetHold();
+                assignment_tracker_.AbortAirborne();
+                RememberTakeoffAbort(
+                    common::MissionAssignmentReason::kCancelledByGcs);
+                TransitionTo(common::MissionState::kReturnHome,
+                             "地面站主动返航指令，中止任务并返航");
+                PublishTakeoffAbortAck(
+                    common::MissionAssignmentReason::kCancelledByGcs);
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            case ManualCommandAction::kResetStateAndRebootPx4: {
+                const uint64_t reset_now_ms = NowMs();
+                ResetSortieState();
+                TransitionTo(common::MissionState::kSelfCheck,
+                             "地面站重置任务状态，重启 PX4");
+                manual_command_router_.BeginPx4Reboot(reset_now_ms,
+                                                      command_sender_);
+                SPDLOG_WARN(
+                    "任务指令（重置状态）: 已清空任务状态并请求重启 PX4（S1 等飞控回来，"
+                    "期间不发任何 setpoint/命令）command_id={} 超时={}ms",
+                    command.command_id, mission_.reboot_timeout.count());
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            }
+            case ManualCommandAction::kResetStateOnly: {
+                const uint64_t reset_now_ms = NowMs();
+                ResetSortieState();
+                manual_command_router_.MarkResetWithoutReboot(reset_now_ms);
+                TransitionTo(
+                    common::MissionState::kReady,
+                    !mission_.reset_reboot_px4
+                        ? "地面站重置任务状态（回滚：不重启 PX4）"
+                        : "地面站重置任务状态（命令接口未注入：只清状态）");
+                SPDLOG_WARN(
+                    "任务指令（重置状态）: 已清空本次任务状态 {} → S2 READY "
+                    "command_id={}（原因：{}）",
+                    MissionStateName(state), command.command_id,
+                    !mission_.reset_reboot_px4
+                        ? "mission.reset_reboot_px4=false 回滚"
+                        : "命令接口未注入");
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                return;
+            }
+            case ManualCommandAction::kInvokeHostLifecycle:
+                PublishMissionCommandAck(command, decision.ack_result,
+                                         decision.ack_reason);
+                if (host_lifecycle_callback_) {
+                    host_lifecycle_callback_(decision.lifecycle_action);
+                }
+                return;
+        }
+    }
+
+    /// 发布 65021 任务指令回执（每条指令一条；assigned id 与状态供地面站判读）。
+    void PublishMissionCommandAck(const common::MissionCommand& command,
+                                  common::MissionCommandResult result,
+                                  common::MissionCommandReason reason) {
+        common::MissionCommandAck ack;
+        // 回执序号与节流日志共用同一累计值：只递增一次，否则 65021 序号出现
+        // 空洞（地面站按序号判读时会误以为丢包）。
+        const uint64_t count = ++mission_command_ack_count_;
+        ack.header.sequence = count;
+        ack.header.source_time_ms = command.received_ms;
+        ack.header.receive_time_ms = NowMs();
+        ack.header.source_id = 1;
+        ack.header.valid_for_ms = kStatusValidForMs;
+        ack.protocol_version = kManualCommandProtocolVersion;
+        ack.command_id = command.command_id;
+        ack.type = command.type;
+        ack.result = result;
+        ack.reason = reason;
+        ack.mission_state = CurrentState();
+        (void)mission_command_ack_output_.Publish(
+            std::make_shared<const common::MissionCommandAck>(ack));
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_INFO("任务指令回执已发布: command_id={} type={} result={} reason={} state={} count={}",
+                        ack.command_id, static_cast<int>(ack.type),
+                        static_cast<int>(ack.result), static_cast<int>(ack.reason),
+                        static_cast<int>(ack.mission_state), count);
+        }
+    }
+
+    /// 目标看门狗中止统一处置：停发位置引导（S12 当拍接管返航意图）、
+    /// tracker AbortAirborne、65015 aborted → S12；不触发拦截/187。
+    void AbortForTargetWatchdog(common::MissionAssignmentReason reason,
+                                const char* detail) {
+        if (mission_abort_latched_) {
+            return;
+        }
+        mission_abort_latched_ = true;
+        approach_guidance_.ClearTargetLostTimer();
+        StopPositionIntent("目标等待/丢失超时中止任务");
+        ResetTargetHold();
+        assignment_tracker_.AbortAirborne();
+        RememberTakeoffAbort(reason);
+        SPDLOG_WARN("S5 目标看门狗中止: reason={} detail={} → S12 返航",
+                    static_cast<int>(reason), detail);
+        TransitionTo(common::MissionState::kReturnHome,
+                     "目标等待/丢失超时，中止任务并返航");
+        PublishTakeoffAbortAck(reason);
+    }
+
+    /// 地面站围栏区域更新（65018）：委托独立模块 FenceGuard 校验与落盘。
+    void ApplyFenceZone(const common::FenceZone& zone) {
+        if (const auto err = fence_guard_.ApplyZone(zone); err.has_value()) {
+            RecordError(*err);
+        }
+    }
+
+    /// 多边形围栏每拍评估（委托 FenceGuard 判定，状态机只负责发布与中止迁移）。
+    void EvaluateFenceGuard(uint64_t now_ms) {
+        std::optional<common::TargetState> fresh_target;
+        if (HasFreshEstimate(now_ms) && latest_estimated_.has_value()) {
+            fresh_target = latest_estimated_;
+        }
+        const FenceGuardDecision decision = fence_guard_.Update(
+            CurrentState(), latest_flight_, fresh_target, now_ms);
+        if (decision.cache_write_error.has_value()) {
+            RecordError(*decision.cache_write_error);
+        }
+        if (decision.zone_to_report.has_value()) {
+            (void)fence_zone_report_output_.Publish(
+                std::make_shared<const common::FenceZone>(
+                    *decision.zone_to_report));
+        }
+        if (decision.should_abort) {
+            AbortForFence(decision.abort_polygon, decision.distance_m,
+                          decision.violation_ms, decision.abort_action);
+        }
+    }
+
+    /// 围栏越界中止统一处置（与目标看门狗同一个中止入口，不重复）：
+    /// 停发位置引导、tracker AbortAirborne、65015 aborted → S12 返航。
+    /// 不触发拦截/187；S9/S10 期间越界同样先中止（拦截不得在区域外执行）。
+    void AbortForFence(const common::FencePolygonNed& polygon, double distance_m,
+                       uint32_t violation_ms,
+                       common::FenceAction action = common::FenceAction::kReturn) {
+        const auto current_state = CurrentState();
+        if (current_state == common::MissionState::kArming ||
+            current_state == common::MissionState::kTakeoff) {
+            SPDLOG_WARN(
+                "围栏越界中止（起飞段分流）: zone={}/{} 距边界={:.2f}m 持续={}ms state={}",
+                polygon.zone_id, polygon.version, distance_m, violation_ms,
+                MissionStateName(current_state));
+            AbortTakeoff(common::MissionAssignmentReason::kFenceViolation,
+                         "起飞段围栏越界");
+            return;
+        }
+        if (mission_abort_latched_ || fence_guard_.AbortLatched()) {
+            return;
+        }
+        mission_abort_latched_ = true;
+        fence_guard_.MarkAbortLatched();
+        StopPositionIntent("围栏越界中止任务");
+        ResetTargetHold();
+        assignment_tracker_.AbortAirborne();
+        RememberTakeoffAbort(common::MissionAssignmentReason::kFenceViolation);
+        const bool land = action == common::FenceAction::kLand;
+        const common::MissionState target_state =
+            land ? common::MissionState::kLanding
+                 : common::MissionState::kReturnHome;
+        SPDLOG_WARN(
+            "围栏越界中止: zone={}/{} 距边界={:.2f}m 持续={}ms 动作={} → {}",
+            polygon.zone_id, polygon.version, distance_m, violation_ms,
+            land ? "land" : "return", land ? "S13 降落" : "S12 返航");
+        TransitionTo(target_state, land ? "围栏越界，中止任务并降落"
+                                        : "围栏越界，中止任务并返航");
+        PublishTakeoffAbortAck(common::MissionAssignmentReason::kFenceViolation);
+    }
+
+    /// 目标出区保持意图：固定保持点 + 进入时高度，无前馈/无限速（0=直通）。
+    void PublishTargetOutsideHoldIntent(uint64_t now_ms) {
+        if (!fence_guard_.TargetOutsideHoldPointValid()) {
+            return;
+        }
+        const common::Vec2Ned hold_pt = fence_guard_.TargetOutsideHoldPoint();
+        PositionIntentTarget target;
+        target.x = static_cast<float>(hold_pt.north_m);
+        target.y = static_cast<float>(hold_pt.east_m);
+        target.z = fence_guard_.TargetOutsideHoldZM();
+        target.frame_id = kFrameLocalNed;
+        PublishPositionIntent(target, now_ms, kReasonTargetOutsideFence);
+        approach_guidance_.MarkExternalHoldSource(
+            PositionIntentSource::kTargetOutsideHold);
+    }
+
+    /// 围栏保持意图：以 PX4 当前局部位置为设定点（原因码 10），无前馈。
+    void PublishFenceHoldIntent(uint64_t now_ms) {
+        if (!latest_flight_.has_value() ||
+            !latest_flight_->local_position_valid) {
+            return;
+        }
+        const auto& flight = *latest_flight_;
+        PositionIntentTarget target;
+        target.x = flight.local_x_m;
+        target.y = flight.local_y_m;
+        target.z = flight.local_z_m;
+        target.frame_id = kFrameLocalNed;
+        PublishPositionIntent(target, now_ms, kReasonFenceViolation);
+        // 2026-12-03 P2-2：独立的来源标记，不污染 S5 目标失效保持的簿记与告警位。
+        approach_guidance_.MarkExternalHoldSource(
+            PositionIntentSource::kFenceHold);
+    }
+
+    /// 控制线程只读快照（FlightController 位置意图钳制用）。
+    // 实现见 public 段 LatestFencePolygon（供外部 —— 唯一实现）。
+
+    /// S3/S4 期间任务故障（S16）的起飞收口：按实际是否离地推进 tracker，
+    /// 记 aborted(mission_fault) 并回执；状态迁移由 HandleMissionFault 统一
+    /// 进入 S16（故障终态，不可调度）。
+    void AbortTakeoffForMissionFault(const char* detail) {
+        const auto state = CurrentState();
+        if (state != common::MissionState::kArming &&
+            state != common::MissionState::kTakeoff) {
+            return;
+        }
+        if (!accepted_assignment_.has_value()) {
+            return;
+        }
+        const bool airborne = latest_flight_.has_value() &&
+                              latest_flight_->armed && !latest_flight_->landed;
+        if (airborne) {
+            assignment_tracker_.AbortAirborne();
+        } else {
+            assignment_tracker_.AbortOnGround();
+        }
+        takeoff_unavailable_latched_ = true;
+        RememberTakeoffAbort(common::MissionAssignmentReason::kMissionFault);
+        SPDLOG_WARN("起飞段任务故障，65015 aborted(mission_fault): {}", detail);
+        PublishTakeoffAbortAck(common::MissionAssignmentReason::kMissionFault);
+    }
+
+    /// S3/S4 中止统一处置：
+    /// - 已实际离地（armed && !landed）：tracker AbortAirborne → S12，
+    ///   **不空中 disarm**；
+    /// - 地面：停发意图；若 armed+landed 只发一次 DISARM；tracker
+    ///   AbortOnGround → S2 READY；
+    /// - 状态不确定（无快照/断连/离地状态不明）：置 per-boot 不可调度标志，
+    ///   65013/65015 availability=unavailable，不错误回到 ready。
+    /// 65015 aborted 使用已保存的 accepted_assignment_（latest_assignment_
+    /// 在处理 65014 时已清空）。
+    void AbortTakeoff(common::MissionAssignmentReason reason,
+                      const char* detail) {
+        const bool have_flight = latest_flight_.has_value();
+        const bool armed = have_flight && latest_flight_->armed;
+        const bool landed = have_flight && latest_flight_->landed;
+        const bool landed_known = have_flight && latest_flight_->landed_state_valid;
+        const bool connected = have_flight && latest_flight_->connected;
+        const bool airborne = have_flight && armed && !landed;
+        const bool uncertain = !have_flight || !connected || !landed_known;
+
+        SPDLOG_WARN("自动起飞中止: reason={} detail={} airborne={} uncertain={}",
+                    static_cast<int>(reason), detail, airborne, uncertain);
+        // PX4 拒绝解锁时真正的原因只写在 STATUSTEXT 里（例如
+        // "Preflight Fail: Compass 1 uncalibrated"）。这是现场唯一能看到的
+        // 官方解释，原样打出来；H 项门禁也抓不到"未校准"这类非健康位问题。
+        if (have_flight && latest_flight_->warn_statustext_valid) {
+            SPDLOG_WARN("自动起飞中止: PX4 最近高危告警文本（severity={}）: {}",
+                        latest_flight_->warn_statustext_severity,
+                        latest_flight_->warn_statustext_text);
+        } else if (have_flight && latest_flight_->statustext_valid) {
+            SPDLOG_WARN("自动起飞中止: PX4 最近告警文本（severity={}）: {}",
+                        latest_flight_->statustext_severity,
+                        latest_flight_->statustext_text);
+        }
+        if (uncertain) {
+            takeoff_unavailable_latched_ = true;
+        }
+        if (airborne) {
+            assignment_tracker_.AbortAirborne();
+            RememberTakeoffAbort(reason);
+            // 空中中止交返航链（S12），不在此处 disarm；回执按新状态发布。
+            TransitionTo(common::MissionState::kReturnHome,
+                         "起飞中止（已离地），进入返航");
+            PublishTakeoffAbortAck(reason);
+            return;
+        }
+        // 地面中止：立即单次撤控，让 FlightController 1 拍内退出 kBootstrap 并停流。
+        PublishRevokeControlIntent(NowMs(), "起飞地面中止撤控");
+        // armed 位可能滞后于 400 ACK（心跳/遥测刷新周期）：ACK 已 accepted
+        // 时同样按已解锁处置，补发一次 DISARM，避免地面中止把飞机留在 armed。
+        if (landed_known && landed &&
+            (armed || takeoff_supervisor_.ArmCommandAccepted(command_sender_))) {
+            takeoff_supervisor_.SendGroundDisarmOnce(command_sender_);
+        }
+        // 2026-12-03 P0-5 修复：若 S4 已离地（consumed_=true）后又落回地面，
+        // AbortOnGround() 会静默空操作；必须将 tracker 推进至终态并收口 kDisarmed，
+        // 避免状态机退回 kReady 而 tracker 仍停在 kTakingOff 造成状态撕裂死锁。
+        if (assignment_tracker_.ConsumedAirborneMission()) {
+            assignment_tracker_.AbortAirborne();
+            assignment_tracker_.Terminal();
+            RememberTakeoffAbort(reason);
+            TransitionTo(common::MissionState::kDisarmed,
+                         "起飞中止（已离地后回落地面），收口至 DISARMED");
+            PublishTakeoffAbortAck(reason);
+            return;
+        }
+        assignment_tracker_.AbortOnGround();
+        RememberTakeoffAbort(reason);
+        TransitionTo(common::MissionState::kReady, "起飞中止（地面），回到 READY");
+        PublishTakeoffAbortAck(reason);
+    }
+
+    /// 空中任务段（S5/S6/S7/S9/S10）飞手接管 / 离开 Offboard / 失锁监测（2026-12-03 P0-7）：
+    /// 仅在控制运行（已注入命令接口）且进入过 Offboard 或存在活动分配时生效，
+    /// 一旦检测到 !armed 或 !Offboard，立即停发全部控制意图并转 S13 被动监控收口。
+    void EvaluateAirborneTakeoverGuard() {
+        if (command_sender_ == nullptr || !latest_flight_.has_value()) {
+            return;
+        }
+        const auto& flight = *latest_flight_;
+        if (!flight.connected) {
+            return;
+        }
+        const auto state = CurrentState();
+        const bool is_takeoff_or_task =
+            state == common::MissionState::kTakeoff ||
+            state == common::MissionState::kGpsApproach ||
+            state == common::MissionState::kVisualHandover ||
+            state == common::MissionState::kVisualTracking ||
+            state == common::MissionState::kInterceptReady ||
+            state == common::MissionState::kInterceptExecuting;
+        if (is_takeoff_or_task && flight.armed && IsPx4Offboard(flight)) {
+            airborne_offboard_observed_ = true;
+        }
+        const bool is_task_state =
+            state == common::MissionState::kGpsApproach ||
+            state == common::MissionState::kVisualHandover ||
+            state == common::MissionState::kVisualTracking ||
+            state == common::MissionState::kInterceptReady ||
+            state == common::MissionState::kInterceptExecuting;
+        if (!is_task_state) {
+            return;
+        }
+        if (!airborne_offboard_observed_ && !assignment_tracker_.HasActiveAssignment()) {
+            return;
+        }
+        if (flight.armed && IsPx4Offboard(flight)) {
+            return;
+        }
+        SPDLOG_WARN(
+            "任务中 PX4 已离开 Offboard 或已上锁（state={} armed={} mode={}/{}），"
+            "立即停发控制意图并转被动降落监控",
+            MissionStateName(state), flight.armed, flight.flight_mode,
+            flight.flight_sub_mode);
+        StopPositionIntent("任务中飞手/PX4 接管或已上锁，停发意图");
+        PublishRevokeControlIntent(NowMs(), "任务中飞手/PX4 接管或已上锁撤控");
+        visual_handover_.ClearServoActive();
+        last_intent_publish_ms_ = 0;
+        ResetTargetHold();
+        return_px4_takeover_ = true;
+        landing_supervisor_.MarkTakeover();
+        if (assignment_tracker_.HasActiveAssignment()) {
+            assignment_tracker_.AbortAirborne();
+        }
+        TransitionTo(common::MissionState::kLanding,
+                     "任务中 PX4 离开 Offboard 或已上锁，停止意图等待收口");
+    }
+
+    /// 记录本次分配最终结果为 aborted（重复 65014 重发最新结果）。
+    void RememberTakeoffAbort(common::MissionAssignmentReason reason) {
+        if (!accepted_assignment_.has_value()) {
+            return;
+        }
+        assignment_tracker_.RememberResult(
+            accepted_assignment_->assignment_id,
+            common::MissionAssignmentResult::kCancelledOrAborted, reason);
+    }
+
+    /// 发布 65015 aborted（已接受分配的 id/target + 具体 reason）。
+    void PublishTakeoffAbortAck(common::MissionAssignmentReason reason) {
+        if (!accepted_assignment_.has_value()) {
+            return;
+        }
+        PublishAssignmentAck(*accepted_assignment_,
+                             common::MissionAssignmentResult::kCancelledOrAborted,
+                             reason);
+    }
+
+    /// 发布 S3/S4 起飞意图（type=kTakeoff，**不用 kPositionGuide 代替**）：
+    /// 目标 x/y=tracker 起飞原点，z 为 S3 原点值或 S4 逐拍爬升值；reason_code
+    /// 带 bit31 控制权请求位；航向尽量保持当前姿态 yaw。每决策拍发布，
+    /// 不走内容节流——控制器需要持续的原点保持/爬升流。
+    void PublishTakeoffIntent(float z_target, uint64_t now_ms,
+                              float vz_feedforward_mps = 0.f) {
+        common::ControlIntent intent;
+        intent.header.sequence = ++intent_sequence_;
+        intent.header.source_time_ms = now_ms;
+        intent.header.receive_time_ms = now_ms;
+        intent.header.valid_for_ms = intent_valid_for_ms_;
+        intent.header.source_id = 1;
+        intent.header.health = 1;
+        intent.header.frame_id = kFrameLocalNed;
+        intent.type = common::ControlIntentType::kTakeoff;
+        intent.control_source = 0;  // 位置链（自动起飞）
+        intent.target_x = assignment_tracker_.OriginX();
+        intent.target_y = assignment_tracker_.OriginY();
+        intent.target_z = z_target;
+        if (latest_flight_.has_value() && latest_flight_->attitude_valid) {
+            intent.yaw_deg = static_cast<float>(
+                static_cast<double>(latest_flight_->yaw_rad) * kRadToDeg);
+        }
+        // bit31 显式请求控制权（FlightController kBootstrap 必要条件）+
+        // 低位 7（地面站任务下发）。
+        intent.reason_code =
+            common::kControlIntentReasonRequestControl | kReasonGroundStationTask;
+        if (std::isfinite(vz_feedforward_mps) && vz_feedforward_mps != 0.f) {
+            // 垂直速度前馈（NED 向下为正）：爬升远段直接把爬升率交给 PX4，
+            // 避免位置台阶被位置环执行成“加速→到位→减速”的抖动；末段
+            // 调用方传 0 撤掉前馈，由位置环自然收敛到目标高度。
+            intent.feedforward_vz_mps = vz_feedforward_mps;
+            intent.feedforward_valid_mask = common::kVelocityValidDown;
+        }
+        intent.valid_until_ms = now_ms + intent_valid_for_ms_;
+        (void)intent_output_.Publish(
+            std::make_shared<const common::ControlIntent>(intent));
+        control_intent_active_ = true;
+        last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = intent.control_source;
+    }
+
+    /// S3 入口初始化（TransitionTo 调用，委托 TakeoffSupervisor）。
+    void BeginArmingSequence(uint64_t now_ms) {
+        takeoff_supervisor_.BeginArming(
+            now_ms, assignment_tracker_.OriginX(),
+            assignment_tracker_.OriginY(), assignment_tracker_.OriginZ(),
+            command_sender_);
+    }
+
+    /// S4 入口初始化（TransitionTo 调用，委托 TakeoffSupervisor）。
+    void BeginClimbSequence(uint64_t now_ms) {
+        takeoff_supervisor_.BeginClimb(now_ms, assignment_tracker_.OriginZ());
+    }
+
+    /// 计算 65013/65015 的 availability。影子模式（未注入命令接口）固定
+    /// unavailable：不可被调度；有控制路径时用 tracker 阶段映射。
+    /// 调用方必须已持有 state_mutex_。
+    common::MissionAvailability ComputeAvailabilityLocked() const {
+        if (command_sender_ == nullptr || mission_faulted_ ||
+            (intercept_device_ != nullptr && intercept_device_->Faulted()) ||
+            takeoff_unavailable_latched_) {
+            // takeoff_unavailable_latched_：起飞中止后 PX4 状态不确定
+            // （断连/armed/离地状态不明），per-boot 锁存直到重启，避免
+            // 错误回到 ready 被再次调度。
+            return common::MissionAvailability::kUnavailable;
+        }
+        if (assignment_tracker_.Phase() != AssignmentPhase::kIdle) {
+            return assignment_tracker_.Availability();
+        }
+        // 已消耗空中任务机会但阶段已清空：本次上电不可再调度。
+        if (assignment_tracker_.ConsumedAirborneMission()) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        if (!latest_flight_.has_value() || !latest_flight_->connected) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        // 2026-12-03 P2-2：可用状态必须与 `ValidateAssignment`（65014 预检）同口径。
+        // 此前这里只看连接/电池，于是：
+        //   ① 还停在 S1（导航前置条件未满足）也报 ready —— 地面站按 ready 反复
+        //      重试 65014，每次都被 kAlreadyAssigned/其它理由拒绝；
+        //   ② 估计器保护冻结（L2 命中）期间任务已经冻结，仍报 ready；
+        //   ③ 起飞前门禁已判定关键传感器持续掉线（锁存），仍报 ready。
+        // 三者都会让地面站误判"本机空闲可以派单"。
+        // 注意：本函数已持有 state_mutex_，只能用 `state_`，不能再调 CurrentState()（会自锁）。
+        if (state_ == common::MissionState::kSelfCheck) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        if (EstimatorFreezeActive()) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        if (preflight_gate_.BlocksAvailability()) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        // 电池门禁（Task 8）：地面参数缺失/遥测失效/不高于 BAT_LOW_THR 时
+        // 不可调度。未执行空中任务，电量恢复且参数有效后自然回到 ready
+        // （不锁存为 terminal）。
+        if (!BatteryGuard::PreFlightReady(*latest_flight_)) {
+            return common::MissionAvailability::kUnavailable;
+        }
+        return common::MissionAvailability::kReady;
+    }
+
+    common::MissionAvailability ComputeAvailability() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return ComputeAvailabilityLocked();
+    }
+
+    /// 发布 65015 任务分配回执（assignment_id/target_id/result/reason/
+    /// 当前状态/availability）。低速率控制面消息，每条 65014 一条。
+    void PublishAssignmentAck(const common::MissionAssignment& assignment,
+                              common::MissionAssignmentResult result,
+                              common::MissionAssignmentReason reason) {
+        const uint64_t now_ms = NowMs();
+        common::MissionAssignmentAck ack;
+        ack.header.sequence = ++assignment_ack_sequence_;
+        ack.header.source_time_ms = now_ms;
+        ack.header.receive_time_ms = now_ms;
+        ack.header.valid_for_ms = kStatusValidForMs;
+        ack.header.source_id = 1;
+        ack.header.health = 1;
+        ack.assignment_id = assignment.assignment_id;
+        ack.target_id = assignment.target_id;
+        ack.result = result;
+        ack.reason = reason;
+        ack.mission_state = CurrentState();
+        ack.availability = ComputeAvailability();
+        (void)assignment_ack_output_.Publish(
+            std::make_shared<const common::MissionAssignmentAck>(ack));
+    }
+
+    /// S9/S10 入口判据（interception 配置节，2026-10-19）。
+    /// 条件：视觉 LOCKED 连续帧 + 测距窗口 + PX4 Offboard/armed/姿态/位置有效
+    /// + 命令接口就绪 + 机构未触发且 Ready()（无在途触发/复位时序）。
+    bool InterceptEntrySatisfied(uint64_t now_ms) const {
+        if (!interception_.enabled) {
+            return false;
+        }
+        if (!latest_flight_) {
+            return false;
+        }
+        const auto& flight = *latest_flight_;
+        if (!flight.connected || !flight.armed || !flight.attitude_valid ||
+            !flight.local_position_valid) {
+            return false;
+        }
+        if (interception_.min_battery_percent > 0.0) {
+            if (!flight.battery_remaining_valid ||
+                static_cast<double>(flight.battery_remaining_pct) <
+                    interception_.min_battery_percent) {
+                return false;
+            }
+        }
+        if (flight.flight_mode != kPx4FlightMainModeOffboard ||
+            flight.flight_sub_mode != kPx4SubModeOffboard) {
+            return false;
+        }
+        if (command_sender_ == nullptr || intercept_device_ == nullptr ||
+            mission_faulted_ || intercept_device_->Faulted() ||
+            intercept_device_->Triggered() || !intercept_device_->Ready()) {
+            return false;  // 命令接口未注入 / 已触发 / 时序未回到 Ready / 故障
+        }
+        if (!visual_handover_.VisualLockedNow(now_ms)) {
+            return false;
+        }
+        if (visual_handover_.ConsecutiveLockFrames() <
+            interception_.enter_s9_lock_frames) {
+            return false;
+        }
+        if (!visual_handover_.RangeWindowSatisfied(now_ms)) {
+            return false;
+        }
+        const auto range_m = visual_handover_.LastValidDistanceM(now_ms);
+        return range_m.has_value() && *range_m >= interception_.min_range_m &&
+               *range_m <= interception_.max_range_m;
+    }
+
+    /// S7→S9（入口条件满足）、S9 条件失效→S7、S9 自动授权→S10 /
+    /// 非自动授权超时→S12。S10 的动作由 MaybeExecuteInterception 处理，
+    /// 动作入队（`Triggered()`）后由 EvaluateInterceptionCompletion 进入 S11。
+    void EvaluateInterceptSequence(uint64_t now_ms) {
+        if (!interception_.enabled) {
+            return;
+        }
+        const auto state = CurrentState();
+        if (state == common::MissionState::kVisualTracking) {
+            if (!InterceptEntrySatisfied(now_ms)) {
+                return;
+            }
+            const auto& latest_dist = visual_handover_.LatestDistance();
+            const double range_m = latest_dist.has_value()
+                ? static_cast<double>(latest_dist->forward_distance_m)
+                : std::numeric_limits<double>::quiet_NaN();
+            SPDLOG_WARN("拦截入口条件满足: LOCKED 帧={} 测距={:.2f}m（窗口 "
+                        "{:.1f}~{:.1f}m）→ S9",
+                        visual_handover_.ConsecutiveLockFrames(), range_m,
+                        interception_.min_range_m, interception_.max_range_m);
+            TransitionTo(common::MissionState::kInterceptReady,
+                         "拦截入口条件满足");
+            return;
+        }
+        if (state == common::MissionState::kInterceptReady) {
+            if (!InterceptEntrySatisfied(now_ms)) {
+                SPDLOG_WARN("拦截条件失效，退出 S9 返回视觉跟踪");
+                TransitionTo(common::MissionState::kVisualTracking,
+                             "拦截条件失效");
+                return;
+            }
+            if (interception_.auto_authorize) {
+                SPDLOG_WARN("拦截自动授权通过 → S10");
+                TransitionTo(common::MissionState::kInterceptExecuting,
+                             "自动授权通过");
+                return;
+            }
+            const uint64_t wait_ms =
+                now_ms >= state_entered_ms_ ? now_ms - state_entered_ms_ : 0;
+            if (wait_ms >= static_cast<uint64_t>(
+                               interception_.authorization_timeout.count())) {
+                // 授权超时按任务中止收口（2026-10-30 审查修复）：停发视觉
+                // 伺服意图、tracker 收口、65015 记录原因。否则 S12 起不再有
+                // 任何意图发布，控制器在 intent_timeout 后刹车保持，到点不
+                // 返航（飞行安全缺陷）。
+                if (!mission_abort_latched_) {
+                    mission_abort_latched_ = true;
+                    StopPositionIntent("拦截授权超时中止任务");
+                    ResetTargetHold();
+                    assignment_tracker_.AbortAirborne();
+                    RememberTakeoffAbort(
+                        common::MissionAssignmentReason::kTargetWaitTimeout);
+                    SPDLOG_WARN("拦截授权超时，中止任务 → S12 返航");
+                    TransitionTo(common::MissionState::kReturnHome,
+                                 "拦截授权超时，中止任务并返航");
+                    PublishTakeoffAbortAck(
+                        common::MissionAssignmentReason::kTargetWaitTimeout);
+                }
+            }
+        }
+    }
+
+    /// 位置类意图发布总入口（委托独立模块 ApproachGuidanceCoordinator）。
+    void EvaluatePositionIntent(uint64_t now_ms) {
+        ApproachPositionInput input;
+        input.state = CurrentState();
+        input.estimation_inputs_active = estimation_inputs_active_;
+        input.command_sender_bound = command_sender_ != nullptr;
+        input.s7_servo_started = visual_handover_.S7ServoStarted();
+        input.assigned_target_id = assignment_tracker_.TargetId();
+        input.has_fresh_estimate = HasFreshEstimate(now_ms);
+        input.latest_estimated =
+            latest_estimated_.has_value() ? &(*latest_estimated_) : nullptr;
+        input.latest_flight =
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
+        input.fence_polygon = LatestFencePolygon();
+        input.now_ms = now_ms;
+        const ApproachPositionOutput out =
+            approach_guidance_.StepPositionIntent(input);
+        if (out.publish_intent) {
+            PublishPositionIntent(out.target, now_ms, out.reason_low);
+        }
+    }
+
+    void FreezeHandoverTarget(uint64_t now_ms) {
+        approach_guidance_.FreezeHandoverTarget(
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr,
+            latest_estimated_.has_value() ? &(*latest_estimated_) : nullptr,
+            now_ms);
+    }
+
+    void StopPositionIntent(const char* reason) {
+        approach_guidance_.StopPositionIntent(reason, NowMs());
+    }
+
+    /// 复位交接段状态（委托 VisualHandoverCoordinator 与 ApproachGuidanceCoordinator）。
+    void ResetHandoverHysteresis() {
+        visual_handover_.ResetHandoverSegment();
+        approach_guidance_.ResetHandoverSegment();
+    }
+
+    /// 交接判据总入口（委托独立模块 VisualHandoverCoordinator）。
+    void EvaluateHandover(uint64_t now_ms) {
+        if (!estimation_inputs_active_ || estimator_diagnostics_ == nullptr) {
+            return;
+        }
+        HandoverStepInput input;
+        input.state = CurrentState();
+        input.has_fresh_estimate = HasFreshEstimate(now_ms);
+        // 只用“新鲜、三维(含高度)、未过期”的视觉创新；旧诊断值不再长期放行。
+        input.innovation_distance_m =
+            estimator_diagnostics_->FreshVisualInnovationM(now_ms);
+        input.now_ms = now_ms;
+        const HandoverStepDecision decision =
+            visual_handover_.StepHandover(input);
+        switch (decision.action) {
+            case HandoverStepAction::kStay:
+                return;
+            case HandoverStepAction::kEnterVisualHandover:
+                FreezeHandoverTarget(now_ms);
+                TransitionTo(common::MissionState::kVisualHandover,
+                             decision.transition_reason);
+                return;
+            case HandoverStepAction::kEnterVisualTracking:
+                TransitionTo(common::MissionState::kVisualTracking,
+                             decision.transition_reason);
+                return;
+            case HandoverStepAction::kFallbackToGpsApproach:
+                approach_guidance_.ResetHandoverSegment();
+                TransitionTo(common::MissionState::kGpsApproach,
+                             decision.transition_reason);
+                return;
+        }
+    }
+
+    /// 控制任务下是否按当前分配的 target_id 过滤目标（设计 §7.5）。
+    /// 影子装配（未注入命令接口）保持既有行为，不过滤。
+    bool AssignmentTargetFilterActive() const {
+        return command_sender_ != nullptr &&
+               assignment_tracker_.HasActiveAssignment();
+    }
+
+    /// 目标编号是否允许进入本机任务链。无过滤条件时全部放行；控制任务下
+    /// 只允许 `target_id == assignment.target_id`（0 永远不匹配）。
+    bool TargetMatchesAssignment(uint32_t target_id) const {
+        if (!AssignmentTargetFilterActive()) {
+            return true;
+        }
+        return assignment_tracker_.AllowsTarget(target_id);
+    }
+
+    /// 估计目标是否新鲜有效（valid 标志 + 剩余有效期，与 TargetEstimator 输出语义一致）。
+    /// 控制任务下非本分配 target_id 的估计一律视为不可用（不进入 S5 引导、
+    /// 不参与交接、不满足目标看门狗）。
+    bool HasFreshEstimate(uint64_t now_ms) const {
+        if (!latest_estimated_) {
+            return false;
+        }
+        const auto& target = *latest_estimated_;
+        if (!target.valid) {
+            return false;
+        }
+        if (!TargetMatchesAssignment(target.target_id)) {
+            return false;
+        }
+        if (target.header.receive_time_ms == 0 || target.header.valid_for_ms == 0) {
+            return false;
+        }
+        return now_ms <= target.header.receive_time_ms + target.header.valid_for_ms;
+    }
+
+    /// S5 目标看门狗判据：只看匹配当前分配的估计目标。65010 只是上游位置
+    /// 输入，S5 的位置引导实际消耗 TargetEstimator 输出；若地面站持续发
+    /// 65010 但估计器不出目标，不能把“已收到 65010”误当成可执行目标，
+    /// 否则 S5 会无引导地悬停且 target_wait_timeout 永不触发。
+    /// 控制路径的 target_id 过滤在 HasFreshEstimate 内生效。
+    bool HasFreshAssignedTarget(uint64_t now_ms) const {
+        return HasFreshEstimate(now_ms);
+    }
+
+    /// 单次边沿撤控：向 FlightController 显式发布一条不带 bit31（RequestControl=0）的
+    /// 空意图（type=kNone, reason_code=0），使控制器在 1 拍内（≤50ms）立即退出
+    /// ACTIVE/BOOTSTRAP/COAST 并输出 valid=false，不再拖着旧意图续发 intent_timeout(300ms)。
+    /// 仅在确实发布过有效控制意图（control_intent_active_=true）时触发一次，不周期刷发。
+    void PublishRevokeControlIntent(uint64_t now_ms, const char* reason) {
+        if (!control_intent_active_) {
+            return;
+        }
+        control_intent_active_ = false;
+        last_intent_publish_ms_ = 0;
+        common::ControlIntent revoke;
+        revoke.header.sequence = ++intent_sequence_;
+        revoke.header.source_time_ms = now_ms;
+        revoke.header.receive_time_ms = now_ms;
+        revoke.header.valid_for_ms = intent_valid_for_ms_;
+        revoke.header.source_id = 1;
+        revoke.header.health = 1;
+        revoke.header.frame_id = kFrameLocalNed;
+        revoke.type = common::ControlIntentType::kNone;
+        revoke.control_source = 2;  // 安全/停控
+        revoke.reason_code = 0U;    // bit31=0 显式撤销控制权，低字节 0 不计入任务意图轨迹
+        revoke.valid_until_ms = now_ms + intent_valid_for_ms_;
+        (void)intent_output_.Publish(
+            std::make_shared<const common::ControlIntent>(std::move(revoke)));
+        SPDLOG_INFO("状态机已发布即时撤控意图: reason={}",
+                    reason != nullptr ? reason : "");
+    }
+
+    /// 组装并发布位置引导意图（S5/S6 引导与 S12 返航共用）。
+    /// 高度无效时 pos_z 为 NaN（合法语义）：原样透传，由 FlightController
+    /// 有限性门禁拒绝，状态机侧不得改成 0。
+    /// reason_low：低位原因码（S5/S6=7 地面站任务，S12=8 返航）。
+    void PublishPositionIntent(const PositionIntentTarget& target,
+                               uint64_t now_ms,
+                               uint32_t reason_low = kReasonGroundStationTask) {
+        common::ControlIntent intent;
+        intent.header.sequence = ++intent_sequence_;
+        intent.header.source_time_ms = now_ms;
+        intent.header.receive_time_ms = now_ms;
+        intent.header.valid_for_ms = intent_valid_for_ms_;
+        intent.header.source_id = 1;
+        intent.header.health = 1;
+        intent.header.frame_id = target.frame_id;
+        intent.type = common::ControlIntentType::kPositionGuide;
+        intent.control_source = 0;  // 位置链
+        intent.target_x = target.x;
+        intent.target_y = target.y;
+        intent.target_z = target.z;
+        intent.feedforward_vx_mps = target.feedforward_vx_mps;
+        intent.feedforward_vy_mps = target.feedforward_vy_mps;
+        intent.feedforward_vz_mps = target.feedforward_vz_mps;
+        intent.feedforward_valid_mask = target.feedforward_valid_mask;
+        // 航向：仅显式 yaw_valid 才下发（S12 机头朝飞行方向）；其余位置意图
+        // 保持 use_yaw=false，PX4 按原机头平移。
+        intent.yaw_valid = target.yaw_valid;
+        intent.yaw_deg = target.yaw_deg;
+        // 相位速率上限（2026-11-02 P0-2）：0 = 不限制（S12 返航沿用历史行为）。
+        intent.max_speed_mps = target.max_speed_mps;
+        // bit31 显式请求控制权（FlightController 授权链必要条件）+
+        // 低位原因码（S5/S6=7 地面站任务；S12=8 返航）。
+        intent.reason_code =
+            common::kControlIntentReasonRequestControl | reason_low;
+        intent.valid_until_ms = now_ms + intent_valid_for_ms_;
+        (void)intent_output_.Publish(
+            std::make_shared<const common::ControlIntent>(intent));
+        control_intent_active_ = true;
+        last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = intent.control_source;
+
+        // 围栏钳制提示（2026-11-05）：记下本拍真正下发的局部 NED 引导点，
+        // 供 EvaluateGuideOutsideFence 判断它是否被控制器钳到边界。
+        // 非局部 NED 或坐标非有限时不参与判断。
+        guide_point_valid_ = target.frame_id == kFrameLocalNed &&
+                             std::isfinite(target.x) && std::isfinite(target.y);
+        if (guide_point_valid_) {
+            guide_point_ = common::Vec2Ned{target.x, target.y};
+        }
+    }
+
+    // ---- S7 视觉伺服（委托独立模块 VisualHandoverCoordinator） ----
+
+    void EvaluateVisualServoIntent(uint64_t now_ms) {
+        if (!estimation_inputs_active_) {
+            return;
+        }
+        const auto state = CurrentState();
+        if (state != common::MissionState::kVisualTracking &&
+            state != common::MissionState::kInterceptReady &&
+            state != common::MissionState::kInterceptExecuting) {
+            return;
+        }
+        VisualServoStepInput input;
+        input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
+        if (const common::FencePolygonNed polygon = LatestFencePolygon();
+            polygon.valid()) {
+            input.fence_speed_cap_mps =
+                approach_guidance_.PredictiveFenceSpeedCap(polygon, input.flight);
+        }
+        input.fence_hold_speed_mps = kFenceHoldSpeedMps;
+        input.now_ms = now_ms;
+        auto decision = visual_handover_.StepVisualServo(input);
+        if (!decision.intent.has_value()) {
+            return;
+        }
+        decision.intent->header.sequence = ++intent_sequence_;
+        (void)intent_output_.Publish(
+            std::make_shared<const common::ControlIntent>(*decision.intent));
+        control_intent_active_ = true;
+        last_intent_publish_ms_ = now_ms;
+        last_intent_control_source_ = decision.intent->control_source;
+    }
+
+    // ---- 通用拦截设备（Task 10：MAV_CMD_DO_SET_ACTUATOR 命令窄接口） ----
+
+    /// 组装设备每拍反馈：PX4 连接证据（最新飞行快照）与命令 ACK 快照。
+    /// 设备内部时序只认本次 Update 的反馈，状态机不复制计时逻辑。
+    InterceptFeedback BuildInterceptFeedback(uint64_t now_ms) const {
+        InterceptFeedback feedback;
+        feedback.now_ms = now_ms;
+        feedback.px4_connected =
+            latest_flight_.has_value() && latest_flight_->connected;
+        if (command_sender_ != nullptr) {
+            feedback.ack = command_sender_->AckStatus();
+        }
+        return feedback;
+    }
+
+    /// 每拍推进拦截设备并处理其故障。返回 true 表示已进入/处于故障态，
+    /// 本拍应跳过任务控制逻辑（S16 只维护告警与状态发布）。
+    bool UpdateInterceptionDevice(uint64_t now_ms) {
+        if (mission_faulted_) {
+            return true;
+        }
+        if (intercept_device_ == nullptr) {
+            return false;  // 物理缺席（影子/未开控制）：不产生任何命令
+        }
+        intercept_device_->Update(BuildInterceptFeedback(now_ms));
+        if (intercept_device_->Faulted()) {
+            HandleMissionFault(intercept_device_->FaultReason());
+            return true;
+        }
+        return false;
+    }
+
+    /// S10 内发起一次拦截动作。语义：
+    /// - 无飞行快照 = 没有连接证据（启动早期/测试未注入）→ 不发起；
+    /// - 快照在线才发起；快照存在但 connected=false → 故障；
+    /// - 入队失败由设备保持 Ready、下拍重试；超过 return_home.fire_timeout
+    ///   仍未入队 → 故障（不再“按失败结果返航”）；
+    /// - 发起成功后由设备维护 ACK 保持/复位时序，状态机不重复发起。
+    void MaybeExecuteInterception(uint64_t now_ms) {
+        if (intercept_device_ == nullptr || mission_faulted_ ||
+            CurrentState() != common::MissionState::kInterceptExecuting) {
+            return;
+        }
+        if (intercept_device_->Triggered()) {
+            return;
+        }
+        const uint64_t held_ms =
+            now_ms >= state_entered_ms_ ? now_ms - state_entered_ms_ : 0;
+        if (held_ms >= static_cast<uint64_t>(return_home_.fire_timeout.count())) {
+            HandleMissionFault("触发命令未入队（发射超时）");
+            return;
+        }
+        if (!latest_flight_.has_value()) {
+            return;  // 启动早期/测试未注入：没有连接证据，不触发
+        }
+        if (!latest_flight_->connected) {
+            HandleMissionFault("S10 期间 PX4 连接断开");
+            return;
+        }
+        // 2026-12-03 P0-7：实飞/分配任务期间若飞手切手动或已上锁，严禁继续发 187 发射捕网。
+        if ((airborne_offboard_observed_ || assignment_tracker_.HasActiveAssignment()) &&
+            (!latest_flight_->armed || !IsPx4Offboard(*latest_flight_))) {
+            SPDLOG_WARN(
+                "S10 取消发射：PX4 已离开 Offboard 或已上锁（armed={} mode={}/{}）",
+                latest_flight_->armed, latest_flight_->flight_mode,
+                latest_flight_->flight_sub_mode);
+            return;
+        }
+        if (intercept_device_->Ready() && intercept_device_->RemainingUses() > 0) {
+            if (intercept_device_->Execute()) {
+                interception_fired_ = true;
+            }
+        }
+    }
+
+    /// 拦截设备故障 → S16 FAILSAFE：置 bit4、取消待发命令（恰好一次）、
+    /// 停发一切控制意图，交 PX4/遥控处置；不重试、不补发复位。
+    void HandleMissionFault(const char* reason) {
+        if (mission_faulted_) {
+            return;
+        }
+        mission_faulted_ = true;
+        // 任务故障停控：立即单次撤控，不拖着旧意图等待 300ms 超龄。
+        PublishRevokeControlIntent(NowMs(), "任务故障撤控");
+        // 起飞段（S3/S4）发生任务故障：先按实际是否离地收口 tracker 并回
+        // 65015 aborted(mission_fault)，再迁移 S16（故障为终态，控制意图停发）。
+        AbortTakeoffForMissionFault(reason);
+        SetWarnings(kWarningActuatorFault);
+        if (command_sender_ != nullptr) {
+            command_sender_->CancelPendingCommands();
+        }
+        SPDLOG_ERROR("拦截设备故障，停止任务控制并交 PX4/遥控: {}", reason);
+        TransitionTo(common::MissionState::kFailsafe, reason);
+    }
+
+    // ---- 拦截后返航/降落（S11~S14，2026-10-19 V1 单发口径） ----
+
+    /// Home 在 EKF 锚点坐标系下的局部 NED（返航目标）。
+    /// 记录起飞原点（委托 ReturnHomeGuidance）。
+    void RememberTakeoffOrigin(const common::FlightStateSnapshot& flight) {
+        return_home_guidance_.RememberTakeoffOrigin(flight);
+    }
+
+    /// 返航水平目标（委托 ReturnHomeGuidance）。
+    std::optional<common::Vec2Ned> ReturnHorizontalTarget() const {
+        return return_home_guidance_.ResolveHorizontalTarget(
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr);
+    }
+
+    /// Home 经纬度换算局部 NED（委托 ReturnHomeGuidance）。
+    std::optional<perception::LocalNedCoordinate> HomeLocalNed() const {
+        return ReturnHomeGuidance::HomeLocalNed(
+            latest_flight_.has_value() ? &(*latest_flight_) : nullptr);
+    }
+
+    /// 发布返航位置意图（低位原因码 8）。
+    void PublishReturnHomeIntent(const ReturnHomeIntentCommand& cmd,
+                                 uint64_t now_ms) {
+        PositionIntentTarget target;
+        target.x = cmd.x;
+        target.y = cmd.y;
+        target.z = cmd.z;
+        target.frame_id = kFrameLocalNed;
+        target.yaw_valid = cmd.heading_valid;
+        target.yaw_deg = cmd.heading_deg;
+        target.max_speed_mps = cmd.max_speed_mps;
+        if (cmd.ff_vn_mps != 0.f || cmd.ff_ve_mps != 0.f) {
+            target.feedforward_vx_mps = cmd.ff_vn_mps;
+            target.feedforward_vy_mps = cmd.ff_ve_mps;
+            target.feedforward_valid_mask = static_cast<uint8_t>(
+                common::kVelocityValidNorth | common::kVelocityValidEast);
+        }
+        PublishPositionIntent(target, now_ms, kReasonReturnHome);
+    }
+
+    /// 单发拦截完成：S10 动作已入队（`Triggered()`，不等 ACK）→ S11 → S12。
+    /// V1 不判断命中；摄像头状态不参与返航判断。发射超时/断连已由
+    /// MaybeExecuteInterception/执行器判故障进入 S16，不再走“失败返航”。
+    void EvaluateInterceptionCompletion() {
+        if (!return_home_.enabled || mission_faulted_) {
+            return;
+        }
+        const auto state = CurrentState();
+        if (state == common::MissionState::kInterceptExecuting) {
+            if (intercept_device_ != nullptr && intercept_device_->Triggered()) {
+                interception_fired_ = true;
+                SPDLOG_WARN("单发拦截命令已入队，进入 POST_INTERCEPT（V1 不判命中）");
+                TransitionTo(common::MissionState::kPostIntercept,
+                             "单发拦截命令已入队（不判命中）");
+            }
+            return;
+        }
+        if (state == common::MissionState::kPostIntercept) {
+            TransitionTo(common::MissionState::kReturnHome,
+                         interception_fired_ ? "单发拦截已发射，进入返航"
+                                             : "单发拦截未发射，进入返航");
+        }
+    }
+
+    /// S12 返航（委托独立模块 ReturnHomeGuidance）。
+    void EvaluateReturnHome(uint64_t now_ms) {
+        if (!return_home_.enabled ||
+            CurrentState() != common::MissionState::kReturnHome) {
+            return;
+        }
+        if (!latest_flight_.has_value()) {
+            return;
+        }
+        ReturnHomeStepInput input;
+        input.flight = &(*latest_flight_);
+        input.fence_rel_alt_max_m = fence_guard_.RelativeAltMaxM();
+        input.now_ms = now_ms;
+        const ReturnHomeStepDecision decision =
+            return_home_guidance_.Step(input);
+        if (decision.px4_takeover) {
+            return_px4_takeover_ = true;
+            PublishRevokeControlIntent(now_ms, "S12 返航 PX4 接管撤控");
+        }
+        if (decision.has_intent) {
+            PublishReturnHomeIntent(decision.intent, now_ms);
+        }
+        if (decision.outcome == ReturnHomeOutcome::kEnterLanding) {
+            TransitionTo(common::MissionState::kLanding,
+                         decision.transition_reason);
+        }
+    }
+
+    // ---- S13 拆两段：委托独立模块 LandingSupervisor（S13a 受控下降 + S13b 交 PX4 AUTO.LAND）----
+
+    /// S13a 入口的围栏前置判据（设计 §4.6）：Home 水平目标落在围栏外时跳过 S13a。
+    bool LandingHomeInsideFence() const {
+        const common::FencePolygonNed polygon = LatestFencePolygon();
+        if (!polygon.valid()) {
+            return true;
+        }
+        const auto home_xy = ReturnHorizontalTarget();
+        if (!home_xy.has_value()) {
+            return false;
+        }
+        return control::fence::PointInPolygon(polygon.vertices, *home_xy);
+    }
+
+    /// 发布 S13 降落位置意图（S13a Home 点垂直线纯垂直下降 / S13b 确认前 Home 点保持共用）。
+    void PublishLandingIntent(const LandingIntentCommand& cmd,
+                              uint64_t now_ms) {
+        PositionIntentTarget target;
+        target.x = static_cast<float>(cmd.home_xy.north_m);
+        target.y = static_cast<float>(cmd.home_xy.east_m);
+        target.z = static_cast<float>(cmd.target_z);
+        target.frame_id = kFrameLocalNed;
+        target.yaw_valid = cmd.yaw_valid;
+        target.yaw_deg = static_cast<float>(cmd.yaw_deg);
+        target.max_speed_mps = static_cast<float>(cmd.speed_limit_mps);
+        PublishPositionIntent(target, now_ms, kReasonLandingDescent);
+    }
+
+    /// S13 降落收口（委托 LandingSupervisor：绝不主动发 DISARM，仅监视 landed+!armed 收口 S14）。
+    void EvaluateLandingAndDisarm(uint64_t now_ms) {
+        if (!return_home_.enabled) {
+            return;
+        }
+        const auto state = CurrentState();
+        if (state == common::MissionState::kLanding) {
+            if (!latest_flight_.has_value()) {
+                return;
+            }
+            const auto& flight = *latest_flight_;
+            std::optional<double> base_z = common::RelativeAltitudeBaseZ(flight);
+            if (!base_z.has_value()) {
+                if (const auto home = HomeLocalNed(); home.has_value()) {
+                    base_z = home->down_m;
+                }
+            }
+            LandingStepInput input;
+            input.flight = &flight;
+            input.home_xy = ReturnHorizontalTarget();
+            input.base_z = base_z;
+            input.home_inside_fence = LandingHomeInsideFence();
+            input.command_sender = command_sender_;
+            input.now_ms = now_ms;
+            const LandingStepDecision decision = landing_supervisor_.Step(input);
+            if (decision.intent.has_value()) {
+                PublishLandingIntent(*decision.intent, now_ms);
+            } else {
+                // S13b 已确认 AUTO.LAND / PX4 接管 / 意图不可用：立即单次撤控停发。
+                PublishRevokeControlIntent(now_ms, "S13 降落停发撤控");
+            }
+            if (decision.transition_to_disarmed) {
+                TransitionTo(common::MissionState::kDisarmed,
+                             "PX4 已确认 landed + disarmed，任务结束");
+            }
+            return;
+        }
+        if (state == common::MissionState::kDisarmed && !mission_end_logged_) {
+            mission_end_logged_ = true;
+            SPDLOG_INFO("任务结束: S14 DISARMED，拦截结果={}",
+                        interception_fired_ ? "已发射" : "未发射");
+        }
+    }
+
+    /// GPS位置引导的最低导航前置条件。后续接入控制前还需增加模式/高度/电池等门禁。
+    // GPS 引导最低门禁：连接、3D fix、全局位置和 Home 必须同时有效。
+    bool HasNavigationForGps() const {
+        if (!latest_flight_) {
+            return false;
+        }
+        const auto& flight = *latest_flight_;
+        return flight.connected && flight.gps_state_valid && flight.gps_fix &&
+               flight.global_position_valid && flight.home_valid;
+    }
+
+    /// 判断地面站目标是否仍在飞机端计算出的剩余有效期内。
+    // 目标有效期使用 GroundStationLink 校正后的 receive_time + remaining valid_for 判断。
+    bool HasFreshGroundTarget(uint64_t now_ms) const {
+        if (!latest_ground_target_) {
+            return false;
+        }
+        const auto& target = *latest_ground_target_;
+        // 控制任务下非本分配 target_id 的 65010 直接忽略（GroundStationLink
+        // 仍可照常做链路 ACK，状态机不进入任务链/不更新引导）。
+        if (!TargetMatchesAssignment(target.target_id)) {
+            return false;
+        }
+        if (target.header.receive_time_ms == 0 || target.header.valid_for_ms == 0) {
+            return false;
+        }
+        return now_ms <= target.header.receive_time_ms + target.header.valid_for_ms;
+    }
+
+    /// 执行状态转移并立即发布状态。所有转移统一经过此函数，便于计数和日志审计。
+    void TransitionTo(common::MissionState next_state, const char* reason) {
+        const uint64_t now_ms = NowMs();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (state_ == next_state) {
+                return;
+            }
+            SPDLOG_INFO("任务状态转移: {} -> {} reason={}", MissionStateName(state_),
+                        MissionStateName(next_state), reason);
+            state_ = next_state;
+            state_entered_ms_ = now_ms;
+            ++transition_count_;
+            // 拦截后返航/降落段入口状态初始化（S11~S14，2026-10-19）。
+            if (next_state == common::MissionState::kReturnHome) {
+                return_px4_takeover_ = false;
+                return_home_guidance_.EnterReturn(
+                    fence_guard_.RelativeAltMaxM());
+            } else if (next_state == common::MissionState::kLanding) {
+                landing_supervisor_.Enter(now_ms, command_sender_ != nullptr,
+                                          return_px4_takeover_);
+            } else if (next_state == common::MissionState::kDisarmed) {
+                mission_end_logged_ = false;
+                // 任务结束（Task 8）：分配进入 terminal，本次上电不再分配。
+                assignment_tracker_.Terminal();
+            } else if (next_state == common::MissionState::kFailsafe) {
+                // 故障终态同样不再分配（S16）。
+                assignment_tracker_.Terminal();
+            }
+            // 自动起飞时序入口（Task 5）：S3 记录 bootstrap/mode/arm 基准与
+            // ACK 基线；S4 初始化逐拍爬升目标。中止迁移由统一挂点保证
+            // 下一拍不再发布起飞意图。
+            if (next_state == common::MissionState::kArming) {
+                BeginArmingSequence(now_ms);
+            } else if (next_state == common::MissionState::kTakeoff) {
+                BeginClimbSequence(now_ms);
+            } else if (next_state == common::MissionState::kGpsApproach) {
+                // S5 目标等待计时从进入任务高度起算（仅控制任务）。
+                BeginTargetWatchdog(now_ms);
+                // 到点/未识别计时同拍复位：换一段接近必须重新累计。
+                handover_wait_tracker_.Reset();
+            } else if (next_state == common::MissionState::kVisualHandover) {
+                // S6 冻结段保持交接时刻最后一条 S5 意图（见 FreezeHandoverTarget）。
+            }
+        }
+        // 延迟终态回执（§11.6 E 项，2026-11-17）：返航指令在受理时只能回"已受理"，
+        // 落地 disarm（S14）才是"已完成"；故障终态（S16）则回"被拒绝/故障"，
+        // 避免地面站界面永远停在"已受理"。
+        if (next_state == common::MissionState::kDisarmed) {
+            FlushDeferredMissionCommandAck(common::MissionCommandResult::kCompleted,
+                                           common::MissionCommandReason::kNone);
+        } else if (next_state == common::MissionState::kFailsafe) {
+            FlushDeferredMissionCommandAck(common::MissionCommandResult::kRejected,
+                                           common::MissionCommandReason::kMissionFault);
+        }
+        PublishStatus(now_ms);
+    }
+
+    /// 更新当前告警位。状态发布线程读取同一份告警快照。
+    void SetWarnings(uint32_t warnings) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        active_warning_bits_ = warnings;
+    }
+
+    /// 发布任务状态回传（65013）。
+    ///
+    /// `control_source`（offset 6）自 2026-11-18 起填**最近一次发布意图的真实来源**
+    /// （0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），不再恒 0；`control_authority`
+    /// （offset 51，新增）回答"我们此刻到底在不在控"。之前恒发 0 且注释写
+    /// "影子阶段"，导致界面在自动起飞/接近/返航/降落时都显示"未取得控制权"。
+    void PublishStatus(uint64_t now_ms) {
+        common::MissionStatus status;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            status.header.sequence = ++status_sequence_;
+            status.state = state_;
+            status.state_entered_ms = state_entered_ms_;
+            status.task_phase = TaskPhase(state_);
+            status.active_warning_bits = active_warning_bits_;
+            // 65013 v2（2026-10-22）：分配编号/目标/功能类别与可用状态。
+            // 无分配时 id 为 0；影子模式 availability 固定 unavailable。
+            status.assignment_id = assignment_tracker_.AssignmentId();
+            status.target_id = assignment_tracker_.TargetId();
+            status.interceptor_type = assignment_tracker_.InterceptorType();
+            status.availability = ComputeAvailabilityLocked();
+        }
+        // 65013 v3（2026-10-29）：围栏区域与状态。影子/未启用时为 0/no_zone。
+        fence_guard_.FillMissionStatus(status);
+        status.header.source_time_ms = now_ms;
+        status.header.receive_time_ms = now_ms;
+        status.header.valid_for_ms = kStatusValidForMs;
+        status.header.source_id = 1;
+        status.header.health = 1;
+        status.control_source = last_intent_control_source_;
+        status.control_authority = HasControlAuthority(now_ms) ? 1U : 0U;
+        status.estimator_freeze_stage =
+            static_cast<uint8_t>(estimator_recovery_.FreezeStage());
+        status.estimator_recover_count = static_cast<uint8_t>(
+            std::min<uint32_t>(estimator_recovery_.RecoverCount(), 255U));
+        status.interception_authorized = false;
+        (void)status_output_.Publish(std::make_shared<const common::MissionStatus>(status));
+        last_status_publish_ms_ = now_ms;
+        last_published_freeze_stage_ = status.estimator_freeze_stage;
+        last_published_recover_count_ = status.estimator_recover_count;
+        PublishFenceStatus(now_ms);
+    }
+
+    /// 机载此刻是否**真的在控** PX4（2026-11-18，65013 offset 51）。
+    ///
+    /// 判据只看能力，不看 `runtime.enable_control` 开关本身（与装配层约定一致：
+    /// 功能代码不按运行模式分支）：
+    /// 1. 命令接口已注入 —— 控制运行的装配事实，只读运行下注入不进来；
+    /// 2. 未被估计器降级、未被 PX4 接管（返航/降落段 `*_takeover_`）；
+    /// 3. 最近一次意图仍在 `intent_valid_for_ms_` 有效期内 —— 意图过期后
+    ///    FlightController 已按超时门禁刹停，再说"我们在控"就是骗人；
+    /// 4. 当前不在"地面/终态"（BOOT/SELF_CHECK/READY/DISARMED/FAILSAFE）——
+    ///    第 4 条是 2026-11-18 加的防御：重置/落地后 `last_intent_publish_ms_`
+    ///    可能还在有效期内（`ResetSortieState()` 也会清它），仅凭时间判会在
+    ///    重置后那一拍短暂报"在控"。
+    bool HasControlAuthority(uint64_t now_ms) const {
+        if (command_sender_ == nullptr || last_intent_publish_ms_ == 0U) {
+            return false;
+        }
+        if (EstimatorDegraded() || return_px4_takeover_ ||
+            landing_supervisor_.Takeover()) {
+            return false;
+        }
+        const auto current_state = CurrentState();
+        switch (current_state) {
+            case common::MissionState::kBoot:
+            case common::MissionState::kSelfCheck:
+            case common::MissionState::kReady:
+            case common::MissionState::kDisarmed:
+            case common::MissionState::kFailsafe:
+                return false;
+            default:
+                break;
+        }
+        // 2026-12-03 P0-7：离开 S3 预热进入空中状态后，若飞控离线/未解锁/已离开 Offboard，不再谎报在控。
+        // S3 ARMING 阶段本身处于 Offboard 预热期（尚未切 Offboard/解锁），不在此列。
+        if (current_state != common::MissionState::kArming &&
+            latest_flight_.has_value() &&
+            (airborne_offboard_observed_ || assignment_tracker_.HasActiveAssignment())) {
+            if (!latest_flight_->connected || !latest_flight_->armed ||
+                !IsPx4Offboard(*latest_flight_)) {
+                return false;
+            }
+        }
+        return now_ms >= last_intent_publish_ms_ &&
+               now_ms - last_intent_publish_ms_ <= intent_valid_for_ms_;
+    }
+
+    /// 发布围栏状态（65019）：按 fence.status_period 周期，地面站据此绘制区域
+    /// 与越界告警（区域本身由地面站下发，机载只回报判定结果）。
+    void PublishFenceStatus(uint64_t now_ms) {
+        const uint64_t period_ms =
+            static_cast<uint64_t>(fence_.status_period.count());
+        if (period_ms == 0U ||
+            (last_fence_status_publish_ms_ != 0U &&
+             now_ms - last_fence_status_publish_ms_ < period_ms)) {
+            return;
+        }
+        const common::FenceStatus status = fence_guard_.BuildStatus(
+            now_ms, static_cast<uint32_t>(++fence_status_sequence_),
+            kStatusValidForMs, latest_flight_);
+        (void)fence_status_output_.Publish(
+            std::make_shared<const common::FenceStatus>(status));
+        last_fence_status_publish_ms_ = now_ms;
+    }
+
+    /// 记录状态机错误并按节流规则打印，避免启动失败或运行期错误刷屏。
+    void RecordError(const std::string& message) {
+        uint64_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            count = ++error_count_;
+        }
+        if (ShouldLogThrottled(count)) {
+            SPDLOG_ERROR("{} count={}", message, count);
+        }
+    }
+
+    common::Topic<common::GroundStationTarget>* ground_target_topic_ = nullptr;
+    common::Topic<common::FlightStateSnapshot>* flight_topic_ = nullptr;
+    common::Topic<common::HealthStatus>* health_topic_ = nullptr;
+    common::Topic<common::TargetState>* estimated_topic_ = nullptr;
+    common::Topic<common::VisualTargetStatus>* visual_status_topic_ = nullptr;
+    common::Topic<common::StereoTargetDistance>* distance_topic_ = nullptr;
+    /// 任务分配输入（65014，可选绑定；未绑定时不订阅、不处理）。
+    common::Topic<common::MissionAssignment>* assignment_topic_ = nullptr;
+    /// PX4 命令窄接口（仅 enable_control=true 装配期注入）。当前消费点：
+    /// S13 AUTO.LAND / S14 DISARM；未注入时零调用。
+    communication::IPx4CommandSender* command_sender_ = nullptr;
+    /// 通用拦截设备（随命令接口注入创建；actuator.type 工厂选择 kPulse/kHold/kNone）。
+    /// 为空=影子/未开控制，触发/复位物理缺席。
+    std::unique_ptr<IInterceptionDevice> intercept_device_;
+    /// 估计器诊断接口（只读；交接创新门限的数据来源，Start 前注入）。
+    const perception::ITargetEstimator* estimator_diagnostics_ = nullptr;
+
+    common::Topic<common::GroundStationTarget>::Subscription ground_target_subscription_;
+    common::Topic<common::FlightStateSnapshot>::Subscription flight_subscription_;
+    common::Topic<common::HealthStatus>::Subscription health_subscription_;
+    common::Topic<common::TargetState>::Subscription estimated_subscription_;
+    common::Topic<common::VisualTargetStatus>::Subscription visual_status_subscription_;
+    common::Topic<common::StereoTargetDistance>::Subscription distance_subscription_;
+    common::Topic<common::MissionAssignment>::Subscription assignment_subscription_;
+    /// 围栏区域输入（65018，可选绑定；未绑定时只用本地缓存）。
+    common::Topic<common::FenceZone>* fence_topic_ = nullptr;
+    common::Topic<common::FenceZone>::Subscription fence_subscription_;
+    /// 任务指令输入（65020，可选绑定；未绑定时不处理任务指令）。
+    common::Topic<common::MissionCommand>* mission_command_topic_ = nullptr;
+    common::Topic<common::MissionCommand>::Subscription mission_command_subscription_;
+    /// 最新一条 65020（DrainInputs 写入，EvaluateMissionCommand 处理后清空）。
+    std::optional<common::MissionCommand> latest_mission_command_;
+    /// 65021 回执输出。
+    common::Topic<common::MissionCommandAck> mission_command_ack_output_;
+    /// 65020 type=3/4 生命周期动作回调（由装配层在 Start 前注入）。
+    MissionStateMachine::HostLifecycleCallback host_lifecycle_callback_;
+
+    std::optional<common::GroundStationTarget> latest_ground_target_;
+    std::optional<common::FlightStateSnapshot> latest_flight_;
+    std::optional<common::HealthStatus> latest_health_;
+    std::optional<common::TargetState> latest_estimated_;
+    /// 最新一条 65014（DrainInputs 写入，EvaluateAssignmentEntry 处理后清空）。
+    std::optional<common::MissionAssignment> latest_assignment_;
+    /// 已接受的分配副本（Task 5）：S3/S4 中止时 latest_assignment_ 已清空，
+    /// 65015 aborted 必须用这份 id/target。下一次接受时覆盖。
+    std::optional<common::MissionAssignment> accepted_assignment_;
+    // ---- 多边形围栏（委托独立模块 FenceGuard）----
+    const config::FenceConfig fence_;
+    FenceGuard fence_guard_;
+    uint64_t mission_command_ack_count_ = 0;  ///< 65021 回执累计（节流日志用）
+
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+    /// 测试钩子跨线程投递队列：让 ForceStateForTest / SeedAcceptedAssignmentForTest
+    /// 在决策线程上串行执行（见 RunOnWorkerForTest），消除测试线程与决策线程竞争。
+    mutable std::mutex test_hook_mutex_;
+    std::condition_variable test_hook_cv_;
+    std::condition_variable test_hook_done_cv_;
+    std::vector<PendingTestTask> pending_test_tasks_;
+    uint64_t test_hook_request_seq_ = 0;
+    uint64_t test_hook_applied_seq_ = 0;
+    mutable std::mutex state_mutex_;
+    common::MissionState state_ = common::MissionState::kBoot;
+    uint64_t state_entered_ms_ = 0;
+    uint64_t transition_count_ = 0;
+    uint64_t error_count_ = 0;
+    uint64_t status_sequence_ = 0;
+    uint64_t last_status_publish_ms_ = 0;
+    uint32_t active_warning_bits_ = 0;
+    /// 到点判定与"到点后视觉未识别"计时（2026-11-05）。纯逻辑，每拍推进；
+    /// 离开 S5 / 目标失效 / 任务中止时 Reset()。
+    HandoverWaitTracker handover_wait_tracker_;
+    /// 告警日志节流：只在首次越过 visual_wait_warn_ms 时打一次。
+    bool handover_wait_warn_logged_ = false;
+    /// 本拍下发的局部 NED 引导点（2026-11-05，围栏钳制提示）。由
+    /// PublishPositionIntent 每拍刷新；非局部 NED 或坐标非有限时置无效。
+    common::Vec2Ned guide_point_{};
+    bool guide_point_valid_ = false;
+    uint64_t target_receive_count_ = 0;
+    uint64_t target_stale_count_ = 0;
+    uint64_t assignment_receive_count_ = 0;
+    uint64_t assignment_reject_count_ = 0;
+    uint64_t assignment_duplicate_count_ = 0;
+    uint64_t assignment_ack_sequence_ = 0;
+
+    /// 控制意图有效期（构造注入，与 controller.intent_timeout 对齐）。
+    const uint64_t intent_valid_for_ms_;
+    /// 交接判据配置（构造注入，供到点等待追踪器与日志使用）。
+    const config::HandoverConfig handover_;
+    /// S5~S7 视觉交接与视觉伺服制导独立模块。
+    VisualHandoverCoordinator visual_handover_;
+    bool estimation_inputs_active_ = false;  ///< 估计/视觉/测距输入组已成功订阅
+    /// 拦截设备配置（构造注入，actuator 配置节同源；装机确认前为默认值）。
+    const config::ActuatorConfig actuator_config_;
+    /// 拦截入口/授权与返航配置（构造注入；JSON interception/return_home 节）。
+    const config::InterceptionConfig interception_;
+    const config::ReturnHomeConfig return_home_;
+    /// S12 返航制导与起飞原点锚定独立模块。
+    ReturnHomeGuidance return_home_guidance_;
+    /// 降落两段配置（landing 节，2026-11-17 P2；构造注入）。
+    /// `enabled=false` 是回滚开关（S13 直接 AUTO.LAND）；是否真能发控制由
+    /// `command_sender_` 是否注入决定，不再另设装配门禁字段。
+    const config::LandingConfig landing_;
+    LandingSupervisor landing_supervisor_;
+    /// 估计器保护与悬停自愈返航独立模块（内置 EstimatorGuard）。
+    config::EstimatorGuardConfig estimator_guard_cfg_;
+    EstimatorRecovery estimator_recovery_;
+    uint8_t last_published_freeze_stage_ = 0;
+    uint8_t last_published_recover_count_ = 0;
+    /// 重置动作配置（mission 节，2026-11-17 P4b；构造注入）。
+    const config::MissionConfig mission_;
+    /// 65020 人工指令路由与 PX4 246 重启等待协调器。
+    ManualCommandRouter manual_command_router_;
+    /// 起飞前门禁独立模块（传感器健康 / 振动 / 雷达报数防抖与锁存）。
+    PreflightGate preflight_gate_;
+    /// 测距雷达配置（radar 节，2026-11-18 P5；构造注入）。高度出口的判据参数由
+    /// `radar_.ToGateParams()` 统一生成，避免高度出口与预检门禁各用一套阈值。
+    const config::RadarConfig radar_;
+    /// 自动起飞配置（takeoff 节；Task 4 只做构造期校验与状态一致性，
+    /// S3 时序/S4 爬升在 Task 5 使用）。
+    const config::TakeoffConfig takeoff_;
+    /// 接近段相位策略（approach 节，2026-11-02）：S5/S6 速率上限、预测提前量。
+    const config::ApproachConfig approach_;
+    /// S5 接近制导、贴边保持、目标失效保持与看门狗独立模块。
+    ApproachGuidanceCoordinator approach_guidance_;
+    /// 本机拦截功能类别（ground_station.aircraft_component_id 同源）。
+    const uint8_t expected_interceptor_type_;
+    /// 任务分配生命周期助手（一次上电一次任务、重复 id 回执、原点记录）。
+    /// 只由决策线程访问；状态发布读取时受 state_mutex_ 保护。
+    MissionAssignmentTracker assignment_tracker_;
+    /// 自动起飞与爬升时序独立模块（S3/S4）。
+    TakeoffSupervisor takeoff_supervisor_;
+    /// 起飞中止后 PX4 状态不确定（断连/离地状态不明）：per-boot 锁存，
+    /// availability=unavailable 且新分配回 not_ready，直到 Start() 复位。
+    bool takeoff_unavailable_latched_ = false;
+    /// 飞行中电池守卫独立模块（低电防抖与单次中止锁存）。
+    BatteryGuard battery_guard_;
+    /// 目标看门狗（Task 10）：一次任务只中止一次；Accept/Start 复位。
+    bool mission_abort_latched_ = false;
+    /// 最近一次执行的取消动作时刻（500ms 内不重复下发命令）。
+    std::optional<uint64_t> last_cancel_action_ms_;
+    /// 测试钩子开关（构造注入，默认 false）：门控 ForceStateForTest / StepOnceForTest。
+    const bool test_hooks_enabled_;
+    /// 可选自定义单调时钟与无线程单步测试状态（仅测试入口使用，默认走 steady_clock）。
+    MissionStateMachine::ClockSource clock_source_;
+    bool manual_stepping_ = false;
+    uint64_t step_clock_ms_ = 0;
+    /// 任务故障（S16 FAILSAFE）：拦截设备 ACK 超时/非 ACCEPTED/PX4 断连/
+    /// 入队超时。置位后本拍只维护告警与状态发布，停发一切控制意图；
+    /// 故障为终态（需人工/维护处置），Start() 复位。
+    bool mission_faulted_ = false;
+    // ---- 拦截后返航（S11~S14，2026-10-19）----
+    bool interception_fired_ = false;       ///< 单发触发命令已入队（S10→S11 依据）
+    /// 空中控制任务曾观测到 armed + Offboard（用于区分实飞与纯测试钩子，2026-12-03 P0-7）。
+    bool airborne_offboard_observed_ = false;
+    bool return_px4_takeover_ = false;      ///< 空中/S12 中 PX4 离开 Offboard（停止争控）
+    bool mission_end_logged_ = false;       ///< S14 结束日志只打一次
+    bool control_intent_active_ = false;    ///< 当前是否处于持续发控状态（用于边沿单次撤控）
+    uint64_t intent_sequence_ = 0;
+    uint64_t last_intent_publish_ms_ = 0;
+    /// 最近一次发布意图的控制来源（0=位置 1=视觉 2=安全 3=遥控器 4=PX4 保护），
+    /// 65013 `control_source` 直接用它（2026-11-18 起，之前恒发 0）。
+    uint8_t last_intent_control_source_ = 0;
+
+    common::Topic<common::ControlIntent> intent_output_;
+    common::Topic<common::MissionStatus> status_output_;
+    common::Topic<common::MissionAssignmentAck> assignment_ack_output_;
+    common::Topic<common::FenceStatus> fence_status_output_;
+    common::Topic<common::FenceZone> fence_zone_report_output_;
+    uint64_t fence_status_sequence_ = 0;
+    uint64_t last_fence_status_publish_ms_ = 0;
+};
+
+MissionStateMachine::MissionStateMachine(MissionStateMachineConfig config)
+    : impl_(std::make_unique<Impl>(config)) {}
+MissionStateMachine::~MissionStateMachine() = default;
+bool MissionStateMachine::Start() { return impl_->Start(); }
+void MissionStateMachine::Stop() { impl_->Stop(); }
+bool MissionStateMachine::IsRunning() const { return impl_->IsRunning(); }
+void MissionStateMachine::SetInputs(common::Topic<common::GroundStationTarget>& ground_target,
+                                    common::Topic<common::FlightStateSnapshot>& flight,
+                                    common::Topic<common::HealthStatus>& health) {
+    impl_->SetInputs(ground_target, flight, health);
+}
+void MissionStateMachine::SetEstimationInputs(
+    common::Topic<common::TargetState>& estimated,
+    common::Topic<common::VisualTargetStatus>& visual_status,
+    common::Topic<common::StereoTargetDistance>& distance) {
+    impl_->SetEstimationInputs(estimated, visual_status, distance);
+}
+void MissionStateMachine::SetCommandSender(communication::IPx4CommandSender* sender) {
+    impl_->SetCommandSender(sender);
+}
+void MissionStateMachine::SetAssignmentInput(
+    common::Topic<common::MissionAssignment>& assignment) {
+    impl_->SetAssignmentInput(assignment);
+}
+void MissionStateMachine::SetEstimationDiagnostics(
+    const perception::ITargetEstimator* estimator) {
+    impl_->SetEstimationDiagnostics(estimator);
+}
+void MissionStateMachine::SetFenceInput(common::Topic<common::FenceZone>& zone) {
+    impl_->SetFenceInput(zone);
+}
+void MissionStateMachine::SetMissionCommandInput(
+    common::Topic<common::MissionCommand>& command) {
+    impl_->SetMissionCommandInput(command);
+}
+common::FencePolygonNed MissionStateMachine::LatestFencePolygon() const {
+    return impl_->LatestFencePolygon();
+}
+common::Topic<common::ControlIntent>& MissionStateMachine::IntentOutput() {
+    return impl_->IntentOutput();
+}
+common::Topic<common::MissionStatus>& MissionStateMachine::StatusOutput() {
+    return impl_->StatusOutput();
+}
+common::Topic<common::MissionAssignmentAck>&
+MissionStateMachine::AssignmentAckOutput() {
+    return impl_->AssignmentAckOutput();
+}
+common::Topic<common::FenceZone>& MissionStateMachine::FenceZoneReportOutput() {
+    return impl_->FenceZoneReportOutput();
+}
+
+common::Topic<common::FenceStatus>& MissionStateMachine::FenceStatusOutput() {
+    return impl_->FenceStatusOutput();
+}
+common::Topic<common::MissionCommandAck>&
+MissionStateMachine::MissionCommandAckOutput() {
+    return impl_->MissionCommandAckOutput();
+}
+common::MissionState MissionStateMachine::CurrentState() const {
+    return impl_->CurrentState();
+}
+uint64_t MissionStateMachine::TransitionCount() const {
+    return impl_->TransitionCount();
+}
+uint64_t MissionStateMachine::ErrorCount() const { return impl_->ErrorCount(); }
+bool MissionStateMachine::EstimatorDegraded() const {
+    return impl_->EstimatorDegraded();
+}
+EstimatorSeverity MissionStateMachine::EstimatorGuardSeverity() const {
+    return impl_->EstimatorGuardSeverity();
+}
+bool MissionStateMachine::Px4RebootPending() const {
+    return impl_->Px4RebootPending();
+}
+void MissionStateMachine::SetHostLifecycleCallback(
+    HostLifecycleCallback callback) {
+    impl_->SetHostLifecycleCallback(std::move(callback));
+}
+common::HostLifecycleAction
+MissionStateMachine::PendingHostLifecycleAction() const {
+    return impl_->PendingHostLifecycleAction();
+}
+const control::PidTerms& MissionStateMachine::LastVisualDistancePidTerms() const {
+    return impl_->LastVisualDistancePidTerms();
+}
+void MissionStateMachine::ForceStateForTest(common::MissionState state) {
+    impl_->ForceStateForTest(state);
+}
+void MissionStateMachine::SeedAcceptedAssignmentForTest(
+    const common::MissionAssignment& assignment) {
+    impl_->SeedAcceptedAssignmentForTest(assignment);
+}
+void MissionStateMachine::SetClockForTest(ClockSource clock) {
+    impl_->SetClockForTest(std::move(clock));
+}
+bool MissionStateMachine::StartManualForTest(uint64_t initial_now_ms) {
+    return impl_->StartManualForTest(initial_now_ms);
+}
+void MissionStateMachine::StepOnceForTest(uint64_t now_ms) {
+    impl_->StepOnceForTest(now_ms);
+}
 
 MissionStateMachineStub::MissionStateMachineStub() {
     SPDLOG_INFO("任务状态机部件骨架创建");
@@ -37,10 +3814,43 @@ bool MissionStateMachineStub::IsRunning() const {
     return running_;
 }
 
-void MissionStateMachineStub::SetInputs(common::Topic<common::TargetState>& /*target*/,
-                                        common::Topic<common::FlightStateSnapshot>& /*flight*/,
-                                        common::Topic<common::HealthStatus>& /*health*/) {
-    // 骨架期忽略输入绑定；实现期保存订阅并启动决策周期
+void MissionStateMachineStub::SetInputs(
+    common::Topic<common::GroundStationTarget>& /*ground_target*/,
+    common::Topic<common::FlightStateSnapshot>& /*flight*/,
+    common::Topic<common::HealthStatus>& /*health*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
+}
+
+void MissionStateMachineStub::SetEstimationInputs(
+    common::Topic<common::TargetState>& /*estimated*/,
+    common::Topic<common::VisualTargetStatus>& /*visual_status*/,
+    common::Topic<common::StereoTargetDistance>& /*distance*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
+}
+
+void MissionStateMachineStub::SetCommandSender(
+    communication::IPx4CommandSender* /*sender*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
+}
+
+void MissionStateMachineStub::SetAssignmentInput(
+    common::Topic<common::MissionAssignment>& /*assignment*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
+}
+
+void MissionStateMachineStub::SetEstimationDiagnostics(
+    const perception::ITargetEstimator* /*estimator*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
+}
+
+void MissionStateMachineStub::SetFenceInput(
+    common::Topic<common::FenceZone>& /*zone*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
+}
+
+void MissionStateMachineStub::SetMissionCommandInput(
+    common::Topic<common::MissionCommand>& /*command*/) {
+    // 骨架实现仅保留接口兼容性；正式逻辑见 MissionStateMachine。
 }
 
 common::Topic<common::ControlIntent>& MissionStateMachineStub::IntentOutput() {
@@ -49,6 +3859,26 @@ common::Topic<common::ControlIntent>& MissionStateMachineStub::IntentOutput() {
 
 common::Topic<common::MissionStatus>& MissionStateMachineStub::StatusOutput() {
     return status_output_;
+}
+
+common::Topic<common::MissionAssignmentAck>&
+MissionStateMachineStub::AssignmentAckOutput() {
+    return assignment_ack_output_;
+}
+
+common::Topic<common::FenceStatus>&
+MissionStateMachineStub::FenceStatusOutput() {
+    return fence_status_output_;
+}
+
+common::Topic<common::FenceZone>&
+MissionStateMachineStub::FenceZoneReportOutput() {
+    return fence_zone_report_output_;
+}
+
+common::Topic<common::MissionCommandAck>&
+MissionStateMachineStub::MissionCommandAckOutput() {
+    return mission_command_ack_output_;
 }
 
 common::MissionState MissionStateMachineStub::CurrentState() const {

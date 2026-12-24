@@ -17,6 +17,8 @@
 #include <memory>
 #include <thread>
 
+#include <unistd.h>
+
 #include <gtest/gtest.h>
 
 #include "video/video_frame_pool.h"
@@ -40,7 +42,11 @@ protected:
         pool_ = std::make_shared<video::VideoFramePool>(4, tmpl);
     }
 
-    std::string OutputPath() const { return "/tmp/video_encoder_itest.ts"; }
+    /// 每个测试进程独立输出文件：ctest 并行时同套件多个用例是不同进程，
+    /// 共用固定路径会在断言 fopen 前被其他用例 remove 掉（ASan/TSan 下更易命中）。
+    std::string OutputPath() const {
+        return "/tmp/video_encoder_itest_" + std::to_string(::getpid()) + ".ts";
+    }
 
     std::shared_ptr<video::VideoFramePool> pool_;
 };
@@ -83,6 +89,81 @@ TEST_F(VideoEncoderIntegrationTest, EncodesSyntheticFramesToTsFile) {
     std::fclose(f);
     std::remove(OutputPath().c_str());
     EXPECT_GT(size, 0L);
+}
+
+// prefer_hardware=true 时的回退结构：开发机无 h264_rkmpp，应回退 libx264 正常编码；
+// 香橙派上同一用例天然走真实硬编（h264_rkmpp 存在且可打开）。
+TEST_F(VideoEncoderIntegrationTest, PreferHardwareFallsBackToSoftwareWhenNoRkmpp) {
+    EncoderBackendConfig config;
+    config.url = OutputPath();
+    config.output_url = OutputPath();
+    config.output_format = "mpegts";
+    config.codec = "h264";
+    config.width = 128;
+    config.height = 128;
+    config.fps = 25;
+    config.prefer_hardware = true;     // 无 rkmpp 时必须自动回退软编
+    config.gop = 25;
+
+    auto backend = CreateVideoEncoderBackend(config);
+    ASSERT_NE(backend, nullptr);
+    ASSERT_TRUE(backend->Start());
+    EXPECT_TRUE(backend->IsRunning());
+
+    for (int i = 0; i < 10; ++i) {
+        auto handle = pool_->Acquire();
+        ASSERT_TRUE(handle.Valid());
+        std::memset(handle.Data(), static_cast<int>((i * 29) % 256),
+                    pool_->SlotSize());
+        EXPECT_TRUE(backend->EncodeFrame(handle));
+    }
+
+    backend->Stop();
+    EXPECT_GT(backend->SentFrameCount(), 0u);
+    EXPECT_EQ(backend->ErrorCount(), 0u);
+
+    std::FILE* f = std::fopen(OutputPath().c_str(), "rb");
+    ASSERT_NE(f, nullptr);
+    std::fseek(f, 0, SEEK_END);
+    long size = std::ftell(f);
+    std::fclose(f);
+    std::remove(OutputPath().c_str());
+    EXPECT_GT(size, 0L);
+}
+
+// collect_detailed_latency=false：编码后端不写帧准备/写包细分统计（探针首尾模式）。
+TEST_F(VideoEncoderIntegrationTest, DetailedLatencyDisabledSkipsFrameStats) {
+    EncoderBackendConfig config;
+    config.url = OutputPath();
+    config.output_url = OutputPath();
+    config.output_format = "mpegts";
+    config.codec = "h264";
+    config.width = 128;
+    config.height = 128;
+    config.fps = 25;
+    config.prefer_hardware = false;
+    config.gop = 25;
+    config.collect_detailed_latency = false;
+
+    auto backend = CreateVideoEncoderBackend(config);
+    ASSERT_NE(backend, nullptr);
+    ASSERT_TRUE(backend->Start());
+
+    for (int i = 0; i < 10; ++i) {
+        auto handle = pool_->Acquire();
+        ASSERT_TRUE(handle.Valid());
+        std::memset(handle.Data(), static_cast<int>((i * 17) % 256),
+                    pool_->SlotSize());
+        EXPECT_TRUE(backend->EncodeFrame(handle));
+    }
+
+    backend->Stop();
+    EXPECT_GT(backend->SentFrameCount(), 0u);
+    EXPECT_EQ(backend->ErrorCount(), 0u);
+    EXPECT_EQ(backend->FramePrepareLatency().total_count, 0u);
+    EXPECT_EQ(backend->PacketWriteLatency().total_count, 0u);
+
+    std::remove(OutputPath().c_str());
 }
 
 }  // namespace
