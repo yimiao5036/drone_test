@@ -111,11 +111,24 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.visual_monitor.input_queue_capacity, 2U);
     EXPECT_EQ(config.visual_monitor.publish_interval.count(), 100);
     EXPECT_EQ(config.visual_monitor.observation_timeout.count(), 500);
-    EXPECT_EQ(config.visual_monitor.acquire_lock_frames, 5);
-    EXPECT_EQ(config.visual_monitor.lost_frames, 10);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.smoothing_alpha, 0.3);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.det_thresh, 0.35);
+    EXPECT_EQ(config.visual_monitor.ocsort.max_age, 45);
+    EXPECT_EQ(config.visual_monitor.ocsort.min_hits, 3);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.iou_threshold, 0.20);
+    EXPECT_EQ(config.visual_monitor.ocsort.delta_t, 3);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.inertia, 0.15);
+    EXPECT_TRUE(config.visual_monitor.ocsort.use_byte);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.low_det_thresh, 0.10);
+    EXPECT_EQ(config.visual_monitor.lock.max_lost_frames, 15);
+    EXPECT_EQ(config.visual_monitor.lock.trail_length, 30);
+    EXPECT_EQ(config.visual_monitor.lock.selection,
+              drone::perception::LockSelection::kCenter);
+    EXPECT_EQ(config.visual_monitor.adapter.target_class_id, 0);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.10);
     EXPECT_EQ(config.visual_monitor.transition_log_interval.count(), 1000);
     EXPECT_EQ(config.visual_monitor.status_log_interval.count(), 5000);
+    EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
+    EXPECT_EQ(config.stereo_ranger.max_boxes_per_frame, 2u);
     EXPECT_TRUE(config.decoder.prefer_rga_dma_transfer);
     // 生产配置已切换 USB 双目 UVC 链路（提交 cd1b4eb），RTSP 为保留备份
     EXPECT_EQ(config.video_source.camera_source, "uvc");
@@ -385,13 +398,85 @@ TEST(ConfigTest, RejectsVisualMonitorWithoutVideo) {
 
 TEST(ConfigTest, RejectsInvalidVisualMonitorThreshold) {
     json value = ReadSourceConfig();
-    value["visual_monitor"]["acquire_lock_frames"] = 0;
+    value["visual_monitor"]["ocsort"]["min_hits"] = 0;
     const auto path = WriteTemporaryConfig(
         value, "drone_config_visual_monitor_threshold_invalid.json");
 
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsInvalidStereoMaxBoxesPerFrame) {
+    json value = ReadSourceConfig();
+    value["stereo_ranger"]["max_boxes_per_frame"] = -1;
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_stereo_max_boxes_invalid.json");
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, ParsesVisualMonitorOcSortLockAdapterOverrides) {
+    json value = ReadSourceConfig();
+    value["visual_monitor"]["ocsort"] = {
+        {"det_thresh", 0.40},
+        {"max_age", 60},
+        {"min_hits", 4},
+        {"iou_threshold", 0.25},
+        {"delta_t", 4},
+        {"asso_metric", "diou"},
+        {"inertia", 0.20},
+        {"use_byte", true},
+        {"low_det_thresh", 0.12},
+    };
+    value["visual_monitor"]["lock"] = {
+        {"max_lost_frames", 20},
+        {"trail_length", 40},
+        {"selection", "area"},
+    };
+    value["visual_monitor"]["adapter"] = {
+        {"target_class_id", -1},
+        {"conf_threshold", 0.12},
+    };
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_visual_monitor_ocsort_overrides.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.det_thresh, 0.40);
+    EXPECT_EQ(config.visual_monitor.ocsort.max_age, 60);
+    EXPECT_EQ(config.visual_monitor.ocsort.min_hits, 4);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.iou_threshold, 0.25);
+    EXPECT_EQ(config.visual_monitor.ocsort.delta_t, 4);
+    EXPECT_EQ(config.visual_monitor.ocsort.asso_metric,
+              drone::perception::AssociationMetric::kDiou);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.inertia, 0.20);
+    EXPECT_TRUE(config.visual_monitor.ocsort.use_byte);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.low_det_thresh, 0.12);
+    EXPECT_EQ(config.visual_monitor.lock.max_lost_frames, 20);
+    EXPECT_EQ(config.visual_monitor.lock.trail_length, 40);
+    EXPECT_EQ(config.visual_monitor.lock.selection,
+              drone::perception::LockSelection::kArea);
+    EXPECT_EQ(config.visual_monitor.adapter.target_class_id, -1);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.12);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsLegacyVisualMonitorKeys) {
+    for (const char* key :
+         {"acquire_lock_frames", "lost_frames", "smoothing_alpha"}) {
+        json value = ReadSourceConfig();
+        value["visual_monitor"][key] = 0.5;
+        const std::string filename =
+            std::string("drone_config_legacy_visual_") + key + ".json";
+        const auto path = WriteTemporaryConfig(value, filename.c_str());
+        EXPECT_THROW(
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+            std::invalid_argument)
+            << "旧 visual_monitor 键应被拒绝: " << key;
+        std::filesystem::remove(path);
+    }
 }
 
 TEST(ConfigTest, RejectsInvalidVisualMonitorLogInterval) {
@@ -871,7 +956,7 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_min_target_extent_m, 0.10);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_max_target_extent_m, 2.0);
     EXPECT_TRUE(config.controller.velocity_altitude_guard_enabled);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 15.0);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 25.0);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_min_above_takeoff_m, 0.5);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_margin_m, 0.5);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_brake_fraction, 0.5);

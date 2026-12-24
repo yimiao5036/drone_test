@@ -580,19 +580,23 @@ struct FrameCompositor::Impl {
             }
         }
 
-        // 先画全部原始候选（黄 RAW），再画控制使用的主轨迹框（红/绿/洋红），
-        // 颜色与标签不同，便于区分“没检到”“检到但未选中”“已绑定主目标距离”。
+        // 已绑定 OC-SORT 追踪输入（visual_status_topic != nullptr）时，图传只叠加
+        // OC-SORT 追踪结果，不绘制原始 YOLO 候选黄框；仅在未绑定追踪器的独立探针/
+        // 纯检测模式下回退绘制原始检测框。
         Nv12Surface surface{out.Data(), out_stride, h};
-        for (const auto& d : raw_dets) {
-            DrawBox(surface, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
-                    config.box_line_thickness, kBoxRawYellow);
-            if (config.draw_text) {
-                const int conf_pct = static_cast<int>(d.confidence * 100 + 0.5f);
-                std::string text = ClassToken(config.class_names, d.class_id) +
-                                   " RAW " + std::to_string(conf_pct) + "%";
-                DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
-                               config.box_line_thickness, text,
-                               config.text_scale);
+        if (visual_status_topic == nullptr) {
+            for (const auto& d : raw_dets) {
+                DrawBox(surface, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
+                        config.box_line_thickness, kBoxRawYellow);
+                if (config.draw_text) {
+                    const int conf_pct =
+                        static_cast<int>(d.confidence * 100 + 0.5f);
+                    std::string text = ClassToken(config.class_names, d.class_id) +
+                                       " RAW " + std::to_string(conf_pct) + "%";
+                    DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
+                                   config.box_line_thickness, text,
+                                   config.text_scale);
+                }
             }
         }
         if (primary != nullptr) {

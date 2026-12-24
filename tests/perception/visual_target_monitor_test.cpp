@@ -1,16 +1,17 @@
 /**
  * @file visual_target_monitor_test.cpp
- * @brief 单目标视觉稳定性判定（VisualTargetMonitor）单元测试
+ * @brief 基于 OC-SORT 的视觉目标追踪与稳定性判定（VisualTargetMonitor）单元测试
  *
- * 不依赖硬件，直接注入帧级观测验证状态机与线程行为：
- * - 配置校验：非法帧数、周期与平滑系数拒绝构造
+ * 不依赖硬件，直接注入帧级观测验证状态机、OC-SORT 锁定/BYTE/Coasting 与线程行为：
+ * - 配置校验：非法 OC-SORT / Lock / Adapter / 周期与队列参数拒绝构造
  * - 生命周期：未绑定输入时拒绝启动、Start/Stop 幂等、重启复位状态
- * - 锁定：连续检测达到 acquire_lock_frames 进入 LOCKED，之前为 ACQUIRING
- * - 丢失：锁定后短时漏检保持 LOCKED，达到 lost_frames 进入 LOST
- * - 搜索：从未检测时保持 SEARCHING
- * - 观测超时：有观测后流中断判定 LOST（区别于“本帧无目标”）
- * - 多目标候选：按置信度最高者处理并计入错误计数
- * - 摘要静默抑制：无目标期不打印摘要，LOCKED 后恢复（故障排查手册 §19）
+ * - 锁定：连续检测创建 + min_hits 命中进入 LOCKED，之前为 ACQUIRING
+ * - BYTE 低分续命：已锁定目标置信度落入 [low_det_thresh, det_thresh) 持续保持 LOCKED
+ * - 丢失与 Coasting：锁定后短时漏检进入 LOCKED+is_predicted=true（外推位置与像素速度、
+ *   raw_match_valid=false、不推进 frame_sequence/last_seen_ms），超过 max_lost_frames 进入 LOST
+ * - 抗抢占：锁定主目标后不被远处更高置信度干扰框抢占
+ * - 观测超时：有观测后流中断判定 LOST
+ * - 摘要静默抑制与即时发布 / 36 列遥测 CSV 对齐
  */
 #include <chrono>
 #include <cstdint>
@@ -49,37 +50,39 @@ bool WaitFor(const std::function<bool()>& condition, int timeout_ms = 3000) {
 }
 
 common::VisualTargetObservation MakeObservation(uint64_t sequence, bool detected,
-                                                float center_x = 100.f,
-                                                float center_y = 60.f,
+                                                float center_x = 640.f,
+                                                float center_y = 360.f,
                                                 float confidence = 0.9f,
-                                                uint32_t candidates = 1) {
+                                                uint32_t candidates = 1,
+                                                uint32_t class_id = 0) {
     common::VisualTargetObservation observation;
     observation.header.sequence = sequence;
     observation.header.source_time_ms = 1;
     observation.frame_sequence = sequence;
     observation.detected = detected;
-    observation.candidate_count = candidates;
+    observation.class_id = class_id;
+    observation.candidate_count = detected ? candidates : 0u;
     observation.frame_width = 1280;
     observation.frame_height = 720;
     observation.confidence = confidence;
     observation.center_pixel_x = center_x;
     observation.center_pixel_y = center_y;
-    observation.bbox_x = center_x - 10.f;
-    observation.bbox_y = center_y - 10.f;
-    observation.bbox_w = 20.f;
-    observation.bbox_h = 20.f;
+    observation.bbox_x = center_x - 20.f;
+    observation.bbox_y = center_y - 20.f;
+    observation.bbox_w = 40.f;
+    observation.bbox_h = 40.f;
     return observation;
 }
 
-/// 测试用配置：门限小、发布快、不平滑，便于确定性断言。
+/// 测试用配置：min_hits=2（第 3 帧锁定）、max_lost_frames=2（第 3 帧丢失进入 LOST）。
 VisualTargetMonitorConfig MakeConfig() {
     VisualTargetMonitorConfig config;
     config.input_queue_capacity = 32;
     config.publish_interval = std::chrono::milliseconds(10);
     config.observation_timeout = std::chrono::seconds(5);
-    config.acquire_lock_frames = 3;
-    config.lost_frames = 3;
-    config.smoothing_alpha = 1.0;
+    config.ocsort.min_hits = 2;
+    config.ocsort.max_age = 15;
+    config.lock.max_lost_frames = 2;
     return config;
 }
 
@@ -106,21 +109,23 @@ protected:
 };
 
 TEST(VisualTargetMonitorConfigTest, RejectsInvalidValues) {
-    VisualTargetMonitorConfig zero_lock;
-    zero_lock.acquire_lock_frames = 0;
-    EXPECT_THROW(VisualTargetMonitor monitor(zero_lock), std::invalid_argument);
+    VisualTargetMonitorConfig bad_hits;
+    bad_hits.ocsort.min_hits = 0;
+    EXPECT_THROW(VisualTargetMonitor monitor(bad_hits), std::invalid_argument);
 
-    VisualTargetMonitorConfig zero_lost;
-    zero_lost.lost_frames = 0;
-    EXPECT_THROW(VisualTargetMonitor monitor(zero_lost), std::invalid_argument);
+    VisualTargetMonitorConfig bad_lost;
+    bad_lost.lock.max_lost_frames = -1;
+    EXPECT_THROW(VisualTargetMonitor monitor(bad_lost), std::invalid_argument);
 
-    VisualTargetMonitorConfig zero_alpha;
-    zero_alpha.smoothing_alpha = 0.0;
-    EXPECT_THROW(VisualTargetMonitor monitor(zero_alpha), std::invalid_argument);
+    VisualTargetMonitorConfig bad_byte;
+    bad_byte.ocsort.use_byte = true;
+    bad_byte.ocsort.det_thresh = 0.45;
+    bad_byte.ocsort.low_det_thresh = 0.50;
+    EXPECT_THROW(VisualTargetMonitor monitor(bad_byte), std::invalid_argument);
 
-    VisualTargetMonitorConfig big_alpha;
-    big_alpha.smoothing_alpha = 1.5;
-    EXPECT_THROW(VisualTargetMonitor monitor(big_alpha), std::invalid_argument);
+    VisualTargetMonitorConfig bad_adapter;
+    bad_adapter.adapter.conf_threshold = 1.5;
+    EXPECT_THROW(VisualTargetMonitor monitor(bad_adapter), std::invalid_argument);
 
     VisualTargetMonitorConfig zero_queue;
     zero_queue.input_queue_capacity = 0;
@@ -137,10 +142,10 @@ TEST(VisualTargetMonitorLifecycleTest, StartWithoutInputFails) {
 TEST_F(VisualTargetMonitorTest, StartStopIsIdempotent) {
     ASSERT_TRUE(monitor_->Start());
     EXPECT_TRUE(monitor_->IsRunning());
-    EXPECT_TRUE(monitor_->Start());  // 幂等
+    EXPECT_TRUE(monitor_->Start());
     monitor_->Stop();
     EXPECT_FALSE(monitor_->IsRunning());
-    monitor_->Stop();  // 幂等
+    monitor_->Stop();
 }
 
 TEST_F(VisualTargetMonitorTest, NeverDetectedStaysSearching) {
@@ -153,26 +158,55 @@ TEST_F(VisualTargetMonitorTest, NeverDetectedStaysSearching) {
     EXPECT_EQ(monitor_->ObservationCount(), 0u);
 }
 
-TEST_F(VisualTargetMonitorTest, ConsecutiveDetectionsLockAfterThreshold) {
+TEST_F(VisualTargetMonitorTest, ConsecutiveDetectionsLockAfterMinHits) {
     ASSERT_TRUE(monitor_->Start());
 
+    // min_hits=2：第 1 帧建轨、第 2 帧 hit_streak=1 → ACQUIRING；第 3 帧 mature → LOCKED。
     Publish(MakeObservation(1, true));
     Publish(MakeObservation(2, true));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 2; }));
     EXPECT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kAcquiring;
     }));
+    EXPECT_FALSE(monitor_->LastStatus().valid);
 
     Publish(MakeObservation(3, true));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 3; }));
     EXPECT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
     }));
-    EXPECT_TRUE(monitor_->LastStatus().valid);
-    EXPECT_EQ(monitor_->LastStatus().consecutive_detected_frames, 3);
-    EXPECT_EQ(monitor_->LastStatus().frame_sequence, 3u);
-    EXPECT_EQ(monitor_->LastStatus().frame_width, 1280u);
-    EXPECT_EQ(monitor_->LastStatus().frame_height, 720u);
+    const auto st = monitor_->LastStatus();
+    EXPECT_TRUE(st.valid);
+    EXPECT_FALSE(st.is_predicted);
+    EXPECT_EQ(st.track_id, 1);
+    EXPECT_TRUE(st.raw_match_valid);
+    EXPECT_EQ(st.frame_sequence, 3u);
+    EXPECT_EQ(st.frame_width, 1280u);
+    EXPECT_EQ(st.frame_height, 720u);
+}
+
+TEST_F(VisualTargetMonitorTest, ByteLowScoreKeepsLockedWithoutCoasting) {
+    ASSERT_TRUE(monitor_->Start());
+    for (uint64_t i = 1; i <= 3; ++i) {
+        Publish(MakeObservation(i, true, 640.f, 360.f, 0.85f));
+    }
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
+    }));
+    const int32_t locked_id = monitor_->LastStatus().track_id;
+
+    // 置信度骤降到 0.18（低于 det_thresh=0.45 但 >= low_det_thresh=0.10）：
+    // BYTE 二次关联应继续维持同一 ID 的 LOCKED 实测态，不掉进 Coasting。
+    Publish(MakeObservation(4, true, 642.f, 360.f, 0.18f));
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().frame_sequence == 4u;
+    }));
+    const auto st = monitor_->LastStatus();
+    EXPECT_EQ(st.state, common::VisualTargetState::kLocked);
+    EXPECT_EQ(st.track_id, locked_id);
+    EXPECT_FALSE(st.is_predicted);
+    EXPECT_TRUE(st.raw_match_valid);
+    EXPECT_NEAR(st.confidence, 0.18f, 1e-3f);
 }
 
 TEST_F(VisualTargetMonitorTest, LockedToleratesBriefMissesThenGoesLost) {
@@ -180,12 +214,11 @@ TEST_F(VisualTargetMonitorTest, LockedToleratesBriefMissesThenGoesLost) {
     for (uint64_t i = 1; i <= 3; ++i) {
         Publish(MakeObservation(i, true));
     }
-    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 3; }));
     ASSERT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
     }));
 
-    // 短时漏检（未达丢失门限）应继续保持锁定，容忍YOLO偶发漏检。
+    // 连续 2 帧漏检（<= max_lost_frames=2）：保持 LOCKED + is_predicted=true（COASTING）。
     Publish(MakeObservation(4, false));
     Publish(MakeObservation(5, false));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 5; }));
@@ -193,14 +226,17 @@ TEST_F(VisualTargetMonitorTest, LockedToleratesBriefMissesThenGoesLost) {
         return monitor_->LastStatus().consecutive_missed_frames == 2;
     }));
     EXPECT_EQ(monitor_->LastStatus().state, common::VisualTargetState::kLocked);
+    EXPECT_TRUE(monitor_->LastStatus().is_predicted);
+    EXPECT_FALSE(monitor_->LastStatus().raw_match_valid);
 
-    // 达到丢失门限 → LOST。
+    // 第 3 帧漏检（> max_lost_frames=2）→ 超时进入 LOST。
     Publish(MakeObservation(6, false));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 6; }));
     EXPECT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kLost;
     }));
     EXPECT_FALSE(monitor_->LastStatus().valid);
+    EXPECT_EQ(monitor_->LastStatus().track_id, -1);
     EXPECT_EQ(monitor_->LastStatus().consecutive_detected_frames, 0);
 }
 
@@ -213,7 +249,6 @@ TEST_F(VisualTargetMonitorTest, MissFromUnlockedGoesBackToSearching) {
         return monitor_->LastStatus().state == common::VisualTargetState::kAcquiring;
     }));
 
-    // 未锁定时的漏检立即退回 SEARCHING（仍在丢失门限内）。
     Publish(MakeObservation(2, false));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 2; }));
     EXPECT_TRUE(WaitFor([this] {
@@ -233,7 +268,6 @@ TEST(VisualTargetMonitorLifecycleTest, ObservationTimeoutMarksLost) {
         std::make_shared<const common::VisualTargetObservation>(MakeObservation(1, true)));
     ASSERT_TRUE(WaitFor([&] { return monitor.ObservationCount() == 1; }));
 
-    // 观测流中断超过超时门限 → LOST（区别于“本帧无目标”）。
     EXPECT_TRUE(WaitFor([&] {
         return monitor.LastStatus().state == common::VisualTargetState::kLost;
     }, 2000));
@@ -241,53 +275,55 @@ TEST(VisualTargetMonitorLifecycleTest, ObservationTimeoutMarksLost) {
     monitor.Stop();
 }
 
-TEST_F(VisualTargetMonitorTest, MultipleCandidatesUseHighestConfidenceAndCountError) {
+TEST_F(VisualTargetMonitorTest, MultipleCandidatesCountErrorAndStayAcquiring) {
     ASSERT_TRUE(monitor_->Start());
 
-    // 观测层已按单目标约定给出唯一目标；多候选只作为诊断计数。
-    Publish(MakeObservation(1, true, 100.f, 60.f, 0.8f, 3));
+    Publish(MakeObservation(1, true, 640.f, 360.f, 0.8f, 3));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 1; }));
     EXPECT_TRUE(WaitFor([this] { return monitor_->ErrorCount() == 1u; }));
     EXPECT_TRUE(WaitFor([this] {
-        return monitor_->LastStatus().consecutive_detected_frames == 1;
+        return monitor_->LastStatus().state == common::VisualTargetState::kAcquiring;
     }));
-    EXPECT_EQ(monitor_->LastStatus().state, common::VisualTargetState::kAcquiring);
 }
 
-TEST_F(VisualTargetMonitorTest, LockedSurvivesSingleMissAndReDetection) {
-    // 回归用例：锁定后单帧漏检再恢复，必须继续锁定。
-    // 早期实现在漏检后的首个检测帧按 consecutive_detected 重新计门限，
-    // 导致“连续检测321帧、漏1帧就掉回 ACQUIRING”的频繁抖动。
+TEST_F(VisualTargetMonitorTest, LockedSurvivesBriefMissAndReconnectsWithSameId) {
+    VisualTargetMonitorConfig config = MakeConfig();
+    config.ocsort.min_hits = 1;
+    config.lock.max_lost_frames = 4;
+    monitor_->Stop();
+    monitor_ = std::make_unique<VisualTargetMonitor>(config);
+    monitor_->SetInput(observation_topic_);
     ASSERT_TRUE(monitor_->Start());
-    for (uint64_t i = 1; i <= 3; ++i) {
-        Publish(MakeObservation(i, true));
-    }
-    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 3; }));
+
+    Publish(MakeObservation(1, true));
+    Publish(MakeObservation(2, true));
     ASSERT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
     }));
+    const int32_t locked_id = monitor_->LastStatus().track_id;
     const uint64_t transitions_after_lock = monitor_->StateTransitionCount();
 
-    Publish(MakeObservation(4, false));  // 单帧漏检
-    Publish(MakeObservation(5, true));   // 立即恢复检测
-    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 5; }));
-    EXPECT_TRUE(WaitFor([this] {
-        return monitor_->LastStatus().consecutive_detected_frames == 1;
+    Publish(MakeObservation(3, false));  // 漏检进入 Coasting（仍为 LOCKED）
+    Publish(MakeObservation(4, true));   // 立即重连（min_hits=1 当帧回到实测 LOCKED）
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().frame_sequence == 4u;
     }));
-    EXPECT_EQ(monitor_->LastStatus().state, common::VisualTargetState::kLocked);
+    const auto st = monitor_->LastStatus();
+    EXPECT_EQ(st.state, common::VisualTargetState::kLocked);
+    EXPECT_EQ(st.track_id, locked_id);
+    EXPECT_FALSE(st.is_predicted);
     EXPECT_EQ(monitor_->StateTransitionCount(), transitions_after_lock);
 }
 
 TEST_F(VisualTargetMonitorTest, CountsOnlyRealStateTransitions) {
-    // 计数只反映真实状态变化，而不是逐帧推进，便于通过累计转换数发现检测抖动。
     ASSERT_TRUE(monitor_->Start());
 
-    Publish(MakeObservation(1, true));   // ACQUIRING
-    Publish(MakeObservation(2, true));   // 仍为 ACQUIRING
-    Publish(MakeObservation(3, true));   // LOCKED
-    Publish(MakeObservation(4, false));  // 锁定容忍，仍为 LOCKED
-    Publish(MakeObservation(5, false));  // 仍为 LOCKED
-    Publish(MakeObservation(6, false));  // LOST
+    Publish(MakeObservation(1, true));   // SEARCHING -> ACQUIRING (1)
+    Publish(MakeObservation(2, true));   // ACQUIRING
+    Publish(MakeObservation(3, true));   // ACQUIRING -> LOCKED (2)
+    Publish(MakeObservation(4, false));  // LOCKED (Coasting 1)
+    Publish(MakeObservation(5, false));  // LOCKED (Coasting 2)
+    Publish(MakeObservation(6, false));  // LOCKED -> LOST (3)
 
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 6; }));
     ASSERT_TRUE(WaitFor([this] {
@@ -301,7 +337,6 @@ TEST_F(VisualTargetMonitorTest, RestartResetsStabilityState) {
     for (uint64_t i = 1; i <= 3; ++i) {
         Publish(MakeObservation(i, true));
     }
-    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 3; }));
     ASSERT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
     }));
@@ -317,26 +352,20 @@ TEST_F(VisualTargetMonitorTest, RestartResetsStabilityState) {
     EXPECT_FALSE(monitor_->LastStatus().valid);
 }
 
-// ---------------------------------------------------------------------------
-// 摘要静默抑制（故障排查手册 §19）：无目标期不重复刷屏；LOCKED 后即使本窗口
-// 无检测也照常打印（连续丢失增长是掉锁前兆，必须可观测）。
-// ---------------------------------------------------------------------------
 TEST(VisualTargetMonitorSummaryTest, SuppressedDuringSilenceResumesWhenLocked) {
-    drone::test::LogCapture capture;  // 须在组件启动前构造（见 log_capture.h）
+    drone::test::LogCapture capture;
     VisualTargetMonitorConfig config = MakeConfig();
     config.status_log_interval = std::chrono::milliseconds(100);
-    config.acquire_lock_frames = 1;    // 单帧检测即锁定
-    config.lost_frames = 100;  // 观察期内保持 LOCKED
+    config.ocsort.min_hits = 1;
+    config.lock.max_lost_frames = 100;
     VisualTargetMonitor monitor(config);
     common::Topic<common::VisualTargetObservation> topic;
     monitor.SetInput(topic);
     ASSERT_TRUE(monitor.Start());
 
-    // 启动后首个窗口打印一次（确认组件活着），随后清空开始断言。
     ASSERT_TRUE(WaitFor([&capture] { return capture.Count("视觉稳定性摘要") >= 1; }));
     capture.Clear();
 
-    // 静默期（观测照常到达但全部 detected=false）≈4 个窗口：不再打印。
     uint64_t sequence = 1;
     for (int i = 0; i < 20; ++i) {
         (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(
@@ -346,7 +375,8 @@ TEST(VisualTargetMonitorSummaryTest, SuppressedDuringSilenceResumesWhenLocked) {
     EXPECT_EQ(monitor.LastStatus().state, common::VisualTargetState::kSearching);
     EXPECT_EQ(capture.Count("视觉稳定性摘要"), 0);
 
-    // 目标出现 → 锁定；此后即使窗口内无检测，摘要仍按窗口打印。
+    (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(
+        MakeObservation(sequence++, true)));
     (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(
         MakeObservation(sequence++, true)));
     ASSERT_TRUE(WaitFor([&monitor] {
@@ -360,13 +390,12 @@ TEST(VisualTargetMonitorSummaryTest, SuppressedDuringSilenceResumesWhenLocked) {
 
 // 回归（P1-01）：
 // 1) LOCKED 漏检宽限期内空帧不得推进 frame_sequence，且定时发布不得用 now_ms 伪造新鲜度；
-// 2) 进入 LOST 后必须清空平滑器，新目标捕获首帧直接取新坐标，不残留旧目标坐标。
+// 2) 进入 LOST 后新位置捕获新目标（新轨道 ID），坐标直接取新目标，不残留旧目标坐标。
 TEST(VisualTargetMonitorTest_P1,
-     SmoothingResetsAfterLostAndMissedFrameDoesNotAdvanceSequenceOrFreshness) {
+     NewTargetAfterLostHasNoOldResidueAndCoastingDoesNotAdvanceFreshness) {
     VisualTargetMonitorConfig config = MakeConfig();
-    config.acquire_lock_frames = 2;
-    config.lost_frames = 3;
-    config.smoothing_alpha = 0.2;
+    config.ocsort.min_hits = 1;
+    config.lock.max_lost_frames = 2;
     config.publish_interval = std::chrono::milliseconds(15);
 
     common::Topic<common::VisualTargetObservation> topic;
@@ -381,7 +410,6 @@ TEST(VisualTargetMonitorTest_P1,
                 .accepted);
     };
 
-    // 1) 在 (100, 100) 连续 2 帧检出 → LOCKED，记录 frame_sequence=2 与 last_seen_ms。
     send(MakeObservation(1, true, 100.f, 100.f, 0.9f));
     send(MakeObservation(2, true, 100.f, 100.f, 0.9f));
     ASSERT_TRUE(WaitFor([&monitor] {
@@ -389,11 +417,10 @@ TEST(VisualTargetMonitorTest_P1,
                monitor.LastStatus().frame_sequence == 2u;
     }));
     const uint64_t seen_ms_at_lock = monitor.LastStatus().last_seen_ms;
+    const int32_t old_track_id = monitor.LastStatus().track_id;
     ASSERT_GT(seen_ms_at_lock, 0u);
     EXPECT_EQ(monitor.LastStatus().header.receive_time_ms, seen_ms_at_lock);
 
-    // 2) 漏检 1 帧（宽限期内仍保持 LOCKED）并等待多个定时发布周期：
-    //    frame_sequence 不得推进到 3，header.receive_time_ms 不得随定时器推进。
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     send(MakeObservation(3, false));
     ASSERT_TRUE(WaitFor([&monitor] {
@@ -402,13 +429,13 @@ TEST(VisualTargetMonitorTest_P1,
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     const auto grace_status = monitor.LastStatus();
     EXPECT_EQ(grace_status.state, common::VisualTargetState::kLocked);
+    EXPECT_TRUE(grace_status.is_predicted);
     EXPECT_EQ(grace_status.frame_sequence, 2u)
         << "漏检宽限期内空帧不得推进 frame_sequence";
     EXPECT_EQ(grace_status.header.receive_time_ms, seen_ms_at_lock)
         << "定时重发不得用 now_ms 伪造 LOCKED 新鲜度";
 
-    // 3) 再漏检 2 帧进入 LOST，随后在 (1000, 600) 捕获新目标：
-    //    首帧不得混入旧目标 100（若未复位会变成 100*0.8 + 1000*0.2 = 280）。
+    // 再漏检 2 帧超时进入 LOST，随后在 (1000, 600) 捕获新目标。
     send(MakeObservation(4, false));
     send(MakeObservation(5, false));
     ASSERT_TRUE(WaitFor([&monitor] {
@@ -418,14 +445,13 @@ TEST(VisualTargetMonitorTest_P1,
     ASSERT_TRUE(WaitFor([&monitor] {
         return monitor.LastStatus().frame_sequence == 6u;
     }));
+    EXPECT_NE(monitor.LastStatus().track_id, old_track_id);
     EXPECT_NEAR(monitor.LastStatus().center_pixel_x, 1000.f, 1e-2f)
-        << "LOST 后重新捕获新目标首帧必须重置平滑器，不得混入旧目标坐标";
+        << "LOST 后捕获新目标首帧不得混入旧目标坐标";
     EXPECT_NEAR(monitor.LastStatus().center_pixel_y, 600.f, 1e-2f);
     monitor.Stop();
 }
 
-// 2026-12-04 TargetTracker 接入验证：
-// 1) 多目标帧级观测下，主目标锁定后不被远处更高置信度干扰框抢占。
 TEST_F(VisualTargetMonitorTest,
        LockedTargetNotHijackedByHigherConfidenceDistractor) {
     ASSERT_TRUE(monitor_->Start());
@@ -454,8 +480,8 @@ TEST_F(VisualTargetMonitorTest,
         return obs;
     };
 
-    const common::VisualDetectionBox target_a{0, 0.75f, 90.f, 90.f, 110.f, 110.f};
-    const common::VisualDetectionBox distractor_b{0, 0.99f, 890.f, 490.f, 910.f, 510.f};
+    const common::VisualDetectionBox target_a{0, 0.75f, 90.f, 90.f, 130.f, 130.f};
+    const common::VisualDetectionBox distractor_b{0, 0.99f, 890.f, 490.f, 930.f, 530.f};
 
     for (uint64_t i = 1; i <= 3; ++i) {
         Publish(make_multi(i, {target_a}));
@@ -464,7 +490,7 @@ TEST_F(VisualTargetMonitorTest,
         return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
     }));
     const int32_t locked_id = monitor_->LastStatus().track_id;
-    ASSERT_GE(locked_id, 0);
+    ASSERT_GE(locked_id, 1);
 
     // 第 4 帧同时出现远处高置信度干扰目标 B：主目标必须继续锁定 A。
     Publish(make_multi(4, {distractor_b, target_a}));
@@ -477,31 +503,31 @@ TEST_F(VisualTargetMonitorTest,
     EXPECT_TRUE(status.raw_match_valid);
     EXPECT_FLOAT_EQ(status.raw_bbox_x, 90.f);
     EXPECT_FLOAT_EQ(status.raw_bbox_y, 90.f);
-    EXPECT_FLOAT_EQ(status.raw_bbox_w, 20.f);
-    EXPECT_FLOAT_EQ(status.raw_bbox_h, 20.f);
-    EXPECT_NEAR(status.center_pixel_x, 100.f, 5.f);
-    EXPECT_NEAR(status.center_pixel_y, 100.f, 5.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_w, 40.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_h, 40.f);
+    EXPECT_NEAR(status.center_pixel_x, 110.f, 5.f);
+    EXPECT_NEAR(status.center_pixel_y, 110.f, 5.f);
 }
 
-// 2) 运动目标锁定后短时漏检进入 Coast：输出 is_predicted=true 与前向预测位置/速度。
 TEST_F(VisualTargetMonitorTest,
-       CoastOutputsPredictedPositionAndVelocityDuringBriefMiss) {
+       CoastOutputsPredictedPositionAndPixelVelocityDuringBriefMiss) {
     ASSERT_TRUE(monitor_->Start());
 
+    // 框宽 40px、每帧右移 10px（相邻帧 IoU = 30/50 = 0.6 > 0.2），确保稳定关联与建立正向速度。
     Publish(MakeObservation(1, true, 100.f, 200.f, 0.9f));
-    Publish(MakeObservation(2, true, 120.f, 200.f, 0.9f));
-    Publish(MakeObservation(3, true, 140.f, 200.f, 0.9f));
+    Publish(MakeObservation(2, true, 110.f, 200.f, 0.9f));
+    Publish(MakeObservation(3, true, 120.f, 200.f, 0.9f));
     ASSERT_TRUE(WaitFor([this] {
         return monitor_->LastStatus().state == common::VisualTargetState::kLocked &&
                monitor_->LastStatus().frame_sequence == 3u;
     }));
     EXPECT_FALSE(monitor_->LastStatus().is_predicted);
     EXPECT_TRUE(monitor_->LastStatus().raw_match_valid);
-    EXPECT_FLOAT_EQ(monitor_->LastStatus().raw_bbox_x, 130.f);
-    EXPECT_FLOAT_EQ(monitor_->LastStatus().raw_bbox_y, 190.f);
-    EXPECT_GT(monitor_->LastStatus().velocity_pixel_x, 5.f);
+    EXPECT_FLOAT_EQ(monitor_->LastStatus().raw_bbox_x, 100.f);
+    EXPECT_FLOAT_EQ(monitor_->LastStatus().raw_bbox_y, 180.f);
+    EXPECT_GT(monitor_->LastStatus().velocity_pixel_x, 3.f);
 
-    // 第 4 帧空检测 → 保持 LOCKED 且进入 Coast（is_predicted=true），中心继续向右外推。
+    // 第 4 帧空检测 → 保持 LOCKED 且进入 Coasting（is_predicted=true），中心继续向右外推。
     Publish(MakeObservation(4, false));
     ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 4; }));
     ASSERT_TRUE(WaitFor([this] {
@@ -511,19 +537,15 @@ TEST_F(VisualTargetMonitorTest,
     EXPECT_EQ(coast.state, common::VisualTargetState::kLocked);
     EXPECT_TRUE(coast.is_predicted);
     EXPECT_FALSE(coast.raw_match_valid)
-        << "预测帧没有本帧实测原始框，不得把平滑/外推框当原始框交给测距绑定";
-    EXPECT_GT(coast.center_pixel_x, 140.f);
-    EXPECT_GT(coast.velocity_pixel_x, 5.f);
+        << "预测帧没有本帧实测原始框，不得把外推框当原始框交给测距绑定";
+    EXPECT_GT(coast.center_pixel_x, 120.f);
+    EXPECT_GT(coast.velocity_pixel_x, 3.f);
     EXPECT_EQ(coast.observation_frame_sequence, 4u);
     EXPECT_GE(coast.last_observation_ms, coast.last_seen_ms);
 }
 
 TEST(VisualTargetMonitorImmediatePublishTest,
      PublishesImmediatelyOnObservationAndTracksStrideClassAndCsvColumns) {
-    // 回归用例（2026-12-07）：
-    // 1) 即使 publish_interval=5000ms，收到观测也必须立即发布，消除 100ms 人为延迟与 10Hz 跳步；
-    // 2) 正确输出 inference_frame_stride、class_id、observation_frame_sequence、last_observation_ms；
-    // 3) monitor CSV 行列数与 36 列表头严格一致。
     std::ostringstream csv_stream;
     auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(csv_stream);
     auto csv_logger = std::make_shared<spdlog::logger>(
@@ -540,20 +562,18 @@ TEST(VisualTargetMonitorImmediatePublishTest,
 
     VisualTargetMonitorConfig config = MakeConfig();
     config.publish_interval = std::chrono::milliseconds(5000);
-    config.acquire_lock_frames = 2;
+    config.ocsort.min_hits = 1;
+    config.adapter.target_class_id = -1;  // 允许任意类别透传 class_id
     VisualTargetMonitor monitor(config);
     common::Topic<common::VisualTargetObservation> topic;
     monitor.SetInput(topic);
     ASSERT_TRUE(monitor.Start());
 
-    auto obs1 = MakeObservation(10, true, 200.f, 150.f, 0.9f);
-    obs1.class_id = 1;
-    auto obs2 = MakeObservation(12, true, 210.f, 150.f, 0.9f);
-    obs2.class_id = 1;
+    auto obs1 = MakeObservation(10, true, 200.f, 150.f, 0.9f, 1, 1);
+    auto obs2 = MakeObservation(12, true, 205.f, 150.f, 0.9f, 1, 1);
     (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(obs1));
     (void)topic.Publish(std::make_shared<const common::VisualTargetObservation>(obs2));
 
-    // 500ms 内即可收到最新状态（远小于 publish_interval=5000ms）
     ASSERT_TRUE(WaitFor(
         [&monitor] {
             return monitor.LastStatus().state == common::VisualTargetState::kLocked &&
@@ -586,6 +606,49 @@ TEST(VisualTargetMonitorImmediatePublishTest,
         ++rows;
     }
     EXPECT_GE(rows, 2);
+}
+
+TEST_F(VisualTargetMonitorTest, OruPreservesTrackIdAfterTimeoutLostWithinMaxAge) {
+    // 默认测试夹具：min_hits=2、max_lost_frames=2、max_age=15。
+    // 目标锁定后连续漏检超过 max_lost_frames 进入 LOST，但在 max_age 窗口内重新出现时，
+    // 由于进入 LOST 不粗暴重置 OcSort，ORU 应沿用原 track_id 重新捕获并锁定。
+    ASSERT_TRUE(monitor_->Start());
+
+    for (uint64_t i = 1; i <= 3; ++i) {
+        Publish(MakeObservation(i, true, 640.f, 360.f, 0.85f));
+    }
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().state == common::VisualTargetState::kLocked;
+    }));
+    const int32_t original_id = monitor_->LastStatus().track_id;
+    ASSERT_EQ(original_id, 1);
+
+    // 连续漏检 4 帧（> max_lost_frames=2，但远小于 max_age=15）→ 进入 LOST。
+    for (uint64_t i = 4; i <= 7; ++i) {
+        Publish(MakeObservation(i, false));
+    }
+    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 7; }));
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().state == common::VisualTargetState::kLost;
+    }));
+    EXPECT_EQ(monitor_->LastStatus().track_id, -1);
+
+    // 目标在原位附近重现：第 1 帧通过 ORU 回到原轨迹（ACQUIRING，仍为 original_id），
+    // 第 2 帧达到 min_hits=2 重新进入 LOCKED 且 track_id 保持不变。
+    Publish(MakeObservation(8, true, 642.f, 360.f, 0.85f));
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().frame_sequence == 8u;
+    }));
+    EXPECT_EQ(monitor_->LastStatus().state, common::VisualTargetState::kAcquiring);
+    EXPECT_EQ(monitor_->LastStatus().track_id, original_id);
+
+    Publish(MakeObservation(9, true, 644.f, 360.f, 0.85f));
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().frame_sequence == 9u;
+    }));
+    EXPECT_EQ(monitor_->LastStatus().state, common::VisualTargetState::kLocked);
+    EXPECT_EQ(monitor_->LastStatus().track_id, original_id);
+    EXPECT_FALSE(monitor_->LastStatus().is_predicted);
 }
 
 }  // namespace

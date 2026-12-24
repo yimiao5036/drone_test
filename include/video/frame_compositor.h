@@ -77,10 +77,14 @@ public:
     void SetDecodedInput(common::Topic<FrameHandle>& decoded);
     /// 绑定检测结果输入主题（IYoloDetector::DetectionOutput()）。
     void SetDetectionInput(common::Topic<common::DetectionResult>& detection);
-    /// 绑定追踪器平滑状态输入主题（VisualTargetMonitor::StatusOutput()，可选）。
-    /// 绑定且主目标处于 ACQUIRING/LOCKED（含 Coast 预测）时，绘制卡尔曼平滑主轨迹框
-    /// （实测红色：未绑定距离；实测绿色：同帧同框已绑定有效距离；预测洋红）。
-    /// 原始全部候选框以黄色 RAW 框保留，便于区分“检测到了但没被跟踪器选为主目标”。
+    /// 绑定追踪器状态输入主题（VisualTargetMonitor::StatusOutput()，基于 OC-SORT）。
+    /// 一旦绑定，图传画面只叠加 OC-SORT 追踪输出（ACQUIRING/LOCKED/COASTING），
+    /// 不再绘制原始 YOLO 候选黄框：
+    ///   - 实测且同帧同轨已绑定有效距离：绿色；
+    ///   - 实测未绑定距离（含 ACQUIRING）：红色；
+    ///   - COASTING 纯预测：洋红；
+    ///   - SEARCHING / LOST：不叠加框。
+    /// 仅在未绑定追踪状态输入时，回退绘制原始 DetectionResult 框（兼容独立探针）。
     void SetVisualStatusInput(common::Topic<common::VisualTargetStatus>& status);
     /// 绑定主目标距离输入主题（PrimaryTargetRangeBinder::BoundDistanceOutput()，可选）。
     /// 仅在距离有效且与当前主轨迹同 track_id、同实测帧时，主框叠加已采用的 D 值并变绿。

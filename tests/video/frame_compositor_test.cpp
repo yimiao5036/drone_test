@@ -398,10 +398,10 @@ TEST_F(FrameCompositorTest,
     auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
     ASSERT_TRUE(compositor.Start());
 
-    // 原始 YOLO 框放在左上 (4,4) 10x10；平滑主目标框在 (30,30) 10x10，
+    // 原始 YOLO 框放在左上 (4,4) 10x10；OC-SORT 主目标框在 (30,30) 10x10，
     // 速度 vx=+4 px/frame，帧序号=1。当前解码帧序号=3（领先 2 帧）→
-    // 外推中心应移至 (38,30)，框左上角在 (33,25)；原始候选仍以黄框保留，
-    // 主轨迹以红框绘制，二者可区分。
+    // 外推中心应移至 (38,30)，框左上角在 (33,25)。
+    // 绑定追踪器状态输入后，图传只叠加 OC-SORT 追踪框，不再绘制原始 YOLO 候选黄框。
     auto frame1 = source_pool_->Acquire();  // sequence=1
     auto frame2 = source_pool_->Acquire();  // sequence=2
     auto frame3 = source_pool_->Acquire();  // sequence=3
@@ -437,10 +437,10 @@ TEST_F(FrameCompositorTest,
     const auto& annotated = **msg;
     const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
     const std::size_t smooth_px = 25u * annotated.Info().hor_stride + 33u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 173u)
-        << "原始候选框应保留并标为黄色 RAW，与主轨迹框区分";
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+        << "绑定 OC-SORT 追踪输出后，图传不得再绘制原始 YOLO 候选框";
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[smooth_px]), 82u)
-        << "应绘制经卡尔曼平滑并按帧序差外推后的主目标框";
+        << "应绘制经 OC-SORT 卡尔曼平滑并按帧序差外推后的主目标框";
     compositor.Stop();
 }
 
@@ -542,8 +542,7 @@ TEST_F(FrameCompositorTest,
     compositor.Stop();
 }
 
-TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndKeepsRawYellow) {
-    constexpr std::uint8_t kRawYellowY = 173u;
+TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndSuppressesRawBox) {
     constexpr std::uint8_t kTrackGreenY = 145u;
     CompositorConfig config;
     config.pool_capacity = 4;
@@ -607,10 +606,11 @@ TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndKeepsRawYellow
     const auto& annotated = **msg;
     const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
     const std::size_t primary_px = 25u * annotated.Info().hor_stride + 25u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), kRawYellowY);
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+        << "图传只显示 OC-SORT 追踪框，不叠加原始 YOLO 候选框";
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[primary_px]),
               kTrackGreenY)
-        << "已绑定同帧同轨有效距离的主轨迹框应为绿色";
+        << "已绑定同帧同轨有效距离的 OC-SORT 追踪框应为绿色";
     compositor.Stop();
 }
 
@@ -670,6 +670,59 @@ TEST_F(FrameCompositorTest, StaleBoundDistanceDoesNotKeepTrackBoxGreen) {
     const std::size_t primary_px = 25u * annotated.Info().hor_stride + 25u;
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[primary_px]), 82u)
         << "绑定距离停更超龄后，主轨迹应退回红色未绑定显示，不能继续绿色";
+    compositor.Stop();
+}
+
+TEST_F(FrameCompositorTest, SearchingOrLostVisualStatusDrawsNoRawBoxes) {
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::DetectionResult> detections;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetDetectionInput(detections);
+    compositor.SetVisualStatusInput(visual_status);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    auto verify_clean_frame = [&](common::VisualTargetState state) {
+        auto frame = source_pool_->Acquire();
+        ASSERT_TRUE(frame.Valid());
+        const std::uint64_t seq = frame.Info().sequence;
+        std::memset(frame.Data(), 128, source_pool_->SlotSize());
+
+        common::DetectionResult raw;
+        raw.frame_sequence = seq;
+        raw.confidence = 0.20f;
+        raw.bbox_x = 4.f;
+        raw.bbox_y = 4.f;
+        raw.bbox_w = 12.f;
+        raw.bbox_h = 12.f;
+        (void)detections.Emplace(raw);
+
+        common::VisualTargetStatus st;
+        st.state = state;
+        st.valid = false;
+        st.frame_sequence = seq;
+        st.observation_frame_sequence = seq;
+        (void)visual_status.Emplace(st);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        (void)decoded.Emplace(std::move(frame));
+        auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+        ASSERT_TRUE(msg.has_value());
+        const auto& annotated = **msg;
+        const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
+        EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+            << "绑定 OC-SORT 追踪器后，SEARCHING/LOST 状态不得绘制原始 YOLO 候选框";
+    };
+
+    verify_clean_frame(common::VisualTargetState::kSearching);
+    verify_clean_frame(common::VisualTargetState::kLost);
     compositor.Stop();
 }
 

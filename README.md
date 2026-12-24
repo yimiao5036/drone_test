@@ -52,8 +52,8 @@
 ```text
 摄像头 UVC/RTSP → CameraReceiver/UvcCameraReceiver → kCameraStream → VideoDecoder → kDecodedFrame
   → YoloDetector → kDetection（每目标一条）+ kVisualTarget（每帧一条）
-  → VisualTargetMonitor（内置 TargetTracker，观测）→ kVisualTargetStatus
-  → FrameCompositor → kAnnotatedFrame → VideoSender → H.264 → MediaMTX/HM30
+  → VisualTargetMonitor（内置 OC-SORT + 单目标锁定状态机，观测）→ kVisualTargetStatus
+  → FrameCompositor（直接叠加 OC-SORT 追踪结果）→ kAnnotatedFrame → VideoSender → H.264 → MediaMTX/HM30
 PX4 /dev/ttyS1 → Px4Link → kFlightState → GroundStationLink → /dev/ttyS6 → 地面站
 地面站目标 UPDATE/ACK：MAVLink2 V2_EXTENSION message_type 65010/65011，
   健康 65012、任务状态 65013、分配 65014/65015、围栏 65018/65019/65022、人工指令 65020/65021
@@ -112,6 +112,7 @@ drone_test/
 ├── tools/                   # SITL 验收装置、冒烟/探针、标定、Web 地面站、证据目录
 ├── models/                  # RKNN 模型（生产文件名见 config.json）
 ├── third_party/             # spdlog / mavlink / nlohmann / rknn 头文件
+├── oc_sort_pc/              # 独立 PC 端 OC-SORT 离线测试子工程（不接入主应用，核心已拷贝移植至主工程）
 ├── target_tracker/          # 独立多目标追踪库（已冻结存档，不接入主应用）
 ├── visual_track_control/    # 独立视觉控制律库（已冻结存档，核心律已移植主工程）
 ├── stereo_depth/            # 独立双目深度子工程（不接入）

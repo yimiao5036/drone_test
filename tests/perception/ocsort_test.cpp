@@ -1,0 +1,514 @@
+// =============================================================================
+// ocsort_test.cpp —— 主工程 OC-SORT 核心、锁定状态机、观测适配与会话单测
+//
+// 覆盖自 oc_sort_pc/tests 移植的全部核心算法回归，以及主工程新增的机载加固项：
+//   - OcSort：空帧老化回收、ID 从 1 开始与 Reset、BYTE 低分续命但不新建、
+//             min_hits 成熟度、ORU 跨缺失保 ID、IoU/GIoU/DIoU/CIoU/ct_dist、
+//             kf_velocity 像素速度导出、10000 帧长飞 observations 缓存有界；
+//   - LockStateMachine：center/area 选目标、锁定防抢占、COASTING 重连、超时跳 ID、尾迹；
+//   - YoloObservationAdapter：类别/阈值/clamp/稳定降序、单目标回退；
+//   - OcSortSession：VisualTargetObservation → OC-SORT → LockStateMachine 端到端。
+// =============================================================================
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "common/types.h"
+#include "perception/lock_state_machine.h"
+#include "perception/ocsort.h"
+#include "perception/ocsort_geometry.h"
+#include "perception/ocsort_session.h"
+#include "perception/yolo_observation_adapter.h"
+
+namespace drone::perception {
+namespace {
+
+OcSortBox MakeBox(double x1, double y1, double x2, double y2) {
+    return OcSortBox{x1, y1, x2, y2};
+}
+
+OcSortDetection MakeDetection(double x1, double y1, double x2, double y2,
+                              double confidence = 0.8, int class_id = 0) {
+    OcSortDetection detection;
+    detection.x1 = x1;
+    detection.y1 = y1;
+    detection.x2 = x2;
+    detection.y2 = y2;
+    detection.conf = confidence;
+    detection.cls_id = class_id;
+    return detection;
+}
+
+common::VisualDetectionBox MakeVisualDetection(double x1, double y1, double x2,
+                                               double y2,
+                                               double confidence = 0.8,
+                                               int class_id = 0) {
+    common::VisualDetectionBox box;
+    box.class_id = static_cast<uint32_t>(class_id);
+    box.confidence = static_cast<float>(confidence);
+    box.x1 = static_cast<float>(x1);
+    box.y1 = static_cast<float>(y1);
+    box.x2 = static_cast<float>(x2);
+    box.y2 = static_cast<float>(y2);
+    return box;
+}
+
+common::VisualTargetObservation MakeObservation(
+    int frame_index, int width, int height,
+    std::vector<common::VisualDetectionBox> boxes,
+    float inference_time_ms = 0.0f) {
+    common::VisualTargetObservation observation;
+    observation.frame_sequence = static_cast<uint64_t>(frame_index);
+    observation.frame_width = static_cast<uint32_t>(width);
+    observation.frame_height = static_cast<uint32_t>(height);
+    observation.detected = !boxes.empty();
+    observation.candidate_count = static_cast<uint32_t>(boxes.size());
+    observation.inference_time_ms = inference_time_ms;
+    observation.detections = std::move(boxes);
+    const common::VisualDetectionBox* primary = nullptr;
+    for (const common::VisualDetectionBox& box : observation.detections) {
+        if (primary == nullptr || box.confidence > primary->confidence) {
+            primary = &box;
+        }
+    }
+    if (primary != nullptr) {
+        observation.class_id = primary->class_id;
+        observation.confidence = primary->confidence;
+        observation.bbox_x = primary->x1;
+        observation.bbox_y = primary->y1;
+        observation.bbox_w = primary->x2 - primary->x1;
+        observation.bbox_h = primary->y2 - primary->y1;
+        observation.center_pixel_x = 0.5f * (primary->x1 + primary->x2);
+        observation.center_pixel_y = 0.5f * (primary->y1 + primary->y2);
+    }
+    return observation;
+}
+
+TrackOutput MakeTrack(int id, const OcSortBox& box) {
+    return TrackOutput{id, box};
+}
+
+TrackSnapshot MakeSnapshot(int id, const OcSortBox& box,
+                           const OcSortBox& state_box, bool mature = true,
+                           double score = 0.9) {
+    TrackSnapshot snapshot;
+    snapshot.id = id;
+    snapshot.box = box;
+    snapshot.state_box = state_box;
+    snapshot.last_box = box;
+    snapshot.score = score;
+    snapshot.raw_confidence = score >= 0.0 ? score : 0.0;
+    snapshot.has_last_observation = true;
+    snapshot.mature = mature;
+    snapshot.predicted = !mature;
+    return snapshot;
+}
+
+OcSortConfig BaseOcSortConfig() {
+    OcSortConfig config;
+    config.det_thresh = 0.45;
+    config.max_age = 10;
+    config.min_hits = 1;
+    config.iou_threshold = 0.20;
+    config.delta_t = 3;
+    config.inertia = 0.15;
+    config.use_byte = true;
+    config.low_det_thresh = 0.10;
+    config.asso_metric = AssociationMetric::kIou;
+    return config;
+}
+
+// ---------------------------------------------------------------------------
+// OcSort 核心单测
+// ---------------------------------------------------------------------------
+TEST(OcSortTest, EmptyFramesAdvanceAgingAndRemoveAfterMaxAge) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.max_age = 2;
+    OcSort tracker(config);
+
+    const auto first = tracker.Update({MakeDetection(10, 10, 30, 30, 0.9)});
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_EQ(first[0].id, 1);
+    EXPECT_EQ(tracker.ActiveCount(), 1);
+
+    for (int missing = 1; missing <= 2; ++missing) {
+        tracker.Update({});
+        EXPECT_EQ(tracker.ActiveCount(), 1);
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        EXPECT_EQ(tracker.Snapshots()[0].time_since_update, missing);
+        EXPECT_TRUE(tracker.Snapshots()[0].predicted);
+    }
+
+    tracker.Update({});
+    EXPECT_EQ(tracker.ActiveCount(), 0);
+    EXPECT_TRUE(tracker.Snapshots().empty());
+    EXPECT_EQ(tracker.FrameCount(), 4);
+}
+
+TEST(OcSortTest, IdsStartAtOneAndResetRestartsFromOne) {
+    OcSort tracker(BaseOcSortConfig());
+    auto outputs = tracker.Update({MakeDetection(10, 10, 30, 30, 0.9)});
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_EQ(outputs[0].id, 1);
+    EXPECT_EQ(tracker.FrameCount(), 1);
+
+    tracker.Reset();
+    EXPECT_EQ(tracker.FrameCount(), 0);
+    EXPECT_EQ(tracker.ActiveCount(), 0);
+    outputs = tracker.Update({MakeDetection(50, 50, 70, 70, 0.9)});
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_EQ(outputs[0].id, 1);
+}
+
+TEST(OcSortTest, ByteLowScoreCanExtendTrackButCannotCreateOne) {
+    OcSortConfig config = BaseOcSortConfig();
+    OcSort tracker(config);
+    tracker.Update({MakeDetection(10, 10, 30, 30, 0.9)});
+    auto outputs = tracker.Update({MakeDetection(10, 10, 30, 30, 0.3)});
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_EQ(outputs[0].id, 1);
+    EXPECT_EQ(tracker.ActiveCount(), 1);
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_NEAR(tracker.Snapshots()[0].score, 0.3, 1e-12);
+
+    OcSort fresh_tracker(config);
+    outputs = fresh_tracker.Update({MakeDetection(10, 10, 30, 30, 0.3)});
+    EXPECT_TRUE(outputs.empty());
+    EXPECT_EQ(fresh_tracker.ActiveCount(), 0);
+
+    OcSortConfig no_byte_config = config;
+    no_byte_config.use_byte = false;
+    OcSort no_byte_tracker(no_byte_config);
+    outputs = no_byte_tracker.Update({MakeDetection(10, 10, 30, 30, 0.3)});
+    EXPECT_TRUE(outputs.empty());
+    EXPECT_EQ(no_byte_tracker.ActiveCount(), 0);
+}
+
+TEST(OcSortTest, MinHitsControlsMaturityButEarlyFramesStillOutput) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    OcSort tracker(config);
+
+    auto outputs = tracker.Update({MakeDetection(20, 20, 60, 60, 0.8)});
+    ASSERT_EQ(outputs.size(), 1u);
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_FALSE(tracker.Snapshots()[0].mature);
+    EXPECT_EQ(tracker.Snapshots()[0].hit_streak, 0);
+    EXPECT_NEAR(tracker.Snapshots()[0].score, -1.0, 1e-12);
+    EXPECT_NEAR(tracker.Snapshots()[0].raw_confidence, 0.8, 1e-12);
+
+    for (int frame = 2; frame <= 4; ++frame) {
+        outputs = tracker.Update({MakeDetection(20, 20, 60, 60, 0.8)});
+        ASSERT_EQ(outputs.size(), 1u);
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        const TrackSnapshot& snapshot = tracker.Snapshots()[0];
+        if (frame < 4) {
+            EXPECT_FALSE(snapshot.mature);
+            EXPECT_EQ(snapshot.hit_streak, frame - 1);
+        } else {
+            EXPECT_TRUE(snapshot.mature);
+            EXPECT_EQ(snapshot.hit_streak, 3);
+            EXPECT_EQ(snapshot.hits, 3);
+            EXPECT_NEAR(snapshot.score, 0.8, 1e-12);
+        }
+    }
+}
+
+TEST(OcSortTest, OruKeepsIdAcrossMissingFramesAndRecoversVelocity) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.max_age = 10;
+    OcSort tracker(config);
+    // 匀速向右 10 px/帧，中间缺失 3 帧后重连，ORU 回放恢复正确位置与正向速度。
+    tracker.Update({MakeDetection(100, 100, 140, 140, 0.9)});
+    tracker.Update({MakeDetection(110, 100, 150, 140, 0.9)});
+    tracker.Update({MakeDetection(120, 100, 160, 140, 0.9)});
+    for (int missing = 0; missing < 3; ++missing) {
+        tracker.Update({});
+    }
+    EXPECT_EQ(tracker.ActiveCount(), 1);
+    const auto outputs =
+        tracker.Update({MakeDetection(160, 100, 200, 140, 0.9)});
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_EQ(outputs[0].id, 1);
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_EQ(tracker.Snapshots()[0].hit_streak, 1);
+    EXPECT_GT(tracker.Snapshots()[0].kf_velocity[0], 5.0);
+    EXPECT_NEAR(tracker.Snapshots()[0].kf_velocity[1], 0.0, 2.0);
+}
+
+TEST(OcSortTest, LongRunMemoryStaysBoundedAcrossTenThousandFrames) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.delta_t = 3;
+    config.max_age = 20;
+    OcSort tracker(config);
+
+    // 连续运行 10000 帧（含周期性短缺失与 ORU 重连），验证 observations 缓存有界且状态有限。
+    double x = 100.0;
+    for (int frame = 0; frame < 10000; ++frame) {
+        if (frame % 50 >= 47) {
+            tracker.Update({});
+        } else {
+            x = 100.0 + 40.0 * std::sin(static_cast<double>(frame) * 0.02);
+            tracker.Update({MakeDetection(x, 100.0, x + 60.0, 160.0, 0.85)});
+        }
+        EXPECT_LE(tracker.MaxObservationCacheSize(),
+                  static_cast<std::size_t>(config.delta_t + 1));
+    }
+    ASSERT_EQ(tracker.ActiveCount(), 1);
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_EQ(tracker.Snapshots()[0].id, 1);
+    EXPECT_TRUE(IsFinite(tracker.Snapshots()[0].state_box));
+    EXPECT_TRUE(std::isfinite(tracker.Snapshots()[0].kf_velocity[0]));
+    EXPECT_TRUE(std::isfinite(tracker.Snapshots()[0].kf_velocity[1]));
+}
+
+TEST(OcSortTest, SimilarityMetricsAndCenterDistanceMatrix) {
+    const OcSortBox a = MakeBox(0, 0, 10, 10);
+    const OcSortBox b = MakeBox(20, 0, 30, 10);
+    EXPECT_NEAR(ComputeOcSortIou(a, a), 1.0, 1e-12);
+    EXPECT_NEAR(ComputeOcSortGiou(a, a), 1.0, 1e-12);
+    EXPECT_NEAR(ComputeOcSortDiou(a, a), 1.0, 1e-12);
+    EXPECT_NEAR(ComputeOcSortCiou(a, a), 1.0, 1e-12);
+
+    EXPECT_NEAR(ComputeOcSortIou(a, b), 0.0, 1e-12);
+    EXPECT_NEAR(ComputeOcSortGiou(a, b), 1.0 / 3.0, 1e-12);
+    EXPECT_NEAR(ComputeOcSortDiou(a, b), 0.3, 1e-12);
+    EXPECT_GE(ComputeOcSortCiou(a, b), 0.0);
+    EXPECT_LE(ComputeOcSortCiou(a, b), 1.0);
+
+    const auto matrix = ComputeOcSortSimilarityMatrix(
+        AssociationMetric::kCenterDistance, {a}, {a, b});
+    ASSERT_EQ(matrix.size(), 1u);
+    ASSERT_EQ(matrix[0].size(), 2u);
+    EXPECT_NEAR(matrix[0][0], 1.0, 1e-12);
+    EXPECT_NEAR(matrix[0][1], 0.0, 1e-12);
+
+    EXPECT_STREQ(
+        AssociationMetricToString(ParseAssociationMetric("diou")), "diou");
+    EXPECT_THROW(ParseAssociationMetric("unknown"), std::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------
+// LockStateMachine 单测
+// ---------------------------------------------------------------------------
+TEST(LockStateMachineTest, LocksClosestToCenterWhenSearching) {
+    LockStateMachine fsm(LockStateMachineConfig{});
+    EXPECT_EQ(fsm.LockedIdValue(), -1);
+
+    const OcSortBox near_box = MakeBox(45, 45, 55, 55);
+    const OcSortBox far_box = MakeBox(0, 0, 40, 40);
+    const std::vector<TrackOutput> tracks{
+        MakeTrack(7, near_box), MakeTrack(8, far_box)};
+    const std::vector<TrackSnapshot> infos{
+        MakeSnapshot(7, near_box, near_box, true, 0.6),
+        MakeSnapshot(8, far_box, far_box, true, 0.9),
+    };
+    EXPECT_EQ(fsm.Update(tracks, infos, 100, 100), LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 7);
+    EXPECT_EQ(fsm.LostFrames(), 0);
+}
+
+TEST(LockStateMachineTest, AreaSelectionLocksLargestBox) {
+    LockStateMachineConfig config;
+    config.selection = LockSelection::kArea;
+    LockStateMachine fsm(config);
+
+    const OcSortBox small = MakeBox(45, 45, 55, 55);
+    const OcSortBox large = MakeBox(0, 0, 40, 40);
+    const std::vector<TrackOutput> tracks{
+        MakeTrack(7, small), MakeTrack(8, large)};
+    const std::vector<TrackSnapshot> infos{
+        MakeSnapshot(7, small, small, true, 0.9),
+        MakeSnapshot(8, large, large, true, 0.4),
+    };
+    EXPECT_EQ(fsm.Update(tracks, infos, 100, 100), LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 8);
+}
+
+TEST(LockStateMachineTest, LockedIgnoresNewIdAndCoastsUntilReconnect) {
+    LockStateMachine fsm(LockStateMachineConfig{});
+    const OcSortBox target = MakeBox(40, 40, 60, 60);
+    const OcSortBox other = MakeBox(0, 0, 30, 30);
+    const std::vector<TrackSnapshot> target_info{
+        MakeSnapshot(7, target, target, true, 0.9)};
+    ASSERT_EQ(fsm.Update({MakeTrack(7, target)}, target_info, 100, 100),
+              LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 7);
+
+    const OcSortBox coast_state = MakeBox(42, 40, 62, 60);
+    const std::vector<TrackSnapshot> coast_infos{
+        MakeSnapshot(7, target, coast_state, false, 0.9),
+        MakeSnapshot(8, other, other, true, 0.9),
+    };
+    EXPECT_EQ(fsm.Update({MakeTrack(8, other)}, coast_infos, 100, 100),
+              LockState::kCoasting);
+    EXPECT_EQ(fsm.LockedId(), 7);
+    EXPECT_EQ(fsm.LostFrames(), 1);
+    ASSERT_TRUE(fsm.CoastBox().has_value());
+    EXPECT_NEAR(fsm.CoastBox()->x1, coast_state.x1, 1e-12);
+    EXPECT_NEAR(fsm.CoastBox()->x2, coast_state.x2, 1e-12);
+
+    const std::vector<TrackSnapshot> reacquired_infos{
+        MakeSnapshot(7, target, target, true, 0.9),
+        MakeSnapshot(8, other, other, true, 0.9),
+    };
+    EXPECT_EQ(
+        fsm.Update({MakeTrack(7, target), MakeTrack(8, other)},
+                   reacquired_infos, 100, 100),
+        LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 7);
+    EXPECT_EQ(fsm.LostFrames(), 0);
+    EXPECT_EQ(fsm.ReconnectCount(), 1);
+    EXPECT_EQ(fsm.TimeoutResetCount(), 0);
+    EXPECT_EQ(fsm.Trail().size(), 2u);
+}
+
+TEST(LockStateMachineTest, TimeoutResetsThenCountsIdSwitch) {
+    LockStateMachineConfig config;
+    config.max_lost_frames = 2;
+    LockStateMachine fsm(config);
+    const OcSortBox target = MakeBox(40, 40, 60, 60);
+    const std::vector<TrackSnapshot> target_info{
+        MakeSnapshot(7, target, target, true, 0.9)};
+    ASSERT_EQ(fsm.Update({MakeTrack(7, target)}, target_info, 100, 100),
+              LockState::kLocked);
+
+    for (int missing = 1; missing <= 2; ++missing) {
+        const std::vector<TrackSnapshot> coast_infos{
+            MakeSnapshot(7, target, target, false, 0.9)};
+        EXPECT_EQ(fsm.Update({}, coast_infos, 100, 100),
+                  LockState::kCoasting);
+        EXPECT_EQ(fsm.LostFrames(), missing);
+    }
+    const std::vector<TrackSnapshot> coast_infos{
+        MakeSnapshot(7, target, target, false, 0.9)};
+    EXPECT_EQ(fsm.Update({}, coast_infos, 100, 100), LockState::kSearching);
+    EXPECT_EQ(fsm.TimeoutResetCount(), 1);
+    EXPECT_FALSE(fsm.LockedId().has_value());
+    EXPECT_EQ(fsm.LockedIdValue(), -1);
+    EXPECT_EQ(fsm.LostFrames(), 0);
+    EXPECT_TRUE(fsm.Trail().empty());
+
+    const OcSortBox next = MakeBox(10, 10, 40, 40);
+    const std::vector<TrackSnapshot> next_info{
+        MakeSnapshot(8, next, next, true, 0.9)};
+    EXPECT_EQ(fsm.Update({MakeTrack(8, next)}, next_info, 100, 100),
+              LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 8);
+    EXPECT_EQ(fsm.PostResetLockCount(), 1);
+    EXPECT_EQ(fsm.IdSwitchCount(), 1);
+    EXPECT_EQ(fsm.ReconnectCount(), 0);
+}
+
+TEST(LockStateMachineTest, TrailRespectsConfiguredLength) {
+    LockStateMachineConfig config;
+    config.trail_length = 2;
+    LockStateMachine fsm(config);
+    const OcSortBox target = MakeBox(40, 40, 60, 60);
+    const std::vector<TrackOutput> tracks{MakeTrack(7, target)};
+    const std::vector<TrackSnapshot> infos{
+        MakeSnapshot(7, target, target, true, 0.9)};
+    ASSERT_EQ(fsm.Update(tracks, infos, 100, 100), LockState::kLocked);
+    ASSERT_EQ(fsm.Update(tracks, infos, 100, 100), LockState::kLocked);
+    ASSERT_EQ(fsm.Update(tracks, infos, 100, 100), LockState::kLocked);
+    EXPECT_EQ(fsm.Trail().size(), 2u);
+}
+
+// ---------------------------------------------------------------------------
+// YoloObservationAdapter 与 OcSortSession 单测
+// ---------------------------------------------------------------------------
+TEST(YoloObservationAdapterTest, FiltersClassConfidenceClampsAndSorts) {
+    const std::vector<common::VisualDetectionBox> boxes{
+        MakeVisualDetection(10, 10, 30, 30, 0.5, 0),
+        MakeVisualDetection(0, 0, 10, 10, 0.8, 1),
+        MakeVisualDetection(-10, 10, 150, 90, 0.9, 0),
+        MakeVisualDetection(20, 20, 30, 30, 0.05, 0),
+        MakeVisualDetection(40, 40, 50, 50, 0.10, 0),
+    };
+    const auto observation = MakeObservation(0, 100, 80, boxes);
+    const auto detections = AdaptYoloObservation(observation);
+    ASSERT_EQ(detections.size(), 3u);
+    EXPECT_NEAR(detections[0].conf, 0.9, 1e-6);
+    EXPECT_NEAR(detections[0].x1, 0.0, 1e-6);
+    EXPECT_NEAR(detections[0].y1, 10.0, 1e-6);
+    EXPECT_NEAR(detections[0].x2, 100.0, 1e-6);
+    EXPECT_NEAR(detections[0].y2, 80.0, 1e-6);
+    EXPECT_EQ(detections[0].cls_id, 0);
+    EXPECT_NEAR(detections[1].conf, 0.5, 1e-6);
+    EXPECT_NEAR(detections[2].conf, 0.10, 1e-6);
+}
+
+TEST(YoloObservationAdapterTest, TargetClassMinusOneKeepsAllClassesAndFallback) {
+    const std::vector<common::VisualDetectionBox> boxes{
+        MakeVisualDetection(10, 10, 30, 30, 0.8, 0),
+        MakeVisualDetection(40, 40, 60, 60, 0.7, 1),
+    };
+    YoloAdapterConfig config;
+    config.target_class_id = -1;
+    const auto detections =
+        AdaptYoloObservation(MakeObservation(0, 100, 100, boxes), config);
+    ASSERT_EQ(detections.size(), 2u);
+    EXPECT_EQ(detections[0].cls_id, 0);
+    EXPECT_EQ(detections[1].cls_id, 1);
+
+    common::VisualTargetObservation fallback;
+    fallback.frame_width = 100;
+    fallback.frame_height = 100;
+    fallback.detected = true;
+    fallback.class_id = 0;
+    fallback.confidence = 0.6f;
+    fallback.center_pixel_x = 50.0f;
+    fallback.center_pixel_y = 50.0f;
+    const auto fb_dets = AdaptYoloObservation(fallback);
+    ASSERT_EQ(fb_dets.size(), 1u);
+    EXPECT_NEAR(fb_dets[0].x1, 40.0, 1e-6);
+    EXPECT_NEAR(fb_dets[0].x2, 60.0, 1e-6);
+}
+
+TEST(OcSortSessionTest, MainObservationToOcSortToLockStateMachine) {
+    OcSortSessionConfig config;
+    config.ocsort = BaseOcSortConfig();
+    config.lock.max_lost_frames = 3;
+    config.lock.trail_length = 30;
+    config.adapter.target_class_id = 0;
+    config.adapter.conf_threshold = 0.10;
+    OcSortSession session(config);
+
+    const auto frame0 = session.Process(MakeObservation(
+        0, 100, 100, {MakeVisualDetection(40, 40, 60, 60, 0.8, 0)}, 12.5f));
+    EXPECT_EQ(frame0.state, LockState::kSearching);
+    EXPECT_FALSE(frame0.locked_id.has_value());
+    EXPECT_TRUE(frame0.yolo_ms.has_value());
+    EXPECT_NEAR(*frame0.yolo_ms, 12.5, 1e-9);
+
+    const auto frame1 = session.Process(MakeObservation(
+        1, 100, 100, {MakeVisualDetection(42, 40, 62, 60, 0.8, 0)}));
+    EXPECT_EQ(frame1.state, LockState::kLocked);
+    ASSERT_TRUE(frame1.locked_id.has_value());
+    EXPECT_EQ(*frame1.locked_id, 1);
+
+    const auto frame2 = session.Process(MakeObservation(2, 100, 100, {}));
+    EXPECT_EQ(frame2.state, LockState::kCoasting);
+    EXPECT_EQ(frame2.lost_frames, 1);
+    EXPECT_TRUE(frame2.coast_box.has_value());
+
+    const auto frame3 = session.Process(MakeObservation(
+        3, 100, 100, {MakeVisualDetection(45, 40, 65, 60, 0.8, 0)}));
+    EXPECT_EQ(frame3.state, LockState::kLocked);
+    EXPECT_EQ(frame3.lost_frames, 0);
+    EXPECT_EQ(session.Lock().ReconnectCount(), 1);
+
+    session.Reset();
+    EXPECT_EQ(session.Tracker().FrameCount(), 0);
+    EXPECT_EQ(session.Lock().State(), LockState::kSearching);
+    EXPECT_FALSE(session.Lock().LockedId().has_value());
+}
+
+}  // namespace
+}  // namespace drone::perception

@@ -123,9 +123,12 @@ set(PERCEPTION_SOURCES
     src/perception/target_estimator.cpp
     src/perception/stereo_ranger_core.cpp
     src/perception/stereo_ranger.cpp
-    src/perception/kalman_box_filter.cpp
-    src/perception/tracklet.cpp
-    src/perception/target_tracker.cpp
+    src/perception/hungarian.cpp
+    src/perception/kalman_filter7.cpp
+    src/perception/ocsort.cpp
+    src/perception/lock_state_machine.cpp
+    src/perception/yolo_observation_adapter.cpp
+    src/perception/ocsort_session.cpp
     src/perception/visual_target_monitor.cpp
     src/perception/primary_target_range_binder.cpp)
 if(DRONE_HAVE_RKNN)
@@ -994,39 +997,17 @@ if(BUILD_TESTING)
 
         drone_discover_gtest(target_estimator_test perception slow)
 
-        # 多目标视觉追踪核心（自 target_tracker/ 移植，2026-12-04）
-        add_executable(kalman_box_filter_test
-            tests/perception/kalman_box_filter_test.cpp)
-        target_link_libraries(kalman_box_filter_test PRIVATE
+        # OC-SORT 多目标视觉追踪核心（自 oc_sort_pc/ 移植并长时加固，2026-12-24）
+        add_executable(ocsort_test
+            tests/perception/ocsort_test.cpp)
+        target_link_libraries(ocsort_test PRIVATE
             drone_common drone_perception GTest::gtest_main)
         if(MSVC)
-            target_compile_options(kalman_box_filter_test PRIVATE /W4 /permissive-)
+            target_compile_options(ocsort_test PRIVATE /W4 /permissive-)
         else()
-            target_compile_options(kalman_box_filter_test PRIVATE -Wall -Wextra -Wpedantic)
+            target_compile_options(ocsort_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
-        drone_discover_gtest(kalman_box_filter_test perception fast)
-
-        add_executable(tracklet_test
-            tests/perception/tracklet_test.cpp)
-        target_link_libraries(tracklet_test PRIVATE
-            drone_common drone_perception GTest::gtest_main)
-        if(MSVC)
-            target_compile_options(tracklet_test PRIVATE /W4 /permissive-)
-        else()
-            target_compile_options(tracklet_test PRIVATE -Wall -Wextra -Wpedantic)
-        endif()
-        drone_discover_gtest(tracklet_test perception fast)
-
-        add_executable(target_tracker_test
-            tests/perception/target_tracker_test.cpp)
-        target_link_libraries(target_tracker_test PRIVATE
-            drone_common drone_perception GTest::gtest_main)
-        if(MSVC)
-            target_compile_options(target_tracker_test PRIVATE /W4 /permissive-)
-        else()
-            target_compile_options(target_tracker_test PRIVATE -Wall -Wextra -Wpedantic)
-        endif()
-        drone_discover_gtest(target_tracker_test perception fast)
+        drone_discover_gtest(ocsort_test perception fast)
 
         # 单目标视觉稳定性判定：帧级观测驱动的锁定/丢失影子状态机
         add_executable(visual_target_monitor_test

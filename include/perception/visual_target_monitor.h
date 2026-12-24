@@ -1,21 +1,19 @@
 #pragma once
 
 // =============================================================================
-// visual_target_monitor.h —— 单目标视觉稳定性判定（影子）
-//
-// 对应任务：单目标视觉观测帧级链路。
+// visual_target_monitor.h —— 视觉目标追踪与稳定性判定（OC-SORT）
 //
 // 职责：
-//   消费 YoloDetector 的帧级单目标观测（VisualTargetObservation），按帧节拍维护
-//   连续检测/连续丢失计数、平滑后的目标像素中心与置信度，并周期发布
-//   VisualTargetStatus（SEARCHING / ACQUIRING / LOCKED / LOST）。
+//   消费 YoloDetector 的帧级观测（VisualTargetObservation），内部驱动 OC-SORT
+//   多目标跟踪器（ORU / BYTE / OCR / OCM + 7 维卡尔曼）与单目标锁定状态机
+//   （SEARCHING / LOCKED / COASTING），映射并发布主工程标准
+//   VisualTargetStatus（SEARCHING / ACQUIRING / LOCKED / LOST；COASTING 对应
+//   LOCKED + is_predicted=true）。
 //
-// 边界（当前阶段）：
-//   - 只做单目标，不做多目标ID关联、IoU匹配或主目标选举；
-//   - 不做像素到空间坐标的转换（需要相机标定与双目深度）；
-//   - 不做NED滤波，不消费双目、光流或PX4姿态；
-//   - 不产生 ControlIntent / Px4Setpoint，纯影子输出；
-//   - 不修改 target_tracker/ 独立库。
+// 边界：
+//   - 不做像素到空间坐标转换，不消费双目、光流或 PX4 姿态；
+//   - 不产生 ControlIntent / Px4Setpoint，属于观测与状态输出模块；
+//   - 不修改 oc_sort_pc/ 或 target_tracker/ 独立子工程。
 //
 // 数据流：
 //   Topic<VisualTargetObservation> ──► VisualTargetMonitor ──► Topic<VisualTargetStatus>
@@ -24,44 +22,41 @@
 // 仅 last_status_ 由互斥锁保护供跨线程读取，其余状态为线程独占。
 // =============================================================================
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 
 #include "common/topic.h"
 #include "common/types.h"
-#include "perception/target_tracker.h"
+#include "perception/ocsort_session.h"
 
 namespace drone::perception {
 
-/// 视觉稳定性判定配置。门限为影子阶段初值，必须由实拍数据复核后再用于门禁。
+/// 视觉目标追踪与稳定性判定配置。
+/// OC-SORT / Lock / Adapter 默认参数与 oc_sort_pc 实拍验证配置对齐。
 struct VisualTargetMonitorConfig {
-    std::size_t input_queue_capacity = 2;      ///< 观测订阅队列容量（丢最旧）
-    std::chrono::milliseconds publish_interval{100};   ///< 状态发布周期
+    std::size_t input_queue_capacity = 2;              ///< 观测订阅队列容量（丢最旧）
+    std::chrono::milliseconds publish_interval{100};   ///< 无新观测时的心跳发布周期
     /// 观测超时：超过该时间未收到任何观测（含无目标观测）判定为数据中断。
-    /// 用于区分“本帧无目标”与“YOLO线程已停止或卡死”。
+    /// 用于区分“本帧无目标”与“YOLO 线程已停止或卡死”。
     std::chrono::milliseconds observation_timeout{500};
-    int acquire_lock_frames = 5;   ///< 连续检测达到该帧数判定为锁定（ACQUIRING→LOCKED）
-    int lost_frames = 10;          ///< 连续丢失达到该帧数判定为丢失
-    /// 像素中心与置信度的平滑系数（保留以兼容既有配置校验，实际位置平滑已由
-    /// 内部 TargetTracker 卡尔曼滤波接管；范围 (0,1]）。
-    double smoothing_alpha = 0.3;
-    /// 多目标追踪器配置（卡尔曼平滑 + 贪婪关联 + 主目标锁定 + Coast 预测）。
-    /// 运行期 max_lost_frames 会至少覆盖 lost_frames，保证锁定宽限期内持续输出 Coast。
-    TargetTracker::Config tracker;
-    /// 状态变化日志的最小间隔。检测间歇抖动时状态可能高频翻转，
-    /// 按时间节流而不是按次数节流，保证“最后一次变化”仍会被记录。
+    /// OC-SORT 核心配置（默认：det_thresh=0.35, max_age=45, min_hits=3,
+    /// iou_threshold=0.20, delta_t=3, inertia=0.15, use_byte=true, low_det_thresh=0.10）。
+    OcSortConfig ocsort;
+    /// 单目标锁定状态机配置（默认：max_lost_frames=15, trail_length=30, selection=center）。
+    LockStateMachineConfig lock;
+    /// YOLO 观测适配配置（默认：target_class_id=0, conf_threshold=0.10）。
+    YoloAdapterConfig adapter;
+    /// 状态变化日志的最小间隔（按时间节流，确保最终状态不丢失）。
     std::chrono::milliseconds transition_log_interval{1000};
-    /// 周期性状态摘要日志间隔，用于长时间观察锁定/丢失趋势。
+    /// 周期性状态摘要日志间隔。
     std::chrono::milliseconds status_log_interval{5000};
 
     void Validate() const;
 };
 
-/// 单目标视觉稳定性判定部件（影子阶段，不驱动控制）。
+/// 视觉目标追踪与稳定性判定部件（基于 OC-SORT，不直接输出控制）。
 class VisualTargetMonitor final {
 public:
     explicit VisualTargetMonitor(
@@ -85,7 +80,7 @@ public:
     /// 最近一次发布的稳定性状态（线程安全拷贝）。
     common::VisualTargetStatus LastStatus() const;
 
-    /// 累计消费的观测数（等于YOLO成功推理帧数）。
+    /// 累计消费的观测数（等于 YOLO 成功推理帧数）。
     uint64_t ObservationCount() const;
     /// 累计状态转换次数；远大于预期值时说明检测在间歇抖动。
     uint64_t StateTransitionCount() const;

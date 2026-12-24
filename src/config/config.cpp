@@ -2069,7 +2069,7 @@ AppConfig LoadAppConfig(const std::string& path,
             "（地面站直控发射与自动拦截发射互斥）");
     }
 
-    // 单目标视觉稳定性判定：帧级观测定节拍，门限为影子初值。
+    // 视觉目标追踪与稳定性判定（OC-SORT + 单目标锁定状态机）。
     const json visual_monitor = root.value("visual_monitor", json::object());
     config.visual_monitor.input_queue_capacity = ReadOptionalPositiveSize(
         visual_monitor, "input_queue_capacity",
@@ -2082,18 +2082,70 @@ AppConfig LoadAppConfig(const std::string& path,
         config.visual_monitor.observation_timeout);
     if (visual_monitor.contains("lock_frames")) {
         throw std::invalid_argument(
-            "visual_monitor.lock_frames 已更名为 visual_monitor.acquire_lock_frames，请更新配置");
+            "visual_monitor.lock_frames 已废弃，请改用 visual_monitor.ocsort.min_hits");
     }
-    config.visual_monitor.acquire_lock_frames = ReadOptionalPositiveInt(
-        visual_monitor, "acquire_lock_frames",
-        config.visual_monitor.acquire_lock_frames);
-    config.visual_monitor.lost_frames = ReadOptionalPositiveInt(
-        visual_monitor, "lost_frames", config.visual_monitor.lost_frames);
-    config.visual_monitor.smoothing_alpha = ReadOptionalPositiveDouble(
-        visual_monitor, "smoothing_alpha", config.visual_monitor.smoothing_alpha);
-    if (config.visual_monitor.smoothing_alpha > 1.0) {
-        throw std::invalid_argument("visual_monitor.smoothing_alpha必须在(0,1]");
+    if (visual_monitor.contains("acquire_lock_frames")) {
+        throw std::invalid_argument(
+            "visual_monitor.acquire_lock_frames 已替换为 visual_monitor.ocsort.min_hits，请更新配置");
     }
+    if (visual_monitor.contains("lost_frames")) {
+        throw std::invalid_argument(
+            "visual_monitor.lost_frames 已替换为 visual_monitor.lock.max_lost_frames，请更新配置");
+    }
+    if (visual_monitor.contains("smoothing_alpha")) {
+        throw std::invalid_argument(
+            "visual_monitor.smoothing_alpha 已由 OC-SORT 7 维卡尔曼滤波取代，请移除该键");
+    }
+
+    const json ocsort = visual_monitor.value("ocsort", json::object());
+    if (!ocsort.is_object()) {
+        throw std::invalid_argument("visual_monitor.ocsort 必须是 JSON 对象");
+    }
+    config.visual_monitor.ocsort.det_thresh = ocsort.value(
+        "det_thresh", config.visual_monitor.ocsort.det_thresh);
+    config.visual_monitor.ocsort.max_age =
+        ocsort.value("max_age", config.visual_monitor.ocsort.max_age);
+    config.visual_monitor.ocsort.min_hits =
+        ocsort.value("min_hits", config.visual_monitor.ocsort.min_hits);
+    config.visual_monitor.ocsort.iou_threshold = ocsort.value(
+        "iou_threshold", config.visual_monitor.ocsort.iou_threshold);
+    config.visual_monitor.ocsort.delta_t =
+        ocsort.value("delta_t", config.visual_monitor.ocsort.delta_t);
+    if (ocsort.contains("asso_metric")) {
+        config.visual_monitor.ocsort.asso_metric =
+            perception::ParseAssociationMetric(
+                ocsort.at("asso_metric").get<std::string>());
+    }
+    config.visual_monitor.ocsort.inertia =
+        ocsort.value("inertia", config.visual_monitor.ocsort.inertia);
+    config.visual_monitor.ocsort.use_byte =
+        ocsort.value("use_byte", config.visual_monitor.ocsort.use_byte);
+    config.visual_monitor.ocsort.low_det_thresh = ocsort.value(
+        "low_det_thresh", config.visual_monitor.ocsort.low_det_thresh);
+
+    const json lock = visual_monitor.value("lock", json::object());
+    if (!lock.is_object()) {
+        throw std::invalid_argument("visual_monitor.lock 必须是 JSON 对象");
+    }
+    config.visual_monitor.lock.max_lost_frames = lock.value(
+        "max_lost_frames", config.visual_monitor.lock.max_lost_frames);
+    config.visual_monitor.lock.trail_length =
+        lock.value("trail_length", config.visual_monitor.lock.trail_length);
+    if (lock.contains("selection")) {
+        config.visual_monitor.lock.selection =
+            perception::ParseLockSelection(
+                lock.at("selection").get<std::string>());
+    }
+
+    const json adapter = visual_monitor.value("adapter", json::object());
+    if (!adapter.is_object()) {
+        throw std::invalid_argument("visual_monitor.adapter 必须是 JSON 对象");
+    }
+    config.visual_monitor.adapter.target_class_id = adapter.value(
+        "target_class_id", config.visual_monitor.adapter.target_class_id);
+    config.visual_monitor.adapter.conf_threshold = adapter.value(
+        "conf_threshold", config.visual_monitor.adapter.conf_threshold);
+
     config.visual_monitor.transition_log_interval =
         ReadOptionalPositiveMilliseconds(visual_monitor,
                                          "transition_log_interval_ms",
@@ -2142,6 +2194,15 @@ AppConfig LoadAppConfig(const std::string& path,
         stereo_ranger.value("max_roi_height", config.stereo_ranger.max_roi_height);
     config.stereo_ranger.min_roi_size =
         stereo_ranger.value("min_roi_size", config.stereo_ranger.min_roi_size);
+    if (stereo_ranger.contains("max_boxes_per_frame")) {
+        const int max_boxes = stereo_ranger.at("max_boxes_per_frame").get<int>();
+        if (max_boxes < 0) {
+            throw std::invalid_argument(
+                "stereo_ranger.max_boxes_per_frame 不能为负（0=不限）");
+        }
+        config.stereo_ranger.max_boxes_per_frame =
+            static_cast<std::size_t>(max_boxes);
+    }
     config.stereo_ranger.size_geometry_gate_enabled =
         stereo_ranger.value("size_geometry_gate_enabled",
                             config.stereo_ranger.size_geometry_gate_enabled);
