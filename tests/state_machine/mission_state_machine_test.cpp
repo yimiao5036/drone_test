@@ -567,6 +567,11 @@ state_machine::MissionStateMachineConfig MakeHandoverTestConfig(
     config.visual_stale = visual_stale;
     config.distance_stale = distance_stale;
     config.handover.enter_s6_lock_frames = 3;
+    // 交接测距时间窗：3/5 与压缩后的 3 帧锁定门限同量级，且模拟正常
+    // 30Hz 双目在每帧视觉后同时给出同目标有效测距。
+    config.handover.enter_s6_range_window_frames = 5;
+    config.handover.enter_s6_range_min_valid_frames = 3;
+    config.handover.enter_s6_range_window_max_age = distance_stale;
     config.handover.exit_lost_frames = 6;
     config.handover.fow_margin_deg = 5.0;
     config.handover.innovation_gate_m = 3.0;
@@ -624,6 +629,11 @@ struct HandoverFixture {
     void PublishVisual(const common::VisualTargetStatus& status) {
         (void)visual.Publish(
             std::make_shared<const common::VisualTargetStatus>(status));
+        // 正常双目与视觉同节奏推进：每次视觉状态后补一帧当前主目标有效测距，
+        // 使时间窗门禁在健康链路下可通过；测试要构造缺测时显式调用
+        // PublishDistance(false) 覆盖最新距离。
+        (void)distance.Publish(std::make_shared<const common::StereoTargetDistance>(
+            MakeFreshDistance(++distance_sequence)));
         std::this_thread::sleep_for(120ms);
     }
 
@@ -1063,6 +1073,9 @@ std::optional<common::MissionStatus> WaitForWarningBit(
 state_machine::MissionStateMachineConfig MakeServoTestConfig() {
     auto config = MakeHandoverTestConfig();
     config.tracking.distance.kp = kServoDistanceKp;
+    // 夹具交接期喂 10m、伺服泵切 15m（单拍 5m 合成阶跃），测试配置放宽跳变门限；
+    // 生产默认 1.5m 由 VisualHandoverCoordinatorTest / VisualSafetyClosedLoopTest 覆盖。
+    config.handover.enter_s6_range_max_jump_m = 6.0;
     return config;
 }
 

@@ -626,6 +626,12 @@ void StereoRangerConfig::Validate() const {
                 "不得小于 min_roi_size");
     }
     require(min_points >= 1, "min_points", "必须 ≥1");
+    require(std::isfinite(size_gate_min_target_extent_m) &&
+                size_gate_min_target_extent_m > 0.0,
+            "size_gate_min_target_extent_m", "必须为有限正数");
+    require(std::isfinite(size_gate_max_target_extent_m) &&
+                size_gate_max_target_extent_m >= size_gate_min_target_extent_m,
+            "size_gate_max_target_extent_m", "必须有限且不小于 min_target_extent");
     require(near_pct > 0.0 && near_pct <= 100.0, "near_pct", "取值 (0,100]");
     require(near_tol_px >= 0.0, "near_tol_px", "不得为负");
     require(smooth_alpha >= 0.0 && smooth_alpha <= 1.0, "smooth_alpha",

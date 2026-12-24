@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -797,11 +798,143 @@ private:
         return std::min(hard_cap, requested);
     }
 
+    struct VelocityAltitudeWindow {
+        bool valid = false;
+        bool conflicting = false;
+        bool has_ceiling = false;  ///< 有高度上限（限制 vz<0 上升）
+        bool has_floor = false;    ///< 有高度下限（限制 vz>0 下降）
+        double z_ceiling_min = 0.0;  ///< 局部 NED z 允许最小值（上限约束）
+        double z_floor_max = 0.0;    ///< 局部 NED z 允许最大值（下限约束）
+    };
+
+    /// 速度模式独立高度安全窗（2026-12-24）：取相对起飞点兜底包线与配置区域
+    /// 高度带中更严格者，均预留 margin。坐标统一为局部 NED z（向下为正）。
+    VelocityAltitudeWindow ComputeVelocityAltitudeWindow(
+        const common::FlightStateSnapshot& state) const {
+        VelocityAltitudeWindow window;
+        if (!config_.velocity_altitude_guard_enabled ||
+            !state.local_position_valid) {
+            return window;
+        }
+        const double margin = config_.velocity_altitude_margin_m;
+        auto tighten_ceiling = [&](double z) {
+            if (!window.has_ceiling || z > window.z_ceiling_min) {
+                window.z_ceiling_min = z;
+                window.has_ceiling = true;
+            }
+        };
+        auto tighten_floor = [&](double z) {
+            if (!window.has_floor || z < window.z_floor_max) {
+                window.z_floor_max = z;
+                window.has_floor = true;
+            }
+        };
+        // 兜底：相对起飞点/Home 的独立速度模式高度带（即使无围栏也生效）。
+        if (const auto base = common::RelativeAltitudeBaseZ(state);
+            base.has_value()) {
+            tighten_ceiling(*base -
+                            config_.velocity_altitude_max_above_takeoff_m +
+                            margin);
+            tighten_floor(*base -
+                          config_.velocity_altitude_min_above_takeoff_m -
+                          margin);
+        }
+        // 配置区域高度带：只在其高度基准可用时收紧，绝不把无效基准当 0。
+        const common::IFencePolygonSource* const fence_source =
+            fence_source_.load(std::memory_order_acquire);
+        const common::FencePolygonNed zone =
+            fence_source != nullptr ? fence_source->LatestFencePolygon()
+                                    : common::FencePolygonNed{};
+        if (zone.valid()) {
+            if (zone.altitude_reference == 0U) {
+                if (state.ned_ref_valid) {
+                    const double base_amsl =
+                        static_cast<double>(state.ned_ref_alt_mm) * 1e-3;
+                    if (zone.alt_max_m > 0.0) {
+                        tighten_ceiling(base_amsl - zone.alt_max_m + margin);
+                    }
+                    if (zone.alt_min_m > 0.0) {
+                        tighten_floor(base_amsl - zone.alt_min_m - margin);
+                    }
+                }
+            } else if (const auto base = common::RelativeAltitudeBaseZ(state);
+                       base.has_value()) {
+                if (zone.alt_max_m > 0.0) {
+                    tighten_ceiling(*base - zone.alt_max_m + margin);
+                }
+                if (zone.alt_min_m > 0.0) {
+                    tighten_floor(*base - zone.alt_min_m - margin);
+                }
+            }
+        }
+        window.valid = window.has_ceiling || window.has_floor;
+        if (window.has_ceiling && window.has_floor &&
+            window.z_ceiling_min > window.z_floor_max) {
+            // 兜底带与区域带相互冲突（配置异常）：不猜哪条正确，速度模式
+            // 垂直指令直接归零，避免在矛盾约束下继续爬升/下降。
+            window.conflicting = true;
+        }
+        return window;
+    }
+
+    /// 对期望速度/限幅后速度做运动学制动包线钳制（保守降额 + 响应延迟）：
+    /// |v|·t_lag + v²/(2·a_eff) <= 到边界可用距离。
+    /// 安全失效兜底：开启高度包线但无法获取有效局部位置时，垂直速度保守归零
+    /// （禁止在 EKF 高度丢失瞬间盲爬/盲降）；有局部位置但缺少高度上限基准时
+    /// 禁止继续向上爬升（vz < 0 归零）。
+    double ApplyVelocityAltitudeLimit(
+        double vz_ned_mps, const common::FlightStateSnapshot& state) const {
+        if (!config_.velocity_altitude_guard_enabled) {
+            return vz_ned_mps;
+        }
+        if (!state.local_position_valid) {
+            return 0.0;
+        }
+        const VelocityAltitudeWindow window =
+            ComputeVelocityAltitudeWindow(state);
+        if (!window.valid) {
+            // 有局部位置但缺少起飞/Home/围栏高度基准：保守禁止上升（vz<0 归零）。
+            return std::max(0.0, vz_ned_mps);
+        }
+        if (window.conflicting) {
+            return 0.0;
+        }
+        const double a_eff = std::max(
+            1e-3, config_.max_accel_mps2 * config_.velocity_altitude_brake_fraction);
+        const double t_lag = config_.velocity_altitude_response_lag_s;
+        auto braking_speed = [&](double distance_m) {
+            if (!(distance_m > 0.0)) {
+                return 0.0;
+            }
+            const double lag_term = a_eff * t_lag;
+            return std::max(
+                0.0, -lag_term +
+                         std::sqrt(lag_term * lag_term +
+                                   2.0 * a_eff * distance_m));
+        };
+        const double up_allow_mps =
+            window.has_ceiling
+                ? braking_speed(static_cast<double>(state.local_z_m) -
+                                window.z_ceiling_min)
+                : std::numeric_limits<double>::infinity();
+        const double down_allow_mps =
+            window.has_floor
+                ? braking_speed(window.z_floor_max -
+                                static_cast<double>(state.local_z_m))
+                : std::numeric_limits<double>::infinity();
+        // NED 下 vz<0 为上升；分别限制上升与下降，不改变反方向权限。
+        return Clamp(vz_ned_mps, -up_allow_mps, down_allow_mps);
+    }
+
     /// 速度式限幅流水线（热路径零分配，限幅器为成员跨周期保持状态）：
     /// 速度幅值等比钳制 → 无扰衔接（来源/类型变化时斜坡起点=上一周期实际
     /// 输出）→ SlewRateLimiter 加速度限幅。
     void PublishVelocity(const common::ControlIntent& intent, uint64_t now_ms) {
         double vx = intent.target_x, vy = intent.target_y, vz = intent.target_z;
+        const common::FlightStateSnapshot flight_state =
+            px4_link_ != nullptr ? px4_link_->LatestState()
+                                 : common::FlightStateSnapshot{};
+        bool altitude_guard_clamped = false;
         // ① 速度幅值限幅（等比钳制，方向不变）。
         // 2026-11-02（P0-2）：速度上限 = min(控制器硬上限, 意图相位上限)。
         // 状态机按任务相位（S7 伺服 / S12 返航）填 max_speed_mps，控制器只执行；
@@ -817,6 +950,16 @@ private:
             if (ShouldLogThrottled(count)) {
                 SPDLOG_WARN("飞行控制器速度幅值限幅: |v|={:.2f} > max={:.2f} 累计={}",
                             speed, speed_cap, count);
+            }
+        }
+        // ①b 速度模式独立高度安全包线（2026-12-24）：对期望值先钳制，限幅后
+        // 再在输出端复核并回写 slew 状态，防止运动学滞后/上游错误持续爬升。
+        {
+            const double guarded =
+                ApplyVelocityAltitudeLimit(vz, flight_state);
+            if (std::fabs(guarded - vz) > 1e-9) {
+                vz = guarded;
+                altitude_guard_clamped = true;
             }
         }
         // ② 无扰衔接：来源/类型变化时斜坡起点=上一周期实际输出；上一输出
@@ -842,7 +985,28 @@ private:
         setpoint.type = common::SetpointType::kVelocity;
         setpoint.x = static_cast<float>(vx_slew_.Limit(vx, dt_s));
         setpoint.y = static_cast<float>(vy_slew_.Limit(vy, dt_s));
-        setpoint.z = static_cast<float>(vz_slew_.Limit(vz, dt_s));
+        double setpoint_vz = vz_slew_.Limit(vz, dt_s);
+        {
+            const double guarded =
+                ApplyVelocityAltitudeLimit(setpoint_vz, flight_state);
+            if (std::fabs(guarded - setpoint_vz) > 1e-9) {
+                setpoint_vz = guarded;
+                vz_slew_.Reset(setpoint_vz);
+                altitude_guard_clamped = true;
+            }
+        }
+        if (altitude_guard_clamped) {
+            const uint64_t count = ++clamped_count_;
+            if (ShouldLogThrottled(count)) {
+                SPDLOG_WARN(
+                    "飞行控制器速度模式高度包线钳制: vz_cmd={:.2f}->{:.2f}m/s "
+                    "local_z={:.2f}m 累计={}",
+                    static_cast<double>(intent.target_z),
+                    setpoint_vz, static_cast<double>(flight_state.local_z_m),
+                    count);
+            }
+        }
+        setpoint.z = static_cast<float>(setpoint_vz);
         // 航向通道透传（2026-12-03 P1-12：显式裁决 yaw 与 yaw_rate 互斥，
         // 避免两者同时为 true 被 Px4Link::IsSetpointStructurallyValid 整帧拒发）。
         setpoint.use_yaw = intent.yaw_valid || intent.yaw_deg != 0.f;

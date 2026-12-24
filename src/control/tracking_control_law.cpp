@@ -330,28 +330,39 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
 
     // ---- ⑥ 垂直速度通道（§5：统一速度支路） ----
     // 符号约定：α 下正（目标偏低）→ NED 下正 → vz 为正（下降趋近目标高度）。
-    // 小误差自然映射为小垂直速度：无需单独的切换阈值与姿态微调支路，
-    // 输出模式保持 kVelocityHeading，距离通道前向速度不会被丢弃（A1 修复）。
+    // 2026-12-24 安全修复：只有当前测距有效且未超龄时才允许按视线仰角控高；
+    // 无可靠距离时冻结高度（vz 指令=0），避免目标在上方时持续爬升；航向通道
+    // 仍按像素方位工作，保持镜头对准目标。
     {
-        // integral_gain=0 时退化为纯 P（vz_gain×α）。纯 P 跟匀速升降目标有
-        // 稳态偏差 α_ss = v_down/gain（下降 1 m/s 需 +10°，而画面下缘只到
-        // +10.56°）；积分的贡献等效于持续的 vz 偏置，把 α 拉回 0。
-        double vz_ff_mps = 0.0;
-        if (cfg_.control.velocity_feedforward_gain > 0.0 && distance_available) {
-            vz_ff_mps = Clamp(cfg_.control.velocity_feedforward_gain *
-                                  snapshot.target_distance_m * alpha_rate_ff_radps,
-                              -cfg_.vertical.vz_limit_mps,
-                              cfg_.vertical.vz_limit_mps);
+        if (!distance_available) {
+            // 清积分与变化率状态：测距恢复后从零高度速度平滑重建，不沿用
+            // 失距前的爬升/下降惯性指令。
+            vz_pid_.Reset();
+            vz_limiter_.Reset(0.0);
+            out.vz_mps = 0.0;
+        } else {
+            // integral_gain=0 时退化为纯 P（vz_gain×α）。纯 P 跟匀速升降目标有
+            // 稳态偏差 α_ss = v_down/gain（下降 1 m/s 需 +10°，而画面下缘只到
+            // +10.56°）；积分的贡献等效于持续的 vz 偏置，把 α 拉回 0。
+            double vz_ff_mps = 0.0;
+            if (cfg_.control.velocity_feedforward_gain > 0.0) {
+                vz_ff_mps = Clamp(cfg_.control.velocity_feedforward_gain *
+                                      snapshot.target_distance_m *
+                                      alpha_rate_ff_radps,
+                                  -cfg_.vertical.vz_limit_mps,
+                                  cfg_.vertical.vz_limit_mps);
+            }
+            const double vz_target =
+                vz_pid_.Update(alpha_deg, dt_s) + vz_ff_mps;
+            const double slewed = vz_limiter_.Limit(vz_target, dt_s);  // 加速度限幅（§8）
+            out.vz_mps = Clamp(slewed, -cfg_.vertical.vz_limit_mps,
+                               cfg_.vertical.vz_limit_mps);
         }
-        const double vz_target = vz_pid_.Update(alpha_deg, dt_s) + vz_ff_mps;
-        const double slewed = vz_limiter_.Limit(vz_target, dt_s);  // 加速度限幅（§8）
-        out.vz_mps = Clamp(slewed, -cfg_.vertical.vz_limit_mps,
-                           cfg_.vertical.vz_limit_mps);
     }
 
     // ---- ⑦ 距离通道（§6.2 / §6.3） ----
     // 目标距离来自检测框自身的双目测距：仅 distance_valid 且未超龄才可用
-    // （§6.3、FR-041）
+    // （§6.3、FR-041）。无距离时仅允许无距离档位显式配置的前向行为，默认 hold。
     if (distance_available) {
         no_distance_active_ = false;  // 任一有效距离帧重置 kExit 计时
         // Δd = d − d_exp：d > d_exp 前向接近，d < d_exp 减速/后退（§6.2）

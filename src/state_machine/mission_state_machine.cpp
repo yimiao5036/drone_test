@@ -2741,6 +2741,9 @@ private:
             interception_.enter_s9_lock_frames) {
             return false;
         }
+        if (!visual_handover_.RangeWindowSatisfied(now_ms)) {
+            return false;
+        }
         const auto range_m = visual_handover_.LastValidDistanceM(now_ms);
         return range_m.has_value() && *range_m >= interception_.min_range_m &&
                *range_m <= interception_.max_range_m;
@@ -2855,8 +2858,9 @@ private:
         HandoverStepInput input;
         input.state = CurrentState();
         input.has_fresh_estimate = HasFreshEstimate(now_ms);
+        // 只用“新鲜、三维(含高度)、未过期”的视觉创新；旧诊断值不再长期放行。
         input.innovation_distance_m =
-            estimator_diagnostics_->LastVisualInnovationM();
+            estimator_diagnostics_->FreshVisualInnovationM(now_ms);
         input.now_ms = now_ms;
         const HandoverStepDecision decision =
             visual_handover_.StepHandover(input);

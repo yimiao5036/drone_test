@@ -183,6 +183,12 @@ struct StereoTargetDistance {
     float bbox_y = 0.f;
     float bbox_w = 0.f;
     float bbox_h = 0.f;
+    /// 双目质量元数据（2026-12-24，供主目标门禁与诊断消费；valid=false 时不可用）。
+    /// 近端簇视差 IQR（px，越小越集中）；cluster_points=近端簇点数；clipped=视差
+    /// 顶到搜索上限（距离可能更近）。用于识别天空/背景杂波造成的假近距。
+    float disparity_iqr_px = std::numeric_limits<float>::quiet_NaN();
+    int32_t cluster_points = 0;
+    bool clipped = false;
 };
 
 /// 光流结果（光流估计 → 感知融合）。

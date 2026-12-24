@@ -93,6 +93,16 @@ struct FlightControllerConfig {
     /// 时启用；实际速率取 min(本值, 意图 max_speed_mps)。垂直分量另限。
     double position_guide_speed_mps = 6.0;
     double position_guide_vz_mps = 1.5;
+    /// 速度模式独立高度安全包线（2026-12-24）：所有 kVelocityHeading 意图在
+    /// 速度模式内按当前位置做运动学制动限速，防止上游控制律错误导致无限爬升/
+    /// 下降。上限/下限均相对起飞点基准（已配置区域高度带时取更严格者）。
+    /// 仅当高度基准可用时生效；a_eff=max_accel_mps2*brake_fraction（降额）。
+    bool velocity_altitude_guard_enabled = true;
+    double velocity_altitude_max_above_takeoff_m = 15.0;
+    double velocity_altitude_min_above_takeoff_m = 0.5;
+    double velocity_altitude_margin_m = 0.5;
+    double velocity_altitude_brake_fraction = 0.5;
+    double velocity_altitude_response_lag_s = 0.2;
     std::chrono::milliseconds intent_timeout{300};   // 意图超龄阈值
     std::chrono::milliseconds coast_timeout{1000};   // COAST 最长保持
     std::chrono::milliseconds slew_transition{500};  // 无扰衔接斜坡时长
@@ -141,6 +151,24 @@ struct ActuatorConfig {
 /// 视觉锁定↔卡尔曼跟踪的状态切换迟滞：exit_lost_frames 必须大于 enter_s6_lock_frames。
 struct HandoverConfig {
     uint32_t enter_s6_lock_frames = 10;  // S5→S6：LOCKED 连续帧数
+    /// S6 入口测距时间窗（按最近观测帧去重）：窗口内至少 min_valid 帧为
+    /// 同一主目标的新鲜、连续一致有效测距。防止单帧假近距（如 0044 全程仅 1 帧有效）、
+    /// 过期旧窗口或天空杂波剧烈跳变解锁视觉追踪；短时缺帧不会立刻把 S7 打回 S5。
+    uint32_t enter_s6_range_window_frames = 8;
+    uint32_t enter_s6_range_min_valid_frames = 5;
+    /// 测距时间窗样本最大年龄（ms）：超龄的历史样本不再计入有效窗口，防止
+    /// 长时间静音后突来 1 帧假近距借旧窗口过关。
+    std::chrono::milliseconds enter_s6_range_window_max_age{1000};
+    /// 测距时间窗内相邻有效样本允许的基准跳变上限（m，叠加 12m/s·dt 运动裕量）：
+    /// 拦截 0.8m↔7.5m 类背景杂波跳变，同时放行正常 10m/s 平滑逼近。
+    double enter_s6_range_max_jump_m = 1.5;
+    /// S7 短时偶发丢测距微桥接窗（ms，0=关闭）：仅在当前测距窗口仍满足
+    /// (≥min_valid 新鲜一致帧) 且上一次可信测距年龄 ≤ 本阈值时，扛过 1~3 帧
+    /// 偶发无效/Coast 避免 PID 锯齿顿挫；超窗或窗口跌破立即冻结高度与前向。
+    std::chrono::milliseconds s7_range_dropout_bridge{150};
+    /// S6 交接验证期允许连续不满足进入判据的宽限：单帧测距/视觉抖动不立刻
+    /// 撤销交接；持续超过该宽限才回退 S5（S6 超时仍为最终上限）。
+    std::chrono::milliseconds s6_revoke_grace{300};
     double fow_margin_deg = 5.0;        // 视线角视场余量
     double innovation_gate_m = 3.0;     // 视觉观测与卡尔曼预测创新门限（米）
     std::chrono::milliseconds timeout{3000};  // S6 驻留超时

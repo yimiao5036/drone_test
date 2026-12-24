@@ -209,6 +209,9 @@ TEST(TrackingControlLawTest, PositionModeWrapsAround180) {
 TEST(TrackingControlLawTest, VerticalOffsetDrivesVz) {
     TrackingControlLaw law(MakeConfig());
     auto snap = MakeSnapshot(1000);
+    snap.target_distance_m = 4.0;
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
     snap.track.center_x = 500.0;
     snap.track.center_y = 600.0;  // 目标偏低 100 像素 → α>0 → 下降
     const auto out = law.Update(snap, 1000);
@@ -220,10 +223,59 @@ TEST(TrackingControlLawTest, VerticalOffsetDrivesVz) {
 TEST(TrackingControlLawTest, VerticalVelocityClamped) {
     TrackingControlLaw law(MakeConfig());
     auto snap = MakeSnapshot(1000);
+    snap.target_distance_m = 4.0;
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
     snap.track.center_x = 500.0;
     snap.track.center_y = 990.0;  // α≈44.5° × 0.1 = 4.45 > 2 上限
     const auto out = law.Update(snap, 1000);
     EXPECT_NEAR(out.vz_mps, 2.0, 1e-9);
+}
+
+// 2026-12-24 安全回归：无当前有效测距时，目标在画面上方也不得按像素仰角爬升；
+// 只保留航向对准，前向/垂直速度均为 0（防止单帧假近距/旧缓存解锁视觉追高）。
+TEST(TrackingControlLawTest, NoDistanceFreezesAltitudeAndForwardButTracksHeading) {
+    auto cfg = MakeConfig();
+    cfg.distance.no_distance_action = NoDistanceAction::kHold;
+    TrackingControlLaw law(cfg);
+
+    // 有可信测距时：目标在光轴上方 → α<0 → vz<0（上升），证明门控未误伤正常通道。
+    auto valid = MakeSnapshot(1000);
+    valid.track.center_y = 400.0;  // 主点 500 上方 100px → α≈-11.31°
+    valid.track.center_x = 600.0;  // 右侧 100px → 需要正偏航
+    valid.target_distance_m = 10.0;  // 等于 d_exp，前向距离误差为 0
+    valid.distance_valid = true;
+    valid.distance_time_ms = 1000;
+    const auto climb = law.Update(valid, 1000);
+    ASSERT_EQ(climb.mode, ControlMode::kVelocityHeading);
+    EXPECT_LT(climb.vz_mps, 0.0);
+    EXPECT_NEAR(climb.vx_mps, 0.0, 1e-9);
+    EXPECT_GT(climb.yaw_rate_dps, 0.0);
+
+    // 同一目标、测距无效：高度指令立即冻结为 0，前向为 0，航向仍持续跟踪。
+    auto no_range = MakeSnapshot(1100);
+    no_range.track.center_y = 400.0;
+    no_range.track.center_x = 600.0;
+    no_range.distance_valid = false;
+    const auto frozen = law.Update(no_range, 1100);
+    ASSERT_EQ(frozen.mode, ControlMode::kVelocityHeading);
+    EXPECT_DOUBLE_EQ(frozen.vz_mps, 0.0);
+    EXPECT_DOUBLE_EQ(frozen.vx_mps, 0.0);
+    EXPECT_DOUBLE_EQ(frozen.vy_mps, 0.0);
+    EXPECT_GT(frozen.yaw_rate_dps, 0.0);
+}
+
+TEST(TrackingControlLawTest, StaleDistanceFreezesClimbAsWellAsForward) {
+    TrackingControlLaw law(MakeConfig());
+    auto snap = MakeSnapshot(1000);
+    snap.track.center_y = 400.0;  // 目标在上方，旧实现会给出负 vz（上升）
+    snap.target_distance_m = 4.0;
+    snap.distance_valid = true;
+    snap.distance_time_ms = 400;  // 600ms 前 > distance_stale_ms(500ms)
+    const auto out = law.Update(snap, 1000);
+    ASSERT_EQ(out.mode, ControlMode::kVelocityHeading);
+    EXPECT_DOUBLE_EQ(out.vz_mps, 0.0);
+    EXPECT_DOUBLE_EQ(out.vx_mps, 0.0);
 }
 
 // ---- 距离通道（§6.2 / §6.3） ----
@@ -486,6 +538,9 @@ TEST(TrackingControlLawTest, ElevationIsDecoupledFromBodyPitch) {
 
     // 水平姿态 + 目标在画面下方 100px（α_cam ≈ +11.31°，下正）→ vz 应向下。
     auto level = MakeSnapshot(1000);
+    level.target_distance_m = 4.0;
+    level.distance_valid = true;
+    level.distance_time_ms = 1000;
     level.track.center_y = 600.0;
     const auto out_level = law.Update(level, 1000);
     ASSERT_EQ(out_level.mode, ControlMode::kVelocityHeading);
@@ -498,6 +553,9 @@ TEST(TrackingControlLawTest, ElevationIsDecoupledFromBodyPitch) {
     // 而不是像素角那 1.69——这正是"抬头/低头被误当成目标上下移动"的病根。
     TrackingControlLaw law2(cfg);
     auto pitched = MakeSnapshot(1000);
+    pitched.target_distance_m = 4.0;
+    pitched.distance_valid = true;
+    pitched.distance_time_ms = 1000;
     pitched.pitch_rad = -13.0 * kDegToRad;   // 机头下压 13°
     pitched.track.center_y = 500.0 + 500.0 * std::tan(1.69 * kDegToRad);  // α_cam≈+1.69°
     const auto out_pitched = law2.Update(pitched, 1000);
@@ -530,6 +588,9 @@ TEST(TrackingControlLawTest, HeadingIsDecoupledFromBodyRoll) {
     const double d_z = -std::cos(roll) * std::sin(theta);
 
     auto snap = MakeSnapshot(1000);
+    snap.target_distance_m = 4.0;
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
     snap.roll_rad = roll;
     snap.track.center_x = 500.0 + 500.0 * (d_y / d_x);
     snap.track.center_y = 500.0 + 500.0 * (d_z / d_x);
@@ -620,6 +681,9 @@ TEST(TrackingControlLawTest, VerticalIntegralRemovesConstantDescentOffset) {
         const double alpha_deg =
             std::atan2(last_rel_down_m, range_m) * kRadToDeg;
         auto snap = MakeSnapshot(now);
+        snap.target_distance_m = range_m;
+        snap.distance_valid = true;
+        snap.distance_time_ms = now;
         snap.track.center_y = 500.0 + 500.0 * std::tan(alpha_deg * kDegToRad);
         out = law.Update(snap, now);
         self_down += out.vz_mps * dt;

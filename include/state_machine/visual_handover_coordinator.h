@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -139,6 +140,11 @@ public:
     bool DistanceFresh(uint64_t now_ms) const;
     bool LastValidDistanceFresh(uint64_t now_ms) const;
     bool DistanceLost(uint64_t now_ms) const;
+    /// 最近 enter_s6_range_window_frames 个去重测距观测中，未超龄且相邻跳变一致的
+    /// 有效帧数是否达到 enter_s6_range_min_valid_frames。入口与 S7 授权共用该窗口。
+    bool RangeWindowSatisfied(uint64_t now_ms) const;
+    uint32_t ConsistentRangeFrameCount(uint64_t now_ms) const;
+    uint32_t RangeWindowSize() const;
 
     /// 返回当前有效的最近双目距离（供 S9 拦截入口使用，与 S6 交接同防抖口径）。
     std::optional<double> LastValidDistanceM(uint64_t now_ms) const;
@@ -169,6 +175,7 @@ public:
 private:
     void UpdateVisualHysteresis(const common::VisualTargetStatus& status);
     void UpdateDistanceLostTimer(uint64_t now_ms);
+    void RecordRangeObservation(const common::StereoTargetDistance& distance);
     bool HandoverEntrySatisfied(const HandoverStepInput& input) const;
     HandoverInputs BuildHandoverInputs(double innovation_distance_m,
                                        uint64_t now_ms) const;
@@ -193,10 +200,23 @@ private:
     std::optional<common::VisualTargetStatus> latest_visual_status_;
     std::optional<common::StereoTargetDistance> latest_distance_;
     std::optional<common::StereoTargetDistance> last_valid_distance_;
+    /// 最近一次在“可信测距窗口满足”状态下记录的主目标有效距离：仅用于 S7
+    /// 短时（≤ s7_range_dropout_bridge）偶发丢测距微桥接，单帧假近距永远无法写入。
+    std::optional<common::StereoTargetDistance> last_trusted_distance_;
+    struct RangeObservation {
+        uint64_t frame_sequence = 0;
+        uint64_t timestamp_ms = 0;
+        double distance_m = 0.0;
+        bool valid = false;
+    };
+    /// 只保留最近窗口长度条观测（按 frame_sequence 去重，带时间戳与距离）；
+    /// 换轨/复位清空；判定时按时间窗过期 + 相邻跳变一致性过滤。
+    std::deque<RangeObservation> range_history_;
 
     uint64_t consecutive_lock_frames_ = 0;
     uint64_t consecutive_lost_frames_ = 0;
     std::optional<uint64_t> last_counted_locked_frame_;
+    std::optional<uint64_t> s6_invalid_since_ms_;
     uint64_t s6_lock_baseline_ = 0;
     uint64_t s6_entered_ms_ = 0;
     uint64_t s7_entered_ms_ = 0;

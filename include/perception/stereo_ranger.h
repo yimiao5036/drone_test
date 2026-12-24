@@ -45,6 +45,14 @@
 
 namespace drone::perception {
 
+/// 框像素尺寸—双目前向距离的宽松物理一致性校验（纯函数，供组件与单测共用）。
+/// 假设目标投影最长边 s_px≈fx·D/Z；仅当 Z 落在 [fx·D_min/s_px, fx·D_max/s_px]
+/// 之外时判为几何不一致野值。bbox 尺寸无效或 s_px<=0 时返回 false（不可信）。
+bool IsStereoRangeGeometryConsistent(float bbox_w_px, float bbox_h_px,
+                                     double forward_distance_m,
+                                     double fx_rect_px, double min_extent_m,
+                                     double max_extent_m);
+
 /// 双目测距组件壳（算法在 StereoRangerCore）。
 /// 校正矩阵由 config 模块从预置 JSON 加载后传入；构造期构建映射表。
 class StereoRanger final {

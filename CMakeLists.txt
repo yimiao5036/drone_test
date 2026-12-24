@@ -382,6 +382,13 @@ if(BUILD_TESTING)
                          --selftest)
         set_tests_properties(safety_trace_checker_selftest
                              PROPERTIES LABELS "tools;fast")
+
+        add_test(NAME tla_visual_safety_model_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tools/verification/verify_tla_model.py"
+                         --selftest)
+        set_tests_properties(tla_visual_safety_model_check
+                             PROPERTIES LABELS "tools;fast")
     endif()
 
     find_package(GTest QUIET)
@@ -810,6 +817,23 @@ if(BUILD_TESTING)
         endif()
 
         drone_discover_gtest(visual_handover_coordinator_test state_machine pbt fast)
+
+        # 视觉测距门控 + S5~S7 交接 + ControlLaw + FlightController 端到端闭环故障注入 + TLA+ 轨迹对拍
+        add_executable(visual_safety_closed_loop_test
+            tests/control/visual_safety_closed_loop_test.cpp)
+        target_link_libraries(visual_safety_closed_loop_test PRIVATE
+            drone_common
+            drone_perception
+            drone_control_core
+            drone_state_machine
+            spdlog::spdlog
+            GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(visual_safety_closed_loop_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(visual_safety_closed_loop_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        drone_discover_gtest(visual_safety_closed_loop_test control state_machine fast)
 
         # 整机 S0~S16 状态机跨模块联动 0ms Stateful PBT（基于 StepOnceForTest）
         add_executable(state_machine_full_pbt_test

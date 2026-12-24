@@ -79,7 +79,10 @@ void VisualFusionConfig::Validate() const {
         throw std::invalid_argument("视觉融合置信度下限必须在[0,1]");
     }
     if (!std::isfinite(max_innovation_m) || max_innovation_m < 0.0) {
-        throw std::invalid_argument("视觉融合最大水平创新门限必须为非负有限数");
+        throw std::invalid_argument("视觉融合最大三维创新门限必须为非负有限数");
+    }
+    if (innovation_max_age_ms.count() <= 0) {
+        throw std::invalid_argument("视觉融合创新诊断有效期必须为正数");
     }
     if (!std::isfinite(mount.roll_deg) || !std::isfinite(mount.pitch_deg) ||
         !std::isfinite(mount.yaw_deg) || !std::isfinite(mount.x_m) ||
@@ -142,6 +145,12 @@ struct TargetEstimator::Impl {
     /// 这是一个"最新值"诊断，不要求与滤波状态严格同步。
     std::atomic<double> visual_innovation_m{
         std::numeric_limits<double>::quiet_NaN()};
+    /// 最近一次接受的视觉观测三维创新（水平 + 垂直合成）及接受时刻（单调时钟）。
+    /// 状态机交接门禁只消费 FreshVisualInnovationM(now_ms)（过期即 NaN），
+    /// 避免曾经过门限的旧值在后续观测被拒收后继续放行。
+    std::atomic<double> visual_innovation_3d_m{
+        std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<uint64_t> visual_innovation_time_ms{0};
     uint64_t waiting_anchor_count = 0;
     uint64_t output_sequence = 0;
 
@@ -243,6 +252,9 @@ struct TargetEstimator::Impl {
         // 创新诊断一并清空：跨原点/跨目标的创新值没有意义（防陈旧值通过门限）
         visual_innovation_m.store(std::numeric_limits<double>::quiet_NaN(),
                                   std::memory_order_relaxed);
+        visual_innovation_3d_m.store(std::numeric_limits<double>::quiet_NaN(),
+                                     std::memory_order_relaxed);
+        visual_innovation_time_ms.store(0, std::memory_order_relaxed);
     }
 
     void HandleFlightState(const common::FlightStateSnapshot& state) {
@@ -694,15 +706,25 @@ struct TargetEstimator::Impl {
         const double innovation_m =
             std::hypot(ned->north_m - predicted.north_m,
                        ned->east_m - predicted.east_m);
+        // 三维创新：预测垂直分量可用时把高度差也纳入门限，避免仅水平接近
+        // 但高度严重不符的天空误检/错误目标被放行。
+        const double vertical_innovation_m =
+            (predicted.vertical_valid && measurement.down_valid)
+                ? std::fabs(ned->down_m - predicted.down_m)
+                : 0.0;
+        const double innovation_3d_m =
+            std::hypot(innovation_m, vertical_innovation_m);
         if (config.visual.max_innovation_m > 0.0 &&
-            innovation_m > config.visual.max_innovation_m) {
+            innovation_3d_m > config.visual.max_innovation_m) {
             const uint64_t count = ++visual_reject_innovation;
             ++error_count;
             if (ShouldLogThrottled(count)) {
                 SPDLOG_WARN(
-                    "目标估计视觉观测已拒绝: reason=水平创新超门限(野值) "
-                    "innovation={:.2f}m max={:.2f}m z={:.2f}m conf={:.2f} count={}",
-                    innovation_m, config.visual.max_innovation_m, z_m,
+                    "目标估计视觉观测已拒绝: reason=三维创新超门限(野值) "
+                    "innovation3d={:.2f}m horizontal={:.2f}m vertical={:.2f}m "
+                    "max={:.2f}m z={:.2f}m conf={:.2f} count={}",
+                    innovation_3d_m, innovation_m, vertical_innovation_m,
+                    config.visual.max_innovation_m, z_m,
                     static_cast<double>(msg.confidence), count);
             }
             return;
@@ -716,6 +738,8 @@ struct TargetEstimator::Impl {
             return;
         }
         visual_innovation_m.store(innovation_m, std::memory_order_relaxed);
+        visual_innovation_3d_m.store(innovation_3d_m, std::memory_order_relaxed);
+        visual_innovation_time_ms.store(now_ms, std::memory_order_relaxed);
         // 位置观测计数：视觉观测带有效垂直分量（down_valid=true），
         // 水平/垂直计数同时推进，供 KF 速度前馈门限使用。
         ++horizontal_position_update_count;
@@ -1235,6 +1259,25 @@ uint64_t TargetEstimator::ErrorCount() const {
 
 double TargetEstimator::LastVisualInnovationM() const {
     return impl_->visual_innovation_m.load(std::memory_order_relaxed);
+}
+
+double TargetEstimator::FreshVisualInnovationM(uint64_t now_ms) const {
+    if (now_ms == 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const uint64_t accepted_ms =
+        impl_->visual_innovation_time_ms.load(std::memory_order_relaxed);
+    if (accepted_ms == 0 || now_ms < accepted_ms ||
+        now_ms - accepted_ms >
+            static_cast<uint64_t>(
+                impl_->config.visual.innovation_max_age_ms.count())) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double value =
+        impl_->visual_innovation_3d_m.load(std::memory_order_relaxed);
+    return std::isfinite(value)
+               ? value
+               : std::numeric_limits<double>::quiet_NaN();
 }
 
 TargetEstimatorStub::TargetEstimatorStub() {

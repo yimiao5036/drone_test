@@ -63,12 +63,16 @@
         "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
         "max_roi_width": 240,
         "max_roi_height": 240,
-        "min_roi_size": 16
+        "min_roi_size": 16,
+        "size_geometry_gate_enabled": true,
+        "size_gate_min_target_extent_m": 0.10,
+        "size_gate_max_target_extent_m": 2.0
     },
     "target_estimator": {
         "visual": {
             "min_confidence": 0.4,
             "max_innovation_m": 6.0,
+            "innovation_max_age_ms": 300,
             "_comment": "左目相机相对飞控/IMU 的安装外参（机体系前x/右y/下z，单位m；仅 S5 TargetEstimator 融合使用，不影响视觉锁定与 S7 控制律）。双目中点对中机体中心线，左目光心在左侧半基线处：y=-0.030（基线约0.060m）；摄像头高于飞控约3.5cm：z=-0.035；x=0（前后未量）；光轴基本水平，mount_*_deg 保持0。",
             "mount_x_m": 0.0,
             "mount_y_m": -0.03,
@@ -79,7 +83,13 @@
         "_comment": "max_feedforward_mps 与 position_guide_speed_mps 省略时自动继承 max_speed_mps（单一真源）。",
         "max_speed_mps": 10.0,
         "max_accel_mps2": 3.0,
-        "enable_position_velocity_feedforward": true
+        "enable_position_velocity_feedforward": true,
+        "velocity_altitude_guard_enabled": true,
+        "velocity_altitude_max_above_takeoff_m": 15.0,
+        "velocity_altitude_min_above_takeoff_m": 0.5,
+        "velocity_altitude_margin_m": 0.5,
+        "velocity_altitude_brake_fraction": 0.5,
+        "velocity_altitude_response_lag_s": 0.2
     },
     "actuator": {
         "net_channel": 1,
@@ -95,7 +105,10 @@
     },
     "handover": {
         "_comment": "S5 接近保持距离 standoff = arrival_radius_m - 0.1 = 2.0m，与 S7 d_exp_m=2.0m 对齐，避免交接瞬间倒飞。",
-        "arrival_radius_m": 2.1
+        "arrival_radius_m": 2.1,
+        "enter_s6_range_window_frames": 8,
+        "enter_s6_range_min_valid_frames": 5,
+        "s6_revoke_grace_ms": 300
     },
     "takeoff": {
         "height_m": 2.0,
@@ -148,7 +161,8 @@
             "integral_limit": 6.0,
             "derivative_filter_coef": 0.6,
             "integral_separation_m": 1.0,
-            "approach_velocity_limit_mps": 10.0
+            "approach_velocity_limit_mps": 10.0,
+            "no_distance_action": "hold"
         },
         "accel_limit": {
             "ax_mps2": 3.0

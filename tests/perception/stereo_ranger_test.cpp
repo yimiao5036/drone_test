@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -190,6 +191,11 @@ TEST(StereoRangerTest, PublishesValidDistancePerBoxAfterSettle) {
     EXPECT_EQ((*msg)->header.sequence, 1u);
     EXPECT_GT((*msg)->header.receive_time_ms, 0u);
     EXPECT_EQ((*msg)->header.source_time_ms, static_cast<std::uint64_t>(ts));
+    // 2026-12-24：质量元数据随有效测距发布，供主目标门禁与诊断消费。
+    EXPECT_TRUE(std::isfinite((*msg)->disparity_iqr_px));
+    EXPECT_GE((*msg)->disparity_iqr_px, 0.f);
+    EXPECT_GT((*msg)->cluster_points, 0);
+    EXPECT_FALSE((*msg)->clipped);
 
     f.ranger.Stop();
     EXPECT_EQ(f.ranger.BatchCount(), 1u);
@@ -384,6 +390,39 @@ TEST(StereoRangerTest, WarmupCountsCameraFramesNotDetectionBatches) {
         << "相机已收满 warmup_frames 帧后，首次发现目标首帧必须立即出有效测距";
     EXPECT_GT((*msg)->forward_distance_m, 0.0f);
     f.ranger.Stop();
+}
+
+// 2026-12-24：框尺寸—距离宽松物理一致性野值门（纯函数）。
+// 62×30px 小框被报 0.725m/0.97m 属于数量级矛盾（对应 0035/0044 复盘），必须拒收；
+// 正常近距/远距目标保持放行；无效输入保守返回 false。
+TEST(StereoRangerTest, GeometryConsistencyRejectsImplausibleNearSmallBox) {
+    constexpr double kFx = 1057.33;
+    constexpr double kMinExtent = 0.10;
+    constexpr double kMaxExtent = 2.0;
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        62.f, 30.f, 0.725, kFx, kMinExtent, kMaxExtent));
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        62.f, 30.f, 0.97, kFx, kMinExtent, kMaxExtent));
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        28.f, 20.f, 1.02, kFx, kMinExtent, kMaxExtent));
+
+    // 2m 处 0.3m 目标约占 158px；8m 处约占 40px：均应通过宽松一致性校验。
+    EXPECT_TRUE(IsStereoRangeGeometryConsistent(
+        158.f, 120.f, 2.0, kFx, kMinExtent, kMaxExtent));
+    EXPECT_TRUE(IsStereoRangeGeometryConsistent(
+        40.f, 30.f, 8.0, kFx, kMinExtent, kMaxExtent));
+    // 距离远到与框尺寸严重不符（框 62px 却报 100m）同样拒收。
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        62.f, 30.f, 100.0, kFx, kMinExtent, kMaxExtent));
+
+    // 非法/缺失输入保守判不可信。
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        0.f, 30.f, 4.0, kFx, kMinExtent, kMaxExtent));
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        62.f, 30.f, std::numeric_limits<double>::quiet_NaN(), kFx,
+        kMinExtent, kMaxExtent));
+    EXPECT_FALSE(IsStereoRangeGeometryConsistent(
+        62.f, 30.f, 4.0, kFx, 2.0, 0.1));
 }
 
 }  // namespace

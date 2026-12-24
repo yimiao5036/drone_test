@@ -131,11 +131,12 @@ struct StereoRanger::Impl {
     double distance_min_m = 0.0;
     double distance_max_m = 0.0;
     std::uint64_t distance_sample_count = 0;
-    // 摘要窗口内的测距无效原因分类计数（便于区分框过小/特征不足/越界/视差非法）
-    std::uint64_t reject_box_too_small_window = 0;
-    std::uint64_t reject_insufficient_points_window = 0;
-    std::uint64_t reject_box_invalid_window = 0;
-    std::uint64_t reject_invalid_disparity_window = 0;
+        // 摘要窗口内的测距无效原因分类计数（便于区分框过小/特征不足/越界/视差非法/几何矛盾）
+        std::uint64_t reject_box_too_small_window = 0;
+        std::uint64_t reject_insufficient_points_window = 0;
+        std::uint64_t reject_box_invalid_window = 0;
+        std::uint64_t reject_invalid_disparity_window = 0;
+        std::uint64_t reject_size_inconsistent_window = 0;
 
     // ---- 帧缓冲 -------------------------------------------------------------
 
@@ -276,13 +277,22 @@ struct StereoRanger::Impl {
             msg.bbox_w = box.bbox_w;
             msg.bbox_h = box.bbox_h;
             msg.center_pixel_x_mid = box.bbox_x + 0.5f * box.bbox_w;
-            if (range.available) {
+            const bool geometry_consistent =
+                !range.available || !config.size_geometry_gate_enabled ||
+                IsStereoRangeGeometryConsistent(
+                    box.bbox_w, box.bbox_h, range.z_m, matrices.fx_rect_px,
+                    config.size_gate_min_target_extent_m,
+                    config.size_gate_max_target_extent_m);
+            if (range.available && geometry_consistent) {
                 msg.forward_distance_m = static_cast<float>(range.z_m);
                 msg.slant_range_m = static_cast<float>(range.euclid_m);
                 msg.disparity_px = static_cast<float>(range.disparity_px);
                 msg.center_pixel_x_mid = static_cast<float>(range.center_x_rect);
                 msg.camera_x_m = static_cast<float>(range.x_m);
                 msg.camera_y_m = static_cast<float>(range.y_m);
+                msg.disparity_iqr_px = static_cast<float>(range.iqr_px);
+                msg.cluster_points = range.cluster_points;
+                msg.clipped = range.clipped;
                 msg.valid = true;
                 if (distance_sample_count == 0) {
                     distance_min_m = range.z_m;
@@ -304,6 +314,11 @@ struct StereoRanger::Impl {
                     }
                 }
             } else {
+                if (range.available) {
+                    // 算法给出数值但框尺寸与距离物理矛盾：按无效发布，避免下游
+                    // 把天空/背景杂波当成近距目标触发后退或解锁视觉控高。
+                    ++reject_size_inconsistent_window;
+                } else {
                 switch (range.reject_reason) {
                     case StereoRejectReason::kBoxInvalid:
                         ++reject_box_invalid_window;
@@ -317,8 +332,12 @@ struct StereoRanger::Impl {
                     case StereoRejectReason::kInvalidDisparity:
                         ++reject_invalid_disparity_window;
                         break;
+                    case StereoRejectReason::kSizeDistanceInconsistent:
+                        ++reject_size_inconsistent_window;
+                        break;
                     case StereoRejectReason::kNone:
                         break;
+                }
                 }
             }
             (void)distance_output.Emplace(std::move(msg));
@@ -453,17 +472,19 @@ struct StereoRanger::Impl {
         const bool has_rejects = reject_box_too_small_window > 0 ||
                                  reject_insufficient_points_window > 0 ||
                                  reject_box_invalid_window > 0 ||
-                                 reject_invalid_disparity_window > 0;
+                                 reject_invalid_disparity_window > 0 ||
+                                 reject_size_inconsistent_window > 0;
         std::string reject_note;
         if (has_rejects) {
             char buf[128];
             std::snprintf(
                 buf, sizeof(buf),
-                " 无效原因(框过小=%llu 点不足=%llu 框越界=%llu 视差非法=%llu)",
+                " 无效原因(框过小=%llu 点不足=%llu 框越界=%llu 视差非法=%llu 几何矛盾=%llu)",
                 static_cast<unsigned long long>(reject_box_too_small_window),
                 static_cast<unsigned long long>(reject_insufficient_points_window),
                 static_cast<unsigned long long>(reject_box_invalid_window),
-                static_cast<unsigned long long>(reject_invalid_disparity_window));
+                static_cast<unsigned long long>(reject_invalid_disparity_window),
+                static_cast<unsigned long long>(reject_size_inconsistent_window));
             reject_note = buf;
         }
         if (distance_sample_count > 0) {
@@ -487,6 +508,7 @@ struct StereoRanger::Impl {
         reject_insufficient_points_window = 0;
         reject_box_invalid_window = 0;
         reject_invalid_disparity_window = 0;
+        reject_size_inconsistent_window = 0;
         // 阶段耗时细分（滚动窗口 avg/p95，开发机基准与板上定位热点用）
         const StereoStageLatency stage = core.StageLatency();
         if (stage.remap.window_count > 0) {
@@ -530,6 +552,32 @@ struct StereoRanger::Impl {
         }
     }
 };
+
+bool IsStereoRangeGeometryConsistent(float bbox_w_px,
+                                     float bbox_h_px,
+                                     double forward_distance_m,
+                                     double fx_rect_px,
+                                     double min_extent_m,
+                                     double max_extent_m) {
+    if (!std::isfinite(bbox_w_px) || !std::isfinite(bbox_h_px) ||
+        !std::isfinite(forward_distance_m) || !std::isfinite(fx_rect_px) ||
+        !std::isfinite(min_extent_m) || !std::isfinite(max_extent_m) ||
+        bbox_w_px <= 0.0f || bbox_h_px <= 0.0f || forward_distance_m <= 0.0 ||
+        fx_rect_px <= 0.0 || min_extent_m <= 0.0 ||
+        max_extent_m < min_extent_m) {
+        return false;
+    }
+    const double pixel_extent = std::max(static_cast<double>(bbox_w_px),
+                                         static_cast<double>(bbox_h_px));
+    if (!(pixel_extent > 0.0)) {
+        return false;
+    }
+    // 只做数量级级别的宽松物理一致性校验：Z 必须位于目标可能投影尺寸
+    // 对应的距离区间内，避免把明显过小的框误当成贴脸目标。
+    const double z_lower = fx_rect_px * min_extent_m / pixel_extent;
+    const double z_upper = fx_rect_px * max_extent_m / pixel_extent;
+    return forward_distance_m >= z_lower && forward_distance_m <= z_upper;
+}
 
 StereoRanger::StereoRanger(StereoRangerConfig config,
                            StereoRectifyMatrices matrices)
@@ -583,6 +631,7 @@ bool StereoRanger::Start() {
     impl_->reject_insufficient_points_window = 0;
     impl_->reject_box_invalid_window = 0;
     impl_->reject_invalid_disparity_window = 0;
+    impl_->reject_size_inconsistent_window = 0;
     impl_->last_summary_ms = SteadyNowMs();
     // 摘要静默抑制基准：以当前累计计数为起点，首个窗口必打印（§19）
     impl_->summary_base_frames = impl_->core.ProcessedFrameCount();

@@ -106,6 +106,14 @@ struct StereoRangerConfig {
     std::chrono::milliseconds settle{50};                ///< 检测批次闭合超时
     std::chrono::milliseconds summary_log_interval{10000};  ///< 摘要日志间隔
 
+    // ---- 框尺寸—距离物理一致性野值门（2026-12-24）----
+    /// 只拒绝“差一个数量级”的严重几何矛盾（例如 62px 小框报 0.97m），不是精测距。
+    /// 用检测框最长边与目标可能物理尺寸 [min,max] 反推距离合理区间；遮挡/截断/
+    /// 朝向变化下会有误拒，阈值为保守宽松值，可按现场实飞调整或关闭。
+    bool size_geometry_gate_enabled = true;
+    double size_gate_min_target_extent_m = 0.10;  ///< 目标最小可能投影物理尺寸（m）
+    double size_gate_max_target_extent_m = 2.0;   ///< 目标最大可能投影物理尺寸（m）
+
     /// 取值校验；非法抛 std::invalid_argument 并携带字段名。
     void Validate() const;
 };
@@ -139,6 +147,7 @@ enum class StereoRejectReason {
     kBoxTooSmall,            ///< 向内腐蚀后尺寸 < 8×8 px
     kInsufficientPoints,     ///< 框内有效匹配点数 < min_points（太远 >8m 或弱纹理）
     kInvalidDisparity,       ///< 中位视差非正
+    kSizeDistanceInconsistent,  ///< 框像素尺寸与双目距离几何矛盾（野值门拒收）
 };
 
 /// 单框测距结果（校正图＝基准图像素坐标系；米制字段不可用时为 NaN）。

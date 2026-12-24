@@ -26,6 +26,10 @@ struct VisualFusionConfig {
     /// 视觉观测与预测水平创新门限（米，0=不过滤；2026-12-02 实飞日志 0010 新增）：
     /// 超过该门限按野值拒绝（不更新卡尔曼状态），避免半路近距误检把 S5 目标拽偏急刹。
     double max_innovation_m = 0.0;
+    /// 最近一次被接受的视觉观测的“新鲜有效期”（毫秒）：交接门禁消费
+    /// FreshVisualInnovationM(now_ms) 时超过该年龄按无值处理，避免一次旧成功
+    /// 长期放行后续已被拒收的野值观测。
+    std::chrono::milliseconds innovation_max_age_ms{300};
     double fxb_m_px = 0.0;  ///< 深度系数，装配期从双目校正矩阵拷贝（单一真源）；
                             ///< enabled=true 时必须为正，否则 Validate 拒绝
     VisualMountExtrinsics mount;  ///< 相机安装外参；默认全 0=准直安装假设（未标定）
@@ -88,6 +92,13 @@ public:
     /// 无有效视觉更新（从未接受、滤波器重置/重新初始化后）返回 NaN——
     /// 调用方必须把 NaN 当作"无值"而不是"一致"。
     virtual double LastVisualInnovationM() const = 0;
+    /// 最近一次被接受的视觉观测三维创新距离（米，水平+垂直合成）；超过
+    /// visual.innovation_max_age_ms 或从未接受时返回 NaN。默认实现回退
+    /// LastVisualInnovationM()，供状态机测试假件保持简单语义。
+    virtual double FreshVisualInnovationM(uint64_t now_ms) const {
+        (void)now_ms;
+        return LastVisualInnovationM();
+    }
 };
 
 /// 正式单目标线性卡尔曼估计器。仅发布影子TargetState，不产生ControlIntent/Px4Setpoint。
@@ -117,6 +128,7 @@ public:
     uint64_t VisualUpdateCount() const override;
     uint64_t ErrorCount() const override;
     double LastVisualInnovationM() const override;
+    double FreshVisualInnovationM(uint64_t now_ms) const override;
 
 private:
     struct Impl;

@@ -853,6 +853,29 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
     EXPECT_EQ(config.handover.exit_lost_frames, 30u);
     EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
+    // 2026-12-24 安全门禁：测距时间窗、过期三维创新、无距离 hold、速度模式高度包线。
+    EXPECT_EQ(config.handover.enter_s6_range_window_frames, 8u);
+    EXPECT_EQ(config.handover.enter_s6_range_min_valid_frames, 5u);
+    EXPECT_EQ(config.handover.enter_s6_range_window_max_age,
+              std::chrono::milliseconds(1000));
+    EXPECT_DOUBLE_EQ(config.handover.enter_s6_range_max_jump_m, 1.5);
+    EXPECT_EQ(config.handover.s7_range_dropout_bridge,
+              std::chrono::milliseconds(150));
+    EXPECT_EQ(config.handover.s6_revoke_grace, std::chrono::milliseconds(300));
+    EXPECT_EQ(config.target_estimator.visual.innovation_max_age_ms,
+              std::chrono::milliseconds(300));
+    EXPECT_DOUBLE_EQ(config.target_estimator.visual.max_innovation_m, 6.0);
+    EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
+              drone::control::NoDistanceAction::kHold);
+    EXPECT_TRUE(config.stereo_ranger.size_geometry_gate_enabled);
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_min_target_extent_m, 0.10);
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_max_target_extent_m, 2.0);
+    EXPECT_TRUE(config.controller.velocity_altitude_guard_enabled);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 15.0);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_min_above_takeoff_m, 0.5);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_margin_m, 0.5);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_brake_fraction, 0.5);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_response_lag_s, 0.2);
 }
 
 TEST(ConfigTest, ControllerAndApproachFallBackToDefaultsWhenAbsent) {
@@ -894,6 +917,60 @@ TEST(ConfigTest, RejectsHandoverExitNotGreaterThanEnter) {
     value["handover"]["exit_lost_frames"] = 10;
     const auto path = WriteTemporaryConfig(value, "drone_config_handover_bad.json");
 
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsInvalidRangeWindowAndVelocityAltitudeGuard) {
+    // 测距窗口 min>window 必须加载期拒绝（门禁永不可能满足或语义混乱）。
+    json value = ReadSourceConfig();
+    value["handover"]["enter_s6_range_min_valid_frames"] = 9;
+    auto path = WriteTemporaryConfig(value, "drone_config_range_window_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+
+    // 速度模式高度带上限 <= 下限 / 制动降额超出 (0,1] 必须拒绝。
+    value = ReadSourceConfig();
+    value["controller"]["velocity_altitude_max_above_takeoff_m"] = 0.5;
+    value["controller"]["velocity_altitude_min_above_takeoff_m"] = 1.0;
+    path = WriteTemporaryConfig(value, "drone_config_alt_guard_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+
+    value = ReadSourceConfig();
+    value["controller"]["velocity_altitude_brake_fraction"] = 1.5;
+    path = WriteTemporaryConfig(value, "drone_config_alt_brake_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+
+    value = ReadSourceConfig();
+    value["target_estimator"]["visual"]["innovation_max_age_ms"] = 0;
+    path = WriteTemporaryConfig(value, "drone_config_innovation_age_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+
+    value = ReadSourceConfig();
+    value["handover"]["enter_s6_range_window_max_age_ms"] = 0;
+    path = WriteTemporaryConfig(value, "drone_config_range_age_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+
+    value = ReadSourceConfig();
+    value["handover"]["enter_s6_range_max_jump_m"] = 0.0;
+    path = WriteTemporaryConfig(value, "drone_config_range_jump_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+
+    value = ReadSourceConfig();
+    value["handover"]["s7_range_dropout_bridge_ms"] = -1;
+    path = WriteTemporaryConfig(value, "drone_config_bridge_bad.json");
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);

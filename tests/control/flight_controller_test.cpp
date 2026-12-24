@@ -265,6 +265,7 @@ protected:
     uint64_t now_ms_ = kStartMs;
     common::Topic<common::ControlIntent> intents_;
     MockPx4Link px4_link_;
+    StubFenceSource fence_source_;
     FlightController controller_;
     common::Topic<common::Px4Setpoint>::Subscription output_;
 };
@@ -298,6 +299,175 @@ TEST_F(FlightControllerPipelineTest, SpeedMagnitudeClamped) {
     EXPECT_GT(controller_.ClampedCount(), 0u);  // 限幅触发计数（供 G2 验收核对）
     // 坐标系契约：输出必须标注局部 NED(frame_id=3)，否则 Px4Link 结构校验拒发
     EXPECT_EQ(last->header.frame_id, 3);
+}
+
+// 2026-12-24：速度模式独立高度包线——无围栏时也按相对起飞点上限做保守
+// 运动学制动限速，禁止继续向上满速指令；已越界时上升指令清零。
+TEST_F(FlightControllerPipelineTest, VelocityModeClampsClimbNearCeiling) {
+    auto state = MakeOffboardSnapshot();
+    state.takeoff_ref_valid = true;
+    state.takeoff_ref_local_z_m = 0.0f;  // 起飞点 z=0
+    state.local_z_m = -14.0f;            // 相对高度 14m，距 15m 上限仅 1m
+    state.local_position_valid = true;
+    px4_link_.SetState(state);
+    auto intent = MakeVelocityIntent(0.0, 0.0, -2.0);  // 要求 2m/s 上升
+    intent.control_source = 1;
+    PublishIntent(intent);
+
+    // a_eff=2*0.5=1m/s²，t_lag=0.2s，到上限（含0.5m margin）可用距离 0.5m：
+    // v_allow = -a*t + sqrt((a*t)^2 + 2*a*d) ≈ 0.8199m/s（远小于 2m/s）。
+    const double expected_allow =
+        -0.2 + std::sqrt(0.2 * 0.2 + 2.0 * 1.0 * 0.5);
+    double most_negative = 0.0;
+    std::optional<common::Px4Setpoint> last;
+    for (int i = 0; i < 80; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        most_negative = std::min(most_negative, static_cast<double>(out->z));
+        last = out;
+    }
+    ASSERT_TRUE(last.has_value());
+    EXPECT_NEAR(last->z, -expected_allow, 0.02);
+    EXPECT_GE(most_negative, -expected_allow - 0.03);
+    EXPECT_GT(controller_.ClampedCount(), 0u);
+
+    // 已越过上限（相对 15m，超过含 margin 的 14.5m 边界）：仅允许下降，
+    // 任何继续上升的指令都被压到 0（即使之前刚给过上升速度）。
+    state.local_z_m = -15.0f;
+    px4_link_.SetState(state);
+    PublishIntent(intent);
+    for (int i = 0; i < 40; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_NEAR(out->z, 0.0, 1e-6);
+    }
+}
+
+// 速度模式高度下限：接近最低允许高度后禁止继续下降；允许正常上升。
+TEST_F(FlightControllerPipelineTest, VelocityModeClampsDescentNearFloor) {
+    auto state = MakeOffboardSnapshot();
+    state.takeoff_ref_valid = true;
+    state.takeoff_ref_local_z_m = 0.0f;
+    state.local_z_m = -1.2f;  // 相对 1.2m，距 floor+margin=1.0m 只剩 0.2m 下降余量
+    state.local_position_valid = true;
+    px4_link_.SetState(state);
+    auto descend = MakeVelocityIntent(0.0, 0.0, 2.0);
+    descend.control_source = 1;
+    PublishIntent(descend);
+    const double expected_allow =
+        -0.2 + std::sqrt(0.2 * 0.2 + 2.0 * 1.0 * 0.2);
+    for (int i = 0; i < 80; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_LE(out->z, expected_allow + 0.02);
+    }
+    // 已低于 floor+margin：继续下降指令被压到 0
+    state.local_z_m = -0.4f;
+    px4_link_.SetState(state);
+    PublishIntent(descend);
+    for (int i = 0; i < 40; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_NEAR(out->z, 0.0, 1e-6);
+    }
+}
+
+// 配置区域高度带与相对起飞点兜底包线取更严格者：区域上限 5m 时即使飞机
+// 仅 4m 高（兜底 15m 不触发）也要按区域 5m 上限保守限速。
+TEST_F(FlightControllerPipelineTest, VelocityModeAltitudeGuardUsesStricterFence) {
+    fence_source_.SetSquare(100.0, 5.0, /*altitude_reference=*/1U);
+    controller_.SetFencePolygonSource(&fence_source_);
+    auto state = MakeOffboardSnapshot();
+    state.takeoff_ref_valid = true;
+    state.takeoff_ref_local_z_m = 0.0f;
+    state.local_z_m = -4.0f;
+    state.local_position_valid = true;
+    px4_link_.SetState(state);
+    auto climb = MakeVelocityIntent(0.0, 0.0, -2.0);
+    climb.control_source = 1;
+    PublishIntent(climb);
+    for (int i = 0; i < 80; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        // 区域 5m - margin 0.5 -> 停在 4.5m；当前 4m，可用 0.5m → 与上面同 0.8199
+        EXPECT_GE(out->z, -0.85);
+    }
+    controller_.SetFencePolygonSource(nullptr);
+}
+
+// 2026-12-24 安全回归：开启速度模式高度包线时，EKF 局部位置失效必须冻结 vz=0
+// （不盲爬不盲降）；有局部位置但缺少起飞/Home 高度基准时严禁上升（vz<0 归零）。
+TEST_F(FlightControllerPipelineTest,
+       VelocityModeBlocksClimbWhenLocalPositionInvalidOrNoAltitudeBase) {
+    // 1) local_position_valid=false → 无论上升还是下降均归零
+    auto no_pos = MakeOffboardSnapshot();
+    no_pos.local_position_valid = false;
+    px4_link_.SetState(no_pos);
+    auto climb = MakeVelocityIntent(0.0, 0.0, -2.0);
+    climb.control_source = 1;
+    PublishIntent(climb);
+    for (int i = 0; i < 15; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_FLOAT_EQ(out->z, 0.f);
+    }
+
+    // 2) local_position_valid=true 但无起飞基准也无 Home 基准 → 严禁爬升
+    auto no_base = MakeOffboardSnapshot();
+    no_base.local_position_valid = true;
+    no_base.takeoff_ref_valid = false;
+    no_base.home_local_z_valid = false;
+    px4_link_.SetState(no_base);
+    PublishIntent(climb);
+    for (int i = 0; i < 15; ++i) {
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_GE(out->z, 0.f);
+    }
+}
+
+// 2026-12-24 闭环运动学验证：模拟一阶执行滞后（τ=0.2s）多旋翼从 5m 满速爬升
+// 持续 12s，验证速度模式高度包线使实际高度平滑刹停在 15m 上限内（零过冲）。
+TEST_F(FlightControllerPipelineTest,
+       VelocityAltitudeGuardStopsLaggedPlantWithinCeiling) {
+    double alt_m = 5.0;      // 相对起飞点高度（上正）
+    double actual_vz = 0.0;  // NED 垂速（下正）
+    constexpr double kDt = 0.02;
+    constexpr double kTau = 0.2;
+
+    auto state = MakeOffboardSnapshot();
+    state.takeoff_ref_valid = true;
+    state.takeoff_ref_local_z_m = 0.0f;
+    state.local_position_valid = true;
+
+    auto climb = MakeVelocityIntent(0.0, 0.0, -2.0);
+    climb.control_source = 1;
+
+    double max_alt_m = alt_m;
+    for (int i = 0; i < 600; ++i) {  // 12 秒
+        state.local_z_m = static_cast<float>(-alt_m);
+        px4_link_.SetState(state);
+        if (i % 10 == 0) {
+            PublishIntent(climb);
+        }
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        // 一阶执行机构响应 + 运动学积分
+        actual_vz += (static_cast<double>(out->z) - actual_vz) * (kDt / kTau);
+        alt_m -= actual_vz * kDt;
+        max_alt_m = std::max(max_alt_m, alt_m);
+    }
+    EXPECT_GT(max_alt_m, 13.5) << "应能正常爬升至接近安全上限";
+    EXPECT_LE(max_alt_m, 15.0)
+        << "含 0.2s 滞后的多旋翼满速爬升不得冲破 15m 速度模式高度上限";
 }
 
 TEST_F(FlightControllerPipelineTest, AccelerationSlewLimitsStepResponse) {

@@ -165,8 +165,10 @@ TEST_F(VisualTrackingShadowTest, LockedStateProducesVelocityHeadingIntent) {
     EXPECT_EQ(found->reason_code, 100u);       // 正常跟踪
     EXPECT_EQ(found->control_source, 1u);      // 视觉
     EXPECT_GT(found->header.valid_for_ms, 0u);
-    // 无距离（distance_valid=false）→ kSlowApproach 支路 vx=0.5
-    EXPECT_NEAR(found->target_x, 0.5f, 0.05f);
+    // 无距离（distance_valid=false）→ 2026-12-24 默认 kHold：前向/垂直均为 0，
+    // 仅保留航向跟踪；即使目标在光轴上方也不得按角度爬升。
+    EXPECT_NEAR(found->target_x, 0.0f, 0.05f);
+    EXPECT_NEAR(found->target_z, 0.0f, 0.05f);
 }
 
 TEST_F(VisualTrackingShadowTest, LostStateMapsToBrakeHover) {
@@ -253,7 +255,7 @@ TEST_F(VisualTrackingShadowTest, AcquiringIsNotTracked) {
 
 // 双目测距 v1.0 Task 4：距离通道接通
 // NoDistanceInputKeepsLegacyBehavior 已由 LockedStateProducesVelocityHeadingIntent
-// 覆盖（未接距离输入时 vx=0.5 定速接近），不再重复用例。
+// 覆盖（未接距离输入时默认 kHold：vx/vz=0，仅航向对准），不再重复用例。
 
 TEST_F(VisualTrackingShadowTest, ValidDistanceDrivesDistancePid) {
     // 显式 PID 与宽加速度限幅排除积分/压摆干扰；d_exp=10 默认
@@ -287,7 +289,7 @@ TEST_F(VisualTrackingShadowTest, ValidDistanceDrivesDistancePid) {
     EXPECT_NE(found->target_x, 0.5f);
 }
 
-TEST_F(VisualTrackingShadowTest, InvalidDistanceFallsBackToSlowApproach) {
+TEST_F(VisualTrackingShadowTest, InvalidDistanceHoldsForwardAndVertical) {
     auto tracking = MakeTrackingConfig();
     tracking.distance.kp = 0.5;
     tracking.distance.ki = 0.0;
@@ -300,8 +302,8 @@ TEST_F(VisualTrackingShadowTest, InvalidDistanceFallsBackToSlowApproach) {
     intent_sub_ = std::move(sub);
     ASSERT_TRUE(shadow_->Start());
 
-    // 距离 valid=false → distance_valid 不透传 → no_distance_action=
-    // kSlowApproach → vx = no_distance_approach_limit_mps = 0.5
+    // 距离 valid=false → distance_valid 不透传 → 默认 no_distance_action=kHold：
+    // 前向与垂直速度均为 0，不允许按角度爬升。
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -313,7 +315,8 @@ TEST_F(VisualTrackingShadowTest, InvalidDistanceFallsBackToSlowApproach) {
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(found->type, ControlIntentType::kVelocityHeading);
     EXPECT_EQ(found->reason_code, 100u);
-    EXPECT_NEAR(found->target_x, 0.5, 0.1);
+    EXPECT_NEAR(found->target_x, 0.0, 0.1);
+    EXPECT_NEAR(found->target_z, 0.0, 0.1);
 }
 
 // ---------------------------------------------------------------------------

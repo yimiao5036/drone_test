@@ -388,9 +388,11 @@ struct PrimaryTargetRangeBinder::Impl {
         out.track_id = static_cast<std::uint32_t>(visual.track_id);
         out.valid = true;
         // receive_time_ms 保留原始测距样本的接收时刻：预测复用不得伪造新鲜度。
+        // 先记账再发布：消费者收到消息后读取计数必须已经可见（避免测试/诊断
+        // 在线程调度边界看到“消息已到、计数未增”的假失败）。
+        ++bound_valid_count;
         (void)bound_output.Publish(
             std::make_shared<const common::StereoTargetDistance>(out));
-        ++bound_valid_count;
         LogBound(out, visual, base, now_ms, match);
     }
 
@@ -420,9 +422,10 @@ struct PrimaryTargetRangeBinder::Impl {
                 visual.raw_bbox_x + visual.raw_bbox_w * 0.5f;
         }
         out.valid = false;
+        // 先记账再发布，保证消费者收到无效占位后 BoundInvalidCount 已单调可见。
+        ++bound_invalid_count;
         (void)bound_output.Publish(
             std::make_shared<const common::StereoTargetDistance>(out));
-        ++bound_invalid_count;
         LogBound(out, visual, std::nullopt, now_ms, match);
     }
 

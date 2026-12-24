@@ -143,9 +143,9 @@ struct TrackingDistanceGroupConfig {
     double velocity_lag_s = 0.0;
     double approach_velocity_limit_mps = 3.0;  // 接近速度限幅（米/秒，§8）
     double retreat_velocity_limit_mps = 1.0;   // 后退速度限幅（米/秒，§8）
-    // 默认定速接近（D4 远场策略）：双目有效域外无距离是常态，退出仅留给
-    // 持续无距离（传感器级故障）场景
-    NoDistanceAction no_distance_action = NoDistanceAction::kSlowApproach;  // §6.3
+    // 无有效测距默认保持（不前进、不后退）；同时垂直通道无条件冻结高度，
+    // 仅保留航向对准。旧 kSlowApproach/kExit 档位保留为显式配置兼容项。
+    NoDistanceAction no_distance_action = NoDistanceAction::kHold;  // §6.3
     double no_distance_approach_limit_mps = 0.5;  // kSlowApproach 限速值（米/秒）
     std::int64_t no_distance_exit_grace_ms = 3000;  // kExit 门限：持续无距离达
                                                     // 此时长才退出（毫秒）

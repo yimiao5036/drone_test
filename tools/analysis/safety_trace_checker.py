@@ -34,6 +34,9 @@ TRANSITION_RE = re.compile(
 )
 SETPOINT_STAT_RE = re.compile(r"PX4 设定值下发统计:.*?累计=(\d+)")
 CONTROLLER_STOP_RE = re.compile(r"飞行控制器停止:.*?setpoint_count=(\d+)")
+S7_NO_RANGE_SUMMARY_RE = re.compile(
+    r"S7 视觉跟踪摘要:.*?双目=--\s+type=速度航向\s+v=\(([^,]+),([^,]+),([^)]+)\)"
+)
 
 # 合法任务状态转移白名单（依据 docs/状态机设计.md 与实际实现）
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
@@ -128,6 +131,9 @@ def check_main_log(
     hold_events: list[tuple[float, int]] = []
     l2_frozen = False
     l2_frozen_violations: list[str] = []
+    s7_no_range_climb_violations: list[str] = []
+    s7_no_range_summary_count = 0
+    min_s7_no_range_vz = math.inf
 
     for lineno, raw in enumerate(lines, start=1):
         m = LOG_LINE_RE.match(raw)
@@ -202,6 +208,20 @@ def check_main_log(
                     f"L{lineno}: 只读模式下停止计数 setpoint_count={cnt}"
                 )
 
+        # S7 无双目测距摘要期间严禁输出上升垂速（NED vz < -0.05m/s）
+        s7m = S7_NO_RANGE_SUMMARY_RE.search(msg)
+        if s7m:
+            s7_no_range_summary_count += 1
+            try:
+                vz_val = float(s7m.group(3))
+                min_s7_no_range_vz = min(min_s7_no_range_vz, vz_val)
+                if vz_val < -0.05:
+                    s7_no_range_climb_violations.append(
+                        f"L{lineno}: 双目=-- 期间仍输出上升垂速 vz={vz_val:.2f}m/s"
+                    )
+            except ValueError:
+                pass
+
     # 校验每次 L2 触发在窗口内有 HOLD 响应
     l2_response_violations: list[str] = []
     min_hold_margin_s = math.inf
@@ -268,22 +288,44 @@ def check_main_log(
             ),
             details=readonly_violations,
         ),
+        CheckResult(
+            rule_id="R6_S7_NO_RANGE_NO_CLIMB",
+            description="S7 视觉跟踪摘要双目无效(--)期间严禁输出上升垂速(vz<-0.05m/s)",
+            passed=len(s7_no_range_climb_violations) == 0,
+            robustness=(
+                "无双目无效S7摘要(安全)"
+                if s7_no_range_summary_count == 0
+                else f"min_vz={min_s7_no_range_vz:+.2f}m/s (checked={s7_no_range_summary_count}条)"
+            ),
+            details=s7_no_range_climb_violations[:10],
+        ),
     ]
     return results
 
 
 def check_visual_csv(
-    csv_path: Path, max_speed_mps: float = 10.0, speed_tol_mps: float = 0.05
+    csv_path: Path,
+    max_speed_mps: float = 10.0,
+    speed_tol_mps: float = 0.05,
+    max_zero_slam_chatter: int = 3,
 ) -> list[CheckResult]:
     nan_violations: list[str] = []
     speed_violations: list[str] = []
     degraded_violations: list[str] = []
     mono_violations: list[str] = []
+    no_range_climb_violations: list[str] = []
+    chatter_events: list[str] = []
 
     last_t_by_source: dict[str, int] = {}
     min_speed_margin = math.inf
+    min_no_range_vz = math.inf
     s7_count = 0
+    s7_no_range_count = 0
     row_count = 0
+    # 锯齿顿挫检测状态机（仅 S7 LOCKED velocity_heading）：
+    # 非零(|vz|>=0.3) -> 骤零(|vz|<=1e-3) -> 150ms 内再次非零(|vz|>=0.3)
+    s7_vz_phase = 0  # 0=初始, 1=曾非零, 2=曾骤零
+    s7_zero_slam_t_ms: int | None = None
 
     with csv_path.open("r", encoding="utf-8", newline="") as fp:
         reader = csv.DictReader(fp)
@@ -348,6 +390,50 @@ def check_visual_csv(
                         f"L{lineno}: S7 水平速率 {spd:.3f}m/s > 上限 {max_speed_mps:.2f}m/s"
                     )
 
+                dist_valid_raw = (row.get("dist_valid") or "").strip()
+                if dist_valid_raw == "0" and ctrl_mode != "degraded_hold":
+                    s7_no_range_count += 1
+                    min_no_range_vz = min(min_no_range_vz, vals["vz_mps"])
+                    if vals["vz_mps"] < -1e-3:
+                        no_range_climb_violations.append(
+                            f"L{lineno}: S7 dist_valid=0 仍输出上升垂速 vz={vals['vz_mps']:.3f}m/s"
+                        )
+
+                state_str = (row.get("state") or "").strip()
+                if (
+                    ctrl_mode == "velocity_heading"
+                    and (not state_str or state_str == "LOCKED")
+                    and src in last_t_by_source
+                ):
+                    cur_t = last_t_by_source[src]
+                    abs_vz = abs(vals["vz_mps"])
+                    if abs_vz >= 0.3:
+                        if (
+                            s7_vz_phase == 2
+                            and s7_zero_slam_t_ms is not None
+                            and 0 <= cur_t - s7_zero_slam_t_ms <= 150
+                        ):
+                            chatter_events.append(
+                                f"L{lineno}: t={cur_t}ms S7 vz 150ms 内骤零反弹（锯齿顿挫）"
+                            )
+                        s7_vz_phase = 1
+                        s7_zero_slam_t_ms = None
+                    elif abs_vz <= 1e-3:
+                        if s7_vz_phase == 1:
+                            s7_vz_phase = 2
+                            s7_zero_slam_t_ms = cur_t
+                    else:
+                        if (
+                            s7_vz_phase == 2
+                            and s7_zero_slam_t_ms is not None
+                            and cur_t - s7_zero_slam_t_ms > 150
+                        ):
+                            s7_vz_phase = 0
+                            s7_zero_slam_t_ms = None
+                else:
+                    s7_vz_phase = 0
+                    s7_zero_slam_t_ms = None
+
     return [
         CheckResult(
             rule_id="V1_NO_NAN_CMD",
@@ -380,6 +466,24 @@ def check_visual_csv(
             passed=len(mono_violations) == 0,
             robustness=f"sources={len(last_t_by_source)}",
             details=mono_violations[:10],
+        ),
+        CheckResult(
+            rule_id="V5_NO_CLIMB_WITHOUT_TRUSTED_RANGE",
+            description="S7 dist_valid=0（无可信测距）期间严禁输出上升垂速(vz<0)",
+            passed=len(no_range_climb_violations) == 0,
+            robustness=(
+                "无S7失距行(安全)"
+                if s7_no_range_count == 0
+                else f"min_vz={min_no_range_vz:+.3f}m/s (no_range={s7_no_range_count}行)"
+            ),
+            details=no_range_climb_violations[:10],
+        ),
+        CheckResult(
+            rule_id="V6_S7_NO_ZERO_SLAM_CHATTER",
+            description=f"S7 LOCKED 期间短时(<=150ms)垂速骤零反弹次数 <= {max_zero_slam_chatter}",
+            passed=len(chatter_events) <= max_zero_slam_chatter,
+            robustness=f"chatter={len(chatter_events)}/{max_zero_slam_chatter}",
+            details=chatter_events[:10],
         ),
     ]
 
@@ -423,6 +527,7 @@ def run_selftest() -> int:
                     "[2026-12-23 10:00:05.000] [info] [t:1] S13b AUTO.LAND 命令已入队",
                     "[2026-12-23 10:00:06.000] [info] [t:1] 地面中止 DISARM 命令已入队",
                     "[2026-12-23 10:00:07.000] [info] [t:1] 任务状态转移: DISARMED -> ARMING reason=illegal",
+                    "[2026-12-23 10:00:08.000] [info] [t:1] S7 视觉跟踪摘要: state=LOCKED conf=0.54 中心=(507,269) 框=62x30px 双目=-- type=速度航向 v=(0.92,0.40,-1.35) yaw_rate=-10.2dps",
                 ]
             ),
             encoding="utf-8",
@@ -433,25 +538,36 @@ def run_selftest() -> int:
             "R2_SINGLE_SHOT_INTERCEPT",
             "R3_ESTIMATOR_L2_HOLD",
             "R4_LEGAL_STATE_TRANSITIONS",
+            "R6_S7_NO_RANGE_NO_CLIMB",
         ):
             assert not bad_map[expected_fail], f"反例未检出: {expected_fail}"
 
         # 3) 合规/反例视觉 CSV
         ok_csv = root / "ok_visual.csv"
         ok_csv.write_text(
-            "t_ms,source,ctrl_mode,vx_mps,vy_mps,vz_mps,yaw_rate_dps\n"
-            "1000,shadow,degraded_hold,0.0,0.0,0.0,0.0\n"
-            "1050,s7,track,3.0,4.0,0.2,5.0\n",
+            "t_ms,source,state,dist_valid,ctrl_mode,vx_mps,vy_mps,vz_mps,yaw_rate_dps\n"
+            "1000,shadow,SEARCHING,0,degraded_hold,0.0,0.0,0.0,0.0\n"
+            "1050,s7,LOCKED,1,velocity_heading,3.0,4.0,-0.8,5.0\n"
+            "1100,s7,LOCKED,0,velocity_heading,0.0,0.0,0.0,5.0\n",
             encoding="utf-8",
         )
         assert all(r.passed for r in check_visual_csv(ok_csv, max_speed_mps=10.0))
 
         bad_csv = root / "bad_visual.csv"
         bad_csv.write_text(
-            "t_ms,source,ctrl_mode,vx_mps,vy_mps,vz_mps,yaw_rate_dps\n"
-            "1000,shadow,degraded_hold,1.5,0.0,0.0,0.0\n"
-            "1050,s7,track,9.0,8.0,0.0,0.0\n"
-            "1040,s7,track,nan,0.0,0.0,0.0\n",
+            "t_ms,source,state,dist_valid,ctrl_mode,vx_mps,vy_mps,vz_mps,yaw_rate_dps\n"
+            "1000,shadow,SEARCHING,0,degraded_hold,1.5,0.0,0.0,0.0\n"
+            "1050,s7,LOCKED,1,velocity_heading,9.0,8.0,-1.0,0.0\n"
+            "1080,s7,LOCKED,0,velocity_heading,0.0,0.0,0.0,0.0\n"
+            "1110,s7,LOCKED,1,velocity_heading,1.0,0.0,-1.0,0.0\n"
+            "1140,s7,LOCKED,0,velocity_heading,0.0,0.0,0.0,0.0\n"
+            "1170,s7,LOCKED,1,velocity_heading,1.0,0.0,-1.0,0.0\n"
+            "1200,s7,LOCKED,0,velocity_heading,0.0,0.0,0.0,0.0\n"
+            "1230,s7,LOCKED,1,velocity_heading,1.0,0.0,-1.0,0.0\n"
+            "1260,s7,LOCKED,0,velocity_heading,0.0,0.0,0.0,0.0\n"
+            "1290,s7,LOCKED,1,velocity_heading,1.0,0.0,-1.0,0.0\n"
+            "1320,s7,LOCKED,0,velocity_heading,0.5,0.0,-1.2,0.0\n"
+            "1310,s7,LOCKED,1,velocity_heading,nan,0.0,0.0,0.0\n",
             encoding="utf-8",
         )
         bad_vmap = {r.rule_id: r.passed for r in check_visual_csv(bad_csv, max_speed_mps=10.0)}
@@ -460,10 +576,12 @@ def run_selftest() -> int:
             "V2_S7_SPEED_BOUND",
             "V3_DEGRADED_ZERO_OUTPUT",
             "V4_MONOTONIC_TIME",
+            "V5_NO_CLIMB_WITHOUT_TRUSTED_RANGE",
+            "V6_S7_NO_ZERO_SLAM_CHATTER",
         ):
             assert not bad_vmap[expected_fail], f"CSV 反例未检出: {expected_fail}"
 
-    print("safety_trace_checker selftest PASS (正反例 8 条时序安全不变量全检出)")
+    print("safety_trace_checker selftest PASS (正反例 12 条时序安全不变量全检出)")
     return 0
 
 

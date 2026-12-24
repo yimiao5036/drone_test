@@ -164,20 +164,94 @@ VisualHandoverCoordinator::VisualHandoverCoordinator(
 
 void VisualHandoverCoordinator::OnVisualStatus(
     const common::VisualTargetStatus& status) {
-    // 换轨时立即作废旧目标的距离快照与最近有效距离（0035 主目标绑定复盘）。
+    // 换轨时立即作废旧目标的距离快照、可信窗口与连续锁定计数（0035 主目标绑定复盘）：
+    // 既与旧测距 track_id 对比，也与上一帧视觉 LOCKED 的 track_id 对比，防止
+    // "尚无测距时切换目标 ID"白嫖旧目标连续锁定帧数。
+    bool track_changed = false;
     if (status.state == common::VisualTargetState::kLocked &&
-        status.track_id >= 0 &&
-        ((last_valid_distance_.has_value() &&
-          last_valid_distance_->track_id !=
-              static_cast<uint32_t>(status.track_id)) ||
-         (latest_distance_.has_value() &&
-          latest_distance_->track_id !=
-              static_cast<uint32_t>(status.track_id)))) {
-        latest_distance_.reset();
-        last_valid_distance_.reset();
+        status.track_id >= 0) {
+        const uint32_t new_tid = static_cast<uint32_t>(status.track_id);
+        if ((latest_visual_status_.has_value() &&
+             latest_visual_status_->state ==
+                 common::VisualTargetState::kLocked &&
+             latest_visual_status_->track_id >= 0 &&
+             latest_visual_status_->track_id != status.track_id) ||
+            (last_valid_distance_.has_value() &&
+             last_valid_distance_->track_id != new_tid) ||
+            (latest_distance_.has_value() &&
+             latest_distance_->track_id != new_tid) ||
+            (last_trusted_distance_.has_value() &&
+             last_trusted_distance_->track_id != new_tid)) {
+            track_changed = true;
+            latest_distance_.reset();
+            last_valid_distance_.reset();
+            last_trusted_distance_.reset();
+        }
+    }
+    if (track_changed) {
+        range_history_.clear();
+        // 旧轨道的连续锁定帧数不得计入新轨道，否则换轨后可能靠旧计数直接交接。
+        consecutive_lock_frames_ = 0;
+        last_counted_locked_frame_.reset();
+        s6_invalid_since_ms_.reset();
+    }
+    // 视觉未锁定/已丢失时，清空测距可信窗口与微桥接缓存，禁止把失锁前距离
+    // 延续给新目标或无锁状态。
+    if (status.state != common::VisualTargetState::kLocked) {
+        range_history_.clear();
+        last_trusted_distance_.reset();
     }
     latest_visual_status_ = status;
     UpdateVisualHysteresis(status);
+}
+
+void VisualHandoverCoordinator::RecordRangeObservation(
+    const common::StereoTargetDistance& distance) {
+    // 只用当前主目标锁定后收到的观测；预测帧复用旧距离不增加窗口内有效帧。
+    const bool visual_locked =
+        latest_visual_status_.has_value() &&
+        latest_visual_status_->state == common::VisualTargetState::kLocked;
+    const bool predicted = latest_visual_status_.has_value() &&
+                           latest_visual_status_->is_predicted;
+    bool usable = visual_locked &&
+                  (distance.track_id == 0 ||
+                   !latest_visual_status_.has_value() ||
+                   latest_visual_status_->track_id < 0 ||
+                   distance.track_id == static_cast<uint32_t>(
+                                            latest_visual_status_->track_id)) &&
+                  distance.valid && std::isfinite(distance.forward_distance_m) &&
+                  distance.forward_distance_m > 0.0f &&
+                  distance.header.receive_time_ms > 0;
+    if (predicted) {
+        usable = false;
+    }
+    const uint32_t window =
+        handover_.enter_s6_range_window_frames > 0
+            ? handover_.enter_s6_range_window_frames
+            : 1U;
+    const RangeObservation obs{
+        distance.frame_sequence,
+        distance.header.receive_time_ms,
+        usable ? static_cast<double>(distance.forward_distance_m) : 0.0,
+        usable,
+    };
+    // 同一帧的多条测距只占一个窗口槽位；有效样本优先于无效占位。
+    if (distance.frame_sequence != 0 && !range_history_.empty() &&
+        range_history_.back().frame_sequence == distance.frame_sequence) {
+        if (usable && !range_history_.back().valid) {
+            range_history_.back() = obs;
+        }
+    } else {
+        range_history_.push_back(obs);
+    }
+    while (range_history_.size() > window) {
+        range_history_.pop_front();
+    }
+    // 只有当窗口满足（多帧新鲜一致有效）且本帧有效时，才刷新 S7 微桥接缓存；
+    // 单帧假近距永远无法写入 last_trusted_distance_。
+    if (usable && RangeWindowSatisfied(distance.header.receive_time_ms)) {
+        last_trusted_distance_ = distance;
+    }
 }
 
 void VisualHandoverCoordinator::OnStereoDistance(
@@ -199,6 +273,7 @@ void VisualHandoverCoordinator::OnStereoDistance(
         if (distance.valid && distance.header.receive_time_ms > 0) {
             last_valid_distance_ = distance;
         }
+        RecordRangeObservation(distance);
     } else {
         // 旧轨道/无主目标样本不得成为有效快照；保留无效占位驱动失效计时。
         common::StereoTargetDistance rejected = distance;
@@ -241,8 +316,11 @@ void VisualHandoverCoordinator::ResetHandoverSegment() {
     s6_lock_baseline_ = 0;
     s6_entered_ms_ = 0;
     s7_entered_ms_ = 0;
+    s6_invalid_since_ms_.reset();
     distance_lost_since_ms_.reset();
     last_valid_distance_.reset();
+    last_trusted_distance_.reset();
+    range_history_.clear();
     s7_servo_started_ = false;
     servo_intent_active_ = false;
     hot_backup_check_ms_ = 0;
@@ -317,6 +395,63 @@ bool VisualHandoverCoordinator::DistanceLost(uint64_t now_ms) const {
     return !DistanceFresh(now_ms);
 }
 
+uint32_t VisualHandoverCoordinator::ConsistentRangeFrameCount(
+    uint64_t now_ms) const {
+    if (handover_.enter_s6_range_window_frames == 0 ||
+        handover_.enter_s6_range_min_valid_frames == 0 || now_ms == 0) {
+        return 0;
+    }
+    const uint64_t max_age_ms = static_cast<uint64_t>(
+        handover_.enter_s6_range_window_max_age.count());
+    // 相邻有效测距允许的最大相对接近/远离速度裕量（覆盖 10m/s 逼近 + 噪声）。
+    constexpr double kMaxConsistentRangeRateMps = 12.0;
+
+    // 从最新一条未超龄的有效测距向前回溯统计连续一致链长度：
+    // - 任何超龄（> max_age_ms）样本不计数，杜绝旧窗口被单帧假近距借壳激活；
+    // - 相邻有效样本跳变超过 (max_jump_m + 12*dt_s) 立即截断，拦截 0.8m↔7.5m 杂波；
+    // - 早期单帧异常会被后续连续稳定样本自然淘汰，不影响恢复。
+    uint32_t consistent = 0;
+    bool has_ref = false;
+    double ref_dist_m = 0.0;
+    uint64_t ref_ts_ms = 0;
+    for (auto it = range_history_.rbegin(); it != range_history_.rend(); ++it) {
+        if (!it->valid || it->timestamp_ms == 0 || now_ms < it->timestamp_ms ||
+            now_ms - it->timestamp_ms > max_age_ms) {
+            continue;
+        }
+        if (!has_ref) {
+            has_ref = true;
+            ref_dist_m = it->distance_m;
+            ref_ts_ms = it->timestamp_ms;
+            consistent = 1;
+            continue;
+        }
+        const double dt_s =
+            ref_ts_ms >= it->timestamp_ms
+                ? static_cast<double>(ref_ts_ms - it->timestamp_ms) * 1e-3
+                : 0.0;
+        const double allowed_jump =
+            handover_.enter_s6_range_max_jump_m +
+            kMaxConsistentRangeRateMps * dt_s;
+        if (std::fabs(ref_dist_m - it->distance_m) > allowed_jump) {
+            break;
+        }
+        ref_dist_m = it->distance_m;
+        ref_ts_ms = it->timestamp_ms;
+        ++consistent;
+    }
+    return consistent;
+}
+
+bool VisualHandoverCoordinator::RangeWindowSatisfied(uint64_t now_ms) const {
+    return ConsistentRangeFrameCount(now_ms) >=
+           handover_.enter_s6_range_min_valid_frames;
+}
+
+uint32_t VisualHandoverCoordinator::RangeWindowSize() const {
+    return static_cast<uint32_t>(range_history_.size());
+}
+
 std::optional<double> VisualHandoverCoordinator::LastValidDistanceM(
     uint64_t now_ms) const {
     if (!LastValidDistanceFresh(now_ms)) {
@@ -358,10 +493,9 @@ HandoverInputs VisualHandoverCoordinator::BuildHandoverInputs(
                 static_cast<double>(in.visual.center_pixel_y)) *
             kRadToDeg;
     }
-    if (last_valid_distance_.has_value() && last_valid_distance_->valid) {
-        in.distance_valid = true;
-        in.distance_fresh = LastValidDistanceFresh(now_ms);
-    } else if (latest_distance_) {
+    // 入口只认“最新一帧”的有效性与新鲜度；last_valid_distance_ 仅保留给
+    // 诊断/S9 量程判断，绝不再作为交接或视觉控制的当前距离。
+    if (latest_distance_) {
         in.distance_valid = latest_distance_->valid;
         in.distance_fresh = DistanceFresh(now_ms);
     }
@@ -374,7 +508,14 @@ bool VisualHandoverCoordinator::HandoverEntrySatisfied(
     if (VisualStatusStale(input.now_ms)) {
         return false;
     }
+    if (latest_visual_status_.has_value() &&
+        latest_visual_status_->is_predicted) {
+        return false;  // 只用本帧实测锁定进入交接，Coast 预测不能解锁控制
+    }
     if (!input.has_fresh_estimate) {
+        return false;
+    }
+    if (!RangeWindowSatisfied(input.now_ms)) {
         return false;
     }
     return HandoverEntryConditionsMet(
@@ -422,6 +563,9 @@ void VisualHandoverCoordinator::MaybeLogHandoverDiag(
     } else if (!in.distance_fresh) {
         add_blocker("双目超龄");
     }
+    if (!RangeWindowSatisfied(input.now_ms)) {
+        add_blocker("测距窗口不足");
+    }
     if (AzimuthExceedsFov(in, handover_.fow_margin_deg)) {
         add_blocker("方位超视场");
     }
@@ -437,11 +581,11 @@ void VisualHandoverCoordinator::MaybeLogHandoverDiag(
         blockers = "无";
     }
     std::string dist_text = "无效";
-    if (last_valid_distance_.has_value() && last_valid_distance_->valid) {
+    if (latest_distance_.has_value() && latest_distance_->valid) {
         char buf[32];
         std::snprintf(
             buf, sizeof(buf), "%.2fm%s",
-            static_cast<double>(last_valid_distance_->forward_distance_m),
+            static_cast<double>(latest_distance_->forward_distance_m),
             in.distance_fresh ? "" : "(超龄)");
         dist_text = buf;
     }
@@ -484,18 +628,21 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
             BuildHandoverInputs(input.innovation_distance_m, now_ms);
         SPDLOG_INFO(
             "S5→S6 交接判据满足: 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
-            "视线角=({:.1f},{:.1f})° 双目={:.2f}m 残差={:.2f}m",
+            "视线角=({:.1f},{:.1f})° 双目={:.2f}m 有效窗口={}/{} 残差={:.2f}m",
             consecutive_lock_frames_, handover_.enter_s6_lock_frames,
             static_cast<double>(in.visual.confidence),
             static_cast<double>(in.visual.center_pixel_x),
             static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
             in.los_elevation_deg,
-            last_valid_distance_.has_value()
-                ? static_cast<double>(last_valid_distance_->forward_distance_m)
+            latest_distance_.has_value() && latest_distance_->valid
+                ? static_cast<double>(latest_distance_->forward_distance_m)
                 : 0.0,
+            ConsistentRangeFrameCount(now_ms),
+            handover_.enter_s6_range_min_valid_frames,
             in.innovation_distance_m);
         s6_lock_baseline_ = consecutive_lock_frames_;
         s6_entered_ms_ = now_ms;
+        s6_invalid_since_ms_.reset();
         consecutive_lost_frames_ = 0;
         decision.action = HandoverStepAction::kEnterVisualHandover;
         decision.transition_reason = kReasonEnterHandover;
@@ -503,13 +650,25 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
     }
 
     if (input.state == common::MissionState::kVisualHandover) {
-        if (!HandoverEntrySatisfied(input)) {
-            ResetHandoverSegment();
-            decision.action = HandoverStepAction::kFallbackToGpsApproach;
-            decision.transition_reason = kReasonHandoverRevoked;
-            return decision;
+        const bool entry_ok = HandoverEntrySatisfied(input);
+        if (!entry_ok) {
+            // 交接验证期允许短时缺帧/单帧测距抖动：不立刻撤销回退，先留在 S6
+            // 冻结位置目标；连续失效超过宽限才回退，避免 S5↔S6 反复抖动。
+            if (!s6_invalid_since_ms_.has_value()) {
+                s6_invalid_since_ms_ = now_ms;
+            }
+            if (now_ms >= *s6_invalid_since_ms_ &&
+                now_ms - *s6_invalid_since_ms_ >=
+                    static_cast<uint64_t>(handover_.s6_revoke_grace.count())) {
+                ResetHandoverSegment();
+                decision.action = HandoverStepAction::kFallbackToGpsApproach;
+                decision.transition_reason = kReasonHandoverRevoked;
+                return decision;
+            }
+        } else {
+            s6_invalid_since_ms_.reset();
         }
-        if (consecutive_lock_frames_ > s6_lock_baseline_) {
+        if (entry_ok && consecutive_lock_frames_ > s6_lock_baseline_) {
             consecutive_lost_frames_ = 0;
             s7_entered_ms_ = now_ms;
             decision.action = HandoverStepAction::kEnterVisualTracking;
@@ -584,13 +743,45 @@ VisualHandoverCoordinator::BuildVisualIntent(
         snapshot.observation_time_ms = static_cast<int64_t>(
             latest_visual_status_->last_observation_ms);
     }
-    if (last_valid_distance_.has_value() && last_valid_distance_->valid &&
-        last_valid_distance_->header.receive_time_ms > 0) {
+    // S7 距离授权分层：
+    // 1) 当前帧实测锁定 + 当前测距新鲜有效 + 测距窗口新鲜一致满足 → 直接使用当前测距
+    //    并刷新 last_trusted_distance_；
+    // 2) 偶发 1~3 帧丢测距或 1 帧 Coast，但测距窗口依然满足（≥min_valid 新鲜一致帧）
+    //    且 last_trusted_distance_ 同轨且年龄 ≤ s7_range_dropout_bridge → 短时微桥接，
+    //    避免 60~70% 有效率双目下每丢 1 帧就砸零清 PID 导致锯齿顿挫；
+    // 3) 窗口跌破或超时 → 立即清空微桥接缓存并置 distance_valid=false，控制律立刻冻结
+    //    高度（vz=0）与前向（vx=0），仅保留航向跟踪；恢复控高必须重新攒满一致窗口。
+    const bool visual_locked =
+        latest_visual_status_.has_value() &&
+        latest_visual_status_->state == common::VisualTargetState::kLocked;
+    const bool window_ok = visual_locked && RangeWindowSatisfied(now_ms);
+    if (!window_ok) {
+        last_trusted_distance_.reset();
+    } else if (latest_distance_.has_value() && latest_distance_->valid &&
+               latest_distance_->header.receive_time_ms > 0 &&
+               !latest_visual_status_->is_predicted && DistanceFresh(now_ms)) {
+        last_trusted_distance_ = *latest_distance_;
         snapshot.target_distance_m =
-            static_cast<double>(last_valid_distance_->forward_distance_m);
+            static_cast<double>(latest_distance_->forward_distance_m);
+        snapshot.distance_valid = true;
+        snapshot.distance_time_ms =
+            static_cast<int64_t>(latest_distance_->header.receive_time_ms);
+    } else if (handover_.s7_range_dropout_bridge.count() > 0 &&
+               last_trusted_distance_.has_value() &&
+               last_trusted_distance_->valid &&
+               last_trusted_distance_->header.receive_time_ms > 0 &&
+               (latest_visual_status_->track_id < 0 ||
+                last_trusted_distance_->track_id ==
+                    static_cast<uint32_t>(latest_visual_status_->track_id)) &&
+               now_ms >= last_trusted_distance_->header.receive_time_ms &&
+               now_ms - last_trusted_distance_->header.receive_time_ms <=
+                   static_cast<uint64_t>(
+                       handover_.s7_range_dropout_bridge.count())) {
+        snapshot.target_distance_m =
+            static_cast<double>(last_trusted_distance_->forward_distance_m);
         snapshot.distance_valid = true;
         snapshot.distance_time_ms = static_cast<int64_t>(
-            last_valid_distance_->header.receive_time_ms);
+            last_trusted_distance_->header.receive_time_ms);
     }
     if (flight != nullptr) {
         snapshot.attitude_present =

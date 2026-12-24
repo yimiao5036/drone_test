@@ -1333,5 +1333,49 @@ TEST(TargetEstimatorFusionTest,
     f.estimator.Stop();
 }
 
+// 2026-12-24：交接门禁使用的视觉创新必须包含高度分量，并且诊断值会过期；
+// 只水平接近但高度严重不符的观测应当被拒收，旧成功值不得长期放行。
+TEST(TargetEstimatorFusionTest, FreshInnovationIncludesVerticalAndExpires) {
+    TargetEstimatorConfig cfg = MakeFusionConfig();
+    cfg.visual.max_innovation_m = 6.0;
+    cfg.visual.innovation_max_age_ms = std::chrono::milliseconds(300);
+    FusionFixture f(cfg);
+    ASSERT_TRUE(f.estimator.Start());
+    f.PublishFlight();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // 地面站目标位于原点、高度有效且比本机低 20m → 滤波器垂直状态有效。
+    auto target = MakeTarget(1);
+    target.latitude_1e7 = 300000000;
+    target.longitude_1e7 = 1200000000;
+    ASSERT_TRUE(f.ground
+                    .Publish(std::make_shared<const common::GroundStationTarget>(
+                        target))
+                    .accepted);
+    ASSERT_TRUE(f.WaitGroundUpdates(1));
+
+    // 水平只偏 0.5m，但高度落在同高（垂直创新约 20m）→ 三维创新超限必须拒收。
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(1, 0.5F, 0.0F, 0.0F));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    EXPECT_EQ(f.estimator.VisualUpdateCount(), 0U);
+    EXPECT_TRUE(std::isnan(f.estimator.LastVisualInnovationM()));
+    EXPECT_TRUE(std::isnan(f.estimator.FreshVisualInnovationM(NowMs())));
+
+    // 高度与滤波器预测一致（相机 y=-20m → 目标在下方 20m）→ 正常接受。
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(2, 0.5F, 0.0F, -20.0F));
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+    const double horizontal = f.estimator.LastVisualInnovationM();
+    EXPECT_TRUE(std::isfinite(horizontal));
+    const double fresh3d = f.estimator.FreshVisualInnovationM(NowMs());
+    ASSERT_TRUE(std::isfinite(fresh3d));
+    EXPECT_GE(fresh3d + 1e-6, std::fabs(horizontal));
+    // 诊断值超过 innovation_max_age_ms 后必须返回 NaN（不能再放行门禁）。
+    EXPECT_TRUE(std::isnan(f.estimator.FreshVisualInnovationM(NowMs() + 400)));
+    f.estimator.Stop();
+}
+
 }  // namespace
 }  // namespace drone::perception

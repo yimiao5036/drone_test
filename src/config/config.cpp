@@ -732,6 +732,37 @@ void FlightControllerConfig::Validate() const {
         throw std::invalid_argument("controller.position_guide_speed_mps 必须为有限正数");
     if (!std::isfinite(position_guide_vz_mps) || position_guide_vz_mps <= 0.0)
         throw std::invalid_argument("controller.position_guide_vz_mps 必须为有限正数");
+    if (!std::isfinite(velocity_altitude_max_above_takeoff_m) ||
+        velocity_altitude_max_above_takeoff_m <= 0.0)
+        throw std::invalid_argument(
+            "controller.velocity_altitude_max_above_takeoff_m 必须为有限正数");
+    if (!std::isfinite(velocity_altitude_min_above_takeoff_m) ||
+        velocity_altitude_min_above_takeoff_m < 0.0)
+        throw std::invalid_argument(
+            "controller.velocity_altitude_min_above_takeoff_m 必须为有限非负数");
+    if (velocity_altitude_max_above_takeoff_m <=
+        velocity_altitude_min_above_takeoff_m)
+        throw std::invalid_argument(
+            "controller.velocity_altitude_max_above_takeoff_m 必须大于"
+            " velocity_altitude_min_above_takeoff_m");
+    if (!std::isfinite(velocity_altitude_margin_m) ||
+        velocity_altitude_margin_m < 0.0)
+        throw std::invalid_argument(
+            "controller.velocity_altitude_margin_m 必须为有限非负数");
+    if (velocity_altitude_max_above_takeoff_m -
+            velocity_altitude_min_above_takeoff_m <=
+        2.0 * velocity_altitude_margin_m)
+        throw std::invalid_argument(
+            "controller 速度模式高度带必须大于 2*velocity_altitude_margin_m");
+    if (!std::isfinite(velocity_altitude_brake_fraction) ||
+        velocity_altitude_brake_fraction <= 0.0 ||
+        velocity_altitude_brake_fraction > 1.0)
+        throw std::invalid_argument(
+            "controller.velocity_altitude_brake_fraction 必须在 (0,1]");
+    if (!std::isfinite(velocity_altitude_response_lag_s) ||
+        velocity_altitude_response_lag_s < 0.0)
+        throw std::invalid_argument(
+            "controller.velocity_altitude_response_lag_s 必须为有限非负数");
 }
 
 void ApproachConfig::Validate() const {
@@ -741,6 +772,25 @@ void ApproachConfig::Validate() const {
 void HandoverConfig::Validate() const {
     if (enter_s6_lock_frames == 0)
         throw std::invalid_argument("handover.enter_s6_lock_frames 必须为正");
+    if (enter_s6_range_window_frames == 0 ||
+        enter_s6_range_min_valid_frames == 0)
+        throw std::invalid_argument(
+            "handover.enter_s6_range_window_frames/min_valid_frames 必须为正");
+    if (enter_s6_range_min_valid_frames > enter_s6_range_window_frames)
+        throw std::invalid_argument(
+            "handover.enter_s6_range_min_valid_frames 不得大于窗口帧数");
+    if (enter_s6_range_window_max_age.count() <= 0)
+        throw std::invalid_argument(
+            "handover.enter_s6_range_window_max_age_ms 必须为正");
+    if (!std::isfinite(enter_s6_range_max_jump_m) ||
+        enter_s6_range_max_jump_m <= 0.0)
+        throw std::invalid_argument(
+            "handover.enter_s6_range_max_jump_m 必须为有限正数");
+    if (s7_range_dropout_bridge.count() < 0)
+        throw std::invalid_argument(
+            "handover.s7_range_dropout_bridge_ms 不得为负");
+    if (s6_revoke_grace.count() <= 0)
+        throw std::invalid_argument("handover.s6_revoke_grace_ms 必须为正");
     if (exit_lost_frames <= enter_s6_lock_frames)
         throw std::invalid_argument(
             "handover.exit_lost_frames 必须大于 enter_s6_lock_frames（迟滞）");
@@ -1429,6 +1479,9 @@ AppConfig LoadAppConfig(const std::string& path,
         visual_fusion, "min_confidence", visual_cfg.min_confidence);
     visual_cfg.max_innovation_m = ReadOptionalNonNegativeDouble(
         visual_fusion, "max_innovation_m", visual_cfg.max_innovation_m);
+    visual_cfg.innovation_max_age_ms = ReadOptionalPositiveMilliseconds(
+        visual_fusion, "innovation_max_age_ms",
+        visual_cfg.innovation_max_age_ms);
     visual_cfg.mount.roll_deg =
         visual_fusion.value("mount_roll_deg", visual_cfg.mount.roll_deg);
     visual_cfg.mount.pitch_deg =
@@ -1470,6 +1523,27 @@ AppConfig LoadAppConfig(const std::string& path,
     config.controller.position_guide_vz_mps = ReadOptionalPositiveDouble(
         controller, "position_guide_vz_mps",
         config.controller.position_guide_vz_mps);
+    config.controller.velocity_altitude_guard_enabled =
+        controller.value("velocity_altitude_guard_enabled",
+                         config.controller.velocity_altitude_guard_enabled);
+    config.controller.velocity_altitude_max_above_takeoff_m =
+        ReadOptionalPositiveDouble(
+            controller, "velocity_altitude_max_above_takeoff_m",
+            config.controller.velocity_altitude_max_above_takeoff_m);
+    config.controller.velocity_altitude_min_above_takeoff_m =
+        ReadOptionalNonNegativeDouble(
+            controller, "velocity_altitude_min_above_takeoff_m",
+            config.controller.velocity_altitude_min_above_takeoff_m);
+    config.controller.velocity_altitude_margin_m = ReadOptionalNonNegativeDouble(
+        controller, "velocity_altitude_margin_m",
+        config.controller.velocity_altitude_margin_m);
+    config.controller.velocity_altitude_brake_fraction = ReadOptionalPositiveDouble(
+        controller, "velocity_altitude_brake_fraction",
+        config.controller.velocity_altitude_brake_fraction);
+    config.controller.velocity_altitude_response_lag_s =
+        ReadOptionalNonNegativeDouble(
+            controller, "velocity_altitude_response_lag_s",
+            config.controller.velocity_altitude_response_lag_s);
     config.controller.intent_timeout = ReadOptionalPositiveMilliseconds(
         controller, "intent_timeout_ms", config.controller.intent_timeout);
     config.controller.coast_timeout = ReadOptionalPositiveMilliseconds(
@@ -1489,6 +1563,27 @@ AppConfig LoadAppConfig(const std::string& path,
         ReadOptionalPositiveInt(
             handover, "enter_s6_lock_frames",
             static_cast<int>(config.handover.enter_s6_lock_frames)));
+    config.handover.enter_s6_range_window_frames = static_cast<uint32_t>(
+        ReadOptionalPositiveInt(
+            handover, "enter_s6_range_window_frames",
+            static_cast<int>(config.handover.enter_s6_range_window_frames)));
+    config.handover.enter_s6_range_min_valid_frames = static_cast<uint32_t>(
+        ReadOptionalPositiveInt(
+            handover, "enter_s6_range_min_valid_frames",
+            static_cast<int>(config.handover.enter_s6_range_min_valid_frames)));
+    config.handover.enter_s6_range_window_max_age =
+        ReadOptionalPositiveMilliseconds(
+            handover, "enter_s6_range_window_max_age_ms",
+            config.handover.enter_s6_range_window_max_age);
+    config.handover.enter_s6_range_max_jump_m = ReadOptionalPositiveDouble(
+        handover, "enter_s6_range_max_jump_m",
+        config.handover.enter_s6_range_max_jump_m);
+    config.handover.s7_range_dropout_bridge =
+        ReadOptionalNonNegativeMilliseconds(
+            handover, "s7_range_dropout_bridge_ms",
+            config.handover.s7_range_dropout_bridge);
+    config.handover.s6_revoke_grace = ReadOptionalPositiveMilliseconds(
+        handover, "s6_revoke_grace_ms", config.handover.s6_revoke_grace);
     config.handover.fow_margin_deg = ReadOptionalPositiveDouble(
         handover, "fow_margin_deg", config.handover.fow_margin_deg);
     config.handover.innovation_gate_m = ReadOptionalPositiveDouble(
@@ -2047,6 +2142,17 @@ AppConfig LoadAppConfig(const std::string& path,
         stereo_ranger.value("max_roi_height", config.stereo_ranger.max_roi_height);
     config.stereo_ranger.min_roi_size =
         stereo_ranger.value("min_roi_size", config.stereo_ranger.min_roi_size);
+    config.stereo_ranger.size_geometry_gate_enabled =
+        stereo_ranger.value("size_geometry_gate_enabled",
+                            config.stereo_ranger.size_geometry_gate_enabled);
+    config.stereo_ranger.size_gate_min_target_extent_m =
+        ReadOptionalPositiveDouble(
+            stereo_ranger, "size_gate_min_target_extent_m",
+            config.stereo_ranger.size_gate_min_target_extent_m);
+    config.stereo_ranger.size_gate_max_target_extent_m =
+        ReadOptionalPositiveDouble(
+            stereo_ranger, "size_gate_max_target_extent_m",
+            config.stereo_ranger.size_gate_max_target_extent_m);
     config.stereo_ranger.min_points = ReadOptionalPositiveInt(
         stereo_ranger, "min_points", config.stereo_ranger.min_points);
     config.stereo_ranger.near_pct =
