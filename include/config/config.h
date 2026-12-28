@@ -151,6 +151,10 @@ struct ActuatorConfig {
 /// 视觉锁定↔卡尔曼跟踪的状态切换迟滞：exit_lost_frames 必须大于 enter_s6_lock_frames。
 struct HandoverConfig {
     uint32_t enter_s6_lock_frames = 10;  // S5→S6：LOCKED 连续帧数
+    /// S5→S6 交接置信度下限（必须为正且不超过 1）：视觉观测置信度低于该值
+    /// 不允许进入 S6，也不满足 S6 保持判据；与 target_estimator.visual.min_confidence
+    /// 对齐（加载期校验不得低于估计器门限），避免 S6 接受估计器已拒绝的观测。
+    double enter_s6_min_confidence = 0.4;
     /// S6 入口测距时间窗（按最近观测帧去重）：窗口内至少 min_valid 帧为
     /// 同一主目标的新鲜、连续一致有效测距。防止单帧假近距（如 0044 全程仅 1 帧有效）、
     /// 过期旧窗口或天空杂波剧烈跳变解锁视觉追踪；短时缺帧不会立刻把 S7 打回 S5。

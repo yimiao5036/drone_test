@@ -145,9 +145,9 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.uvc_camera.fps, 30u);
     EXPECT_EQ(config.stereo_splitter.width, 2560u);
     EXPECT_EQ(config.stereo_splitter.height, 720u);
-    // 生产配置已切换 384x640 矩形输入模型；2026-12-09 提交 f35bbef 更新为 V8_best-rk3588.rknn
+    // 2026-12-28 17:20 维护者替换为 V15_best-rk3588.rknn（配置与模型同上机）。
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/V8_best-rk3588.rknn");
+              "/opt/drone/models/V15_best-rk3588.rknn");
     EXPECT_EQ(config.yolo.input_queue_capacity, 1u);
     EXPECT_EQ(config.yolo.npu_core_mode, "all");
     EXPECT_FALSE(config.yolo.collect_npu_internal_perf);
@@ -942,6 +942,7 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 2.1);
     EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
+    EXPECT_DOUBLE_EQ(config.handover.enter_s6_min_confidence, 0.4);
     EXPECT_EQ(config.handover.exit_lost_frames, 30u);
     EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
     // 2026-12-24 安全门禁：测距时间窗、过期三维创新、无距离 hold、速度模式高度包线。
@@ -1008,6 +1009,72 @@ TEST(ConfigTest, RejectsHandoverExitNotGreaterThanEnter) {
     value["handover"]["exit_lost_frames"] = 10;
     const auto path = WriteTemporaryConfig(value, "drone_config_handover_bad.json");
 
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, HandoverConfidenceGateParsesAndValidatesAgainstEstimator) {
+    {
+        json value = ReadSourceConfig();
+        value["handover"]["enter_s6_min_confidence"] = 0.45;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_handover_conf_override.json");
+        const auto config =
+            drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        EXPECT_DOUBLE_EQ(config.handover.enter_s6_min_confidence, 0.45);
+        EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.10);
+        std::filesystem::remove(path);
+    }
+    {
+        // 低于估计器观测采纳门限：拒绝，避免 S6 接受估计器已拒绝的观测。
+        json value = ReadSourceConfig();
+        value["handover"]["enter_s6_min_confidence"] = 0.35;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_handover_conf_below_estimator.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    {
+        // 估计器门限单独调高后，原交接门限也不再满足不低于估计器的约束。
+        json value = ReadSourceConfig();
+        value["target_estimator"]["visual"]["min_confidence"] = 0.5;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_estimator_conf_above_handover.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    for (const double bad : {0.0, 1.01}) {
+        json value = ReadSourceConfig();
+        value["handover"]["enter_s6_min_confidence"] = bad;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_handover_conf_out_of_range.json");
+        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                     std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+}
+
+TEST(ConfigTest, RejectsAdapterThresholdAboveByteLow) {
+    json value = ReadSourceConfig();
+    value["visual_monitor"]["adapter"]["conf_threshold"] = 0.20;
+    // 适配层先于 BYTE 过滤；高于 low_det_thresh 会让 [low, adapter) 低分框
+    // 到不了追踪器，必须加载期拒绝。
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_adapter_above_byte_low.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsYoloThresholdAboveByteLowWhenMonitorEnabled) {
+    json value = ReadSourceConfig();
+    value["yolo"]["conf_threshold"] = 0.20;
+    // YOLO 输出已截到 0.20，BYTE 的 [0.10, 0.20) 续命区间实际不可用。
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_yolo_above_byte_low.json");
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);

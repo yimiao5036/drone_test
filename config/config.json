@@ -60,10 +60,13 @@
         ]
     },
     "visual_monitor": {
-        "_comment": "OC-SORT 追踪门限：det_thresh=0.35 为高置信度建轨/主关联门限，low_det_thresh=0.10 为 BYTE 低分续命下限（[0.10, 0.35) 仅续命已有轨迹、不新建轨迹）；其余 OC-SORT/Lock 超参走 C++ 默认值。",
+        "_comment": "OC-SORT 追踪门限：det_thresh=0.35 为高置信度建轨/主关联门限，low_det_thresh=0.10 为 BYTE 低分续命下限（[0.10, 0.35) 仅续命已有轨迹、不新建轨迹）；adapter.conf_threshold 不得高于 low_det_thresh，yolo.conf_threshold 不得高于 low_det_thresh；其余 OC-SORT/Lock 超参走 C++ 默认值。",
         "ocsort": {
             "det_thresh": 0.35,
             "low_det_thresh": 0.10
+        },
+        "adapter": {
+            "conf_threshold": 0.10
         }
     },
     "stereo_ranger": {
@@ -113,8 +116,9 @@
         "max_range_m": 8.0
     },
     "handover": {
-        "_comment": "S5 接近保持距离 standoff = arrival_radius_m - 0.1 = 2.0m，与 S7 d_exp_m=2.0m 对齐，避免交接瞬间倒飞。",
+        "_comment": "S5 接近保持距离 standoff = arrival_radius_m - 0.1 = 2.0m，与 S7 d_exp_m=2.0m 对齐，避免交接瞬间倒飞。enter_s6_min_confidence=0.40 为 S5→S6 入口与 S6 保持共用的置信度门限，不得低于 target_estimator.visual.min_confidence（当前 0.40）；det_thresh=0.35 只管 OC-SORT 新建轨迹/主关联，不是交接门限。",
         "arrival_radius_m": 2.1,
+        "enter_s6_min_confidence": 0.40,
         "enter_s6_range_window_frames": 8,
         "enter_s6_range_min_valid_frames": 5,
         "s6_revoke_grace_ms": 300

@@ -371,10 +371,11 @@ public:
         SPDLOG_INFO(
             "任务状态机创建: intent_valid_for_ms={} "
             "handover(enter_s6_lock_frames={} exit_lost_frames={} timeout_ms={} "
-            "fow_margin_deg={:.1f} innovation_gate_m={:.1f}) "
+            "enter_s6_min_confidence={:.2f} fow_margin_deg={:.1f} innovation_gate_m={:.1f}) "
             "fov_half(L={:.2f}/R={:.2f} U={:.2f}/D={:.2f}deg) servo_profile={} servo={:.1f}Hz",
             intent_valid_for_ms_, handover_.enter_s6_lock_frames,
             handover_.exit_lost_frames, handover_.timeout.count(),
+            handover_.enter_s6_min_confidence,
             handover_.fow_margin_deg, handover_.innovation_gate_m,
             visual_handover_.FowHalfLeftDeg(),
             visual_handover_.FowHalfRightDeg(),

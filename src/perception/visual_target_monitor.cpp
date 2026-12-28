@@ -144,6 +144,12 @@ void VisualTargetMonitorConfig::Validate() const {
     ocsort.Validate();
     lock.Validate();
     adapter.Validate();
+    if (ocsort.use_byte &&
+        adapter.conf_threshold > ocsort.low_det_thresh) {
+        throw std::invalid_argument(
+            "visual_monitor.adapter.conf_threshold 不得高于 "
+            "visual_monitor.ocsort.low_det_thresh（否则 BYTE 低分框在适配层已被滤掉）");
+    }
     if (transition_log_interval.count() <= 0) {
         throw std::invalid_argument("视觉稳定性判定状态日志间隔必须为正数");
     }

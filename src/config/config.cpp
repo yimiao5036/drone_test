@@ -772,6 +772,10 @@ void ApproachConfig::Validate() const {
 void HandoverConfig::Validate() const {
     if (enter_s6_lock_frames == 0)
         throw std::invalid_argument("handover.enter_s6_lock_frames 必须为正");
+    if (!std::isfinite(enter_s6_min_confidence) ||
+        enter_s6_min_confidence <= 0.0 || enter_s6_min_confidence > 1.0)
+        throw std::invalid_argument(
+            "handover.enter_s6_min_confidence 必须在 (0, 1]");
     if (enter_s6_range_window_frames == 0 ||
         enter_s6_range_min_valid_frames == 0)
         throw std::invalid_argument(
@@ -1563,6 +1567,9 @@ AppConfig LoadAppConfig(const std::string& path,
         ReadOptionalPositiveInt(
             handover, "enter_s6_lock_frames",
             static_cast<int>(config.handover.enter_s6_lock_frames)));
+    config.handover.enter_s6_min_confidence = ReadOptionalPositiveDouble(
+        handover, "enter_s6_min_confidence",
+        config.handover.enter_s6_min_confidence);
     config.handover.enter_s6_range_window_frames = static_cast<uint32_t>(
         ReadOptionalPositiveInt(
             handover, "enter_s6_range_window_frames",
@@ -1609,6 +1616,14 @@ AppConfig LoadAppConfig(const std::string& path,
     config.handover.visual_wait_abort_ms = ReadOptionalNonNegativeMilliseconds(
         handover, "visual_wait_abort_ms", config.handover.visual_wait_abort_ms);
     config.handover.Validate();
+    // 交接门限不得低于 S5 估计器的观测采纳门限：否则 S6 会接受估计器已经
+    // 拒绝的视觉观测，交接验证与位置估计对同一帧给出相反结论。
+    if (config.handover.enter_s6_min_confidence <
+        config.target_estimator.visual.min_confidence) {
+        throw std::invalid_argument(
+            "handover.enter_s6_min_confidence 不得低于 "
+            "target_estimator.visual.min_confidence");
+    }
 
     // 拦截入口/授权（interception 节，2026-10-19）：默认关闭；射程上限已按
     // 双目测距极限冻结为 8m（2026-10-23），下限仍占位；现场本地副本开启前
@@ -2620,6 +2635,17 @@ AppConfig LoadAppConfig(const std::string& path,
         config.yolo.npu_core_mode != "all") {
         throw std::invalid_argument(
             "yolo.npu_core_mode仅支持auto/core0/core01/core012/all");
+    }
+    // YOLO 输出下限若高于 BYTE 低分下限，低分区间在检测端已被截掉，
+    // visual_monitor.ocsort.low_det_thresh 实际失效；启用视觉监视器且开启
+    // BYTE 时拒绝这种静默错配。
+    if (config.runtime.enable_visual_monitor &&
+        config.visual_monitor.ocsort.use_byte &&
+        config.yolo.conf_threshold >
+            static_cast<float>(config.visual_monitor.ocsort.low_det_thresh)) {
+        throw std::invalid_argument(
+            "yolo.conf_threshold 不得高于 "
+            "visual_monitor.ocsort.low_det_thresh（否则 BYTE 低分续命区间不可用）");
     }
 
     config.compositor.pool_capacity =
