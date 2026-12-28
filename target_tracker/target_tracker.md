@@ -1,5 +1,11 @@
 # target_tracker 视觉追踪库实现文档
 
+> **⚠ 冻结存档（2026-12-04）**：核心追踪算法（`KalmanBoxFilter` / `Tracklet` /
+> `TargetTracker`）已移植主工程 `include/perception/` + `src/perception/`
+> （`drone::perception` 命名空间，编入 `drone_perception`，测试并入主工程 ctest，
+> 并由 `VisualTargetMonitor` 消费帧级全框观测驱动主目标锁定与 Coast 预测）。
+> 本库保持独立构建原样存档、不再演进；新工作一律在主工程 perception 模块进行。
+
 > 独立动态库（`libtarget_tracker.so`），实现轻量级多目标追踪过滤器：
 > 恒定速度卡尔曼滤波平滑 + Coast 抗短暂丢失 + ID 稳定与主目标锁定。
 > 算法行为的唯一权威规格为 `docs/视觉追踪技术路线.md`（下称"技术路线"），
