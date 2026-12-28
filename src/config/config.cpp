@@ -2591,7 +2591,7 @@ AppConfig LoadAppConfig(const std::string& path,
 
     const json yolo = root.value("yolo", json::object());
     config.yolo.model_path = ResolveAssetPath(
-        yolo.value("model_path", std::string("models/yolo26n-int8.rknn")),
+        yolo.value("model_path", std::string("models/V8_best-rk3588.rknn")),
         executable_directory);
     config.yolo.conf_threshold = yolo.value("conf_threshold", 0.25f);
     config.yolo.nms_threshold = yolo.value("nms_threshold", 0.45f);
