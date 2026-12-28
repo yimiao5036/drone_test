@@ -820,5 +820,114 @@ TEST(StereoRangerCoreTest, RejectsInvalidMedianWindowOrAssocRadius) {
     EXPECT_THROW(bad_radius.Validate(), std::invalid_argument);
 }
 
+TEST(StereoRangerCoreTest, SuccessfulRangeFillsPerFrameDiagnostics) {
+    const auto ref = MakeRefImage();
+    const auto aux = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    StereoRangerConfig cfg = TestConfig();
+    StereoRangerCore core(cfg, IdentityMatrices());
+    const auto box = MakeBox(20, 20, 300, 220);
+    const auto res = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
+    ASSERT_TRUE(res[0].available);
+    EXPECT_FALSE(res[0].used_fallback);
+    EXPECT_GT(res[0].roi_width_px, 0);
+    EXPECT_GT(res[0].roi_height_px, 0);
+    EXPECT_GT(res[0].keypoints_in_roi, 0);
+    EXPECT_GT(res[0].valid_points_in_roi, 0);
+    EXPECT_GE(res[0].keypoints_in_roi, res[0].valid_points_in_roi);
+    EXPECT_TRUE(std::isfinite(res[0].raw_z_m));
+    EXPECT_DOUBLE_EQ(res[0].raw_z_m, res[0].z_m);
+    EXPECT_EQ(res[0].reject_reason, StereoRejectReason::kNone);
+}
+
+TEST(StereoRangerCoreTest, LowTextureFallbackRecoversOnlyTightCluster) {
+    const auto ref = MakeRefImage();
+    auto aux = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    // 注入轻微确定性噪声，模拟真实低纹理/运动模糊下的非零匹配代价。
+    for (std::size_t i = 0; i < aux.size(); ++i) {
+        const int v = static_cast<int>(aux[i]) +
+                      static_cast<int>((i * 37) % 5) - 2;
+        aux[i] = static_cast<std::uint8_t>(std::max(0, std::min(255, v)));
+    }
+    const auto box = MakeBox(20, 20, 300, 220);
+    // 先探测该场景下各关键点的唯一性比值，构造“严格门限全拒、宽松门限可恢复”的配置。
+    StereoRangerConfig probe = TestConfig();
+    probe.low_texture_fallback_enabled = false;
+    StereoRangerCore probe_core(probe, IdentityMatrices());
+    (void)probe_core.Process(ViewSynth(ref), ViewSynth(aux), {box});
+    const auto points = probe_core.LastPointDebugForTest();
+    ASSERT_FALSE(points.empty());
+    double max_ratio = 1.0;
+    for (const auto& p : points) {
+        EXPECT_TRUE(std::isfinite(p.uniqueness_ratio));
+        max_ratio = std::max(max_ratio,
+                             static_cast<double>(p.uniqueness_ratio));
+    }
+    StereoRangerConfig strict_only = probe;
+    strict_only.uniqueness_ratio = max_ratio * 1.05 + 0.5;
+    StereoRangerCore strict_core(strict_only, IdentityMatrices());
+    const auto strict_res =
+        strict_core.Process(ViewSynth(ref), ViewSynth(aux), {box});
+    ASSERT_FALSE(strict_res[0].available);
+    EXPECT_EQ(strict_res[0].reject_reason,
+              StereoRejectReason::kInsufficientPoints);
+    EXPECT_GT(strict_res[0].keypoints_in_roi, 0);
+    EXPECT_EQ(strict_res[0].valid_points_in_roi, 0);
+    EXPECT_TRUE(std::isnan(strict_res[0].disparity_px));
+    EXPECT_TRUE(std::isnan(strict_res[0].iqr_px));
+    EXPECT_TRUE(std::isnan(strict_res[0].raw_z_m));
+
+    StereoRangerConfig cfg = TestConfig();
+    cfg.uniqueness_ratio = max_ratio * 1.05 + 0.5;
+    cfg.fallback_uniqueness_ratio = 1.0;
+    cfg.fallback_lr_tol_px = 2.0;
+    cfg.fallback_max_iqr_px = 2.0;
+    StereoRangerCore core(cfg, IdentityMatrices());
+    const auto res = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
+    ASSERT_TRUE(res[0].available);
+    EXPECT_TRUE(res[0].used_fallback);
+    EXPECT_GE(res[0].cluster_points, 30);
+    EXPECT_LE(res[0].iqr_px, cfg.fallback_max_iqr_px);
+    EXPECT_NEAR(res[0].raw_z_m, res[0].z_m, 1e-9);
+    EXPECT_GE(res[0].valid_points_in_roi, 30);
+    EXPECT_GE(res[0].keypoints_in_roi, res[0].valid_points_in_roi);
+    EXPECT_GT(res[0].roi_width_px, 0);
+    EXPECT_GT(res[0].roi_height_px, 0);
+
+    // 回退结果若视差离散度超紧致度门限，必须仍判点不足，不能放行野值。
+    std::vector<int> mixed(kSynthW, 12);
+    for (int x = 150; x < kSynthW; ++x) {
+        mixed[static_cast<std::size_t>(x)] = 13;
+    }
+    auto aux_mixed = MakeAuxImage(mixed);
+    for (std::size_t i = 0; i < aux_mixed.size(); ++i) {
+        const int v = static_cast<int>(aux_mixed[i]) +
+                      static_cast<int>((i * 37) % 5) - 2;
+        aux_mixed[i] =
+            static_cast<std::uint8_t>(std::max(0, std::min(255, v)));
+    }
+    StereoRangerConfig loose_cfg = cfg;
+    loose_cfg.fallback_max_iqr_px = 0.5;  // 混合 12/13px 两簇 IQR≈1px > 0.5px
+    StereoRangerCore loose_core(loose_cfg, IdentityMatrices());
+    const auto loose_res =
+        loose_core.Process(ViewSynth(ref), ViewSynth(aux_mixed), {box});
+    EXPECT_FALSE(loose_res[0].available);
+    EXPECT_EQ(loose_res[0].reject_reason,
+              StereoRejectReason::kInsufficientPoints);
+    EXPECT_FALSE(loose_res[0].used_fallback);
+    EXPECT_GE(loose_res[0].valid_points_in_roi, 30);
+}
+
+TEST(StereoRangerCoreTest, RejectsInvalidFallbackConfig) {
+    StereoRangerConfig bad_uniqueness = TestConfig();
+    bad_uniqueness.fallback_uniqueness_ratio = 2.0;  // > uniqueness_ratio=1.05
+    EXPECT_THROW(bad_uniqueness.Validate(), std::invalid_argument);
+    StereoRangerConfig bad_iqr = TestConfig();
+    bad_iqr.fallback_max_iqr_px = 0.0;
+    EXPECT_THROW(bad_iqr.Validate(), std::invalid_argument);
+    StereoRangerConfig bad_tol = TestConfig();
+    bad_tol.fallback_lr_tol_px = -1.0;
+    EXPECT_THROW(bad_tol.Validate(), std::invalid_argument);
+}
+
 }  // namespace
 }  // namespace drone::perception

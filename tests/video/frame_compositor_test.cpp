@@ -726,6 +726,62 @@ TEST_F(FrameCompositorTest, SearchingOrLostVisualStatusDrawsNoRawBoxes) {
     compositor.Stop();
 }
 
+TEST_F(FrameCompositorTest, LowConfidenceOrTinyTrackedBoxIsNotOverlaid) {
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetVisualStatusInput(visual_status);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    auto verify = [&](float conf, float w, float h, bool expect_drawn) {
+        auto frame = source_pool_->Acquire();
+        ASSERT_TRUE(frame.Valid());
+        const std::uint64_t seq = frame.Info().sequence;
+        std::memset(frame.Data(), 128, source_pool_->SlotSize());
+        common::VisualTargetStatus st;
+        st.state = common::VisualTargetState::kLocked;
+        st.valid = true;
+        st.track_id = 9;
+        st.frame_sequence = seq;
+        st.observation_frame_sequence = seq;
+        st.center_pixel_x = 40.f;
+        st.center_pixel_y = 32.f;
+        st.bbox_w = w;
+        st.bbox_h = h;
+        st.confidence = conf;
+        st.raw_match_valid = true;
+        st.raw_bbox_w = w;
+        st.raw_bbox_h = h;
+        (void)visual_status.Emplace(st);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        (void)decoded.Emplace(std::move(frame));
+        auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+        ASSERT_TRUE(msg.has_value());
+        const auto& annotated = **msg;
+        const std::size_t x0 = static_cast<std::size_t>(40.f - w * 0.5f);
+        const std::size_t y0 = static_cast<std::size_t>(32.f - h * 0.5f);
+        const std::size_t px = y0 * annotated.Info().hor_stride + x0;
+        const auto y = std::to_integer<unsigned char>(annotated.Data()[px]);
+        if (expect_drawn) {
+            EXPECT_EQ(y, 82u) << "高置信足够尺寸框应按主目标红色框绘制";
+        } else {
+            EXPECT_EQ(y, 128u) << "低置信/极小框不得在图传上画成锁定框";
+        }
+    };
+
+    verify(0.20f, 20.f, 20.f, false);  // 低置信（BYTE 续命/背景误锁）
+    verify(0.80f, 6.f, 6.f, false);    // 框短边 <10px（天空小框）
+    verify(0.80f, 20.f, 20.f, true);   // 正常目标仍绘制
+    compositor.Stop();
+}
+
 TEST_F(FrameCompositorTest,
        AsyncLaggedBoundDistanceStillTurnsGreenAndRendersConfidencePercent) {
     // 宽度 192 以容纳 "T7 85% 1.25M" 标签底栏（scale=1）

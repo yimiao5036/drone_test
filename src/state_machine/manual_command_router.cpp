@@ -405,9 +405,12 @@ Px4RebootStepDecision ManualCommandRouter::StepPx4RebootWait(
 
     if (!input.px4_connected) {
         px4_reboot_offline_seen_ = true;
-    } else if (input.px4_armed || !input.px4_on_ground) {
+    } else if (input.px4_armed ||
+               (input.px4_ground_state_known && !input.px4_on_ground)) {
         // 空中/解锁安全互锁：等待 246 重启期间若飞控被解锁或离地（例如首包丢包后飞手切遥控起飞），
         // 严禁继续重发 246 重启命令，立即中止重启等待并恢复常规监控。
+        // 2026-12-28：仅在"确认离地"（landed_state 有效或相对高度可用）时触发；
+        // 飞控重启/遥测未就绪导致落地状态未知时继续等待，不再误报 ERROR 并提前退出。
         px4_reboot_pending_.store(false, std::memory_order_release);
         last_px4_reboot_ms_ = 0;
         SPDLOG_ERROR(

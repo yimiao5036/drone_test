@@ -147,6 +147,38 @@ TEST(ManualCommandRouterTest, ResetStateGroundGateAndPx4RebootLifecycle) {
     EXPECT_EQ(sender.History().size(), 1U);
 }
 
+TEST(ManualCommandRouterTest, RebootWaitTreatsUnknownGroundStateAsUnknownNotAirborne) {
+    // 2026-12-28：飞控重启/遥测未就绪时 landed_state 与相对高度都不可用，
+    // 此时"落地状态未知"不得触发安全互锁 ERROR 并退出等待；只有确认离地/解锁才中止。
+    ScopedLogMute mute;
+    FakeCommandSender sender;
+    ManualCommandRouter router(MakeMissionConfig());
+    router.BeginPx4Reboot(2000, &sender);
+    ASSERT_TRUE(router.Px4RebootPending());
+
+    Px4RebootStepInput unknown;
+    unknown.px4_connected = true;
+    unknown.has_navigation_for_gps = false;
+    unknown.command_sender = &sender;
+    unknown.now_ms = 2200;
+    unknown.px4_armed = false;
+    unknown.px4_on_ground = false;          // 状态未知时状态机填 false
+    unknown.px4_ground_state_known = false; // 但明确标记未知
+    auto r_wait = router.StepPx4RebootWait(unknown);
+    EXPECT_FALSE(r_wait.reboot_completed);
+    EXPECT_FALSE(r_wait.transition_to_ready);
+    EXPECT_TRUE(router.Px4RebootPending()) << "落地状态未知不应取消重启等待";
+
+    // 确认离地（landed_state 有效且 not landed 或 AGL 超阈值）→ 仍必须触发互锁退出。
+    unknown.px4_on_ground = false;
+    unknown.px4_ground_state_known = true;
+    unknown.now_ms = 2400;
+    auto r_air = router.StepPx4RebootWait(unknown);
+    EXPECT_FALSE(r_air.reboot_completed);
+    EXPECT_FALSE(r_air.transition_to_ready);
+    EXPECT_FALSE(router.Px4RebootPending());
+}
+
 TEST(ManualCommandRouterTest, HostLifecycleSafetyAndDeniedRebootFallback) {
     ScopedLogMute mute;
     ManualCommandRouter router(MakeMissionConfig());

@@ -352,8 +352,18 @@ TEST(PrimaryRangeDiagnosticsTest, WritesRawPrimaryAndBoundRowsWithStableColumns)
         std::make_shared<const common::VisualTargetStatus>(MakeVisual(40, 7)));
     (void)raw.Publish(std::make_shared<const common::StereoTargetDistance>(
         MakeRange(40, kOtherX, kOtherY, kOtherW, kOtherH, true, 1.2f)));
+    auto primary_range =
+        MakeRange(40, kPrimX, kPrimY, kPrimW, kPrimH, true, 3.6f);
+    primary_range.disparity_px = 42.0f;
+    primary_range.disparity_iqr_px = 0.50f;
+    primary_range.cluster_points = 35;
+    primary_range.roi_width_px = 136;
+    primary_range.roi_height_px = 81;
+    primary_range.keypoints_in_roi = 120;
+    primary_range.valid_points_in_roi = 35;
+    primary_range.raw_z_m = 1.5f;
     (void)raw.Publish(std::make_shared<const common::StereoTargetDistance>(
-        MakeRange(40, kPrimX, kPrimY, kPrimW, kPrimH, true, 3.6f)));
+        primary_range));
     std::optional<common::StereoTargetDistance> bound;
     const auto deadline = std::chrono::steady_clock::now() + 800ms;
     while (!bound.has_value() && std::chrono::steady_clock::now() < deadline) {
@@ -376,7 +386,7 @@ TEST(PrimaryRangeDiagnosticsTest, WritesRawPrimaryAndBoundRowsWithStableColumns)
         return count;
     };
     const std::size_t expected_cols = count_cols(common::kVisualDebugCsvHeader);
-    EXPECT_EQ(expected_cols, 18u);
+    EXPECT_EQ(expected_cols, 28u);
     std::istringstream lines(csv_stream.str());
     std::string line;
     int header_rows = 0;
@@ -407,6 +417,9 @@ TEST(PrimaryRangeDiagnosticsTest, WritesRawPrimaryAndBoundRowsWithStableColumns)
     EXPECT_GE(bound_rows, 1);
     EXPECT_NE(csv_stream.str().find("raw_stereo"), std::string::npos);
     EXPECT_NE(csv_stream.str().find("matched_valid"), std::string::npos);
+    // 2026-12-28 追加的逐帧测距诊断列：reason、原始 Z、视差/IQR、点数、ROI/关键点、几何门标记。
+    EXPECT_NE(csv_stream.str().find(",none,1.500,42.00,0.50,35,136,81,120,35,1"),
+              std::string::npos);
 }
 
 }  // namespace

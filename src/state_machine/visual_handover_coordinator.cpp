@@ -300,6 +300,17 @@ void VisualHandoverCoordinator::OnStereoDistance(
 
 void VisualHandoverCoordinator::UpdateVisualHysteresis(
     const common::VisualTargetStatus& status) {
+    // S5→S6 的连续锁定计数只统计非预测（实测）LOCKED 帧（2026-12-28 实飞复盘）：
+    // COASTING 预测帧会篡改/延续计数，使"长时间预测框 + 单帧实测"也能凑满连锁。
+    // 预测帧不计数且打断连续实测链；S6 验证基线同步降为 0，下一帧真实实测
+    // LOCKED 即可继续验证（锁定轨迹本身未丢失，仍受 300ms 宽限与总超时约束）。
+    if (status.state == common::VisualTargetState::kLocked &&
+        status.is_predicted) {
+        consecutive_lock_frames_ = 0;
+        consecutive_lost_frames_ = 0;
+        s6_lock_baseline_ = 0;
+        return;
+    }
     if (status.state == common::VisualTargetState::kLocked) {
         consecutive_lost_frames_ = 0;
         if (!last_counted_locked_frame_.has_value() ||
@@ -561,6 +572,10 @@ void VisualHandoverCoordinator::MaybeLogHandoverDiag(
     if (!input.has_fresh_estimate) add_blocker("估计失效");
     if (in.visual.state != common::VisualTargetState::kLocked) {
         add_blocker("未锁定");
+    }
+    if (in.visual.state == common::VisualTargetState::kLocked &&
+        in.visual.is_predicted) {
+        add_blocker("预测帧");
     }
     if (!std::isfinite(static_cast<double>(in.visual.confidence)) ||
         static_cast<double>(in.visual.confidence) <

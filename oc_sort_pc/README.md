@@ -61,8 +61,8 @@ ocsort_pc::FrameResult result = session.Process(observation);
 
 ### 主工程 YOLO 配置要求
 
-主工程 `include/perception/yolo_detector.h` 的默认值是 `conf_threshold = 0.25f`，
-而本测试链路要求上游保留低分框，因此必须显式覆盖：
+主工程 `include/perception/yolo_detector.h` 的 `conf_threshold` 默认值自 2026-12-28 起
+已由 `0.25f` 对齐为 `0.10f`，而本测试链路要求上游保留低分框，接入时仍建议显式覆盖：
 
 ```cpp
 drone::perception::YoloDetectorConfig yolo_config;
@@ -70,7 +70,8 @@ yolo_config.conf_threshold = 0.10f;  // 必须放宽到 0.10
 yolo_config.nms_threshold = 0.45f;   // NMS IoU
 ```
 
-否则低于 0.25 的框不会出现在 `VisualTargetObservation::detections` 中，BYTE 的
+否则低于上游 `conf_threshold`（旧默认 0.25，现默认 0.10）的框不会出现在
+`VisualTargetObservation::detections` 中，BYTE 的
 低分续命区间 `[0.10, 0.45)` 无法发挥作用。本子工程的适配层会再次按 `target_class_id`
 和 `conf_threshold` 过滤，并做图像边界 clamp；这不会替代上游放宽 YOLO 阈值。
 

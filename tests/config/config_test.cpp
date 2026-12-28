@@ -145,9 +145,9 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.uvc_camera.fps, 30u);
     EXPECT_EQ(config.stereo_splitter.width, 2560u);
     EXPECT_EQ(config.stereo_splitter.height, 720u);
-    // 2026-12-28 17:20 维护者替换为 V15_best-rk3588.rknn（配置与模型同上机）。
+    // 2026-12-28 17:47 维护者最终切回 yolo26n-drone-v15-rk3588.rknn（以 config.json 为准）。
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/V15_best-rk3588.rknn");
+              "/opt/drone/models/yolo26n-drone-v15-rk3588.rknn");
     EXPECT_EQ(config.yolo.input_queue_capacity, 1u);
     EXPECT_EQ(config.yolo.npu_core_mode, "all");
     EXPECT_FALSE(config.yolo.collect_npu_internal_perf);
@@ -943,6 +943,7 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
     EXPECT_DOUBLE_EQ(config.handover.enter_s6_min_confidence, 0.4);
+    EXPECT_DOUBLE_EQ(config.handover.fow_margin_deg, 8.0);
     EXPECT_EQ(config.handover.exit_lost_frames, 30u);
     EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
     // 2026-12-24 安全门禁：测距时间窗、过期三维创新、无距离 hold、速度模式高度包线。
@@ -962,6 +963,12 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_TRUE(config.stereo_ranger.size_geometry_gate_enabled);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_min_target_extent_m, 0.10);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_max_target_extent_m, 2.0);
+    EXPECT_TRUE(config.stereo_ranger.low_texture_fallback_enabled);
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_uniqueness_ratio, 1.02);
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_lr_tol_px, 2.0);
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_max_iqr_px, 2.0);
+    EXPECT_FLOAT_EQ(config.compositor.visual_overlay_min_confidence, 0.40f);
+    EXPECT_EQ(config.compositor.visual_overlay_min_bbox_short_side_px, 10);
     EXPECT_TRUE(config.controller.velocity_altitude_guard_enabled);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 25.0);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_min_above_takeoff_m, 0.5);
@@ -987,6 +994,19 @@ TEST(ConfigTest, ControllerAndApproachFallBackToDefaultsWhenAbsent) {
     EXPECT_DOUBLE_EQ(config.controller.position_guide_vz_mps, 1.5);
     EXPECT_DOUBLE_EQ(config.approach.speed_law.standoff_m, 2.9);
     EXPECT_DOUBLE_EQ(config.approach.speed_law.ref_lead_s, 0.3);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, YoloDefaultsAlignWithByteWindowWhenSectionAbsent) {
+    // yolo 节缺席时默认值与新的一致性校验兼容：0.10 ≤ low_det_thresh(0.10)，
+    // 默认模型路径指向当前生产 v15 模型，不再回退已删除的 V8 文件。
+    json value = ReadSourceConfig();
+    value.erase("yolo");
+    const auto path = WriteTemporaryConfig(value, "drone_config_no_yolo.json");
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
+    EXPECT_EQ(config.yolo.model_path,
+              "/opt/drone/models/yolo26n-drone-v15-rk3588.rknn");
     std::filesystem::remove(path);
 }
 

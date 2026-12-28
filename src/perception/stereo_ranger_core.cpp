@@ -606,6 +606,15 @@ void StereoRangerConfig::Validate() const {
     require(fine_halfwidth >= 1, "fine_halfwidth", "必须 ≥1");
     require(uniqueness_ratio >= 1.0, "uniqueness_ratio", "必须 ≥1");
     require(lr_tol_px >= 0.0, "lr_tol_px", "不得为负");
+    require(std::isfinite(fallback_uniqueness_ratio) &&
+                fallback_uniqueness_ratio >= 1.0 &&
+                fallback_uniqueness_ratio <= uniqueness_ratio,
+            "fallback_uniqueness_ratio",
+            "必须为 [1, uniqueness_ratio] 内的有限数");
+    require(std::isfinite(fallback_lr_tol_px) && fallback_lr_tol_px >= 0.0,
+            "fallback_lr_tol_px", "必须为非负有限数");
+    require(std::isfinite(fallback_max_iqr_px) && fallback_max_iqr_px > 0.0,
+            "fallback_max_iqr_px", "必须为有限正数");
     require(census_win == 3 || census_win == 5 || census_win == 7, "census_win",
             "仅支持 3/5/7");
     require(max_points_per_target >= 1, "max_points_per_target", "必须 ≥1");
@@ -938,6 +947,12 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             ClampInt(static_cast<int>(std::ceil(max_y)) + 1, 0, view_h));
         rb.valid = rb.x1 - rb.x0 >= 2.0 && rb.y1 - rb.y0 >= 2.0;
         rect_boxes[i] = rb;
+        if (rb.valid) {
+            results[i].roi_width_px =
+                static_cast<int>(std::lround(rb.x1 - rb.x0));
+            results[i].roi_height_px =
+                static_cast<int>(std::lround(rb.y1 - rb.y0));
+        }
     }
 
     // ---- 2. 联合包围盒 → 行带 ----
@@ -1144,6 +1159,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
     }
     std::vector<double> disp(keypoints.size(), kNaN);
     std::vector<bool> point_valid(keypoints.size(), false);
+    // 唯一性比值/左右回搜结果需跨越匹配块供逐框诊断与低纹理回退使用。
+    std::vector<double> ratio(keypoints.size(), 0.0);
+    std::vector<double> lr_best_back(keypoints.size(), kNaN);
 
     if (n > 0) {
         // ---- 6. 稀疏 Census：aux 按关键点覆盖行/列区间计算，ref 按需延迟计算+帧戳缓存 ----
@@ -1299,7 +1317,6 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
 
         // ---- 8. 精搜索（仅算每点自身 ±halfwidth 的 2h+1 个候选）+ 亚像素 + 唯一性 ----
         const int fine_n = 2 * cfg.fine_halfwidth + 1;
-        std::vector<double> ratio(keypoints.size(), 0.0);
         std::vector<double> fc(static_cast<std::size_t>(fine_n));
         std::vector<double> fdisp(static_cast<std::size_t>(fine_n));
         for (int i = 0; i < n; ++i) {
@@ -1357,7 +1374,6 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
 
         // ---- 9. 左右一致性（回搜索 x_L = x_R + d，延迟按需计算 ref Census）----
         std::vector<bool> lr_ok(keypoints.size(), true);
-        std::vector<double> lr_best_back(keypoints.size(), kNaN);
         if (cfg.lr_tol_px > 0.0) {
             const int back_n = 2 * hr + 1;
             std::vector<std::uint64_t> back_win(static_cast<std::size_t>(k));
@@ -1488,18 +1504,53 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             effective_min_points =
                 ClampInt(scaled, kSmallBoxMinPointsFloor, cfg.min_points);
         }
-        std::vector<double> inside;
-        inside.reserve(keypoints.size());
-        for (std::size_t i = 0; i < keypoints.size(); ++i) {
-            if (!point_valid[i]) {
-                continue;
-            }
+        // 逐框统计落在腐蚀后 ROI 内的关键点与匹配点（诊断 + 低纹理回退判定）。
+        auto point_in_roi = [&](std::size_t i) {
             const double px = static_cast<double>(keypoints[i].first);
             const double py = static_cast<double>(keypoints[i].second);
-            if (px >= static_cast<double>(x1) && px < static_cast<double>(x2) &&
-                py >= static_cast<double>(y1c) &&
-                py < static_cast<double>(y2c)) {
+            return px >= static_cast<double>(x1) && px < static_cast<double>(x2) &&
+                   py >= static_cast<double>(y1c) &&
+                   py < static_cast<double>(y2c);
+        };
+        std::vector<double> inside;
+        inside.reserve(keypoints.size());
+        int keypoints_in_roi = 0;
+        for (std::size_t i = 0; i < keypoints.size(); ++i) {
+            if (!point_in_roi(i)) {
+                continue;
+            }
+            ++keypoints_in_roi;
+            if (point_valid[i]) {
                 inside.push_back(disp[i]);
+            }
+        }
+        out.keypoints_in_roi = keypoints_in_roi;
+        out.valid_points_in_roi = static_cast<int>(inside.size());
+        // 2026-12-28 实飞复盘：近距/运动模糊目标严格唯一性+LR 门限下有效点常不足 30，
+        // 导致清晰锁定期间整段无测距。严格点数不足时允许按更宽松门限回退一次，
+        // 但回退结果必须通过近端簇点数与 IQR 紧致度检查，避免宽松门限引入野值。
+        bool fallback_used = false;
+        if (static_cast<int>(inside.size()) < effective_min_points &&
+            cfg.low_texture_fallback_enabled) {
+            std::vector<double> loose;
+            loose.reserve(keypoints.size());
+            for (std::size_t i = 0; i < keypoints.size(); ++i) {
+                if (!point_in_roi(i) || !std::isfinite(disp[i]) ||
+                    ratio[i] < cfg.fallback_uniqueness_ratio) {
+                    continue;
+                }
+                if (cfg.lr_tol_px > 0.0 &&
+                    (!std::isfinite(lr_best_back[i]) ||
+                     std::abs(disp[i] - lr_best_back[i]) >
+                         cfg.fallback_lr_tol_px)) {
+                    continue;
+                }
+                loose.push_back(disp[i]);
+            }
+            if (static_cast<int>(loose.size()) >= effective_min_points) {
+                inside = std::move(loose);
+                fallback_used = true;
+                out.valid_points_in_roi = static_cast<int>(inside.size());
             }
         }
         if (static_cast<int>(inside.size()) < effective_min_points) {
@@ -1516,6 +1567,11 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             }
         }
         if (static_cast<int>(cluster.size()) < effective_min_points) {
+            if (fallback_used) {
+                // 回退结果必须形成紧致近端簇，不得退回全体混合背景。
+                out.reject_reason = StereoRejectReason::kInsufficientPoints;
+                continue;
+            }
             cluster = inside;  // 近端簇太小：目标可能充满 bbox，退回全体
         }
         const double d_med = MedianSorted(cluster);
@@ -1523,13 +1579,19 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             out.reject_reason = StereoRejectReason::kInvalidDisparity;
             continue;
         }
+        const double iqr = PercentileSorted(cluster, 75.0) -
+                           PercentileSorted(cluster, 25.0);
+        if (fallback_used && iqr > cfg.fallback_max_iqr_px) {
+            out.reject_reason = StereoRejectReason::kInsufficientPoints;
+            continue;
+        }
         const double z_raw = fxb / d_med;
         const double u = 0.5 * (static_cast<double>(x1) + static_cast<double>(x2));
         const double v = 0.5 * (static_cast<double>(y1c) + static_cast<double>(y2c));
         const double x_raw = (u - cx) * z_raw / fx;
         const double y_raw = (v - cy) * z_raw / fy;
-        const double iqr = PercentileSorted(cluster, 75.0) -
-                           PercentileSorted(cluster, 25.0);
+        out.raw_z_m = z_raw;
+        out.used_fallback = fallback_used;
 
         // 时序滤波：近邻中心关联（避免跨 40px 网格断链）→ 滑窗中值抗野值尖峰 → EMA 平滑；
         // 按时长/帧距过期清理，防跨架次或旧目标残影污染新目标。

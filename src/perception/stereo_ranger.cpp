@@ -138,6 +138,7 @@ struct StereoRanger::Impl {
         std::uint64_t reject_box_invalid_window = 0;
         std::uint64_t reject_invalid_disparity_window = 0;
         std::uint64_t reject_size_inconsistent_window = 0;
+        std::uint64_t fallback_used_window = 0;
 
     // ---- 帧缓冲 -------------------------------------------------------------
 
@@ -306,6 +307,25 @@ struct StereoRanger::Impl {
                     box.bbox_w, box.bbox_h, range.z_m, matrices.fx_rect_px,
                     config.size_gate_min_target_extent_m,
                     config.size_gate_max_target_extent_m);
+            // 逐帧诊断字段（valid=false 也填充，仅供 CSV/排障，不参与控制）。
+            msg.roi_width_px = static_cast<uint16_t>(
+                std::max(0, range.roi_width_px));
+            msg.roi_height_px = static_cast<uint16_t>(
+                std::max(0, range.roi_height_px));
+            msg.keypoints_in_roi = range.keypoints_in_roi;
+            msg.valid_points_in_roi = range.valid_points_in_roi;
+            msg.raw_z_m = static_cast<float>(range.raw_z_m);
+            msg.disparity_px = static_cast<float>(range.disparity_px);
+            msg.disparity_iqr_px = static_cast<float>(range.iqr_px);
+            msg.cluster_points = range.cluster_points;
+            msg.clipped = range.clipped;
+            uint8_t reject_code = static_cast<uint8_t>(range.reject_reason);
+            if (range.available && !geometry_consistent) {
+                reject_code =
+                    static_cast<uint8_t>(
+                        StereoRejectReason::kSizeDistanceInconsistent);
+            }
+            msg.stereo_reject_reason = reject_code;
             if (range.available && geometry_consistent) {
                 msg.forward_distance_m = static_cast<float>(range.z_m);
                 msg.slant_range_m = static_cast<float>(range.euclid_m);
@@ -316,6 +336,9 @@ struct StereoRanger::Impl {
                 msg.disparity_iqr_px = static_cast<float>(range.iqr_px);
                 msg.cluster_points = range.cluster_points;
                 msg.clipped = range.clipped;
+                if (range.used_fallback) {
+                    ++fallback_used_window;
+                }
                 msg.valid = true;
                 ++valid_published_count;
                 if (distance_sample_count == 0) {
@@ -511,6 +534,13 @@ struct StereoRanger::Impl {
                 static_cast<unsigned long long>(reject_size_inconsistent_window));
             reject_note = buf;
         }
+        if (fallback_used_window > 0) {
+            char buf[64];
+            std::snprintf(
+                buf, sizeof(buf), " 回退恢复=%llu",
+                static_cast<unsigned long long>(fallback_used_window));
+            reject_note += buf;
+        }
         if (distance_sample_count > 0) {
             SPDLOG_INFO("双目测距摘要: 帧={} 匹配帧={} 批次={} 发布={} 有效测距={} "
                         "有效占比={:.1f}% 距离 min/avg/max={:.3f}/{:.3f}/{:.3f}m "
@@ -533,6 +563,7 @@ struct StereoRanger::Impl {
         reject_box_invalid_window = 0;
         reject_invalid_disparity_window = 0;
         reject_size_inconsistent_window = 0;
+        fallback_used_window = 0;
         // 阶段耗时细分（滚动窗口 avg/p95，开发机基准与板上定位热点用）
         const StereoStageLatency stage = core.StageLatency();
         if (stage.remap.window_count > 0) {
@@ -653,9 +684,10 @@ bool StereoRanger::Start() {
     impl_->distance_sample_count = 0;
     impl_->reject_box_too_small_window = 0;
     impl_->reject_insufficient_points_window = 0;
-    impl_->reject_box_invalid_window = 0;
-    impl_->reject_invalid_disparity_window = 0;
-    impl_->reject_size_inconsistent_window = 0;
+        impl_->reject_box_invalid_window = 0;
+        impl_->reject_invalid_disparity_window = 0;
+        impl_->reject_size_inconsistent_window = 0;
+        impl_->fallback_used_window = 0;
     impl_->last_summary_ms = SteadyNowMs();
     // 摘要静默抑制基准：以当前累计计数为起点，首个窗口必打印（§19）
     impl_->summary_base_frames = impl_->core.ProcessedFrameCount();

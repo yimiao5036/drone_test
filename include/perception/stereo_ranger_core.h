@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -68,6 +69,14 @@ struct StereoRangerConfig {
     int census_win = 7;          ///< Census 窗口（3/5/7；7→48bit，uint64）
     int max_points_per_target = 80;  ///< 每目标最大关键点数
     int grid_cells = 4;          ///< 关键点网格分散（4→4×4 轮转取点）
+    // ---- 低纹理/运动模糊回退匹配（2026-12-28 实飞复盘）----
+    /// 严格匹配（uniqueness_ratio + lr_tol_px）在框内有效点不足 min_points 时，
+    /// 允许再按更宽松的唯一性/左右一致性门限尝试一次；回退结果仍须通过
+    /// 近端簇点数与 IQR 紧致度门限，不满足则照旧判 kInsufficientPoints。
+    bool low_texture_fallback_enabled = true;
+    double fallback_uniqueness_ratio = 1.02;  ///< 回退唯一性下限（必须 ≤ uniqueness_ratio）
+    double fallback_lr_tol_px = 2.0;          ///< 回退左右一致性容差（px）
+    double fallback_max_iqr_px = 2.0;         ///< 回退近端簇视差 IQR 上限（px，紧致度保护）
 
     // ---- 帧可用性 ----
     int warmup_frames = 15;              ///< 预热帧数（曝光/增益收敛），其间不匹配
@@ -163,11 +172,18 @@ struct StereoRangeResult {
     double euclid_m = 0.0;   ///< 直线距离（按平滑后 Z 重算）
     double x_m = 0.0;        ///< 基准相机系横向（右为正，按平滑后 Z 重算）
     double y_m = 0.0;        ///< 基准相机系纵向（下为正）
-    double disparity_px = 0.0;  ///< 近端簇中位视差（px，原始值）
-    double iqr_px = 0.0;        ///< 近端簇视差四分位距（置信度，越小越稳）
+    double disparity_px = std::numeric_limits<double>::quiet_NaN();  ///< 近端簇中位视差（px，原始值）
+    double iqr_px = std::numeric_limits<double>::quiet_NaN();        ///< 近端簇视差四分位距（置信度，越小越稳）
     int cluster_points = 0;     ///< 近端簇点数
     double center_x_rect = 0.0; ///< 腐蚀后框中心 x（校正图，供方位字段）
     double center_y_rect = 0.0;
+    // ---- 逐帧诊断字段（2026-12-28）：无论 available 与否均尽量填写 ----
+    int roi_width_px = 0;       ///< 校正域 ROI 宽（px，裁剪/映射后）
+    int roi_height_px = 0;      ///< 校正域 ROI 高（px）
+    int keypoints_in_roi = 0;   ///< 落在腐蚀后 ROI 内的关键点总数（含未通过匹配的）
+    int valid_points_in_roi = 0;  ///< 落在腐蚀后 ROI 内、通过当前匹配门限的点数
+    double raw_z_m = std::numeric_limits<double>::quiet_NaN();  ///< EMA/中值平滑前原始 Z（m）
+    bool used_fallback = false; ///< 是否通过低纹理回退匹配得到结果
 };
 
 /// 双目测距纯算法核心。线程不安全，由组件壳独占调用。

@@ -98,6 +98,9 @@ struct Px4RebootStepInput {
     /// 安全互锁：若等待重启期间飞控已解锁或离地，立即取消 246 重发并退出等待。
     bool px4_armed = false;
     bool px4_on_ground = true;
+    /// 落地状态是否已知（2026-12-28）：重启/遥测未就绪时 landed_state 与相对
+    /// 高度都可能不可用，此时"未知"不得当成"确认离地"触发安全互锁误报。
+    bool px4_ground_state_known = true;
 };
 
 /// PX4 246 重启等待单拍决策。

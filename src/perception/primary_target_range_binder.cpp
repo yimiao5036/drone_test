@@ -109,6 +109,18 @@ std::string JoinCsv(std::initializer_list<std::string> fields) {
     return line;
 }
 
+const char* RangeReasonName(uint8_t reason) {
+    switch (reason) {
+        case 0: return "none";
+        case 1: return "box_invalid";
+        case 2: return "box_too_small";
+        case 3: return "insufficient_points";
+        case 4: return "invalid_disparity";
+        case 5: return "size_distance_inconsistent";
+        default: return "unknown";
+    }
+}
+
 }  // namespace
 
 void PrimaryTargetRangeBinderConfig::Validate() const {
@@ -231,6 +243,24 @@ struct PrimaryTargetRangeBinder::Impl {
                 ? static_cast<std::int64_t>(sample.header.receive_time_ms)
                 : now_ms;
         const std::int64_t age_ms = std::max<std::int64_t>(0, now_ms - stamp);
+        const bool raw_z_finite = std::isfinite(sample.raw_z_m);
+        const std::string raw_z_text =
+            raw_z_finite ? fmt::format("{:.3f}", static_cast<double>(sample.raw_z_m))
+                         : "";
+        const std::string disp_text =
+            std::isfinite(sample.disparity_px)
+                ? fmt::format("{:.2f}",
+                              static_cast<double>(sample.disparity_px))
+                : "";
+        const std::string iqr_text =
+            std::isfinite(sample.disparity_iqr_px)
+                ? fmt::format("{:.2f}",
+                              static_cast<double>(sample.disparity_iqr_px))
+                : "";
+        const std::string geom_ok =
+            sample.stereo_reject_reason == 5
+                ? "0"
+                : (raw_z_finite ? "1" : "");
         debug_csv->info(
             "{}",
             JoinCsv(
@@ -245,7 +275,14 @@ struct PrimaryTargetRangeBinder::Impl {
                  fmt::format("{:.2f}", static_cast<double>(sample.bbox_h)), "",
                  fmt::format("{}", sample.frame_sequence),
                  sample.valid ? "1" : "0", dist_text,
-                 fmt::format("{}", age_ms), "raw_stereo"}));
+                 fmt::format("{}", age_ms), "raw_stereo",
+                 RangeReasonName(sample.stereo_reject_reason), raw_z_text,
+                 disp_text, iqr_text,
+                 fmt::format("{}", sample.cluster_points),
+                 fmt::format("{}", sample.roi_width_px),
+                 fmt::format("{}", sample.roi_height_px),
+                 fmt::format("{}", sample.keypoints_in_roi),
+                 fmt::format("{}", sample.valid_points_in_roi), geom_ok}));
     }
 
     void LogPrimaryStatus(const common::VisualTargetStatus& visual,
@@ -284,7 +321,8 @@ struct PrimaryTargetRangeBinder::Impl {
                      fmt::format("{:.2f}", bx), fmt::format("{:.2f}", by),
                      fmt::format("{:.2f}", bw),
                      fmt::format("{:.2f}", bh),
-                     raw ? "1" : "0", "", "", "", "", match}));
+                     raw ? "1" : "0", "", "", "", "", match,
+                     "", "", "", "", "", "", "", "", "", ""}));
     }
 
     void LogBound(const common::StereoTargetDistance& out,
@@ -325,7 +363,8 @@ struct PrimaryTargetRangeBinder::Impl {
                      visual.raw_match_valid ? "1" : "0",
                      fmt::format("{}", dist_frame),
                      out.valid ? "1" : "0", dist_text,
-                     fmt::format("{:.0f}", age), match}));
+                     fmt::format("{:.0f}", age), match,
+                     "", "", "", "", "", "", "", "", "", ""}));
     }
 
     void DrainVisual(std::int64_t now_ms) {

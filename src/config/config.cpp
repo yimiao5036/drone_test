@@ -798,7 +798,8 @@ void HandoverConfig::Validate() const {
     if (exit_lost_frames <= enter_s6_lock_frames)
         throw std::invalid_argument(
             "handover.exit_lost_frames 必须大于 enter_s6_lock_frames（迟滞）");
-    if (fow_margin_deg <= 0.0) throw std::invalid_argument("handover.fow_margin_deg 必须为正");
+    if (!std::isfinite(fow_margin_deg) || fow_margin_deg <= 0.0)
+        throw std::invalid_argument("handover.fow_margin_deg 必须为有限正数");
     if (innovation_gate_m <= 0.0) throw std::invalid_argument("handover.innovation_gate_m 必须为正");
     if (timeout.count() <= 0) throw std::invalid_argument("handover.timeout_ms 必须为正");
     if (distance_lost_ms.count() <= 0)
@@ -2240,6 +2241,16 @@ AppConfig LoadAppConfig(const std::string& path,
         ReadOptionalPositiveDouble(
             stereo_ranger, "size_gate_max_target_extent_m",
             config.stereo_ranger.size_gate_max_target_extent_m);
+    config.stereo_ranger.low_texture_fallback_enabled = stereo_ranger.value(
+        "low_texture_fallback_enabled",
+        config.stereo_ranger.low_texture_fallback_enabled);
+    config.stereo_ranger.fallback_uniqueness_ratio = stereo_ranger.value(
+        "fallback_uniqueness_ratio",
+        config.stereo_ranger.fallback_uniqueness_ratio);
+    config.stereo_ranger.fallback_lr_tol_px = stereo_ranger.value(
+        "fallback_lr_tol_px", config.stereo_ranger.fallback_lr_tol_px);
+    config.stereo_ranger.fallback_max_iqr_px = stereo_ranger.value(
+        "fallback_max_iqr_px", config.stereo_ranger.fallback_max_iqr_px);
     config.stereo_ranger.min_points = ReadOptionalPositiveInt(
         stereo_ranger, "min_points", config.stereo_ranger.min_points);
     config.stereo_ranger.near_pct =
@@ -2617,9 +2628,11 @@ AppConfig LoadAppConfig(const std::string& path,
 
     const json yolo = root.value("yolo", json::object());
     config.yolo.model_path = ResolveAssetPath(
-        yolo.value("model_path", std::string("models/V8_best-rk3588.rknn")),
+        yolo.value("model_path",
+                   std::string("models/yolo26n-drone-v15-rk3588.rknn")),
         executable_directory);
-    config.yolo.conf_threshold = yolo.value("conf_threshold", 0.25f);
+    // 默认与 BYTE 低分续命下限/适配层门限对齐（0.10），避免省略键时新校验失败。
+    config.yolo.conf_threshold = yolo.value("conf_threshold", 0.10f);
     config.yolo.nms_threshold = yolo.value("nms_threshold", 0.45f);
     config.yolo.input_queue_capacity =
         ReadOptionalPositiveSize(yolo, "input_queue_capacity", 2);
@@ -2654,6 +2667,27 @@ AppConfig LoadAppConfig(const std::string& path,
     config.compositor.draw_text = true;
     config.compositor.max_detection_frame_lag = static_cast<std::uint64_t>(
         ReadOptionalNonNegativeInt(yolo, "max_detection_frame_lag", 10));
+    const json compositor = root.value("compositor", json::object());
+    if (!compositor.is_object()) {
+        throw std::invalid_argument("compositor 必须是 JSON 对象");
+    }
+    config.compositor.visual_overlay_min_confidence = compositor.value(
+        "visual_overlay_min_confidence",
+        config.compositor.visual_overlay_min_confidence);
+    if (!std::isfinite(
+            static_cast<double>(config.compositor.visual_overlay_min_confidence)) ||
+        config.compositor.visual_overlay_min_confidence < 0.0f ||
+        config.compositor.visual_overlay_min_confidence > 1.0f) {
+        throw std::invalid_argument(
+            "compositor.visual_overlay_min_confidence 必须在 [0, 1]");
+    }
+    config.compositor.visual_overlay_min_bbox_short_side_px = compositor.value(
+        "visual_overlay_min_bbox_short_side_px",
+        config.compositor.visual_overlay_min_bbox_short_side_px);
+    if (config.compositor.visual_overlay_min_bbox_short_side_px < 0) {
+        throw std::invalid_argument(
+            "compositor.visual_overlay_min_bbox_short_side_px 不得为负（0=不限）");
+    }
     const auto class_names = yolo.find("class_names");
     if (class_names != yolo.end()) {
         if (!class_names->is_array() || class_names->empty()) {

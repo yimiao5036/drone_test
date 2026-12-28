@@ -196,11 +196,54 @@ TEST(StereoRangerTest, PublishesValidDistancePerBoxAfterSettle) {
     EXPECT_GE((*msg)->disparity_iqr_px, 0.f);
     EXPECT_GT((*msg)->cluster_points, 0);
     EXPECT_FALSE((*msg)->clipped);
+    // 2026-12-28：有效测距同时带逐帧诊断字段，供 vision_debug.csv 排障。
+    EXPECT_EQ((*msg)->stereo_reject_reason, 0);
+    EXPECT_GT((*msg)->roi_width_px, 0);
+    EXPECT_GT((*msg)->roi_height_px, 0);
+    EXPECT_GT((*msg)->keypoints_in_roi, 0);
+    EXPECT_GT((*msg)->valid_points_in_roi, 0);
+    EXPECT_GE((*msg)->keypoints_in_roi, (*msg)->valid_points_in_roi);
+    EXPECT_TRUE(std::isfinite((*msg)->raw_z_m));
 
     f.ranger.Stop();
     EXPECT_EQ(f.ranger.BatchCount(), 1u);
     EXPECT_GE(f.ranger.AvailableCount(), 1u);
     EXPECT_EQ(f.ranger.FrameMissCount(), 0u);
+}
+
+TEST(StereoRangerTest, GeometryRejectStillPublishesDiagnosticFields) {
+    // 几何一致性门拒绝时也必须带出原始 Z/视差/ROI/点数，并标记 reason=5，
+    // 这样 vision_debug.csv 能区分“点不足”与“几何矛盾”。
+    StereoRangerConfig cfg = TestConfig();
+    cfg.size_gate_min_target_extent_m = 10.0;
+    cfg.size_gate_max_target_extent_m = 20.0;
+    Fixture f(cfg);
+    auto out_sub = f.ranger.DistanceOutput().Subscribe(4);
+    ASSERT_TRUE(f.ranger.Start());
+
+    const auto ref = LoadBin("stereo_ref.bin");
+    const auto aux = LoadBin("stereo_aux.bin");
+    const std::int64_t ts = 2000;
+    const std::uint64_t left_seq =
+        f.PublishFrame(f.left_pool, f.left_topic, ref, ts);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts + 1);
+    common::DetectionResult box =
+        MakeBox(20, 20, kViewWidth - 15, kViewHeight - 5);
+    box.frame_sequence = left_seq;
+    (void)f.detection_topic.Emplace(box);
+
+    const auto msg = out_sub.WaitTakeFor(2s);
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_FALSE((*msg)->valid);
+    EXPECT_EQ((*msg)->stereo_reject_reason, 5);
+    EXPECT_TRUE(std::isfinite((*msg)->raw_z_m));
+    EXPECT_GT((*msg)->raw_z_m, 0.f);
+    EXPECT_TRUE(std::isfinite((*msg)->disparity_px));
+    EXPECT_GT((*msg)->disparity_px, 10.f);
+    EXPECT_GT((*msg)->roi_width_px, 0);
+    EXPECT_GT((*msg)->keypoints_in_roi, 0);
+    EXPECT_GE((*msg)->keypoints_in_roi, (*msg)->valid_points_in_roi);
+    f.ranger.Stop();
 }
 
 // ---------------------------------------------------------------------------

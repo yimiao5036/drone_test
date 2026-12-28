@@ -189,6 +189,16 @@ struct StereoTargetDistance {
     float disparity_iqr_px = std::numeric_limits<float>::quiet_NaN();
     int32_t cluster_points = 0;
     bool clipped = false;
+    /// 逐帧测距诊断（2026-12-28）：valid=false 时也填充，仅供诊断/CSV 使用，
+    /// 不得作为控制或交接依据。stereo_reject_reason 取值同 StereoRejectReason：
+    /// 0=kNone 1=kBoxInvalid 2=kBoxTooSmall 3=kInsufficientPoints
+    /// 4=kInvalidDisparity 5=kSizeDistanceInconsistent。
+    uint8_t stereo_reject_reason = 0;
+    uint16_t roi_width_px = 0;      ///< 校正域 ROI 宽（px）
+    uint16_t roi_height_px = 0;     ///< 校正域 ROI 高（px）
+    int32_t keypoints_in_roi = 0;   ///< 落在腐蚀后 ROI 内的关键点总数
+    int32_t valid_points_in_roi = 0;  ///< 通过当前匹配门限的 ROI 内点数
+    float raw_z_m = std::numeric_limits<float>::quiet_NaN();  ///< 平滑前原始距离（m）
 };
 
 /// 光流结果（光流估计 → 感知融合）。

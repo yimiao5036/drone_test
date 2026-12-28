@@ -150,7 +150,9 @@ struct ActuatorConfig {
 /// 交接缝配置（handover 配置节，阶段四控制接入）。
 /// 视觉锁定↔卡尔曼跟踪的状态切换迟滞：exit_lost_frames 必须大于 enter_s6_lock_frames。
 struct HandoverConfig {
-    uint32_t enter_s6_lock_frames = 10;  // S5→S6：LOCKED 连续帧数
+    /// S5→S6：连续"非预测（Coast）实测 LOCKED"帧数；中间出现一帧预测或非
+    /// LOCKED 都会打断连续计数，防止靠长时间预测框 + 单帧实测低质量交接。
+    uint32_t enter_s6_lock_frames = 10;
     /// S5→S6 交接置信度下限（必须为正且不超过 1）：视觉观测置信度低于该值
     /// 不允许进入 S6，也不满足 S6 保持判据；与 target_estimator.visual.min_confidence
     /// 对齐（加载期校验不得低于估计器门限），避免 S6 接受估计器已拒绝的观测。
@@ -173,7 +175,9 @@ struct HandoverConfig {
     /// S6 交接验证期允许连续不满足进入判据的宽限：单帧测距/视觉抖动不立刻
     /// 撤销交接；持续超过该宽限才回退 S5（S6 超时仍为最终上限）。
     std::chrono::milliseconds s6_revoke_grace{300};
-    double fow_margin_deg = 5.0;        // 视线角视场余量
+    /// 视线角视场余量（度）：S5→S6 入口与 S6 保持共用，取比运动安全门限更
+    /// 保守的中心余量，避免目标贴边时一抖即失交（2026-12-28 实飞复盘收紧到 8°）。
+    double fow_margin_deg = 8.0;
     double innovation_gate_m = 3.0;     // 视觉观测与卡尔曼预测创新门限（米）
     std::chrono::milliseconds timeout{3000};  // S6 驻留超时
     uint32_t exit_lost_frames = 30;     // S7 退出：LOST 连续帧数（必须 > enter_s6_lock_frames）

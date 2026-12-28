@@ -50,16 +50,24 @@ inline constexpr char kVisualTelemetryCsvHeader[] =
 /// 文件后缀 `_vision_debug.csv`；记录全部原始候选测距、主目标状态与绑定结果。
 inline constexpr char kVisualDebugCsvLoggerName[] = "drone_visual_debug_csv";
 
-/// 视觉-测距关联诊断 CSV 表头（18 列）。
+/// 视觉-测距关联诊断 CSV 表头（28 列，2026-12-28 追加 10 列测距诊断）。
 /// t_ms：原始样本用接收时刻，主目标状态用状态新鲜度时间，绑定结果用决策时刻。
 /// source：raw_range=双目对原始候选框的测距；primary_status=视觉主目标状态
 /// （raw_valid=1 时 bbox 为主目标实测原始框，否则为平滑/预测框）；
 /// bound_select=绑定器发布的主目标距离选择（match 给出 matched_valid/
 /// matched_invalid/wait_timeout/predicted_reuse/predicted_expired/no_primary）。
+/// 追加列（raw_range 行填写，其余行留空）：range_reason=
+/// none/box_invalid/box_too_small/insufficient_points/invalid_disparity/
+/// size_distance_inconsistent；range_z_raw_m=平滑前原始 Z；range_disp_px=近端簇
+/// 视差；range_iqr_px=视差 IQR；range_points=近端簇点数；range_roi_w/h=校正域
+/// ROI 宽高；range_kp_total=ROI 内关键点总数；range_kp_valid=通过匹配门限点数；
+/// range_geom_ok=1 通过几何一致性门 / 0 被几何门拒绝 / 空=无原始 Z 可判定。
 inline constexpr char kVisualDebugCsvHeader[] =
     "t_ms,source,frame_seq,obs_frame_seq,state,track_id,is_predicted,conf,"
     "bbox_x,bbox_y,bbox_w,bbox_h,raw_valid,dist_frame_seq,dist_valid,dist_m,"
-    "dist_age_ms,match";
+    "dist_age_ms,match,range_reason,range_z_raw_m,range_disp_px,range_iqr_px,"
+    "range_points,range_roi_w,range_roi_h,range_kp_total,range_kp_valid,"
+    "range_geom_ok";
 
 /// 初始化与主日志同编号/同前缀的视觉遥测异步 CSV 文件（<编号>_<时间>_visual.csv）。
 /// 复用 spdlog 全局异步线程池，仅写入纯 CSV 行（无时间/级别前缀），热路径零阻塞。

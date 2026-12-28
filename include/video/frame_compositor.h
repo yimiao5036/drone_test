@@ -48,6 +48,13 @@ struct CompositorConfig {
     /// 绑定主目标距离标签独立时效（毫秒）：超过后即使帧序号仍相同，也按 D-- 展示，
     /// 不让停更的旧有效距离在画面上继续显示成绿色已绑定。默认与 distance_stale=500ms 对齐。
     std::uint64_t bound_distance_stale_ms = 500;
+    /// 图传主目标框最低显示置信度（2026-12-28）：低于该值的 LOCKED/ACQUIRING
+    /// 状态仍保留给任务观测，但不在画面上画“锁定框”，避免 BYTE 低分续命框
+    /// 被操作员误认为稳定跟踪；默认与交接置信度门限（0.40）对齐。
+    float visual_overlay_min_confidence = 0.40f;
+    /// 图传主目标框最小短边（像素，0=不限）：过滤极小的背景/天空误锁框
+    /// （如实飞 14×8px 框）；默认 10px，不改变 10×10px 以上正常显示。
+    int visual_overlay_min_bbox_short_side_px = 10;
     bool collect_detailed_latency = true;  ///< 中间阶段延迟统计；false=只留ingress→标注输出链（探针首尾模式）
 };
 

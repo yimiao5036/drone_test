@@ -1391,11 +1391,15 @@ private:
             input.px4_armed = flight.armed;
             if (flight.landed_state_valid) {
                 input.px4_on_ground = flight.landed;
+                input.px4_ground_state_known = true;
             } else if (const auto agl = RelativeAltitudeAgl(flight);
                        agl.has_value()) {
                 input.px4_on_ground = *agl <= kManualCommandResetGroundAltM;
+                input.px4_ground_state_known = true;
             } else {
                 input.px4_on_ground = false;
+                // 落地状态与相对高度均不可用：只能是"未知"，不得当"确认离地"。
+                input.px4_ground_state_known = false;
             }
         }
         input.command_sender = command_sender_;

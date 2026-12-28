@@ -485,6 +485,102 @@ TEST(VisualHandoverCoordinatorTest, S6LowConfidenceUsesGraceThenFallsBack) {
               HandoverStepAction::kFallbackToGpsApproach);
 }
 
+TEST(VisualHandoverCoordinatorTest, PredictedFramesBreakMeasuredLockStreak) {
+    ScopedLogMute mute;
+    VisualHandoverCoordinator coord(MakeConfig());
+    auto feed_real = [&](uint64_t seq, uint64_t t) {
+        coord.OnVisualStatus(MakeVisual(common::VisualTargetState::kLocked, seq,
+                                        t, 1));
+        coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
+    };
+    feed_real(1, 1030);
+    feed_real(2, 1060);
+    // 预测（Coast）帧不计数且打断连续实测链；即使前一帧刚实测锁定也不行。
+    auto coast = MakeVisual(common::VisualTargetState::kLocked, 2, 1090, 1);
+    coast.is_predicted = true;
+    coord.OnVisualStatus(coast);
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 0U);
+    EXPECT_FALSE(coord.StepHandover(
+                      {common::MissionState::kGpsApproach, true, 1.0, 1095})
+                      .action == HandoverStepAction::kEnterVisualHandover);
+
+    // 预测后重新攒连续实测：2 帧（<3）仍不得进入 S6，测距窗口本身已满足。
+    feed_real(3, 1120);
+    feed_real(4, 1150);
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 2U);
+    ASSERT_TRUE(coord.RangeWindowSatisfied(1155));
+    EXPECT_EQ(coord.StepHandover(
+                      {common::MissionState::kGpsApproach, true, 1.0, 1155})
+                  .action,
+              HandoverStepAction::kStay);
+
+    // 第 3 帧连续实测后才满足 enter_s6_lock_frames=3。
+    feed_real(5, 1180);
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 3U);
+    EXPECT_EQ(coord.StepHandover(
+                      {common::MissionState::kGpsApproach, true, 1.0, 1185})
+                  .action,
+              HandoverStepAction::kEnterVisualHandover);
+}
+
+TEST(VisualHandoverCoordinatorTest, S6PredictedFrameThenMeasuredStillVerifies) {
+    ScopedLogMute mute;
+    VisualHandoverCoordinator coord(MakeConfig());
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        const uint64_t t = 1000 + seq * 30;
+        coord.OnVisualStatus(
+            MakeVisual(common::VisualTargetState::kLocked, seq, t, 1));
+        coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
+    }
+    ASSERT_EQ(coord.StepHandover(
+                      {common::MissionState::kGpsApproach, true, 1.0, 1095})
+                  .action,
+              HandoverStepAction::kEnterVisualHandover);
+
+    // S6 验证期内一帧 Coast：保持判据不接受预测帧，宽限内留在 S6。
+    auto coast = MakeVisual(common::VisualTargetState::kLocked, 3, 1125, 1);
+    coast.is_predicted = true;
+    coord.OnVisualStatus(coast);
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 0U);
+    EXPECT_EQ(coord.StepHandover(
+                      {common::MissionState::kVisualHandover, true, 1.0, 1130})
+                  .action,
+              HandoverStepAction::kStay);
+
+    // 下一帧恢复实测锁定：预测帧没有破坏同一轨道的交接验证，允许进入 S7。
+    coord.OnVisualStatus(
+        MakeVisual(common::VisualTargetState::kLocked, 4, 1160, 1));
+    coord.OnStereoDistance(MakeDist(5.9f, true, 1161, 1));
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 1U);
+    EXPECT_EQ(coord.StepHandover(
+                      {common::MissionState::kVisualHandover, true, 1.0, 1165})
+                  .action,
+              HandoverStepAction::kEnterVisualTracking);
+}
+
+TEST(VisualHandoverCoordinatorTest, StricterFovMarginRejectsEdgeTarget) {
+    HandoverInputs in;
+    in.visual.state = common::VisualTargetState::kLocked;
+    in.visual.confidence = 0.9f;
+    in.distance_valid = true;
+    in.distance_fresh = true;
+    in.innovation_distance_m = 1.0;
+    in.fow_half_left_deg = 30.0;
+    in.fow_half_right_deg = 30.0;
+    in.fow_half_up_deg = 20.0;
+    in.fow_half_down_deg = 20.0;
+    in.los_azimuth_deg = -24.0;  // 距左边界 6°：旧 5° 余量放行，新 8° 余量拒绝
+    config::HandoverConfig old_cfg;
+    old_cfg.fow_margin_deg = 5.0;
+    EXPECT_TRUE(HandoverEntryConditionsMet(in, old_cfg));
+    config::HandoverConfig new_cfg;
+    EXPECT_DOUBLE_EQ(new_cfg.fow_margin_deg, 8.0);
+    EXPECT_FALSE(HandoverEntryConditionsMet(in, new_cfg));
+    // 居中目标仍放行。
+    in.los_azimuth_deg = -10.0;
+    EXPECT_TRUE(HandoverEntryConditionsMet(in, new_cfg));
+}
+
 // S7：健康窗口内单帧抖动平滑桥接；连续丢失超过微桥接窗或窗口跌破后，
 // 立即冻结高度/前向、保留航向；恢复控高必须重新攒足一致窗口，单帧有效值不得解锁爬升。
 TEST(VisualHandoverCoordinatorTest, S7WithoutTrustedRangeHoldsAltitudeAndRequiresRefill) {

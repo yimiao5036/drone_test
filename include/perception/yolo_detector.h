@@ -74,7 +74,7 @@ public:
 /// YOLO 检测器配置。
 struct YoloDetectorConfig {
     std::string model_path;               ///< RKNN 模型文件路径；空 = 必须注入后端
-    float conf_threshold = 0.25f;         ///< 检测置信度阈值 [0,1]
+    float conf_threshold = 0.10f;         ///< 检测置信度阈值 [0,1]，默认与 BYTE 低分续命下限对齐
     float nms_threshold = 0.45f;          ///< NMS IoU 阈值 [0,1]
     std::size_t input_queue_capacity = 2; ///< 解码帧订阅队列容量（丢最旧）
     std::string npu_core_mode = "all";   ///< auto/core0/core01/core012/all

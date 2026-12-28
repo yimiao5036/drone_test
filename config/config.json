@@ -59,6 +59,11 @@
             "drone"
         ]
     },
+    "compositor": {
+        "_comment": "图传主目标框质量门（2026-12-28）：低于 visual_overlay_min_confidence=0.40 或框短边 <10px 的 LOCKED/ACQUIRING 状态仍保留给任务观测，但不在画面上画成锁定框，避免 BYTE 低分续命/天空小框误导操作员。",
+        "visual_overlay_min_confidence": 0.40,
+        "visual_overlay_min_bbox_short_side_px": 10
+    },
     "visual_monitor": {
         "_comment": "OC-SORT 追踪门限：det_thresh=0.35 为高置信度建轨/主关联门限，low_det_thresh=0.10 为 BYTE 低分续命下限（[0.10, 0.35) 仅续命已有轨迹、不新建轨迹）；adapter.conf_threshold 不得高于 low_det_thresh，yolo.conf_threshold 不得高于 low_det_thresh；其余 OC-SORT/Lock 超参走 C++ 默认值。",
         "ocsort": {
@@ -70,7 +75,7 @@
         }
     },
     "stereo_ranger": {
-        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。max_boxes_per_frame=2 按置信度优先限制每帧最多测 Top-2 框，兼顾 BYTE 低分续命测距与双目算力。",
+        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。max_boxes_per_frame=2 按置信度优先限制每帧最多测 Top-2 框，兼顾 BYTE 低分续命测距与双目算力。low_texture_fallback_enabled=true 时严格匹配点不足按更宽松唯一性/LR 门限回退一次，但须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
         "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
         "max_roi_width": 240,
         "max_roi_height": 240,
@@ -78,7 +83,11 @@
         "max_boxes_per_frame": 2,
         "size_geometry_gate_enabled": true,
         "size_gate_min_target_extent_m": 0.10,
-        "size_gate_max_target_extent_m": 2.0
+        "size_gate_max_target_extent_m": 2.0,
+        "low_texture_fallback_enabled": true,
+        "fallback_uniqueness_ratio": 1.02,
+        "fallback_lr_tol_px": 2.0,
+        "fallback_max_iqr_px": 2.0
     },
     "target_estimator": {
         "visual": {
@@ -116,9 +125,10 @@
         "max_range_m": 8.0
     },
     "handover": {
-        "_comment": "S5 接近保持距离 standoff = arrival_radius_m - 0.1 = 2.0m，与 S7 d_exp_m=2.0m 对齐，避免交接瞬间倒飞。enter_s6_min_confidence=0.40 为 S5→S6 入口与 S6 保持共用的置信度门限，不得低于 target_estimator.visual.min_confidence（当前 0.40）；det_thresh=0.35 只管 OC-SORT 新建轨迹/主关联，不是交接门限。",
+        "_comment": "S5 接近保持距离 standoff = arrival_radius_m - 0.1 = 2.0m，与 S7 d_exp_m=2.0m 对齐，避免交接瞬间倒飞。enter_s6_min_confidence=0.40 为 S5→S6 入口与 S6 保持共用的置信度门限，不得低于 target_estimator.visual.min_confidence（当前 0.40）；enter_s6_lock_frames（C++ 默认 10）只统计连续非预测实测 LOCKED 帧，预测帧会打断连续计数；fow_margin_deg=8.0 为交接视场居中余量（比 5° 普通余量更保守）；det_thresh=0.35 只管 OC-SORT 新建轨迹/主关联，不是交接门限。",
         "arrival_radius_m": 2.1,
         "enter_s6_min_confidence": 0.40,
+        "fow_margin_deg": 8.0,
         "enter_s6_range_window_frames": 8,
         "enter_s6_range_min_valid_frames": 5,
         "s6_revoke_grace_ms": 300
