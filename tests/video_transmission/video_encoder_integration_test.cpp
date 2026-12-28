@@ -166,5 +166,42 @@ TEST_F(VideoEncoderIntegrationTest, DetailedLatencyDisabledSkipsFrameStats) {
     std::remove(OutputPath().c_str());
 }
 
+// Start 部分失败（输出路径不可打开）必须回滚已创建的 FFmpeg 编码器/封装/AVIO；
+// 再次 Start 仍安全失败且不覆盖泄漏上下文，析构回收全部资源（ASan/LSan 验证）。
+TEST_F(VideoEncoderIntegrationTest, FailedStartReleasesResourcesAndRetryIsSafe) {
+    // 父目录不存在 → avformat 分配与编码器打开成功，但 avio_open 失败。
+    const std::string missing_dir =
+        "/tmp/drone_encoder_missing_" + std::to_string(::getpid());
+    (void)std::remove(missing_dir.c_str());  // 清理可能残留的同名空目录
+    const std::string bad_path = missing_dir + "/output.ts";
+
+    EncoderBackendConfig config;
+    config.url = bad_path;
+    config.output_url = bad_path;
+    config.output_format = "mpegts";
+    config.codec = "h264";
+    config.width = 128;
+    config.height = 128;
+    config.fps = 25;
+    config.prefer_hardware = false;  // 开发机：软编码
+    config.gop = 25;
+
+    auto backend = CreateVideoEncoderBackend(config);
+    ASSERT_NE(backend, nullptr);
+    EXPECT_FALSE(backend->Start());
+    EXPECT_FALSE(backend->IsRunning());
+    const std::uint64_t errors_after_first = backend->ErrorCount();
+    EXPECT_GE(errors_after_first, 1u);
+
+    // 部分失败后再次 Start：必须先回到干净状态，不允许旧上下文被直接覆盖泄漏。
+    EXPECT_FALSE(backend->Start());
+    EXPECT_FALSE(backend->IsRunning());
+    EXPECT_GT(backend->ErrorCount(), errors_after_first);
+
+    // 析构（未显式 Stop）也必须释放 start 阶段已分配的全部 FFmpeg 资源。
+    backend.reset();
+    EXPECT_EQ(std::remove(bad_path.c_str()), -1) << "失败的 Start 不应创建输出文件";
+}
+
 }  // namespace
 }  // namespace drone::video_transmission

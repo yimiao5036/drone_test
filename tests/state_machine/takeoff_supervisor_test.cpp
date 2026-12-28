@@ -151,6 +151,93 @@ TEST(TakeoffSupervisorTest, ArmRejectedReturnsPreflightFailedAndDisarmOnce) {
     EXPECT_EQ(disarm_count, 1);
 }
 
+// 回归（2026-12-28）：S4 爬升中局部位置失效时，ComputeClimbIntent 不得把
+// climbing 误判为 false 而直接跳到 goal_z；应继续使用 z_cmd_ 斜坡目标与向上
+// 前馈，StepClimb 斜坡照常推进；位置恢复有效后不产生回拉阶跃，只有位置
+// 有效且进入/越过 handover 带后才回落到 goal_z。
+TEST(TakeoffSupervisorTest, LocalPositionLossKeepsClimbRampTarget) {
+    ScopedLogMute mute;
+    FakeCommandSender sender;
+    TakeoffSupervisor sup(MakeTakeoffConfig());
+    sup.BeginClimb(1000, 0.f);
+
+    TakeoffStepInput in;
+    in.origin_x = 0.f;
+    in.origin_y = 0.f;
+    in.origin_z = 0.f;
+    in.state_entered_ms = 1000;
+    in.command_sender = &sender;
+
+    // 以 0.5s 节拍正常爬升到 z_cmd_=-1.0m（目标高度 -5.0m，仍在爬升段）。
+    auto f = MakeFlight(6, 0, true, false, 0.f);
+    in.flight = &f;
+    in.now_ms = 1000;
+    EXPECT_EQ(sup.StepClimb(in).outcome, TakeoffOutcome::kContinue);
+    f.local_z_m = -0.5f;
+    in.now_ms = 1500;
+    EXPECT_EQ(sup.StepClimb(in).outcome, TakeoffOutcome::kContinue);
+    f.local_z_m = -1.0f;
+    in.now_ms = 2000;
+    EXPECT_EQ(sup.StepClimb(in).outcome, TakeoffOutcome::kContinue);
+    ASSERT_FLOAT_EQ(sup.ClimbZCmd(), -1.0f);
+    const auto mid_cmd = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(mid_cmd.target_z, -1.0f);
+    EXPECT_FLOAT_EQ(mid_cmd.vz_feedforward, -1.0f);  // NED 负=向上
+
+    // 1) 局部位置失效：目标保持 z_cmd_ 而非跳到 goal_z(-5m)；前馈仍向上。
+    f.local_position_valid = false;
+    const auto lost_cmd = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(lost_cmd.target_z, -1.0f)
+        << "位置失效期间不得把 target_z 跳到 goal_z";
+    EXPECT_FLOAT_EQ(lost_cmd.vz_feedforward, -1.0f)
+        << "位置失效期间应保持向上爬升前馈（NED 负）";
+    EXPECT_NE(lost_cmd.target_z, -5.0f);
+
+    // 2) StepClimb 斜坡照常推进，失效期间目标继续跟随 z_cmd_。
+    in.now_ms = 2500;
+    EXPECT_EQ(sup.StepClimb(in).outcome, TakeoffOutcome::kContinue);
+    EXPECT_FLOAT_EQ(sup.ClimbZCmd(), -1.5f);
+    const auto lost_cmd2 = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(lost_cmd2.target_z, -1.5f);
+    EXPECT_FLOAT_EQ(lost_cmd2.vz_feedforward, -1.0f);
+
+    // 3) 位置恢复有效且仍在爬升段：目标 = 当前 z_cmd_，不出现跳向 goal 的回拉阶跃。
+    f.local_position_valid = true;
+    f.local_z_m = -1.5f;
+    in.now_ms = 3000;
+    EXPECT_EQ(sup.StepClimb(in).outcome, TakeoffOutcome::kContinue);
+    EXPECT_FLOAT_EQ(sup.ClimbZCmd(), -2.0f);
+    const auto recovered_cmd = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(recovered_cmd.target_z, sup.ClimbZCmd());
+    EXPECT_NEAR(recovered_cmd.target_z, -2.0f, 1e-5f);
+    EXPECT_FLOAT_EQ(recovered_cmd.vz_feedforward, -1.0f);
+
+    // 4) 位置有效但尚未进入 handover 带（goal+0.3=-4.7m，z=-4.6m）→ 仍爬升。
+    f.local_z_m = -4.6f;
+    const auto above_band = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(above_band.target_z, sup.ClimbZCmd());
+    EXPECT_FLOAT_EQ(above_band.vz_feedforward, -1.0f);
+
+    // 5) 位置有效且已到/越过 handover 带（z=-4.8m <= -4.7m）→ 回落 goal_z、撤前馈。
+    f.local_z_m = -4.8f;
+    const auto band_cmd = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(band_cmd.target_z, -5.0f);
+    EXPECT_FLOAT_EQ(band_cmd.vz_feedforward, 0.f);
+
+    // 6) 位置持续失效直至斜坡自身走完到 goal_z：目标保持 goal_z，且必须
+    // 撤除向上前馈，不能在无法确认到达高度时持续顶高。
+    f.local_position_valid = false;
+    for (uint64_t now = 3500; now <= 6000; now += 500) {
+        in.now_ms = now;
+        EXPECT_EQ(sup.StepClimb(in).outcome, TakeoffOutcome::kContinue);
+    }
+    ASSERT_FLOAT_EQ(sup.ClimbZCmd(), -5.0f);
+    const auto ramp_done_cmd = sup.ComputeClimbIntent(f, 0.f);
+    EXPECT_FLOAT_EQ(ramp_done_cmd.target_z, -5.0f);
+    EXPECT_FLOAT_EQ(ramp_done_cmd.vz_feedforward, 0.f)
+        << "斜坡已到 goal_z 后不得因位置无效而保留向上前馈";
+}
+
 struct TakeoffAction {
     bool in_climb = false;
     bool offboard = true;

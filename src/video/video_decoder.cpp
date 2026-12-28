@@ -175,6 +175,7 @@ struct VideoDecoder::Impl {
     std::thread thread;
 
     common::Topic<common::EncodedFrame>::Subscription input_sub;
+    common::Topic<common::EncodedFrame>* input_topic = nullptr;  // Stop 后据此重新订阅
     common::Topic<FrameHandle> frame_output;
 
     // FFmpeg 解码上下文
@@ -185,12 +186,16 @@ struct VideoDecoder::Impl {
     const char* hw_device_type_name = "";  // 硬解设备类型名（rkmpp/drm），供日志
     bool decoder_creation_failed = false;  // 创建失败后不再重试（避免刷屏）
     SwsContext* sws_ctx = nullptr;
-    int sws_src_format = -1;  // 当前 sws 上下文对应的源格式（缓存）
+    int sws_src_format = -1;  // 当前 sws 上下文对应的源格式/宽高（缓存键）
+    int sws_src_width = 0;
+    int sws_src_height = 0;
     AVFrame* decoded_frame = nullptr;
     AVFrame* sw_frame = nullptr;  // 硬解转存帧（NV12）
 
-    // 帧内存池（懒创建）
+    // 帧内存池（懒创建；分辨率变化时重建，旧池由在途 FrameHandle 保活）
     std::shared_ptr<VideoFramePool> pool;
+    std::uint32_t pool_width = 0;   // 当前帧池对应的解码分辨率
+    std::uint32_t pool_height = 0;
     std::unique_ptr<IDrmNv12Transfer> drm_nv12_transfer = CreateDrmNv12Transfer();
 
     // 状态计数
@@ -224,7 +229,8 @@ struct VideoDecoder::Impl {
 
     /// 创建帧内存池（按解码分辨率）。
     /// @throw std::invalid_argument / std::bad_alloc 池参数非法或内存不足
-    // 池创建后在整个解码会话中复用，避免每帧申请大块 NV12 缓冲。
+    // 同分辨率解码期间复用池，避免每帧申请大块 NV12 缓冲；输入分辨率变化时由
+    // EnsurePool 重建，旧池由在途 FrameHandle 持有的 shared_ptr 保活。
     void CreatePool(int width, int height) {
         VideoFrameInfo frame_template;
         frame_template.width = static_cast<std::uint32_t>(width);
@@ -233,7 +239,12 @@ struct VideoDecoder::Impl {
             AlignUp(frame_template.width, config.stride_alignment);
         frame_template.ver_stride = frame_template.height;
         frame_template.format = PixelFormat::kYuv420SpNv12;
-        pool = std::make_shared<VideoFramePool>(config.pool_capacity, frame_template);
+        // 先建新池再替换，创建失败时保留旧池不被破坏。
+        auto new_pool =
+            std::make_shared<VideoFramePool>(config.pool_capacity, frame_template);
+        pool = std::move(new_pool);
+        pool_width = frame_template.width;
+        pool_height = frame_template.height;
         SPDLOG_INFO("解码帧内存池创建: 容量={} 分辨率={}x{} 水平stride={} 槽位={}B",
                     config.pool_capacity, frame_template.width,
                     frame_template.height, frame_template.hor_stride,
@@ -241,7 +252,13 @@ struct VideoDecoder::Impl {
     }
 
     bool EnsurePool(int width, int height) {
-        if (pool != nullptr) {
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        // 仅当池尺寸与当前解码帧一致才复用；尺寸变化必须重建并切换目标 stride。
+        if (pool != nullptr &&
+            pool_width == static_cast<std::uint32_t>(width) &&
+            pool_height == static_cast<std::uint32_t>(height)) {
             return true;
         }
         try {
@@ -408,8 +425,10 @@ struct VideoDecoder::Impl {
         if (sws_ctx != nullptr) {
             sws_freeContext(sws_ctx);
             sws_ctx = nullptr;
-            sws_src_format = -1;
         }
+        sws_src_format = -1;
+        sws_src_width = 0;
+        sws_src_height = 0;
         if (decoded_frame != nullptr) {
             av_frame_free(&decoded_frame);
             decoded_frame = nullptr;
@@ -434,6 +453,11 @@ struct VideoDecoder::Impl {
     void CleanupDecoder() {
         CleanupCodec();
         pool.reset();
+        pool_width = 0;
+        pool_height = 0;
+        // 会话结束清理创建失败/连续失败计数；硬件禁用策略与配置语义保持不变。
+        decoder_creation_failed = false;
+        consecutive_hw_failures = 0;
     }
 
     /// 解码线程主循环。
@@ -449,6 +473,11 @@ struct VideoDecoder::Impl {
         while (!stop_requested.load()) {
             auto message = input_sub.WaitTakeFor(std::chrono::milliseconds(100));
             if (!message) {
+                // Stop 关闭订阅后循环顶会退出；若尚未请求停止但订阅已关闭/未建立，
+                // WaitTakeFor 会立即返回，短暂让出 CPU 避免空转忙等。
+                if (!input_sub.IsOpen() && !stop_requested.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 continue;  // 超时或主题关闭；循环顶检查停止标志
             }
             const auto& frame = **message;
@@ -924,10 +953,17 @@ struct VideoDecoder::Impl {
                                           static_cast<size_t>(dst_stride) * height};
             int dst_linesize[2] = {dst_stride, dst_stride};
 
-            if (sws_ctx == nullptr || sws_src_format != frame->format) {
+            // sws 上下文按源格式 + 宽高缓存：任一项变化都必须重建，避免按旧尺寸
+            // 转换导致新帧内容缺失/布局错乱。
+            if (sws_ctx == nullptr || sws_src_format != frame->format ||
+                sws_src_width != width || sws_src_height != height) {
                 if (sws_ctx != nullptr) {
                     sws_freeContext(sws_ctx);
+                    sws_ctx = nullptr;
                 }
+                sws_src_format = -1;
+                sws_src_width = 0;
+                sws_src_height = 0;
                 // 现代创建路径（sws_alloc_context + av_opt + sws_init_context）：
                 // FFmpeg 8 libswscale 9 下旧式 sws_getContext 有弃用风险，
                 // 该写法 5.1+ 引入，6.1/8.1 双版本通用
@@ -946,7 +982,6 @@ struct VideoDecoder::Impl {
                         sws_ctx = nullptr;
                     }
                 }
-                sws_src_format = frame->format;
                 if (sws_ctx == nullptr) {
                     ++error_count;
                     if (ShouldLogThrottled(error_count)) {
@@ -955,6 +990,9 @@ struct VideoDecoder::Impl {
                     }
                     return;
                 }
+                sws_src_format = frame->format;
+                sws_src_width = width;
+                sws_src_height = height;
             }
 
             sws_scale(sws_ctx, frame->data, frame->linesize, 0, height,
@@ -980,6 +1018,9 @@ struct VideoDecoder::Impl {
         stop_requested = true;
         input_sub.Reset();  // 唤醒 WaitTakeFor 中的等待
         thread.join();
+        // join 后清理会话资源（解码器/sws/帧缓冲/内存池），再次 Start 可干净重建；
+        // 已发布的在途 FrameHandle 通过 shared_ptr 保活旧池，不受清理影响。
+        CleanupDecoder();
     }
 };
 
@@ -1017,6 +1058,10 @@ bool VideoDecoder::Start() {
             return false;
         }
     }
+    // Stop 会 Reset 输入订阅；重启时若已关闭则重新订阅同一主题（已打开则不重复）。
+    if (!impl_->input_sub.IsOpen() && impl_->input_topic != nullptr) {
+        impl_->input_sub = impl_->input_topic->Subscribe(8);
+    }
     impl_->thread = std::thread(&Impl::DecodeLoop, impl_.get());
     SPDLOG_INFO("视频解码器启动");
     return true;
@@ -1032,6 +1077,7 @@ bool VideoDecoder::IsRunning() const {
 }
 
 void VideoDecoder::SetInput(common::Topic<common::EncodedFrame>& input) {
+    impl_->input_topic = &input;  // 保存主题指针，供 Stop 后 Start 重新订阅
     // 队列容量 8：码流块小、频率 25fps，适度缓冲抗抖动；解码落后由
     // kDropOldest 策略保证只处理最新
     impl_->input_sub = input.Subscribe(8);

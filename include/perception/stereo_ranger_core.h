@@ -77,6 +77,10 @@ struct StereoRangerConfig {
     int max_roi_width = 0;   ///< 测距 ROI 最大宽（px，原始左图坐标，超出居中裁剪）；0=不限
     int max_roi_height = 0;  ///< 测距 ROI 最大高（px，原始左图坐标，超出居中裁剪）；0=不限
     int min_roi_size = 0;    ///< 测距最小原框边长（px，宽或高小于该值直接判 kBoxTooSmall）；0=不限
+    /// 每帧最多测距的检测框数（按置信度降序取 Top-K；0=不限）。
+    /// 配合 yolo.conf_threshold=0.10 的 OC-SORT BYTE 续命：允许低分框参与测距，
+    /// 同时用 Top-2 上限防止低分背景误检拖垮双目算力。
+    std::size_t max_boxes_per_frame = 2;
 
     // ---- 聚合（bbox 近端簇）----
     int bbox_erode_px = 5;     ///< bbox 向内腐蚀（剔除前后景混合边缘）

@@ -103,6 +103,7 @@ struct StereoRanger::Impl {
 
     std::atomic<std::uint64_t> batch_count{0};
     std::atomic<std::uint64_t> published_count{0};
+    std::atomic<std::uint64_t> valid_published_count{0};
     std::atomic<std::uint64_t> frame_miss_count{0};
     std::atomic<std::uint64_t> error_count{0};
 
@@ -232,11 +233,33 @@ struct StereoRanger::Impl {
 
     // ---- 检测批次 -----------------------------------------------------------
 
+    /// 闭合批次入队前按置信度降序裁剪为 Top-K（max_boxes_per_frame > 0 时生效），
+    /// 允许低分 BYTE 续命框参与测距的同时防止大量低分误检拖垮双目算力。
+    void EnqueueClosedBatch(Batch&& batch) {
+        if (config.max_boxes_per_frame > 0 &&
+            batch.boxes.size() > config.max_boxes_per_frame) {
+            std::stable_sort(
+                batch.boxes.begin(), batch.boxes.end(),
+                [](const common::DetectionResult& lhs,
+                   const common::DetectionResult& rhs) {
+                    const float lc = std::isfinite(lhs.confidence)
+                                         ? lhs.confidence
+                                         : -std::numeric_limits<float>::infinity();
+                    const float rc = std::isfinite(rhs.confidence)
+                                         ? rhs.confidence
+                                         : -std::numeric_limits<float>::infinity();
+                    return lc > rc;
+                });
+            batch.boxes.resize(config.max_boxes_per_frame);
+        }
+        ready_batches.push_back(std::move(batch));
+    }
+
     void AddDetection(const common::DetectionResult& detection) {
         const std::int64_t now = SteadyNowMs();
         if (!open_batch || open_batch->sequence != detection.frame_sequence) {
             if (open_batch) {
-                ready_batches.push_back(std::move(*open_batch));  // 新序号 ⇒ 上批闭合
+                EnqueueClosedBatch(std::move(*open_batch));  // 新序号 ⇒ 上批闭合
                 open_batch.reset();
             }
             open_batch = Batch{};
@@ -249,7 +272,7 @@ struct StereoRanger::Impl {
     /// 批次闭合（新序号已在 AddDetection 处理；此处只处理超时）。
     void CloseTimedOutBatch(std::int64_t now) {
         if (open_batch && now >= open_batch->deadline_ms) {
-            ready_batches.push_back(std::move(*open_batch));
+            EnqueueClosedBatch(std::move(*open_batch));
             open_batch.reset();
         }
     }
@@ -294,6 +317,7 @@ struct StereoRanger::Impl {
                 msg.cluster_points = range.cluster_points;
                 msg.clipped = range.clipped;
                 msg.valid = true;
+                ++valid_published_count;
                 if (distance_sample_count == 0) {
                     distance_min_m = range.z_m;
                     distance_max_m = range.z_m;
@@ -441,7 +465,7 @@ struct StereoRanger::Impl {
         last_summary_ms = now_ms;
         const std::uint64_t frames = core.ProcessedFrameCount();
         const std::uint64_t matched = core.MatchedFrameCount();
-        const std::uint64_t available = core.AvailableCount();
+        const std::uint64_t available = valid_published_count.load();
         const std::uint64_t published = published_count.load();
         const std::uint64_t skipped = core.SkippedFrameCount();
         const std::uint64_t clipped = core.ClippedCount();

@@ -49,8 +49,9 @@
         "prefer_rga_dma_transfer": true
     },
     "yolo": {
+        "_comment": "conf_threshold=0.10 为 YOLO 最低输出置信度（供 OC-SORT BYTE 低分续命区间 [0.10, 0.35)）；nms_threshold=0.45 是 NMS 重叠抑制 IoU 阈值，不是置信度阈值。",
         "model_path": "models/V8_best-rk3588.rknn",
-        "conf_threshold": 0.35,
+        "conf_threshold": 0.10,
         "nms_threshold": 0.45,
         "input_queue_capacity": 1,
         "npu_core_mode": "all",
@@ -58,12 +59,20 @@
             "drone"
         ]
     },
+    "visual_monitor": {
+        "_comment": "OC-SORT 追踪门限：det_thresh=0.35 为高置信度建轨/主关联门限，low_det_thresh=0.10 为 BYTE 低分续命下限（[0.10, 0.35) 仅续命已有轨迹、不新建轨迹）；其余 OC-SORT/Lock 超参走 C++ 默认值。",
+        "ocsort": {
+            "det_thresh": 0.35,
+            "low_det_thresh": 0.10
+        }
+    },
     "stereo_ranger": {
-        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。",
+        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。max_boxes_per_frame=2 按置信度优先限制每帧最多测 Top-2 框，兼顾 BYTE 低分续命测距与双目算力。",
         "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
         "max_roi_width": 240,
         "max_roi_height": 240,
         "min_roi_size": 16,
+        "max_boxes_per_frame": 2,
         "size_geometry_gate_enabled": true,
         "size_gate_min_target_extent_m": 0.10,
         "size_gate_max_target_extent_m": 2.0

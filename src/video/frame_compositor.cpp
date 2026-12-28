@@ -352,7 +352,9 @@ struct FrameCompositor::Impl {
     common::StereoTargetDistance latest_bound_distance;
     bool has_bound_distance = false;
 
-    std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（懒建）
+    std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（按输入分辨率懒建/重建）
+    std::uint32_t pool_width = 0;   // 当前输出池对应的输入分辨率
+    std::uint32_t pool_height = 0;  // 输入尺寸变化时必须重建输出池
     std::atomic<uint64_t> annotated_count{0};
     std::atomic<uint64_t> dropped_count{0};
     std::atomic<uint64_t> error_count{0};
@@ -367,7 +369,13 @@ struct FrameCompositor::Impl {
         tmpl.hor_stride = AlignUp(width, config.stride_alignment);
         tmpl.ver_stride = height;
         tmpl.format = PixelFormat::kYuv420SpNv12;
-        pool = std::make_shared<VideoFramePool>(config.pool_capacity, tmpl);
+        // 先建新池再替换：创建失败时保留旧池；旧池由在途 FrameHandle 持有的
+        // shared_ptr 保活，直到最后一个旧帧句柄释放才析构，不会悬垂。
+        auto new_pool =
+            std::make_shared<VideoFramePool>(config.pool_capacity, tmpl);
+        pool = std::move(new_pool);
+        pool_width = width;
+        pool_height = height;
         SPDLOG_INFO("叠加器输出池创建: 容量={} 分辨率={}x{} 水平stride={} 槽位={}B",
                     config.pool_capacity, tmpl.width, tmpl.height, tmpl.hor_stride,
                     pool->SlotSize());
@@ -538,7 +546,27 @@ struct FrameCompositor::Impl {
         const VideoFrameInfo& src = in.Info();
         const std::uint32_t w = src.width;
         const std::uint32_t h = src.height;
-        if (pool == nullptr) {
+        // 拷贝前校验源帧元数据与实际缓冲容量：UV 半平面紧跟在 Y 平面
+        // （偏移 hor_stride × height）之后，共需 hor_stride × (height + height/2) 字节。
+        const std::size_t src_stride = src.hor_stride;
+        const std::size_t src_required =
+            src_stride *
+            (static_cast<std::size_t>(h) + static_cast<std::size_t>(h / 2));
+        if (w == 0 || h == 0 || src_stride < w || src.ver_stride < h ||
+            src.format != PixelFormat::kYuv420SpNv12 ||
+            in.Capacity() < src_required) {
+            ++error_count;
+            if (ShouldLogThrottled(error_count)) {
+                SPDLOG_ERROR(
+                    "叠加器输入帧缓冲非法(尺寸={}x{} stride={} ver_stride={} "
+                    "容量={}B 需要>={}B)，累计 {}",
+                    w, h, src.hor_stride, src.ver_stride, in.Capacity(),
+                    src_required, error_count.load());
+            }
+            return;
+        }
+        // 输入分辨率变化时重建输出池，避免沿用旧池的 stride/高度越界或布局错乱。
+        if (pool == nullptr || pool_width != w || pool_height != h) {
             try {
                 CreatePool(w, h);
             } catch (const std::exception& e) {
@@ -563,7 +591,6 @@ struct FrameCompositor::Impl {
         // NV12 拷贝：Y 与 UV 平面按行（源 stride 可能 ≠ 输出 stride）
         const VideoFrameInfo& dst_info = out.Info();
         const unsigned out_stride = dst_info.hor_stride;
-        const unsigned src_stride = src.hor_stride;
         {
             std::byte* dst = out.Data();
             const std::byte* s = in.Data();
@@ -580,19 +607,23 @@ struct FrameCompositor::Impl {
             }
         }
 
-        // 先画全部原始候选（黄 RAW），再画控制使用的主轨迹框（红/绿/洋红），
-        // 颜色与标签不同，便于区分“没检到”“检到但未选中”“已绑定主目标距离”。
+        // 已绑定 OC-SORT 追踪输入（visual_status_topic != nullptr）时，图传只叠加
+        // OC-SORT 追踪结果，不绘制原始 YOLO 候选黄框；仅在未绑定追踪器的独立探针/
+        // 纯检测模式下回退绘制原始检测框。
         Nv12Surface surface{out.Data(), out_stride, h};
-        for (const auto& d : raw_dets) {
-            DrawBox(surface, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
-                    config.box_line_thickness, kBoxRawYellow);
-            if (config.draw_text) {
-                const int conf_pct = static_cast<int>(d.confidence * 100 + 0.5f);
-                std::string text = ClassToken(config.class_names, d.class_id) +
-                                   " RAW " + std::to_string(conf_pct) + "%";
-                DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
-                               config.box_line_thickness, text,
-                               config.text_scale);
+        if (visual_status_topic == nullptr) {
+            for (const auto& d : raw_dets) {
+                DrawBox(surface, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
+                        config.box_line_thickness, kBoxRawYellow);
+                if (config.draw_text) {
+                    const int conf_pct =
+                        static_cast<int>(d.confidence * 100 + 0.5f);
+                    std::string text = ClassToken(config.class_names, d.class_id) +
+                                       " RAW " + std::to_string(conf_pct) + "%";
+                    DrawLabelBadge(surface, w, d.bbox_x, d.bbox_y,
+                                   config.box_line_thickness, text,
+                                   config.text_scale);
+                }
             }
         }
         if (primary != nullptr) {
@@ -607,16 +638,24 @@ struct FrameCompositor::Impl {
                 now_ms >= bound_receive_ms &&
                 static_cast<std::uint64_t>(now_ms - bound_receive_ms) <=
                     config.bound_distance_stale_ms;
+            // 双目测距（settle 50ms + 匹配 ~25ms）天然比 YOLO/OC-SORT 晚 1~3 帧到达：
+            // PrimaryTargetRangeBinder 已严格完成同帧同框绑定并标注 track_id；图传展示侧
+            // 在同 track_id、valid=true、未超 bound_distance_stale_ms 且帧序滞后在允许范围内
+            // 即视为有效距离并标绿显示，避免异步流水线下图传长期误显 D--。
+            const bool bound_seq_aligned =
+                latest_bound_distance.frame_sequence <=
+                    latest_visual_status.frame_sequence &&
+                (latest_visual_status.frame_sequence -
+                 latest_bound_distance.frame_sequence) <=
+                    config.max_detection_frame_lag;
             const bool bound_valid =
                 has_bound_distance && latest_bound_distance.valid &&
-                bound_fresh &&
+                bound_fresh && bound_seq_aligned &&
                 std::isfinite(latest_bound_distance.forward_distance_m) &&
                 latest_bound_distance.forward_distance_m > 0.f &&
                 has_visual_status && latest_visual_status.track_id >= 0 &&
                 latest_bound_distance.track_id ==
-                    static_cast<std::uint32_t>(latest_visual_status.track_id) &&
-                latest_bound_distance.frame_sequence ==
-                    latest_visual_status.frame_sequence;
+                    static_cast<std::uint32_t>(latest_visual_status.track_id);
             const Nv12Color color =
                 predicted ? kBoxTrackPredicted
                           : (bound_valid ? kBoxTrackGreen : kBoxRed);
@@ -636,8 +675,15 @@ struct FrameCompositor::Impl {
                     has_visual_status && latest_visual_status.track_id >= 0
                         ? latest_visual_status.track_id
                         : 0;
+                const float clamped_conf =
+                    std::isfinite(primary->confidence)
+                        ? std::clamp(primary->confidence, 0.0f, 1.0f)
+                        : 0.0f;
+                const int conf_pct =
+                    static_cast<int>(clamped_conf * 100.0f + 0.5f);
                 const std::string text =
                     "T" + std::to_string(track_id) + " " +
+                    std::to_string(conf_pct) + "% " +
                     (predicted ? "PRED " : "") + distance_buf;
                 DrawLabelBadge(surface, w, primary->bbox_x, primary->bbox_y,
                                config.box_line_thickness, text,

@@ -1,6 +1,11 @@
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <unistd.h>
 
@@ -9,6 +14,7 @@
 
 #include "config/config.h"
 #include "config/zone_store.h"
+#include "communication/ground_station_link.h"
 
 namespace {
 
@@ -111,11 +117,24 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.visual_monitor.input_queue_capacity, 2U);
     EXPECT_EQ(config.visual_monitor.publish_interval.count(), 100);
     EXPECT_EQ(config.visual_monitor.observation_timeout.count(), 500);
-    EXPECT_EQ(config.visual_monitor.acquire_lock_frames, 5);
-    EXPECT_EQ(config.visual_monitor.lost_frames, 10);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.smoothing_alpha, 0.3);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.det_thresh, 0.35);
+    EXPECT_EQ(config.visual_monitor.ocsort.max_age, 45);
+    EXPECT_EQ(config.visual_monitor.ocsort.min_hits, 3);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.iou_threshold, 0.20);
+    EXPECT_EQ(config.visual_monitor.ocsort.delta_t, 3);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.inertia, 0.15);
+    EXPECT_TRUE(config.visual_monitor.ocsort.use_byte);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.low_det_thresh, 0.10);
+    EXPECT_EQ(config.visual_monitor.lock.max_lost_frames, 15);
+    EXPECT_EQ(config.visual_monitor.lock.trail_length, 30);
+    EXPECT_EQ(config.visual_monitor.lock.selection,
+              drone::perception::LockSelection::kCenter);
+    EXPECT_EQ(config.visual_monitor.adapter.target_class_id, 0);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.10);
     EXPECT_EQ(config.visual_monitor.transition_log_interval.count(), 1000);
     EXPECT_EQ(config.visual_monitor.status_log_interval.count(), 5000);
+    EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
+    EXPECT_EQ(config.stereo_ranger.max_boxes_per_frame, 2u);
     EXPECT_TRUE(config.decoder.prefer_rga_dma_transfer);
     // 生产配置已切换 USB 双目 UVC 链路（提交 cd1b4eb），RTSP 为保留备份
     EXPECT_EQ(config.video_source.camera_source, "uvc");
@@ -385,13 +404,85 @@ TEST(ConfigTest, RejectsVisualMonitorWithoutVideo) {
 
 TEST(ConfigTest, RejectsInvalidVisualMonitorThreshold) {
     json value = ReadSourceConfig();
-    value["visual_monitor"]["acquire_lock_frames"] = 0;
+    value["visual_monitor"]["ocsort"]["min_hits"] = 0;
     const auto path = WriteTemporaryConfig(
         value, "drone_config_visual_monitor_threshold_invalid.json");
 
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsInvalidStereoMaxBoxesPerFrame) {
+    json value = ReadSourceConfig();
+    value["stereo_ranger"]["max_boxes_per_frame"] = -1;
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_stereo_max_boxes_invalid.json");
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, ParsesVisualMonitorOcSortLockAdapterOverrides) {
+    json value = ReadSourceConfig();
+    value["visual_monitor"]["ocsort"] = {
+        {"det_thresh", 0.40},
+        {"max_age", 60},
+        {"min_hits", 4},
+        {"iou_threshold", 0.25},
+        {"delta_t", 4},
+        {"asso_metric", "diou"},
+        {"inertia", 0.20},
+        {"use_byte", true},
+        {"low_det_thresh", 0.12},
+    };
+    value["visual_monitor"]["lock"] = {
+        {"max_lost_frames", 20},
+        {"trail_length", 40},
+        {"selection", "area"},
+    };
+    value["visual_monitor"]["adapter"] = {
+        {"target_class_id", -1},
+        {"conf_threshold", 0.12},
+    };
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_visual_monitor_ocsort_overrides.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.det_thresh, 0.40);
+    EXPECT_EQ(config.visual_monitor.ocsort.max_age, 60);
+    EXPECT_EQ(config.visual_monitor.ocsort.min_hits, 4);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.iou_threshold, 0.25);
+    EXPECT_EQ(config.visual_monitor.ocsort.delta_t, 4);
+    EXPECT_EQ(config.visual_monitor.ocsort.asso_metric,
+              drone::perception::AssociationMetric::kDiou);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.inertia, 0.20);
+    EXPECT_TRUE(config.visual_monitor.ocsort.use_byte);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.low_det_thresh, 0.12);
+    EXPECT_EQ(config.visual_monitor.lock.max_lost_frames, 20);
+    EXPECT_EQ(config.visual_monitor.lock.trail_length, 40);
+    EXPECT_EQ(config.visual_monitor.lock.selection,
+              drone::perception::LockSelection::kArea);
+    EXPECT_EQ(config.visual_monitor.adapter.target_class_id, -1);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.12);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsLegacyVisualMonitorKeys) {
+    for (const char* key :
+         {"acquire_lock_frames", "lost_frames", "smoothing_alpha"}) {
+        json value = ReadSourceConfig();
+        value["visual_monitor"][key] = 0.5;
+        const std::string filename =
+            std::string("drone_config_legacy_visual_") + key + ".json";
+        const auto path = WriteTemporaryConfig(value, filename.c_str());
+        EXPECT_THROW(
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+            std::invalid_argument)
+            << "旧 visual_monitor 键应被拒绝: " << key;
+        std::filesystem::remove(path);
+    }
 }
 
 TEST(ConfigTest, RejectsInvalidVisualMonitorLogInterval) {
@@ -871,7 +962,7 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_min_target_extent_m, 0.10);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_max_target_extent_m, 2.0);
     EXPECT_TRUE(config.controller.velocity_altitude_guard_enabled);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 15.0);
+    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 25.0);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_min_above_takeoff_m, 0.5);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_margin_m, 0.5);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_brake_fraction, 0.5);
@@ -1903,6 +1994,94 @@ TEST(ConfigTest, MissionOutOfRangeRejected) {
     std::filesystem::remove(retry_path);
 }
 
+// ---- 围栏区域缓存（ZoneStore）测试辅助 ----
+
+// 合法缓存基线：约 44m×39m 的矩形，满足 ValidateZone 的面积/边长/高度带要求。
+drone::common::FenceZone MakeValidZoneCache() {
+    drone::common::FenceZone zone;
+    zone.protocol_version = 1;
+    zone.zone_id = 7;
+    zone.version = 3;
+    zone.type = drone::common::FenceZoneType::kPolygon;
+    zone.action = drone::common::FenceAction::kReturn;
+    zone.altitude_reference = 1;
+    zone.alt_min_m = 0.0;
+    zone.alt_max_m = 100.0;
+    zone.vertices = {{28.8605, 105.4958},
+                     {28.8605, 105.4962},
+                     {28.8601, 105.4962},
+                     {28.8601, 105.4958}};
+    return zone;
+}
+
+// 每个用例使用独立的临时目录，避免 ctest 并行/残留文件互相干扰。
+std::filesystem::path MakeZoneStoreTestDir(const std::string& name) {
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("drone_zone_store_" +
+         std::to_string(static_cast<long>(getpid())) + "_" + name);
+    std::filesystem::remove_all(dir);
+    return dir;
+}
+
+// 直接写缓存 JSON（不经 Save），用于模拟旧缓存/被改坏的缓存并单测 Load 校验。
+void WriteZoneCacheJson(const std::filesystem::path& path,
+                        const drone::common::FenceZone& zone,
+                        bool include_reference = true) {
+    json root;
+    root["schema"] = drone::config::ZoneStore::kSchemaVersion;
+    root["protocol_version"] = zone.protocol_version;
+    root["zone_id"] = zone.zone_id;
+    root["version"] = zone.version;
+    root["type"] = static_cast<int>(zone.type);
+    const char* action = "return";
+    if (zone.action == drone::common::FenceAction::kHold) {
+        action = "hold";
+    } else if (zone.action == drone::common::FenceAction::kLand) {
+        action = "land";
+    }
+    root["action"] = action;
+    root["altitude_reference"] = zone.altitude_reference;
+    root["alt_min_m"] = zone.alt_min_m;
+    root["alt_max_m"] = zone.alt_max_m;
+    if (include_reference) {
+        root["ref_lat_1e7"] = zone.ref_lat_1e7;
+        root["ref_lon_1e7"] = zone.ref_lon_1e7;
+    }
+    json vertices = json::array();
+    for (const auto& vertex : zone.vertices) {
+        vertices.push_back({{"latitude_deg", vertex.latitude_deg},
+                            {"longitude_deg", vertex.longitude_deg}});
+    }
+    root["vertices"] = vertices;
+    std::ofstream output(path);
+    output << root.dump(2);
+}
+
+// 生成 count 个互不重复、按圆周排列的凸多边形顶点（半径 100m，相邻边 >0.5m）。
+std::vector<drone::common::FenceVertex> MakeConvexVertices(std::size_t count) {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kCenterLatDeg = 23.1200;
+    constexpr double kCenterLonDeg = 113.1200;
+    constexpr double kRadiusM = 100.0;
+    constexpr double kMetersPerDegreeLat = 111320.0;
+    const double meters_per_degree_lon =
+        kMetersPerDegreeLat * std::cos(kCenterLatDeg * kPi / 180.0);
+    std::vector<drone::common::FenceVertex> vertices;
+    vertices.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const double angle =
+            2.0 * kPi * static_cast<double>(i) / static_cast<double>(count);
+        drone::common::FenceVertex vertex;
+        vertex.latitude_deg =
+            kCenterLatDeg + kRadiusM * std::cos(angle) / kMetersPerDegreeLat;
+        vertex.longitude_deg =
+            kCenterLonDeg + kRadiusM * std::sin(angle) / meters_per_degree_lon;
+        vertices.push_back(vertex);
+    }
+    return vertices;
+}
+
 TEST(ZoneStoreTest, SaveThenLoadRoundTrips) {
     const auto path =
         std::filesystem::temp_directory_path() / "drone_zone_roundtrip.json";
@@ -2282,6 +2461,43 @@ TEST(ConfigTest, RejectsNarrowCastWrapAroundAndNegativeUnsignedFields) {
     }
 }
 
+// interception.enter_s9_lock_frames 曾由 64 位 size_t 直接窄化到 uint32_t：
+// 4294967297 被截成 1 后通过 Validate。修复后先按 64 位整数校验
+// 1..UINT32_MAX，非法值必须抛 std::invalid_argument 且消息含字段名。
+TEST(ConfigTest, RejectsOutOfRangeEnterS9LockFramesWithoutNarrowing) {
+    constexpr const char* kField = "interception.enter_s9_lock_frames";
+    for (const int64_t invalid : {int64_t{0}, int64_t{4294967296LL},
+                                  int64_t{4294967297LL}}) {
+        SCOPED_TRACE("enter_s9_lock_frames=" + std::to_string(invalid));
+        json value = ReadSourceConfig();
+        value["interception"]["enter_s9_lock_frames"] = invalid;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_interception_lock_frames_range.json");
+        try {
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone");
+            ADD_FAILURE() << "越界值应抛 std::invalid_argument";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string(error.what()).find(kField), std::string::npos)
+                << "错误消息必须包含字段名，实际: " << error.what();
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "应抛 std::invalid_argument，实际: " << error.what();
+        }
+        std::filesystem::remove(path);
+    }
+    for (const uint32_t valid :
+         {uint32_t{1}, std::numeric_limits<uint32_t>::max()}) {
+        SCOPED_TRACE("enter_s9_lock_frames=" + std::to_string(valid));
+        json value = ReadSourceConfig();
+        value["interception"]["enter_s9_lock_frames"] = valid;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_interception_lock_frames_valid.json");
+        const auto config =
+            drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        EXPECT_EQ(config.interception.enter_s9_lock_frames, valid);
+        std::filesystem::remove(path);
+    }
+}
+
 // 2026-12-03 视觉距离通道 PID 整定护栏（配合 config.json 参数调整）。
 // 目标：把"靠经验和嘴说"的三条约束变成回归断言，防止以后随手调参把接近段调成危险值。
 // 2026-12-18：生产同源 SITL 整定将 distance.kp 1.0→1.8。旧断言要求“纯 P 在
@@ -2374,6 +2590,263 @@ TEST(ZoneStoreTest, InvalidContentRejected) {
     }
     EXPECT_FALSE(drone::config::ZoneStore::Load(path.string()).has_value());
     std::filesystem::remove(path);
+}
+
+TEST(ZoneStoreTest, LoadRejectsSelfIntersectingCache) {
+    const auto dir = MakeZoneStoreTestDir("self_intersection");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    auto zone = MakeValidZoneCache();
+    std::swap(zone.vertices[1], zone.vertices[2]);  // 矩形对角交换 → 领结自交
+    WriteZoneCacheJson(path, zone);
+    EXPECT_FALSE(drone::config::ZoneStore::Load(path.string()).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, LoadRejectsDuplicateVertexCache) {
+    const auto dir = MakeZoneStoreTestDir("duplicate_vertex");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    auto zone = MakeValidZoneCache();
+    zone.vertices[1] = zone.vertices[0];
+    WriteZoneCacheJson(path, zone);
+    EXPECT_FALSE(drone::config::ZoneStore::Load(path.string()).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, LoadRejectsInvertedAltitudeBandCache) {
+    const auto dir = MakeZoneStoreTestDir("inverted_altitude");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    auto zone = MakeValidZoneCache();
+    zone.alt_min_m = 20.0;
+    zone.alt_max_m = 10.0;
+    WriteZoneCacheJson(path, zone);
+    EXPECT_FALSE(drone::config::ZoneStore::Load(path.string()).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, LoadRejectsInvalidAltitudeReferenceCache) {
+    const auto dir = MakeZoneStoreTestDir("invalid_altitude_reference");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    auto zone = MakeValidZoneCache();
+    zone.altitude_reference = 2;
+    WriteZoneCacheJson(path, zone);
+    EXPECT_FALSE(drone::config::ZoneStore::Load(path.string()).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, LoadRejectsAboveProtocolMaxVerticesWithDistinctPoints) {
+    const auto dir = MakeZoneStoreTestDir("too_many_vertices");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    // 协议上限 8 个顶点：互不重复的凸八边形合法可加载。
+    auto allowed = MakeValidZoneCache();
+    allowed.vertices =
+        MakeConvexVertices(drone::communication::kFenceMaxVertices);
+    WriteZoneCacheJson(path, allowed);
+    const auto loaded = drone::config::ZoneStore::Load(path.string());
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->vertices.size(),
+              static_cast<std::size_t>(drone::communication::kFenceMaxVertices));
+    // 在一条边上插入中点得到 9 个互不重复且几何仍合法的顶点，仅因超过上限被拒。
+    auto nine_vertices = allowed.vertices;
+    drone::common::FenceVertex midpoint;
+    midpoint.latitude_deg =
+        0.5 * (nine_vertices[0].latitude_deg + nine_vertices[1].latitude_deg);
+    midpoint.longitude_deg =
+        0.5 * (nine_vertices[0].longitude_deg + nine_vertices[1].longitude_deg);
+    nine_vertices.insert(nine_vertices.begin() + 1, midpoint);
+    auto too_many = MakeValidZoneCache();
+    too_many.vertices = nine_vertices;
+    ASSERT_EQ(too_many.vertices.size(),
+              static_cast<std::size_t>(drone::communication::kFenceMaxVertices) +
+                  1U);
+    WriteZoneCacheJson(path, too_many);
+    EXPECT_FALSE(drone::config::ZoneStore::Load(path.string()).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, SaveThenLoadPreservesReferencePointForQuantizedEcho) {
+    const auto dir = MakeZoneStoreTestDir("reference_roundtrip");
+    const auto path = dir / "zone.json";
+    const auto reloaded_path = dir / "zone_reloaded.json";
+    constexpr int32_t kRefLat1e7 = 231230000;
+    constexpr int32_t kRefLon1e7 = 1131230000;
+    constexpr double kMetersPerDegreeLat = 111320.0;
+    constexpr double kDegToRad = 0.017453292519943295;
+    constexpr double kCmPerMeter = 100.0;
+    const double ref_lat = static_cast<double>(kRefLat1e7) * 1e-7;
+    const double ref_lon = static_cast<double>(kRefLon1e7) * 1e-7;
+    const double lon_scale =
+        kMetersPerDegreeLat * std::cos(ref_lat * kDegToRad);
+    // 相对参考点的 int32 厘米偏移（north_cm, east_cm），构成合法矩形。
+    const std::vector<std::pair<int32_t, int32_t>> kOffsets = {
+        {1200, -800}, {2400, -800}, {2400, 1400}, {1200, 1400}};
+    auto zone = MakeValidZoneCache();
+    zone.ref_lat_1e7 = kRefLat1e7;
+    zone.ref_lon_1e7 = kRefLon1e7;
+    zone.vertices.clear();
+    for (const auto& offset : kOffsets) {
+        drone::common::FenceVertex vertex;
+        vertex.latitude_deg = ref_lat +
+                              static_cast<double>(offset.first) * 1e-2 /
+                                  kMetersPerDegreeLat;
+        vertex.longitude_deg = ref_lon +
+                               static_cast<double>(offset.second) * 1e-2 /
+                                   lon_scale;
+        zone.vertices.push_back(vertex);
+    }
+    // 参考点非零，且不等于首顶点量化值（避免与 65022 首顶点兜底路径混淆）。
+    ASSERT_NE(kRefLat1e7, 0);
+    ASSERT_NE(kRefLon1e7, 0);
+    ASSERT_NE(static_cast<int32_t>(std::llround(
+                  zone.vertices.front().latitude_deg * 1e7)),
+              kRefLat1e7);
+    ASSERT_NE(static_cast<int32_t>(std::llround(
+                  zone.vertices.front().longitude_deg * 1e7)),
+              kRefLon1e7);
+
+    ASSERT_TRUE(drone::config::ZoneStore::Save(path.string(), zone));
+    {
+        std::ifstream input(path);
+        ASSERT_TRUE(input.is_open());
+        json cached;
+        input >> cached;
+        EXPECT_EQ(cached.value("schema", 0),
+                  drone::config::ZoneStore::kSchemaVersion);
+        EXPECT_EQ(cached.value("ref_lat_1e7", 0), kRefLat1e7);
+        EXPECT_EQ(cached.value("ref_lon_1e7", 0), kRefLon1e7);
+    }
+    const auto loaded = drone::config::ZoneStore::Load(path.string());
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->ref_lat_1e7, kRefLat1e7);
+    EXPECT_EQ(loaded->ref_lon_1e7, kRefLon1e7);
+
+    // 模拟 65022 v2 编码：按保存的参考点把顶点量化回 int32 厘米偏移。
+    const auto quantized_echo = [&](const drone::common::FenceZone& value) {
+        std::vector<std::pair<int32_t, int32_t>> offsets;
+        const double echo_ref_lat =
+            static_cast<double>(value.ref_lat_1e7) * 1e-7;
+        const double echo_ref_lon =
+            static_cast<double>(value.ref_lon_1e7) * 1e-7;
+        const double echo_lon_scale =
+            kMetersPerDegreeLat * std::cos(echo_ref_lat * kDegToRad);
+        for (const auto& vertex : value.vertices) {
+            offsets.emplace_back(
+                static_cast<int32_t>(std::llround(
+                    (vertex.latitude_deg - echo_ref_lat) *
+                    kMetersPerDegreeLat * kCmPerMeter)),
+                static_cast<int32_t>(std::llround(
+                    (vertex.longitude_deg - echo_ref_lon) * echo_lon_scale *
+                    kCmPerMeter)));
+        }
+        return offsets;
+    };
+    EXPECT_EQ(quantized_echo(*loaded), kOffsets);
+    for (std::size_t i = 0; i < zone.vertices.size(); ++i) {
+        EXPECT_DOUBLE_EQ(loaded->vertices[i].latitude_deg,
+                         zone.vertices[i].latitude_deg);
+        EXPECT_DOUBLE_EQ(loaded->vertices[i].longitude_deg,
+                         zone.vertices[i].longitude_deg);
+    }
+
+    // 再落盘/重载一次：参考点与 65022 量化偏移仍逐项一致（回读稳定）。
+    ASSERT_TRUE(
+        drone::config::ZoneStore::Save(reloaded_path.string(), *loaded));
+    const auto reloaded =
+        drone::config::ZoneStore::Load(reloaded_path.string());
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_EQ(reloaded->ref_lat_1e7, kRefLat1e7);
+    EXPECT_EQ(reloaded->ref_lon_1e7, kRefLon1e7);
+    EXPECT_EQ(quantized_echo(*reloaded), kOffsets);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, LoadLegacyCacheWithoutReferencePointDefaultsToZero) {
+    const auto dir = MakeZoneStoreTestDir("legacy_without_reference");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    auto zone = MakeValidZoneCache();
+    zone.ref_lat_1e7 = 231230000;
+    zone.ref_lon_1e7 = 1131230000;
+    WriteZoneCacheJson(path, zone, /*include_reference=*/false);
+    const auto loaded = drone::config::ZoneStore::Load(path.string());
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->ref_lat_1e7, 0);
+    EXPECT_EQ(loaded->ref_lon_1e7, 0);
+    EXPECT_EQ(loaded->zone_id, zone.zone_id);
+    EXPECT_EQ(loaded->version, zone.version);
+    ASSERT_EQ(loaded->vertices.size(), zone.vertices.size());
+    for (std::size_t i = 0; i < zone.vertices.size(); ++i) {
+        EXPECT_DOUBLE_EQ(loaded->vertices[i].latitude_deg,
+                         zone.vertices[i].latitude_deg);
+        EXPECT_DOUBLE_EQ(loaded->vertices[i].longitude_deg,
+                         zone.vertices[i].longitude_deg);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, SaveCreatesMissingParentDirectoriesAndRoundTrips) {
+    const auto dir = MakeZoneStoreTestDir("create_parents");
+    const auto path = dir / "nested" / "deeper" / "zone.json";
+    ASSERT_FALSE(std::filesystem::exists(dir));
+    const auto zone = MakeValidZoneCache();
+    ASSERT_TRUE(drone::config::ZoneStore::Save(path.string(), zone));
+    ASSERT_TRUE(std::filesystem::is_regular_file(path));
+    EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+    const auto loaded = drone::config::ZoneStore::Load(path.string());
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->zone_id, zone.zone_id);
+    EXPECT_EQ(loaded->version, zone.version);
+    ASSERT_EQ(loaded->vertices.size(), zone.vertices.size());
+    // 再次保存覆盖已有缓存并保留新版本。
+    auto updated = zone;
+    updated.version = 4;
+    ASSERT_TRUE(drone::config::ZoneStore::Save(path.string(), updated));
+    const auto reloaded = drone::config::ZoneStore::Load(path.string());
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_EQ(reloaded->version, 4U);
+    EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, SaveFailsCleanlyWhenParentIsRegularFile) {
+    const auto dir = MakeZoneStoreTestDir("parent_is_file");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto parent_file = dir / "occupied";
+    {
+        std::ofstream output(parent_file);
+        output << "keep-existing-content";
+    }
+    const auto path = parent_file / "zone.json";
+    const auto temporary = std::filesystem::path(path.string() + ".tmp");
+    EXPECT_FALSE(
+        drone::config::ZoneStore::Save(path.string(), MakeValidZoneCache()));
+    EXPECT_TRUE(std::filesystem::is_regular_file(parent_file));
+    std::error_code exists_error;
+    EXPECT_FALSE(std::filesystem::exists(temporary, exists_error));
+    {
+        std::ifstream input(parent_file);
+        std::string content;
+        std::getline(input, content);
+        EXPECT_EQ(content, "keep-existing-content");
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ZoneStoreTest, SaveRenameFailureRemovesTemporaryFile) {
+    const auto dir = MakeZoneStoreTestDir("rename_failure");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto path = dir / "zone.json";
+    // 目标位置是已存在目录，rename 必然失败；旧目标不得被破坏且须清掉临时文件。
+    ASSERT_TRUE(std::filesystem::create_directories(path));
+    EXPECT_FALSE(
+        drone::config::ZoneStore::Save(path.string(), MakeValidZoneCache()));
+    EXPECT_TRUE(std::filesystem::is_directory(path));
+    EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+    std::filesystem::remove_all(dir);
 }
 
 }  // namespace

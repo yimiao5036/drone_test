@@ -322,7 +322,9 @@ void DroneApplication::BindTopics() {
             detector_->SetInput(decoder_->FrameOutput());
             compositor_->SetDecodedInput(decoder_->FrameOutput());
         }
-        compositor_->SetDetectionInput(detector_->DetectionOutput());
+        if (visual_monitor_ == nullptr) {
+            compositor_->SetDetectionInput(detector_->DetectionOutput());
+        }
         video_sender_->SetInput(compositor_->AnnotatedOutput());
     }
 

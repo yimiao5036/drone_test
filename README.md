@@ -12,7 +12,7 @@
 ## 安全基线
 
 - **运行模式**：`config/config.json` 的 `runtime.enable_control=true`（2026-10-30 起为仓库默认，现场实测期）= **控制运行**（装配层绑定 `Px4Setpoint` 并注入 PX4 快照源与命令接口）；改成 `false` 重启即 **只读运行**（只采日志、不下发控制，用于地面排查）。唯一权威定义见 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md)。
-- **估计器降级处置**（2026-12-14 信号分级收口，方案见 [`docs/降落与估计器保护重构方案-2026-11-25.md`](docs/降落与估计器保护重构方案-2026-11-25.md)）：`Px4Link` 读真气压 `ALTITUDE.altitude_monotonic`、拆出 `warn_statustext_*` 并将 `ESTIMATOR_STATUS(230)` 提频至 5 Hz；`EstimatorGuard` 严格分级——L0 观测（`GPS_GLITCH`、裸气压差异节流 WARN）只记账；L1 可疑（`warn_statustext_*` 含 EKF/estimator 关键字、持续高度源分歧）只记录 WARN，不切模式、不冻结、不停发意图；只有 L2 硬故障（`ACCEL_ERROR`、核心解算位丢失、局部位置超时、确认的单拍跳变）才置 65013 bit14 + 切 `AUTO.LOITER(4/3)`（HOLD 悬停，校验 ACK/模式）+ 停发控制意图 + 冻结任务推进。S13a 退化链为雷达 AGL → EKF 差分，裸气压仅交叉校验/诊断；S13b 绝不主动发 `DISARM`；`estimator_guard.enabled=false` 为回滚开关。
+- **估计器保护与降级边界**（以 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md) 与 [`docs/开发进度.md`](docs/开发进度.md) 为准）：`Px4Link` 读真气压 `ALTITUDE.altitude_monotonic`、拆出 `warn_statustext_*` 并将 `ESTIMATOR_STATUS(230)` 提频至 5 Hz；`EstimatorGuard` / `EstimatorRecovery` 自 2026-12-23 起**仅作纯观测**，`estimator_guard.enabled=false` 为默认值，显式置 `true` 也只记录 L0/L1/L2 日志与严重度——**不切 HOLD、不置 65013 bit14、不冻结任务、不停发控制意图**，估计器重置与故障保护交由 PX4 原生处理。上层只通过 `FlightController` 局部坐标跳变重锚定与单次边沿撤控守住坐标一致性和控制边界；S13b 绝不主动发 `DISARM`。2026-11-25 的 L2 主动 HOLD 方案仅作历史设计记录（[`docs/降落与估计器保护重构方案-2026-11-25.md`](docs/降落与估计器保护重构方案-2026-11-25.md)）。
 - **重置任务状态会重启飞控**（2026-11-17 P4b）：65020 `type=2` 重置 = 清任务状态 + 重启 PX4（发 `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN(246)`，飞控约 20~30 s 不可用，S1 SELF_CHECK 等飞控回来，超时置 65013 bit10）；`mission.reset_reboot_px4=false` 回滚为“只清状态回 S2”。
 - **发射闸门默认关闭**：`interception.enabled=false`（S9/S10 自动拦截不可达）、`actuator.gcs_fire_enabled=false`（65016 直控不装配）。
 - **观测模块边界**：`TargetEstimator`、`VisualTargetMonitor`、`StereoRanger` 是**观测**模块（跑真实算法、无控制输出）；`VisualTrackingShadow` 的输出 Topic 无消费者、永不接控制器。
@@ -52,8 +52,8 @@
 ```text
 摄像头 UVC/RTSP → CameraReceiver/UvcCameraReceiver → kCameraStream → VideoDecoder → kDecodedFrame
   → YoloDetector → kDetection（每目标一条）+ kVisualTarget（每帧一条）
-  → VisualTargetMonitor（内置 TargetTracker，观测）→ kVisualTargetStatus
-  → FrameCompositor → kAnnotatedFrame → VideoSender → H.264 → MediaMTX/HM30
+  → VisualTargetMonitor（内置 OC-SORT + 单目标锁定状态机，观测）→ kVisualTargetStatus
+  → FrameCompositor（直接叠加 OC-SORT 追踪结果）→ kAnnotatedFrame → VideoSender → H.264 → MediaMTX/HM30
 PX4 /dev/ttyS1 → Px4Link → kFlightState → GroundStationLink → /dev/ttyS6 → 地面站
 地面站目标 UPDATE/ACK：MAVLink2 V2_EXTENSION message_type 65010/65011，
   健康 65012、任务状态 65013、分配 65014/65015、围栏 65018/65019/65022、人工指令 65020/65021
@@ -112,6 +112,7 @@ drone_test/
 ├── tools/                   # SITL 验收装置、冒烟/探针、标定、Web 地面站、证据目录
 ├── models/                  # RKNN 模型（生产文件名见 config.json）
 ├── third_party/             # spdlog / mavlink / nlohmann / rknn 头文件
+├── oc_sort_pc/              # 独立 PC 端 OC-SORT 离线测试子工程（不接入主应用，核心已拷贝移植至主工程）
 ├── target_tracker/          # 独立多目标追踪库（已冻结存档，不接入主应用）
 ├── visual_track_control/    # 独立视觉控制律库（已冻结存档，核心律已移植主工程）
 ├── stereo_depth/            # 独立双目深度子工程（不接入）

@@ -316,13 +316,23 @@ TakeoffClimbIntent TakeoffSupervisor::ComputeClimbIntent(
     const double goal_z = static_cast<double>(origin_z) - config_.height_m;
     const double handover_m =
         std::max(kClimbHandoverMeters, config_.z_tolerance_m);
-    const bool climbing =
+    // 只有位置有效且已进入/越过交接高度带时才回落到终点并撤除前馈；
+    // 局部位置失效期间继续使用 z_cmd_ 斜坡目标与向上爬升前馈，避免
+    // target_z 直接跳到 goal_z（恢复有效后会形成回拉阶跃）。若斜坡本身已
+    // 走完到 goal_z，无论位置是否有效都不再保留向上前馈，防止持续顶高。
+    const bool reached_handover =
         flight.local_position_valid &&
-        static_cast<double>(flight.local_z_m) > goal_z + handover_m;
+        static_cast<double>(flight.local_z_m) <= goal_z + handover_m;
+    const bool ramp_complete =
+        static_cast<float>(z_cmd_) <= static_cast<float>(goal_z);
     TakeoffClimbIntent out;
-    out.target_z = climbing ? z_cmd_ : static_cast<float>(goal_z);
-    out.vz_feedforward =
-        climbing ? static_cast<float>(-config_.climb_rate_mps) : 0.f;
+    if (reached_handover || ramp_complete) {
+        out.target_z = static_cast<float>(goal_z);
+        out.vz_feedforward = 0.f;
+    } else {
+        out.target_z = z_cmd_;
+        out.vz_feedforward = static_cast<float>(-config_.climb_rate_mps);
+    }
     return out;
 }
 

@@ -999,7 +999,19 @@ private:
     // 每个决策周期先抽干输入队列，只保留最新快照，避免旧目标或旧飞行状态积压。
     void DrainInputs() {
         while (auto message = ground_target_subscription_.TryTake()) {
-            latest_ground_target_ = **message;
+            const common::GroundStationTarget& target = **message;
+            if (target.session_reset) {
+                // 地面站会话失效事件不是目标：只清旧目标，不写入 latest_ground_target_、
+                // 不计入目标接收计数/目标日志，避免旧目标继续引导或被显示为新目标。
+                latest_ground_target_.reset();
+                const uint64_t count = ++target_session_reset_count_;
+                if (ShouldLogThrottled(count)) {
+                    SPDLOG_INFO("状态机收到地面站会话失效事件: boot_id={}，已清空旧目标 count={}",
+                                target.ground_station_boot_id, count);
+                }
+                continue;
+            }
+            latest_ground_target_ = target;
             const uint64_t count = ++target_receive_count_;
             if (ShouldLogThrottled(count)) {
                 SPDLOG_INFO("状态机收到地面站目标: boot={} seq={} target_id={} valid_for_ms={} age_ms={} count={}",
@@ -3591,6 +3603,7 @@ private:
     common::Vec2Ned guide_point_{};
     bool guide_point_valid_ = false;
     uint64_t target_receive_count_ = 0;
+    uint64_t target_session_reset_count_ = 0;
     uint64_t target_stale_count_ = 0;
     uint64_t assignment_receive_count_ = 0;
     uint64_t assignment_reject_count_ = 0;

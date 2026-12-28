@@ -127,7 +127,115 @@ TEST(MavlinkHandlerTest, RejectsBadCrcAndRecoversForFollowingFrame) {
                   }),
               1u);
     EXPECT_EQ(received_custom_mode, 4u);
-    EXPECT_GE(decoder.ParseErrorCount(), 1u);
+    EXPECT_EQ(decoder.ParseErrorCount(), 1u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 0u)
+        << "坏 CRC 由 framing 返回码判定，不经过生成库 parse_error/packet_rx_drop_count";
+    EXPECT_EQ(decoder.ReceivedMessageCount(), 1u);
+}
+
+// 生成库 mavlink_frame_char_buffer 在非法 incompat 标志时调用 _mav_parse_error，
+// 但返回码仍是 INCOMPLETE；本次 parse_error 只通过 decoded_status.packet_rx_drop_count
+// 导出。该用例锁定 DroppedPacketCount 不再恒 0、ParseErrorCount 不再漏计。
+TEST(MavlinkHandlerTest, CountsInvalidIncompatFlagsAsLibraryParseErrors) {
+    MavlinkHandler encoder;
+    MavlinkHandler decoder;
+    const auto valid = EncodeHeartbeat(encoder, 14, 9);
+    // MAVLink2 帧头：STX、len=9、incompat_flags=0x02（未定义位；合法掩码仅 0x01）。
+    std::vector<uint8_t> malformed{MAVLINK_STX, 9, 0x02, 0, 0, 1, 1,
+                                   static_cast<uint8_t>(MAVLINK_MSG_ID_HEARTBEAT)};
+    malformed.insert(malformed.end(), valid.begin(), valid.end());
+
+    std::size_t callbacks = 0;
+    EXPECT_EQ(decoder.Feed(malformed.data(), malformed.size(),
+                           [&callbacks](const mavlink_message_t&) { ++callbacks; }),
+              1u);
+    EXPECT_EQ(callbacks, 1u);
+    EXPECT_EQ(decoder.ReceivedMessageCount(), 1u);
+    EXPECT_EQ(decoder.ParseErrorCount(), 1u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 1u);
+
+    decoder.Reset();
+    EXPECT_EQ(decoder.ParseErrorCount(), 0u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 0u);
+}
+
+// 缺字节帧（payload 少 1 字节但长度字段仍为 9）：生成库无长度校验，
+// 由 CRC 兜底判 BAD_CRC；坏帧不得回调，随后合法帧必须能恢复解析。
+TEST(MavlinkHandlerTest, CountsMissingByteFrameAsBadCrcAndRecovers) {
+    MavlinkHandler encoder;
+    MavlinkHandler decoder;
+    const auto valid = EncodeHeartbeat(encoder, 15, 10);
+    ASSERT_EQ(valid.size(), 21u);
+    std::vector<uint8_t> damaged = valid;
+    damaged.erase(damaged.begin() + 10);  // 删除首个 payload 字节，长度字段不改
+    damaged.push_back(0x00);              // 补 CRC2 位置，使坏帧完成判定并回到 IDLE
+    damaged.insert(damaged.end(), valid.begin(), valid.end());
+
+    std::size_t callbacks = 0;
+    uint32_t received_custom_mode = 0;
+    EXPECT_EQ(decoder.Feed(
+                  damaged.data(), damaged.size(),
+                  [&](const mavlink_message_t& message) {
+                      ++callbacks;
+                      mavlink_heartbeat_t heartbeat{};
+                      mavlink_msg_heartbeat_decode(&message, &heartbeat);
+                      received_custom_mode = heartbeat.custom_mode;
+                  }),
+              1u);
+    EXPECT_EQ(callbacks, 1u);
+    EXPECT_EQ(received_custom_mode, 10u);
+    EXPECT_EQ(decoder.ReceivedMessageCount(), 1u);
+    EXPECT_EQ(decoder.ParseErrorCount(), 1u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 0u)
+        << "缺字节最终由坏 CRC 兜底，不计入生成库 parse_error";
+}
+
+// 合法半包（仅缺最后 1 字节尚未收完）不是错误：补完字节后正常解码且计数保持 0。
+TEST(MavlinkHandlerTest, IncompleteFrameDoesNotCountAsParseError) {
+    MavlinkHandler encoder;
+    MavlinkHandler decoder;
+    const auto frame = EncodeHeartbeat(encoder, 16, 11);
+    ASSERT_GT(frame.size(), 2u);
+
+    EXPECT_EQ(decoder.Feed(frame.data(), frame.size() - 1, nullptr), 0u);
+    EXPECT_EQ(decoder.ReceivedMessageCount(), 0u);
+    EXPECT_EQ(decoder.ParseErrorCount(), 0u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 0u);
+
+    const uint8_t last_byte = frame.back();
+    EXPECT_EQ(decoder.Feed(&last_byte, 1, nullptr), 1u);
+    EXPECT_EQ(decoder.ReceivedMessageCount(), 1u);
+    EXPECT_EQ(decoder.ParseErrorCount(), 0u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 0u);
+}
+
+// 非法超长长度帧（len=255 远超 HEARTBEAT 最大长度 9）：本仓库未开启
+// MAVLINK_CHECK_MESSAGE_LENGTH，生成库按声明长度吞完 payload 后由 CRC 判 BAD_CRC，
+// 解析器必须回到 IDLE 并继续解出后续合法帧，不得越界或永久卡死。
+TEST(MavlinkHandlerTest, RejectsOversizedLengthFrameAndRecovers) {
+    MavlinkHandler encoder;
+    MavlinkHandler decoder;
+    const auto valid = EncodeHeartbeat(encoder, 17, 12);
+    std::vector<uint8_t> malformed{MAVLINK_STX, 255, 0, 0, 0, 1, 1, 0, 0, 0};
+    malformed.resize(malformed.size() + 255 + 2, 0);  // 255 字节 payload + 错误 CRC
+    malformed.insert(malformed.end(), valid.begin(), valid.end());
+
+    uint32_t received_custom_mode = 0;
+    std::size_t callbacks = 0;
+    EXPECT_EQ(decoder.Feed(
+                  malformed.data(), malformed.size(),
+                  [&](const mavlink_message_t& message) {
+                      ++callbacks;
+                      mavlink_heartbeat_t heartbeat{};
+                      mavlink_msg_heartbeat_decode(&message, &heartbeat);
+                      received_custom_mode = heartbeat.custom_mode;
+                  }),
+              1u);
+    EXPECT_EQ(callbacks, 1u);
+    EXPECT_EQ(received_custom_mode, 12u);
+    EXPECT_EQ(decoder.ReceivedMessageCount(), 1u);
+    EXPECT_EQ(decoder.ParseErrorCount(), 1u);
+    EXPECT_EQ(decoder.DroppedPacketCount(), 0u);
 }
 
 TEST(MavlinkHandlerTest, IndependentInstancesDoNotSharePartialFrames) {

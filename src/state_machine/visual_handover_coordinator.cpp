@@ -784,10 +784,16 @@ VisualHandoverCoordinator::BuildVisualIntent(
             last_trusted_distance_->header.receive_time_ms);
     }
     if (flight != nullptr) {
+        // 姿态新鲜度必须使用 ATTITUDE 真实到达时刻（attitude_time_ms），
+        // 不得回退到每 100ms 刷新的快照 header.receive_time_ms，否则姿态流
+        // 中断时仍会被误判为新鲜并输出正常控制。
+        const bool attitude_timed =
+            flight->attitude_valid && flight->attitude_time_valid &&
+            flight->attitude_time_ms > 0;
         snapshot.attitude_present =
-            flight->attitude_valid && flight->header.receive_time_ms > 0;
+            attitude_timed;
         snapshot.attitude_time_ms =
-            static_cast<int64_t>(flight->header.receive_time_ms);
+            attitude_timed ? static_cast<int64_t>(flight->attitude_time_ms) : 0;
         snapshot.roll_rad = static_cast<double>(flight->roll_rad);
         snapshot.pitch_rad = static_cast<double>(flight->pitch_rad);
         snapshot.yaw_rad = static_cast<double>(flight->yaw_rad);

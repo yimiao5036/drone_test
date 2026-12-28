@@ -398,10 +398,10 @@ TEST_F(FrameCompositorTest,
     auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
     ASSERT_TRUE(compositor.Start());
 
-    // 原始 YOLO 框放在左上 (4,4) 10x10；平滑主目标框在 (30,30) 10x10，
+    // 原始 YOLO 框放在左上 (4,4) 10x10；OC-SORT 主目标框在 (30,30) 10x10，
     // 速度 vx=+4 px/frame，帧序号=1。当前解码帧序号=3（领先 2 帧）→
-    // 外推中心应移至 (38,30)，框左上角在 (33,25)；原始候选仍以黄框保留，
-    // 主轨迹以红框绘制，二者可区分。
+    // 外推中心应移至 (38,30)，框左上角在 (33,25)。
+    // 绑定追踪器状态输入后，图传只叠加 OC-SORT 追踪框，不再绘制原始 YOLO 候选黄框。
     auto frame1 = source_pool_->Acquire();  // sequence=1
     auto frame2 = source_pool_->Acquire();  // sequence=2
     auto frame3 = source_pool_->Acquire();  // sequence=3
@@ -437,10 +437,10 @@ TEST_F(FrameCompositorTest,
     const auto& annotated = **msg;
     const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
     const std::size_t smooth_px = 25u * annotated.Info().hor_stride + 33u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 173u)
-        << "原始候选框应保留并标为黄色 RAW，与主轨迹框区分";
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+        << "绑定 OC-SORT 追踪输出后，图传不得再绘制原始 YOLO 候选框";
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[smooth_px]), 82u)
-        << "应绘制经卡尔曼平滑并按帧序差外推后的主目标框";
+        << "应绘制经 OC-SORT 卡尔曼平滑并按帧序差外推后的主目标框";
     compositor.Stop();
 }
 
@@ -542,8 +542,7 @@ TEST_F(FrameCompositorTest,
     compositor.Stop();
 }
 
-TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndKeepsRawYellow) {
-    constexpr std::uint8_t kRawYellowY = 173u;
+TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndSuppressesRawBox) {
     constexpr std::uint8_t kTrackGreenY = 145u;
     CompositorConfig config;
     config.pool_capacity = 4;
@@ -607,10 +606,11 @@ TEST_F(FrameCompositorTest, BoundPrimaryRangeTurnsTrackBoxGreenAndKeepsRawYellow
     const auto& annotated = **msg;
     const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
     const std::size_t primary_px = 25u * annotated.Info().hor_stride + 25u;
-    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), kRawYellowY);
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+        << "图传只显示 OC-SORT 追踪框，不叠加原始 YOLO 候选框";
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[primary_px]),
               kTrackGreenY)
-        << "已绑定同帧同轨有效距离的主轨迹框应为绿色";
+        << "已绑定同帧同轨有效距离的 OC-SORT 追踪框应为绿色";
     compositor.Stop();
 }
 
@@ -670,6 +670,350 @@ TEST_F(FrameCompositorTest, StaleBoundDistanceDoesNotKeepTrackBoxGreen) {
     const std::size_t primary_px = 25u * annotated.Info().hor_stride + 25u;
     EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[primary_px]), 82u)
         << "绑定距离停更超龄后，主轨迹应退回红色未绑定显示，不能继续绿色";
+    compositor.Stop();
+}
+
+TEST_F(FrameCompositorTest, SearchingOrLostVisualStatusDrawsNoRawBoxes) {
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = false;
+    config.box_line_thickness = 2;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::DetectionResult> detections;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetDetectionInput(detections);
+    compositor.SetVisualStatusInput(visual_status);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    auto verify_clean_frame = [&](common::VisualTargetState state) {
+        auto frame = source_pool_->Acquire();
+        ASSERT_TRUE(frame.Valid());
+        const std::uint64_t seq = frame.Info().sequence;
+        std::memset(frame.Data(), 128, source_pool_->SlotSize());
+
+        common::DetectionResult raw;
+        raw.frame_sequence = seq;
+        raw.confidence = 0.20f;
+        raw.bbox_x = 4.f;
+        raw.bbox_y = 4.f;
+        raw.bbox_w = 12.f;
+        raw.bbox_h = 12.f;
+        (void)detections.Emplace(raw);
+
+        common::VisualTargetStatus st;
+        st.state = state;
+        st.valid = false;
+        st.frame_sequence = seq;
+        st.observation_frame_sequence = seq;
+        (void)visual_status.Emplace(st);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        (void)decoded.Emplace(std::move(frame));
+        auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+        ASSERT_TRUE(msg.has_value());
+        const auto& annotated = **msg;
+        const std::size_t raw_px = 4u * annotated.Info().hor_stride + 4u;
+        EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[raw_px]), 128u)
+            << "绑定 OC-SORT 追踪器后，SEARCHING/LOST 状态不得绘制原始 YOLO 候选框";
+    };
+
+    verify_clean_frame(common::VisualTargetState::kSearching);
+    verify_clean_frame(common::VisualTargetState::kLost);
+    compositor.Stop();
+}
+
+TEST_F(FrameCompositorTest,
+       AsyncLaggedBoundDistanceStillTurnsGreenAndRendersConfidencePercent) {
+    // 宽度 192 以容纳 "T7 85% 1.25M" 标签底栏（scale=1）
+    video::VideoFrameInfo wide_tmpl;
+    wide_tmpl.width = 192;
+    wide_tmpl.height = 64;
+    wide_tmpl.hor_stride = 192;
+    wide_tmpl.ver_stride = 64;
+    wide_tmpl.format = video::PixelFormat::kYuv420SpNv12;
+    auto wide_pool = std::make_shared<video::VideoFramePool>(4, wide_tmpl);
+
+    CompositorConfig config;
+    config.pool_capacity = 4;
+    config.draw_text = true;
+    config.text_scale = 1;
+    config.box_line_thickness = 2;
+    config.max_detection_frame_lag = 10;
+    FrameCompositor compositor(config);
+
+    common::Topic<video::FrameHandle> decoded;
+    common::Topic<common::VisualTargetStatus> visual_status;
+    common::Topic<common::StereoTargetDistance> bound_distance;
+    compositor.SetDecodedInput(decoded);
+    compositor.SetVisualStatusInput(visual_status);
+    compositor.SetBoundDistanceInput(bound_distance);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    (void)wide_pool->Acquire();  // seq=1
+    (void)wide_pool->Acquire();  // seq=2
+    auto frame3 = wide_pool->Acquire();  // seq=3
+    ASSERT_TRUE(frame3.Valid());
+    const std::uint64_t seq3 = frame3.Info().sequence;
+    std::memset(frame3.Data(), 128, wide_pool->SlotSize());
+
+    common::VisualTargetStatus st;
+    st.state = common::VisualTargetState::kLocked;
+    st.valid = true;
+    st.track_id = 7;
+    st.frame_sequence = seq3;
+    st.observation_frame_sequence = seq3;
+    st.center_pixel_x = 40.f;
+    st.center_pixel_y = 40.f;
+    st.bbox_w = 20.f;
+    st.bbox_h = 20.f;
+    st.confidence = 0.85f;
+    (void)visual_status.Emplace(st);
+
+    // 模拟双目比 YOLO 晚 2 帧（seq1 vs seq3，但在允许滞后与新鲜度窗内，同 track_id=7）
+    common::StereoTargetDistance dist;
+    dist.frame_sequence = seq3 - 2u;
+    dist.track_id = 7;
+    dist.valid = true;
+    dist.forward_distance_m = 1.25f;
+    dist.header.receive_time_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    (void)bound_distance.Emplace(dist);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    (void)decoded.Emplace(std::move(frame3));
+    auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(1000));
+    ASSERT_TRUE(msg.has_value());
+    const auto& annotated = **msg;
+
+    // 框左上角在 (30,30)：应为绿色 (Y=145)
+    const std::size_t box_px = 30u * annotated.Info().hor_stride + 30u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[box_px]), 145u)
+        << "双目异步晚 2 帧但同轨新鲜的有效距离应正常显示绿框";
+
+    // 标签 "T7 85% 1.25M"：scale=1 位于 y=[19,30)、x=[30, ...)；
+    // 第 6 个字符 '%'（索引 5）起点 x=30+3+5*6=63，首行 bit4=1 在 (63,21) 为高亮白字 Y=235。
+    const std::size_t pct_px = 21u * annotated.Info().hor_stride + 63u;
+    EXPECT_EQ(std::to_integer<unsigned char>(annotated.Data()[pct_px]), 235u)
+        << "主轨迹标签应包含 YOLO 置信度百分比（如 T7 85% 1.25M）";
+    compositor.Stop();
+}
+
+/// 构造指定布局的 NV12 输入池：hor_stride 可与 width 不同，用于验证逐行拷贝。
+std::shared_ptr<video::VideoFramePool> MakeNv12Pool(std::uint32_t width,
+                                                     std::uint32_t height,
+                                                     std::uint32_t hor_stride) {
+    video::VideoFrameInfo tmpl;
+    tmpl.width = width;
+    tmpl.height = height;
+    tmpl.hor_stride = hor_stride;
+    tmpl.ver_stride = height;
+    tmpl.format = video::PixelFormat::kYuv420SpNv12;
+    return std::make_shared<video::VideoFramePool>(2, tmpl);
+}
+
+/// 按行写入可校验的 NV12 图案（Y 与 UV 使用不同公式），行尾对齐填充一并初始化为
+/// 已知值，方便断言输出按新的 stride/高度重新排布。
+void FillNv12Pattern(std::byte* data, std::uint32_t height,
+                     std::uint32_t hor_stride) {
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < hor_stride; ++x) {
+            data[static_cast<std::size_t>(y) * hor_stride + x] =
+                static_cast<std::byte>((y * 3u + x + 1u) & 0xFFu);
+        }
+    }
+    std::byte* uv = data + static_cast<std::size_t>(hor_stride) * height;
+    for (std::uint32_t y = 0; y < height / 2; ++y) {
+        for (std::uint32_t x = 0; x < hor_stride; ++x) {
+            uv[static_cast<std::size_t>(y) * hor_stride + x] =
+                static_cast<std::byte>((y * 5u + x + 7u) & 0xFFu);
+        }
+    }
+}
+
+/// 统计输出帧中与期望图案不符的像素数（覆盖 Y 平面有效宽与 UV 平面整个半平面）。
+std::uint32_t CountNv12PatternMismatches(const std::byte* data,
+                                         std::uint32_t width,
+                                         std::uint32_t height,
+                                         std::uint32_t hor_stride) {
+    std::uint32_t mismatches = 0;
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            if (data[static_cast<std::size_t>(y) * hor_stride + x] !=
+                static_cast<std::byte>((y * 3u + x + 1u) & 0xFFu)) {
+                ++mismatches;
+            }
+        }
+    }
+    const std::byte* uv = data + static_cast<std::size_t>(hor_stride) * height;
+    for (std::uint32_t y = 0; y < height / 2; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            if (uv[static_cast<std::size_t>(y) * hor_stride + x] !=
+                static_cast<std::byte>((y * 5u + x + 7u) & 0xFFu)) {
+                ++mismatches;
+            }
+        }
+    }
+    return mismatches;
+}
+
+TEST(FrameCompositorResizeTest, RebuildsOutputPoolAndCopiesWithNewLayout) {
+    // pool_capacity=1：旧实现复用旧池时容量/stride 均按旧尺寸，放大分辨率会越界写。
+    CompositorConfig config;
+    config.pool_capacity = 1;
+    config.draw_text = false;
+    FrameCompositor compositor(config);
+    common::Topic<video::FrameHandle> decoded;
+    compositor.SetDecodedInput(decoded);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    struct ResizeCase {
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t source_stride;
+    };
+    // 依次覆盖原尺寸 → 加宽减高（源 stride 还有行尾对齐）→ 同尺寸复用 → 加大高度 →
+    // 缩回宽扁尺寸；不同分辨率之间必须重建输出池。
+    const ResizeCase cases[] = {
+        {64, 64, 64},   {256, 96, 320}, {256, 96, 320},
+        {256, 256, 256}, {256, 96, 320},
+    };
+    std::uint32_t last_width = 0;
+    std::uint32_t last_height = 0;
+    std::uint64_t expected_output_sequence = 0;
+    std::uint64_t expected_annotated = 0;
+    for (const auto& c : cases) {
+        const bool resolution_changed =
+            c.width != last_width || c.height != last_height;
+        if (last_width != 0 && !resolution_changed) {
+            // 同尺寸复用同一输出池：槽位序号在池内递增（若每帧重建会回到 0）。
+            ++expected_output_sequence;
+        } else {
+            expected_output_sequence = 0;
+        }
+
+        auto source_pool = MakeNv12Pool(c.width, c.height, c.source_stride);
+        auto frame = source_pool->Acquire();
+        ASSERT_TRUE(frame.Valid());
+        FillNv12Pattern(frame.Data(), c.height, c.source_stride);
+        ASSERT_TRUE(decoded.Emplace(std::move(frame)).accepted);
+
+        auto msg = out_sub.WaitTakeFor(std::chrono::milliseconds(3000));
+        ASSERT_TRUE(msg.has_value())
+            << "分辨率切换后应产出标注帧: " << c.width << "x" << c.height;
+        ++expected_annotated;
+        // 发布在计数递增前完成，等到计数追上再核对，避免读取时序抖动。
+        ASSERT_TRUE(WaitFor([&compositor, expected_annotated] {
+            return compositor.AnnotatedCount() == expected_annotated;
+        }, 1000));
+        const auto& out = **msg;
+        ASSERT_TRUE(out.Valid());
+        const auto& info = out.Info();
+        const std::uint32_t expected_stride =
+            (c.width + config.stride_alignment - 1u) /
+            config.stride_alignment * config.stride_alignment;
+        EXPECT_EQ(info.width, c.width);
+        EXPECT_EQ(info.height, c.height);
+        EXPECT_EQ(info.ver_stride, c.height);
+        EXPECT_EQ(info.hor_stride, expected_stride);
+        EXPECT_EQ(info.format, video::PixelFormat::kYuv420SpNv12);
+        EXPECT_EQ(info.sequence, expected_output_sequence)
+            << "同分辨率应复用输出池，仅分辨率变化时重建";
+        EXPECT_GE(out.Capacity(), static_cast<std::size_t>(expected_stride) *
+                                      (c.height + c.height / 2u));
+        // 按新 stride/高度逐像素核对 Y 与 UV 平面，确认真实拷贝布局已切换。
+        EXPECT_EQ(CountNv12PatternMismatches(out.Data(), c.width, c.height,
+                                             expected_stride),
+                  0u)
+            << "输出内容/stride 与输入 分辨率=" << c.width << "x" << c.height
+            << " 源stride=" << c.source_stride << " 不一致";
+        last_width = c.width;
+        last_height = c.height;
+    }
+    compositor.Stop();
+}
+
+TEST(FrameCompositorResizeTest, KeepsOldPoolAliveViaInflightFrameAfterResize) {
+    CompositorConfig config;
+    config.pool_capacity = 1;
+    config.draw_text = false;
+    FrameCompositor compositor(config);
+    common::Topic<video::FrameHandle> decoded;
+    compositor.SetDecodedInput(decoded);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
+    ASSERT_TRUE(compositor.Start());
+
+    auto small_pool = MakeNv12Pool(64, 64, 64);
+    auto small_frame = small_pool->Acquire();
+    ASSERT_TRUE(small_frame.Valid());
+    FillNv12Pattern(small_frame.Data(), 64, 64);
+    ASSERT_TRUE(decoded.Emplace(std::move(small_frame)).accepted);
+    auto small_msg = out_sub.WaitTakeFor(std::chrono::milliseconds(3000));
+    ASSERT_TRUE(small_msg.has_value());
+    // 故意持有旧分辨率输出句柄不释放：输出池容量为 1，若不重建新池，大尺寸帧将
+    // 因旧池无空闲槽位被丢弃；同时验证旧池由在途句柄保活。
+    auto held_small = *small_msg;
+    ASSERT_TRUE(held_small->Valid());
+    ASSERT_EQ(held_small->Info().width, 64u);
+
+    auto large_pool = MakeNv12Pool(256, 96, 256);
+    auto large_frame = large_pool->Acquire();
+    ASSERT_TRUE(large_frame.Valid());
+    FillNv12Pattern(large_frame.Data(), 96, 256);
+    ASSERT_TRUE(decoded.Emplace(std::move(large_frame)).accepted);
+    auto large_msg = out_sub.WaitTakeFor(std::chrono::milliseconds(3000));
+    ASSERT_TRUE(large_msg.has_value())
+        << "分辨率变化必须重建新输出池，不能被旧池在途句柄阻塞";
+    const auto& large_out = **large_msg;
+    EXPECT_EQ(large_out.Info().width, 256u);
+    EXPECT_EQ(large_out.Info().height, 96u);
+    EXPECT_EQ(CountNv12PatternMismatches(large_out.Data(), 256, 96,
+                                         large_out.Info().hor_stride),
+              0u);
+    // 旧池仍被 held_small 保活：旧句柄与像素内容都不得被释放/改写。
+    ASSERT_TRUE(held_small->Valid());
+    EXPECT_EQ(held_small->Info().width, 64u);
+    EXPECT_EQ(held_small->Info().height, 64u);
+    EXPECT_EQ(CountNv12PatternMismatches(held_small->Data(), 64, 64,
+                                         held_small->Info().hor_stride),
+              0u);
+    held_small.reset();
+    compositor.Stop();
+}
+
+TEST(FrameCompositorResizeTest, RejectsSourceFrameWithInsufficientBuffer) {
+    CompositorConfig config;
+    config.pool_capacity = 1;
+    FrameCompositor compositor(config);
+    common::Topic<video::FrameHandle> decoded;
+    compositor.SetDecodedInput(decoded);
+    auto out_sub = compositor.AnnotatedOutput().Subscribe(2);
+    ASSERT_TRUE(compositor.Start());
+
+    // 元数据声称 64x64 NV12，但实际缓冲只有 Y 平面大小（UV 半平面缺失）。
+    video::VideoFrameInfo info;
+    info.width = 64;
+    info.height = 64;
+    info.hor_stride = 64;
+    info.ver_stride = 64;
+    info.format = video::PixelFormat::kYuv420SpNv12;
+    auto storage = std::make_unique<std::byte[]>(64u * 64u);
+    auto buffer = std::make_shared<video::FrameBuffer>(
+        info, storage.get(), 64u * 64u, nullptr, 0);
+    (void)decoded.Emplace(video::FrameHandle(std::move(buffer)));
+
+    EXPECT_TRUE(WaitFor([&compositor] { return compositor.ErrorCount() == 1; },
+                        1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(compositor.AnnotatedCount(), 0u);
+    EXPECT_EQ(out_sub.PendingCount(), 0u);
     compositor.Stop();
 }
 

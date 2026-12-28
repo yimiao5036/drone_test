@@ -11,11 +11,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,6 +29,124 @@
 #include <gtest/gtest.h>
 
 #include "communication/mavlink_handler.h"
+
+namespace px4_link_test_hooks {
+
+// 确定性阻塞钩子：仅在 px4_link_test 定义同名 extern "C" 强符号，覆盖
+// px4_link.cpp 的 weak 声明；生产可执行不定义弱符号，路径完全不受影响。
+class BlockingHook {
+public:
+    void Arm() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entered_ = false;
+        release_ = false;
+        armed_.store(true, std::memory_order_release);
+    }
+
+    bool WaitUntilEntered(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, timeout, [this] { return entered_; });
+    }
+
+    void Release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        release_ = true;
+        cv_.notify_all();
+    }
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        armed_.store(false, std::memory_order_release);
+        entered_ = false;
+        release_ = true;
+        cv_.notify_all();
+    }
+
+    bool EnterAndWaitForRelease() {
+        if (!armed_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!armed_.exchange(false, std::memory_order_acq_rel)) {
+            return false;
+        }
+        entered_ = true;
+        cv_.notify_all();
+        cv_.wait(lock, [this] { return release_; });
+        release_ = false;
+        entered_ = false;
+        return true;
+    }
+
+private:
+    std::atomic<bool> armed_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    bool release_ = false;
+};
+
+inline BlockingHook& CommandWriteHook() {
+    static BlockingHook hook;
+    return hook;
+}
+
+inline BlockingHook& DisconnectPublishHook() {
+    static BlockingHook hook;
+    return hook;
+}
+
+// 记录实际进入 transport 写前钩子的内部命令序号（顺序即发送顺序）。
+inline std::mutex& SequenceMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline std::vector<uint64_t>& ObservedSequences() {
+    static std::vector<uint64_t> sequences;
+    return sequences;
+}
+
+inline void ResetObservedSequences() {
+    std::lock_guard<std::mutex> lock(SequenceMutex());
+    ObservedSequences().clear();
+}
+
+inline void RecordObservedSequence(uint64_t sequence) {
+    std::lock_guard<std::mutex> lock(SequenceMutex());
+    ObservedSequences().push_back(sequence);
+}
+
+inline std::vector<uint64_t> ObservedSequenceSnapshot() {
+    std::lock_guard<std::mutex> lock(SequenceMutex());
+    return ObservedSequences();
+}
+
+class ScopedHook {
+public:
+    explicit ScopedHook(BlockingHook& hook) : hook_(hook) { hook_.Reset(); }
+    ~ScopedHook() { hook_.Reset(); }
+    ScopedHook(const ScopedHook&) = delete;
+    ScopedHook& operator=(const ScopedHook&) = delete;
+
+private:
+    BlockingHook& hook_;
+};
+
+}  // namespace px4_link_test_hooks
+
+// 强符号定义必须位于全局命名空间，才能解析 px4_link.cpp 的 weak 声明。
+extern "C" bool DronePx4LinkTestBeforeCommandWrite(uint64_t sequence,
+                                                   const uint8_t* /*data*/,
+                                                   std::size_t /*size*/) {
+    px4_link_test_hooks::RecordObservedSequence(sequence);
+    // 被武装时阻塞并注入写失败；未武装时放行真实 transport 写。
+    return !px4_link_test_hooks::CommandWriteHook().EnterAndWaitForRelease();
+}
+
+extern "C" void DronePx4LinkTestPauseBeforeDisconnectPublish() {
+    (void)px4_link_test_hooks::DisconnectPublishHook().EnterAndWaitForRelease();
+}
 
 namespace drone::communication {
 namespace {
@@ -1268,6 +1390,106 @@ TEST(Px4LinkTest, CancelPendingCommandsDropsQueuedCommand) {
     link.Stop();
 }
 
+// 取消发生在“取出一条关键命令、但写 transport 阻塞/失败”的窗口：
+// 旧实现会在写失败后无条件 push_front，把已取消命令重新排到队首并在之后发出。
+// 这里用 weak 测试钩子确定性阻塞写并注入失败，期间 Cancel 并入队新命令；
+// 旧命令必须被丢弃，取消后新入队的命令必须正常发出。
+TEST(Px4LinkTest, CancelDuringBlockedCommandWriteDropsOldCommandAndSendsNewOne) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 2000ms;
+    config.telemetry_timeout = 2000ms;
+    config.command_ack_timeout = 1000ms;
+    Px4Link link(config);
+    px4_link_test_hooks::ScopedHook hook_guard(
+        px4_link_test_hooks::CommandWriteHook());
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler px4_encoder;
+    ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+        px4_encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.IsConnected(); }, 500ms));
+
+    px4_link_test_hooks::CommandWriteHook().Arm();
+    ASSERT_TRUE(link.SendCommand(MAV_CMD_DO_SET_ACTUATOR,
+                                 -0.7f, NAN, NAN, NAN, NAN, NAN, 0.f));
+    ASSERT_TRUE(
+        px4_link_test_hooks::CommandWriteHook().WaitUntilEntered(500ms))
+        << "通信线程应已取出旧命令并停在写 transport 的注入点";
+
+    // 旧命令 A 的写被阻塞；B 入队后随即取消，C 在取消返回后入队。
+    ASSERT_TRUE(link.SendCommand(MAV_CMD_COMPONENT_ARM_DISARM,
+                                 1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f));
+    link.CancelPendingCommands();
+    ASSERT_TRUE(link.SendCommand(MAV_CMD_DO_SET_MODE,
+                                 1.f, 4.f, 6.f, 0.f, 0.f, 0.f, 0.f));
+
+    // 释放注入点：A 的写按失败返回；通信线程必须按取消水印丢弃 A，不得重新入队。
+    px4_link_test_hooks::CommandWriteHook().Release();
+
+    mavlink_message_t sent{};
+    ASSERT_TRUE(terminal.WaitForMessage(
+        MAVLINK_MSG_ID_COMMAND_LONG, 500ms, &sent))
+        << "取消后新入队的命令必须仍能发出";
+    mavlink_command_long_t command{};
+    mavlink_msg_command_long_decode(&sent, &command);
+    EXPECT_EQ(command.command, MAV_CMD_DO_SET_MODE)
+        << "取消窗口内写失败的旧命令不得被重排到新命令之前";
+    EXPECT_FLOAT_EQ(command.param1, 1.f);
+    EXPECT_FALSE(terminal.WaitForMessage(
+        MAVLINK_MSG_ID_COMMAND_LONG, 150ms, nullptr))
+        << "被取消的旧命令 A/B 不得在取消返回后继续发送";
+    link.Stop();
+}
+
+// 回归（lead 审查）：SendCommand 不得提前递增 next_command_sequence_ 再被
+// EnqueueCommand 二次分配；否则连续入队命令的内部序号会跳号。通过测试钩子
+// 记录每次真正进入 transport 写前的命令序号，断言连续为 1、2。
+TEST(Px4LinkTest, ConsecutiveCommandsUseSequentialInternalSequenceNumbers) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 2000ms;
+    config.telemetry_timeout = 2000ms;
+    config.command_ack_timeout = 1000ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler px4_encoder;
+    ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+        px4_encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.IsConnected(); }, 500ms));
+    px4_link_test_hooks::ResetObservedSequences();
+
+    ASSERT_TRUE(link.SendCommand(MAV_CMD_DO_SET_MODE,
+                                 1.f, 4.f, 6.f, 0.f, 0.f, 0.f, 0.f));
+    mavlink_message_t first{};
+    ASSERT_TRUE(terminal.WaitForMessage(
+        MAVLINK_MSG_ID_COMMAND_LONG, 500ms, &first));
+    mavlink_command_long_t first_command{};
+    mavlink_msg_command_long_decode(&first, &first_command);
+    ASSERT_TRUE(terminal.Write(EncodeCommandAck(
+        px4_encoder, first_command.command, MAV_RESULT_ACCEPTED)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.AckMatchCount() == 1; }, 500ms));
+
+    ASSERT_TRUE(link.SendCommand(MAV_CMD_DO_SET_ACTUATOR,
+                                 -0.7f, NAN, NAN, NAN, NAN, NAN, 0.f));
+    mavlink_message_t second{};
+    ASSERT_TRUE(terminal.WaitForMessage(
+        MAVLINK_MSG_ID_COMMAND_LONG, 500ms, &second));
+    mavlink_command_long_t second_command{};
+    mavlink_msg_command_long_decode(&second, &second_command);
+    ASSERT_TRUE(terminal.Write(EncodeCommandAck(
+        px4_encoder, second_command.command, MAV_RESULT_ACCEPTED)));
+    ASSERT_TRUE(WaitUntil([&link] { return link.AckMatchCount() == 2; }, 500ms));
+
+    const auto sequences = px4_link_test_hooks::ObservedSequenceSnapshot();
+    ASSERT_EQ(sequences.size(), 2U);
+    EXPECT_EQ(sequences[0], 1U) << "首条外部命令内部序号应为 1";
+    EXPECT_EQ(sequences[1], 2U)
+        << "第二条外部命令内部序号应为 2（不得因双重递增跳号）";
+    link.Stop();
+}
+
 // ---------------------------------------------------------------------------
 // Task 7：PX4 电池参数读取（BAT_LOW_THR / COM_LOW_BAT_ACT）
 // ---------------------------------------------------------------------------
@@ -1733,6 +1955,64 @@ TEST(Px4LinkTest, WarnStatustextNotOverwrittenByInfoAndClearedOnDisconnect) {
     link.Stop();
 }
 
+// 回归（E）：心跳超时置断开与快照发布之间用确定性钩子停住通信线程。
+// 过渡窗口内 IsConnected() 必须与 LatestState().connected 一致（同为 true 或
+// 同为 false，不得出现旧实现的 false/true 矛盾），且窗口内已禁止新命令入队；
+// 发布后两者同为断开、告警已清，且无任何命令在窗口期间残留发送。
+TEST(Px4LinkTest, DisconnectTransitionKeepsConnectionStateConsistent) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 100ms;
+    Px4Link link(config);
+    px4_link_test_hooks::ScopedHook hook_guard(
+        px4_link_test_hooks::DisconnectPublishHook());
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    std::vector<uint8_t> initial = EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, true, 6, 0);
+    mavlink_statustext_t warn{};
+    warn.severity = MAV_SEVERITY_WARNING;
+    std::strncpy(warn.text, "[ekf2] primary EKF changed 0 -> 1", sizeof(warn.text) - 1);
+    AppendEncoded(encoder, &initial,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_statustext_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &warn);
+                  });
+    ASSERT_TRUE(terminal.Write(initial));
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.IsConnected() &&
+               link.LatestState().warn_statustext_valid;
+    }, 500ms));
+
+    px4_link_test_hooks::DisconnectPublishHook().Arm();
+    ASSERT_TRUE(px4_link_test_hooks::DisconnectPublishHook().WaitUntilEntered(500ms))
+        << "心跳超时路径应停在断开快照发布前";
+
+    // 过渡窗口：清理内部状态/撤销命令准入已完成，但断开快照尚未发布。
+    const bool connected_during = link.IsConnected();
+    const auto snapshot_during = link.LatestState();
+    EXPECT_EQ(connected_during, snapshot_during.connected)
+        << "断开快照发布前 IsConnected 与 LatestState().connected 不得不一致";
+    EXPECT_TRUE(connected_during);
+    EXPECT_FALSE(link.SendCommand(MAV_CMD_DO_SET_MODE,
+                                  1.f, 4.f, 6.f, 0.f, 0.f, 0.f, 0.f))
+        << "断连判定生效后（快照发布前）新命令也不得入队残留";
+
+    px4_link_test_hooks::DisconnectPublishHook().Release();
+    ASSERT_TRUE(WaitUntil([&link] { return !link.IsConnected(); }, 500ms));
+    const auto disconnected = link.LatestState();
+    EXPECT_FALSE(disconnected.connected);
+    EXPECT_FALSE(disconnected.warn_statustext_valid);
+    EXPECT_TRUE(disconnected.warn_statustext_text.empty());
+    EXPECT_FALSE(link.SendCommand(MAV_CMD_DO_SET_MODE,
+                                  1.f, 4.f, 6.f, 0.f, 0.f, 0.f, 0.f));
+    EXPECT_FALSE(terminal.WaitForMessage(
+        MAVLINK_MSG_ID_COMMAND_LONG, 100ms, nullptr))
+        << "断连窗口内/之后不得有命令残留发送";
+    link.Stop();
+}
+
 // R1 验收：LOCAL_POSITION_NED（25 Hz）新鲜有效时，GLOBAL_POSITION_INT（5 Hz）
 // 不得覆写局部 NED 速度；无新鲜局部位置时允许回退使用全局速度。
 TEST(Px4LinkTest, GlobalPositionDoesNotOverwriteFreshLocalVelocity) {
@@ -1938,6 +2218,85 @@ TEST(Px4LinkTest, ExtendedTelemetryStreamsExpireOnTimeout) {
                !s.sensors_status_valid && !s.vibration_valid;
     }, 500ms));
     EXPECT_TRUE(link.IsConnected());
+    link.Stop();
+}
+
+// 回归（C）：DISTANCE_SENSOR 停更超过 telemetry_timeout 后 distance_valid 必须失效，
+// 保留最后测距值/到达时刻供诊断；重新收到有效测距帧后恢复有效并更新读数。
+TEST(Px4LinkTest, DistanceSensorValidityExpiresOnTelemetryTimeoutAndRecovers) {
+    PseudoTerminal terminal;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 2000ms;
+    config.telemetry_timeout = 120ms;
+    Px4Link link(config);
+    ASSERT_TRUE(link.Start());
+
+    MavlinkHandler encoder;
+    std::vector<uint8_t> initial = EncodePx4Heartbeat(
+        encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0);
+    mavlink_distance_sensor_t sensor{};
+    sensor.time_boot_ms = 1;
+    sensor.min_distance = 10;
+    sensor.max_distance = 3000;
+    sensor.current_distance = 123;  // 1.23 m
+    sensor.type = MAV_DISTANCE_SENSOR_RADAR;
+    sensor.orientation = MAV_SENSOR_ROTATION_PITCH_270;
+    sensor.signal_quality = 90;
+    AppendEncoded(encoder, &initial,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_distance_sensor_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &sensor);
+                  });
+    ASSERT_TRUE(terminal.Write(initial));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto state = link.LatestState();
+        return state.connected && state.distance_valid;
+    }, 500ms));
+    const auto valid_state = link.LatestState();
+    EXPECT_NEAR(valid_state.distance_m, 1.23f, 1e-3f);
+    EXPECT_TRUE(valid_state.distance_time_valid);
+    const uint64_t distance_time_ms = valid_state.distance_time_ms;
+    ASSERT_GT(distance_time_ms, 0u);
+
+    // 只续发心跳、不续发 DISTANCE_SENSOR，超过 telemetry_timeout(120ms) 后必须失效。
+    for (int i = 0; i < 5; ++i) {
+        std::this_thread::sleep_for(50ms);
+        ASSERT_TRUE(terminal.Write(EncodePx4Heartbeat(
+            encoder, 1, MAV_COMP_ID_AUTOPILOT1, false, 3, 0)));
+    }
+    ASSERT_TRUE(WaitUntil([&link] {
+        return !link.LatestState().distance_valid;
+    }, 500ms));
+    const auto expired = link.LatestState();
+    EXPECT_TRUE(expired.connected);
+    EXPECT_FALSE(expired.distance_valid);
+    EXPECT_NEAR(expired.distance_m, 1.23f, 1e-3f)
+        << "超时仅清 valid，最后测距值保留供诊断";
+    EXPECT_EQ(expired.distance_time_ms, distance_time_ms);
+    EXPECT_TRUE(expired.distance_time_valid);
+
+    // 重新收到有效帧后恢复有效，并更新读数/到达时刻。
+    mavlink_distance_sensor_t renewed{};
+    renewed.time_boot_ms = 2;
+    renewed.min_distance = 20;
+    renewed.max_distance = 4000;
+    renewed.current_distance = 250;  // 2.50 m
+    renewed.type = MAV_DISTANCE_SENSOR_RADAR;
+    renewed.orientation = MAV_SENSOR_ROTATION_PITCH_270;
+    renewed.signal_quality = 80;
+    std::vector<uint8_t> refresh;
+    AppendEncoded(encoder, &refresh,
+                  [&](mavlink_status_t* status, mavlink_message_t* message) {
+                      return mavlink_msg_distance_sensor_encode_status(
+                          1, MAV_COMP_ID_AUTOPILOT1, status, message, &renewed);
+                  });
+    ASSERT_TRUE(terminal.Write(refresh));
+    ASSERT_TRUE(WaitUntil([&link] {
+        const auto state = link.LatestState();
+        return state.distance_valid &&
+               std::fabs(state.distance_m - 2.50f) < 1e-3f;
+    }, 500ms));
+    EXPECT_GT(link.LatestState().distance_time_ms, distance_time_ms);
     link.Stop();
 }
 

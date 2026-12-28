@@ -220,8 +220,33 @@ void ApproachGuidanceCoordinator::ApplyGuideEdgeHold(
     }
     const double margin = std::max(0.0, fence_.boundary_margin_m);
     if (const auto cap = PredictiveFenceSpeedCap(polygon, flight)) {
-        position_target.max_speed_mps =
-            std::min(position_target.max_speed_mps, static_cast<float>(*cap));
+        const float allowed_cap = std::min(
+            position_target.max_speed_mps, static_cast<float>(*cap));
+        position_target.max_speed_mps = allowed_cap;
+        // 预测限速命中时，速度前馈必须与位置引导共享同一允许速度上限：
+        // 水平前馈保方向等比缩放，垂直前馈保号钳制，避免高速前馈绕过限速。
+        const double ff_horizontal = std::hypot(
+            static_cast<double>(position_target.feedforward_vx_mps),
+            static_cast<double>(position_target.feedforward_vy_mps));
+        if (std::isfinite(ff_horizontal) && ff_horizontal > 0.0 &&
+            ff_horizontal > static_cast<double>(allowed_cap)) {
+            const double scale =
+                static_cast<double>(allowed_cap) / ff_horizontal;
+            position_target.feedforward_vx_mps = static_cast<float>(
+                static_cast<double>(position_target.feedforward_vx_mps) *
+                scale);
+            position_target.feedforward_vy_mps = static_cast<float>(
+                static_cast<double>(position_target.feedforward_vy_mps) *
+                scale);
+        }
+        const double ff_vz =
+            static_cast<double>(position_target.feedforward_vz_mps);
+        if (std::isfinite(ff_vz) &&
+            std::fabs(ff_vz) > static_cast<double>(allowed_cap)) {
+            position_target.feedforward_vz_mps = static_cast<float>(
+                ff_vz > 0.0 ? static_cast<double>(allowed_cap)
+                            : -static_cast<double>(allowed_cap));
+        }
     }
     const common::Vec2Ned ref{static_cast<double>(position_target.x),
                               static_cast<double>(position_target.y)};

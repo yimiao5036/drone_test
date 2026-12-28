@@ -19,7 +19,7 @@
   - 未经维护者明确确认，不得在仓库默认配置中开启 `interception.enabled` 或 `actuator.gcs_fire_enabled`；
   - 严禁上层主动发 `DO_SET_MODE(HOLD)` 干预 PX4 底层估计器保护（估计器重置与故障保护交由 PX4 原生处理，上层仅做纯观测、旧基准防残留与被动跟随），严禁在 S13b 机载侧主动发送 `MAV_CMD_COMPONENT_ARM_DISARM(400)` 上锁；
   - 硬件/拆桨台架命令（如 `px4_link_smoke --bench-stage4-controller`）严禁在装桨状态下执行。
-- **目录与子工程边界**：`target_tracker/`、`visual_track_control/`、`stereo_depth/`、`videoPart/`、`yolo_pt/` 均不接入主应用 `DroneApplication`，保持各自独立边界。
+- **目录与子工程边界**：`oc_sort_pc/`、`target_tracker/`、`visual_track_control/`、`stereo_depth/`、`videoPart/`、`yolo_pt/` 均不接入主应用 `DroneApplication`，保持各自独立边界。
 
 ## 3. 语言、命名与信息核实规则
 

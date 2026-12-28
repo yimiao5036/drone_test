@@ -425,5 +425,52 @@ TEST(StereoRangerTest, GeometryConsistencyRejectsImplausibleNearSmallBox) {
         62.f, 30.f, 4.0, kFx, 2.0, 0.1));
 }
 
+// 2026-12-24：配合 yolo.conf_threshold=0.10 的 OC-SORT BYTE 续命：
+// 允许低分框测距，但单帧按置信度降序截断为 Top-K（默认 Top-2），防止低分背景误检拖垮双目。
+TEST(StereoRangerTest, LimitsBatchToTopKBoxesByConfidence) {
+    StereoRangerConfig cfg = TestConfig();
+    cfg.max_boxes_per_frame = 2;
+    Fixture f(std::move(cfg));
+    auto out_sub = f.ranger.DistanceOutput().Subscribe(8);
+    ASSERT_TRUE(f.ranger.Start());
+
+    const auto ref = LoadBin("stereo_ref.bin");
+    const auto aux = LoadBin("stereo_aux.bin");
+    const std::int64_t ts = 6000;
+    const std::uint64_t seq1 = f.PublishFrame(f.left_pool, f.left_topic, ref, ts);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts);
+
+    // 同帧发 4 个框（含低分框）：只应测距并发布置信度最高的 Top-2（0.85 和 0.25）。
+    auto b_low1 = MakeBox(20, 20, 160, 230);
+    b_low1.frame_sequence = seq1;
+    b_low1.confidence = 0.12f;
+    auto b_high = MakeBox(20, 20, kViewWidth - 15, kViewHeight - 5);
+    b_high.frame_sequence = seq1;
+    b_high.confidence = 0.85f;
+    auto b_low2 = MakeBox(150, 20, kViewWidth - 15, 230);
+    b_low2.frame_sequence = seq1;
+    b_low2.confidence = 0.25f;
+    auto b_low3 = MakeBox(30, 30, 150, 200);
+    b_low3.frame_sequence = seq1;
+    b_low3.confidence = 0.18f;
+
+    (void)f.detection_topic.Emplace(b_low1);
+    (void)f.detection_topic.Emplace(b_high);
+    (void)f.detection_topic.Emplace(b_low2);
+    (void)f.detection_topic.Emplace(b_low3);
+
+    const auto m1 = out_sub.WaitTakeFor(2s);
+    const auto m2 = out_sub.WaitTakeFor(2s);
+    ASSERT_TRUE(m1.has_value());
+    ASSERT_TRUE(m2.has_value());
+    EXPECT_FLOAT_EQ((*m1)->confidence, 0.85f);
+    EXPECT_FLOAT_EQ((*m2)->confidence, 0.25f);
+    EXPECT_TRUE((*m1)->valid);
+    EXPECT_FALSE(out_sub.WaitTakeFor(100ms).has_value())
+        << "超过 max_boxes_per_frame=2 的低分框不应被测距发布";
+
+    f.ranger.Stop();
+}
+
 }  // namespace
 }  // namespace drone::perception

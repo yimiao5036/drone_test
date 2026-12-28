@@ -53,8 +53,17 @@ std::size_t MavlinkHandler::Feed(const uint8_t* data, std::size_t size,
             &rx_message_buffer_, &rx_status_, data[index],
             &decoded_message, &decoded_status);
 
-        // 每次喂入都同步生成库内部的序号丢包计数，用于诊断链路带宽/重传。
-        UpdateDroppedPacketCount();
+        // 生成库不更新 rx_status_.packet_rx_drop_count（该字段恒 0），而是每次把
+        // 本次字节累计的 status->parse_error 导出到 decoded_status.packet_rx_drop_count
+        // 后清零内部 parse_error。必须读取返回状态里的增量，才能拿到非法 incompat
+        // 标志等协议层 parse_error；该值与坏 CRC/坏签名（独立 framing 返回码，不走
+        // _mav_parse_error）互不重叠，故坏帧只在下方 parse_error_count_ 中计一次。
+        if (decoded_status.packet_rx_drop_count != 0) {
+            const uint64_t library_parse_errors =
+                static_cast<uint64_t>(decoded_status.packet_rx_drop_count);
+            dropped_packet_count_ += library_parse_errors;
+            parse_error_count_ += library_parse_errors;
+        }
         if (framing == MAVLINK_FRAMING_OK) {
             ++received_message_count_;
             ++decoded_count;
@@ -89,7 +98,6 @@ void MavlinkHandler::Reset() {
     std::memset(&rx_message_buffer_, 0, sizeof(rx_message_buffer_));
     std::memset(&rx_status_, 0, sizeof(rx_status_));
     std::memset(&tx_status_, 0, sizeof(tx_status_));
-    last_library_drop_count_ = 0;
     received_byte_count_ = 0;
     received_message_count_ = 0;
     sent_byte_count_ = 0;
@@ -107,16 +115,6 @@ void MavlinkHandler::ApplyOutputVersion() {
     } else {
         tx_status_.flags &= static_cast<uint8_t>(~MAVLINK_STATUS_FLAG_OUT_MAVLINK1);
     }
-}
-
-// 累积生成库报告的序号丢包计数。packet_rx_drop_count 是 16 位，
-// 这里记录上次值并做差值（uint16_t 减法自动回绕取模），只累加增量，
-// 避免把库内部回绕误当成一次大幅丢包。
-void MavlinkHandler::UpdateDroppedPacketCount() {
-    const uint16_t current = rx_status_.packet_rx_drop_count;
-    const uint16_t delta = static_cast<uint16_t>(current - last_library_drop_count_);
-    dropped_packet_count_ += delta;
-    last_library_drop_count_ = current;
 }
 
 }  // namespace drone::communication

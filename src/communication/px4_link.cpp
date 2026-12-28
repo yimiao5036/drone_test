@@ -22,6 +22,18 @@
 
 #include "communication/mavlink_handler.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+// 单测弱符号注入点（仅 px4_link_test 定义；生产可执行未定义时解析为空，不改变行为）：
+// - BeforeCommandWrite：COMMAND_LONG 实际写 transport 前调用，返回 false 注入写失败；
+// - PauseBeforeDisconnectPublish：心跳超时路径在发布断开快照前调用，用于确定性验证接口时序。
+extern "C" bool DronePx4LinkTestBeforeCommandWrite(uint64_t sequence,
+                                                   const uint8_t* data,
+                                                   std::size_t size)
+    __attribute__((weak));
+extern "C" void DronePx4LinkTestPauseBeforeDisconnectPublish() __attribute__((weak));
+#define DRONE_PX4_LINK_HAS_TEST_HOOKS 1
+#endif
+
 namespace drone::communication {
 
 namespace {
@@ -270,8 +282,12 @@ public:
         return running_.load(std::memory_order_acquire);
     }
 
+    // 与 LatestState() 同锁读取同一份已发布快照：连接/断开转换期间不会出现
+    // “IsConnected 已 false 而 LatestState().connected 仍 true”的中间状态。
+    // 内部命令/发送门禁继续使用 connected_ 原子量，热路径不加此锁。
     bool IsConnected() const {
-        return connected_.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return latest_state_snapshot_.connected;
     }
 
     // 绑定设定值输入。必须在 Start 前调用，运行中不允许改绑。
@@ -299,7 +315,6 @@ public:
             return false;
         }
         CommandRequest request;
-        request.sequence = next_command_sequence_.fetch_add(1, std::memory_order_relaxed);
         request.command = command;
         request.params = {param1, param2, param3, param4, param5, param6, param7};
         request.internal = false;
@@ -434,8 +449,13 @@ public:
         std::lock_guard<std::mutex> lock(command_mutex_);
         command_queue_.clear();
         telemetry_command_queue_.clear();
+        // 取消水印与序号分配同锁：水印之前的序号必属于取消前已入队/已出队命令，
+        // 水印之后分配的序号属于取消返回后的新命令，绝不会被误删。
         cancel_before_sequence_ =
             next_command_sequence_.load(std::memory_order_relaxed);
+        // 旧队首可能正处在写失败重排路径：复位连续失败计数与退避，避免污染新命令。
+        command_send_attempts_ = 0;
+        next_command_send_ms_ = 0;
     }
 
     uint64_t ErrorCount() const {
@@ -505,6 +525,12 @@ private:
     // 非控制指令）进独立的遥测队列，避免遥测请求挤占关键命令名额或堵住队头。
     bool EnqueueCommand(CommandRequest request) {
         std::lock_guard<std::mutex> lock(command_mutex_);
+        // 连接/运行准入与入队、序号分配同锁：ClearCommands 在锁内撤销 connected_ 并清队列，
+        // 因此不存在“SendCommand 看到已连接→断连清队列→旧检查结果才入队”的残留窗口。
+        if (!running_.load(std::memory_order_acquire) ||
+            !connected_.load(std::memory_order_acquire)) {
+            return false;
+        }
         auto& queue = request.internal ? telemetry_command_queue_ : command_queue_;
         // 关键命令用配置容量（与地面站一致）；内部遥测请求用独立容量，避免
         // "整批重排"把尾部请求挤掉（见 kTelemetryQueueCapacity 说明）。
@@ -520,13 +546,20 @@ private:
             }
             return false;
         }
+        // 序号分配与入队同锁完成：CancelPendingCommands 在同一把锁内读取
+        // next_command_sequence_ 作为取消水印，两者形成全序，不会遗漏已分配旧序号的入队。
+        request.sequence =
+            next_command_sequence_.fetch_add(1, std::memory_order_relaxed);
         queue.push_back(std::move(request));
         return true;
     }
 
-    // 清空排队与在途命令；在心跳断开/Stop/启动异常时调用，禁止重连后恢复旧命令。
+    // 清空排队与在途命令并撤销连接准入；在心跳断开/Stop/启动异常/重连时调用，
+    // 禁止重连后恢复旧命令。connected_ 在 command_mutex_ 内下降，与 EnqueueCommand
+    // 的锁内复查配合，确保断连返回后不会再有窗口内入队的命令残留。
     void ClearCommands() {
         std::lock_guard<std::mutex> lock(command_mutex_);
+        connected_.store(false, std::memory_order_release);
         command_queue_.clear();
         telemetry_command_queue_.clear();
         cancel_before_sequence_ = 0;
@@ -540,7 +573,6 @@ private:
     void QueueTelemetryRequests() {
         for (uint32_t message_id : config_.one_shot_message_requests) {
             CommandRequest request;
-            request.sequence = next_command_sequence_.fetch_add(1, std::memory_order_relaxed);
             request.command = MAV_CMD_REQUEST_MESSAGE;
             request.params[0] = static_cast<float>(message_id);
             request.internal = true;
@@ -548,7 +580,6 @@ private:
         }
         for (const auto& interval : config_.message_interval_requests) {
             CommandRequest request;
-            request.sequence = next_command_sequence_.fetch_add(1, std::memory_order_relaxed);
             request.command = MAV_CMD_SET_MESSAGE_INTERVAL;
             request.params[0] = static_cast<float>(interval.message_id);
             request.params[1] = static_cast<float>(interval.interval_us);
@@ -1068,9 +1099,8 @@ private:
         state_.flight_sub_mode = static_cast<uint8_t>((heartbeat.custom_mode >> 24U) & 0xFFU);
         state_.system_status = heartbeat.system_status;
 
-        // 先发布快照再置连接原子标志：保证观察到 IsConnected()==true 的线程
-        // 经 LatestState() 必能读到 connected=true 的快照（happens-before）。
-        PublishState(now_ms);
+        // 先置连接原子标志再发布快照：IsConnected()/LatestState() 均读同一份快照；
+        // connected_ 先就绪可保证调用方看到 IsConnected()==true 后立即 SendCommand 不会被误拒。
         if (!connected_.exchange(true, std::memory_order_acq_rel)) {
             // 连接起点用于 parameter_timeout 判据；断连时由
             // InvalidateBatteryParameters() 清零。
@@ -1084,6 +1114,7 @@ private:
                 QueueTelemetryRequests();
             }
         }
+        PublishState(now_ms);
     }
 
     // 落地状态：仅当非 UNDEFINED 才算有效。
@@ -1700,6 +1731,17 @@ private:
         bool telemetry = false;
         {
             std::lock_guard<std::mutex> lock(command_mutex_);
+            // 出队前按取消水印丢弃旧命令（两队列均按分配顺序递增入队，队首最旧）。
+            while (!command_queue_.empty() &&
+                   command_queue_.front().sequence < cancel_before_sequence_) {
+                command_queue_.pop_front();
+                command_send_attempts_ = 0;
+            }
+            while (!telemetry_command_queue_.empty() &&
+                   telemetry_command_queue_.front().sequence <
+                       cancel_before_sequence_) {
+                telemetry_command_queue_.pop_front();
+            }
             if (!command_queue_.empty()) {
                 // 关键命令优先；退避窗口未到时不抢占遥测队列，保持关键命令队头语义。
                 if (now_ms < next_command_send_ms_) {
@@ -1728,7 +1770,20 @@ private:
                     request.params[3], request.params[4], request.params[5],
                     request.params[6]);
             });
-        if (frame.empty() || !transport_->Write(frame.data(), frame.size())) {
+        bool write_ok = false;
+        if (!frame.empty()) {
+            bool hook_allows_write = true;
+#if defined(DRONE_PX4_LINK_HAS_TEST_HOOKS)
+            if (DronePx4LinkTestBeforeCommandWrite != nullptr) {
+                hook_allows_write = DronePx4LinkTestBeforeCommandWrite(
+                    request.sequence, frame.data(), frame.size());
+            }
+#endif
+            if (hook_allows_write) {
+                write_ok = transport_->Write(frame.data(), frame.size());
+            }
+        }
+        if (!write_ok) {
             error_count_.fetch_add(1, std::memory_order_relaxed);
             if (telemetry) {
                 // 内部遥测请求直接丢弃：不重试、不设置退避，避免队头阻塞关键命令；
@@ -1743,25 +1798,46 @@ private:
                 }
                 return;
             }
-            const uint64_t failure_count = ++command_send_failure_count_;
-            const uint32_t attempts = ++command_send_attempts_;
-            const bool dropped = attempts >= kMaxCommandSendAttempts;
+            bool canceled = false;
+            bool dropped = false;
+            uint32_t attempts = 0;
+            uint64_t failure_count = 0;
+            {
+                std::lock_guard<std::mutex> lock(command_mutex_);
+                failure_count = ++command_send_failure_count_;
+                canceled = request.sequence < cancel_before_sequence_;
+                if (canceled) {
+                    // 写失败期间发生取消：旧命令绝不重新入队，也不得留下失败计数/退避。
+                    command_send_attempts_ = 0;
+                    next_command_send_ms_ = 0;
+                } else {
+                    attempts = ++command_send_attempts_;
+                    dropped = attempts >= kMaxCommandSendAttempts;
+                    if (dropped) {
+                        // 丢弃后复位尝试计数，后续命令不再被这条坏命令阻塞。
+                        command_send_attempts_ = 0;
+                    } else {
+                        // 保序重试：仍有效的旧命令放回队首，后续命令不得越过它。
+                        command_queue_.push_front(std::move(request));
+                    }
+                    next_command_send_ms_ = now_ms + kCommandSendRetryBackoffMs;
+                }
+            }
+            if (canceled) {
+                if (ShouldLogThrottled(failure_count)) {
+                    SPDLOG_WARN("PX4 关键命令发送失败且已被取消，不再重排: command={} "
+                                "累计失败 {}",
+                                command, failure_count);
+                }
+                return;
+            }
             if (dropped) {
-                // 丢弃后复位尝试计数，后续命令不再被这条坏命令阻塞。
-                command_send_attempts_ = 0;
                 SPDLOG_ERROR("PX4 关键命令发送连续失败，已达上限丢弃: command={} "
                              "attempts={} 累计失败 {}",
                              command, attempts, failure_count);
-            } else {
-                // 保序重试：放回队首，后续命令不得越过它，保证命令先后语义不变。
-                std::lock_guard<std::mutex> lock(command_mutex_);
-                command_queue_.push_front(std::move(request));
-            }
-            next_command_send_ms_ = now_ms + kCommandSendRetryBackoffMs;
-            if (ShouldLogThrottled(failure_count)) {
-                SPDLOG_WARN("PX4 命令发送失败{}: command={} attempts={} backoff_ms={} "
-                            "累计 {}",
-                            dropped ? "（已达重试上限，丢弃）" : "，已放回队首重试",
+            } else if (ShouldLogThrottled(failure_count)) {
+                SPDLOG_WARN("PX4 关键命令发送失败，已放回队首重试: command={} attempts={} "
+                            "backoff_ms={} 累计 {}",
                             command, attempts, kCommandSendRetryBackoffMs,
                             failure_count);
             }
@@ -1769,8 +1845,11 @@ private:
         }
 
         mavlink_.RecordSentFrame(frame.size());
-        if (!telemetry) {
-            command_send_attempts_ = 0;
+        {
+            std::lock_guard<std::mutex> lock(command_mutex_);
+            if (!telemetry) {
+                command_send_attempts_ = 0;
+            }
         }
         in_flight_command_ = InFlightCommand{std::move(request), now_ms};
     }
@@ -1817,6 +1896,12 @@ private:
             IsTelemetryFresh(last_sensors_status_time_ms_, now_ms);
         state_.vibration_valid =
             IsTelemetryFresh(last_vibration_time_ms_, now_ms);
+        // DISTANCE_SENSOR 停更后 distance_valid 必须随 telemetry_timeout 失效，
+        // 避免 GroundStationLink 把最后一帧旧距离配当前时间继续下传；
+        // 最后数值/到达时刻保留供排查，只有收到新的有效测量帧才重新置 true。
+        state_.distance_valid = state_.distance_valid &&
+                                state_.distance_time_valid &&
+                                IsTelemetryFresh(state_.distance_time_ms, now_ms);
     }
 
     // 断连/Stop 时统一失效全部易变遥测与 Home。
@@ -1923,6 +2008,11 @@ private:
         SPDLOG_WARN("PX4 心跳超时: source={}/{} timeout_ms={}",
                     config_.target_system_id, config_.target_component_id,
                     config_.heartbeat_timeout.count());
+#if defined(DRONE_PX4_LINK_HAS_TEST_HOOKS)
+        if (DronePx4LinkTestPauseBeforeDisconnectPublish != nullptr) {
+            DronePx4LinkTestPauseBeforeDisconnectPublish();
+        }
+#endif
         PublishState(now_ms);
     }
 
@@ -2017,8 +2107,8 @@ private:
     void PublishState(uint64_t now_ms) {
         RefreshTelemetryValidity(now_ms);
         common::FlightStateSnapshot snapshot = state_;
-        // connected 取自 state_：各发布点 state_.connected 与 connected_ 原子标志一致，
-        // 且心跳处理先发布再置标志，保证 LatestState() 与 IsConnected() 观察顺序一致。
+        // connected 取自 state_：IsConnected() 与 LatestState() 读取同一份已发布快照，
+        // 不存在两个接口在断开/重连中间态互相矛盾的窗口。
         snapshot.connected = state_.connected;
         snapshot.header.sequence = ++state_sequence_;
         snapshot.header.source_time_ms = 0;
