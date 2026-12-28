@@ -2365,20 +2365,30 @@ private:
                    TrackTargetAckReason::kBootIdInvalidOrChanged);
             return;
         }
+        // 地面站重启（boot_id 变化）：必须先于时间同步门禁检测——即使旧同步样本
+        // 已失效/尚未重新同步，新 boot 也代表旧会话结束，需立即清序号、清旧时间同步
+        // 并发布会话失效事件，否则旧目标会在有效期内继续被下游当作可引导目标。
+        if (last_ground_station_boot_id_ != 0 &&
+            update.ground_station_boot_id != last_ground_station_boot_id_) {
+            const uint32_t previous_boot_id = last_ground_station_boot_id_;
+            last_ground_station_boot_id_ = update.ground_station_boot_id;
+            last_target_update_seq_ = 0;
+            ResetTimeSync(false);
+            PublishSessionReset(update.ground_station_boot_id);
+            const uint64_t reset_count = target_session_reset_count_;
+            if (ShouldLogThrottled(reset_count)) {
+                SPDLOG_WARN("地面站会话变化: boot={} -> {}，已清序号/时间同步并发布会话失效事件 count={}",
+                            previous_boot_id, update.ground_station_boot_id,
+                            reset_count);
+            }
+            reject(TrackTargetAckResult::kRejectedTimeSyncUnavailable,
+                   TrackTargetAckReason::kBootIdInvalidOrChanged);
+            return;
+        }
         // 目标时效依赖时间同步；未同步时拒绝定位类目标。
         if (time_sync_state_ != GroundStationTimeSyncState::kSynchronized) {
             reject(TrackTargetAckResult::kRejectedTimeSyncUnavailable,
                    TrackTargetAckReason::kTimeSyncUnavailable);
-            return;
-        }
-        // 地面站重启（boot_id 变化）：重置序号与时间同步，并要求重新建立同步。
-        if (last_ground_station_boot_id_ != 0 &&
-            update.ground_station_boot_id != last_ground_station_boot_id_) {
-            last_ground_station_boot_id_ = update.ground_station_boot_id;
-            last_target_update_seq_ = 0;
-            ResetTimeSync(false);
-            reject(TrackTargetAckResult::kRejectedTimeSyncUnavailable,
-                   TrackTargetAckReason::kBootIdInvalidOrChanged);
             return;
         }
         // 更新序号必须严格递增，否则视为过期/重复。
@@ -2530,6 +2540,22 @@ private:
         payload.protocol_version = ReadLe<uint8_t>(data, 53);
         payload.alt_reference = ReadLe<uint8_t>(data, 54);
         return payload;
+    }
+
+    // 发布地面站会话失效事件（非目标数据）：只带触发事件的 ground_station_boot_id，
+    // 供下游立即清旧目标并重置滤波；不计入 target_publish_count_（目标发布统计）。
+    void PublishSessionReset(uint32_t boot_id) {
+        common::GroundStationTarget event;
+        event.session_reset = true;
+        event.ground_station_boot_id = boot_id;
+        event.header.sequence = ++target_session_reset_count_;
+        event.header.receive_time_ms = MonotonicMs();
+        event.header.valid_for_ms = 0;
+        event.header.source_id = config_.ground_system_id;
+        event.header.health = 0;
+        event.header.frame_id = 0;
+        (void)target_output_.Publish(
+            std::make_shared<const common::GroundStationTarget>(event));
     }
 
     // 组装并发送 TRACK_TARGET_ACK：回填 boot/seq/target_id/年龄/RTT 与结果/原因码。
@@ -3485,13 +3511,19 @@ private:
             state.distance_max_m, 100.f, 0, UINT16_MAX);
         const uint16_t current_cm = ClampRounded<uint16_t>(
             state.distance_m, 100.f, 0, UINT16_MAX);
+        // time_boot_ms 使用测距帧到达时刻（与 Px4Link 同一单调时钟），不把旧快照
+        // 配上“当前时刻”伪装新鲜数据；Px4Link 已保证距离停更后 distance_valid=false。
+        const uint32_t time_boot_ms =
+            state.distance_time_valid && state.distance_time_ms != 0
+                ? static_cast<uint32_t>(state.distance_time_ms)
+                : static_cast<uint32_t>(MonotonicMs());
         const std::array<float, 4> quaternion{0.f, 0.f, 0.f, 0.f};
-        return EncodeAndWrite([this, &state, min_cm, max_cm, current_cm,
+        return EncodeAndWrite([this, &state, min_cm, max_cm, current_cm, time_boot_ms,
                                &quaternion](mavlink_status_t* status,
                                             mavlink_message_t* message) {
             return mavlink_msg_distance_sensor_pack_status(
                 config_.aircraft_system_id, config_.aircraft_component_id, status,
-                message, static_cast<uint32_t>(MonotonicMs()), min_cm, max_cm,
+                message, time_boot_ms, min_cm, max_cm,
                 current_cm, state.distance_type, 0, state.distance_orientation,
                 UINT8_MAX, 0.f, 0.f, quaternion.data(),
                 state.distance_signal_quality);
@@ -3584,6 +3616,7 @@ private:
     uint64_t target_update_address_mismatch_count_ = 0;
     uint64_t target_update_invalid_count_ = 0;
     uint64_t target_publish_count_ = 0;
+    uint64_t target_session_reset_count_ = 0;
     uint64_t target_ack_send_count_ = 0;
     uint64_t mission_assign_receive_count_ = 0;
     uint64_t mission_assign_address_mismatch_count_ = 0;

@@ -1423,7 +1423,7 @@ TEST(GroundStationLinkTest, TrackTargetBootChangeClearsTimeSync) {
     PseudoTerminal terminal;
     common::Topic<common::FlightStateSnapshot> flight_state;
     GroundStationLink link(MakeConfig(terminal.SlaveName()));
-    auto target_subscription = link.TargetOutput().Subscribe(2);
+    auto target_subscription = link.TargetOutput().Subscribe(4);
     link.SetFlightStateInput(flight_state);
     ASSERT_TRUE(link.Start());
     EstablishTimeSync(terminal, link);
@@ -1439,13 +1439,73 @@ TEST(GroundStationLinkTest, TrackTargetBootChangeClearsTimeSync) {
     restarted.source_time_ms = MonotonicMs() + link.GetTimeSyncStatus().offset_ns / 1000000LL;
     ASSERT_TRUE(terminal.Write(EncodeTrackTargetUpdate(restarted)));
 
-    EXPECT_FALSE(target_subscription.WaitTakeFor(100ms).has_value());
+    // 检测到 boot 变化必须立即发布会话失效事件（携带新 boot_id，且不是目标数据）。
+    auto reset_event = target_subscription.WaitTakeFor(300ms);
+    ASSERT_TRUE(reset_event.has_value())
+        << "boot 变化必须发布会话失效事件以立即作废旧目标";
+    EXPECT_TRUE((*reset_event)->session_reset);
+    EXPECT_EQ((*reset_event)->ground_station_boot_id, restarted.boot_id);
+    EXPECT_EQ((*reset_event)->target_id, 0u);
+    EXPECT_EQ((*reset_event)->update_seq, 0u);
+    EXPECT_EQ((*reset_event)->header.valid_for_ms, 0u);
+    EXPECT_FALSE(target_subscription.WaitTakeFor(100ms).has_value())
+        << "boot 变化被拒绝的 update 本身不得作为普通目标发布";
     const auto ack = ReadTrackTargetAck(terminal);
     ASSERT_TRUE(ack.has_value());
     EXPECT_EQ(std::get<0>(*ack), TrackTargetAckResult::kRejectedTimeSyncUnavailable);
     EXPECT_EQ(std::get<1>(*ack), TrackTargetAckReason::kBootIdInvalidOrChanged);
     EXPECT_NE(link.GetTimeSyncStatus().state,
               GroundStationTimeSyncState::kSynchronized);
+    link.Stop();
+}
+
+// 协议 §6：boot 变化识别不能被“当前时间同步已失效”挡住。即使旧同步样本已超时
+// （链接/心跳仍在线），新 boot 的 UPDATE 也应先触发会话失效事件并清序号/同步，
+// 而不是仅回 TimeSyncUnavailable、让旧目标继续有效到自然过期。
+TEST(GroundStationLinkTest, TrackTargetBootChangeWhileUnsynchronizedStillInvalidatesTarget) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 1000ms;  // 保持连接，仅让时间同步样本超时
+    config.time_sync_timeout = 60ms;
+    GroundStationLink link(config);
+    auto target_subscription = link.TargetOutput().Subscribe(4);
+    link.SetFlightStateInput(flight_state);
+    ASSERT_TRUE(link.Start());
+    EstablishTimeSync(terminal, link);
+
+    TargetUpdateFixture update;
+    update.source_time_ms =
+        MonotonicMs() + link.GetTimeSyncStatus().offset_ns / 1000000LL;
+    ASSERT_TRUE(terminal.Write(EncodeTrackTargetUpdate(update)));
+    auto first_target = target_subscription.WaitTakeFor(300ms);
+    ASSERT_TRUE(first_target.has_value());
+    EXPECT_FALSE((*first_target)->session_reset);
+    ASSERT_TRUE(ReadTrackTargetAck(terminal).has_value());
+
+    // 不再响应 TIMESYNC，等时间同步状态退出 SYNCHRONIZED（心跳仍在线）。
+    ASSERT_TRUE(WaitUntil([&link] {
+        return link.GetTimeSyncStatus().state !=
+               GroundStationTimeSyncState::kSynchronized;
+    }, 500ms));
+    ASSERT_TRUE(link.IsConnected());
+
+    TargetUpdateFixture restarted = update;
+    restarted.boot_id = 43;
+    restarted.update_seq = 1;
+    restarted.source_time_ms = MonotonicMs();
+    ASSERT_TRUE(terminal.Write(EncodeTrackTargetUpdate(restarted)));
+
+    auto reset_event = target_subscription.WaitTakeFor(300ms);
+    ASSERT_TRUE(reset_event.has_value())
+        << "时间同步未就绪时也必须识别 boot 变化并发布会话失效事件";
+    EXPECT_TRUE((*reset_event)->session_reset);
+    EXPECT_EQ((*reset_event)->ground_station_boot_id, restarted.boot_id);
+    EXPECT_EQ((*reset_event)->target_id, 0u);
+    const auto ack = ReadTrackTargetAck(terminal);
+    ASSERT_TRUE(ack.has_value());
+    EXPECT_EQ(std::get<0>(*ack), TrackTargetAckResult::kRejectedTimeSyncUnavailable);
+    EXPECT_EQ(std::get<1>(*ack), TrackTargetAckReason::kBootIdInvalidOrChanged);
     link.Stop();
 }
 
@@ -2294,6 +2354,10 @@ TEST(GroundStationLinkTest, ForwardsDistanceSensorReadingToGroundStation) {
     with_radar.distance_type = MAV_DISTANCE_SENSOR_RADAR;
     with_radar.distance_orientation = MAV_SENSOR_ROTATION_PITCH_270;
     with_radar.distance_signal_quality = 92;
+    // 测距到达时刻（与 Px4Link 同一单调时钟）：转发时 time_boot_ms 应沿用该时刻，
+    // 不得把旧读数配上当前时间伪装成新鲜帧。
+    with_radar.distance_time_valid = true;
+    with_radar.distance_time_ms = MonotonicMs() - 500;
     ASSERT_TRUE(flight_state.Publish(
         std::make_shared<const common::FlightStateSnapshot>(with_radar)).accepted);
 
@@ -2310,6 +2374,8 @@ TEST(GroundStationLinkTest, ForwardsDistanceSensorReadingToGroundStation) {
     EXPECT_EQ(decoded.type, MAV_DISTANCE_SENSOR_RADAR);
     EXPECT_EQ(decoded.orientation, MAV_SENSOR_ROTATION_PITCH_270);
     EXPECT_EQ(decoded.signal_quality, 92U);
+    EXPECT_EQ(decoded.time_boot_ms,
+              static_cast<uint32_t>(with_radar.distance_time_ms));
     link.Stop();
 }
 

@@ -11,6 +11,8 @@
 #include <system_error>
 
 #include "common/logger.h"
+#include "communication/ground_station_link.h"
+#include "control/fence_geometry.h"
 #include "nlohmann/json.hpp"
 
 namespace drone::config {
@@ -71,6 +73,9 @@ std::optional<common::FenceZone> ZoneStore::Load(const std::string& path) {
             static_cast<uint8_t>(root.value("altitude_reference", 1));
         zone.alt_min_m = root.value("alt_min_m", 0.0);
         zone.alt_max_m = root.value("alt_max_m", 0.0);
+        // 参考点原样落盘供 65022 回读逐字节比对；旧缓存缺字段时按 0 兼容。
+        zone.ref_lat_1e7 = root.value("ref_lat_1e7", 0);
+        zone.ref_lon_1e7 = root.value("ref_lon_1e7", 0);
         const json vertices = root.value("vertices", json::array());
         for (const auto& vertex : vertices) {
             common::FenceVertex point;
@@ -86,6 +91,23 @@ std::optional<common::FenceZone> ZoneStore::Load(const std::string& path) {
         SPDLOG_WARN("围栏区域缓存内容不完整，已忽略: path={} zone_id={} version={} "
                     "vertices={}",
                     path, zone.zone_id, zone.version, zone.vertices.size());
+        return std::nullopt;
+    }
+    if (zone.vertices.size() > communication::kFenceMaxVertices) {
+        SPDLOG_WARN("围栏区域缓存顶点数超过协议上限，已忽略: path={} zone_id={} "
+                    "version={} vertices={} max={}",
+                    path, zone.zone_id, zone.version, zone.vertices.size(),
+                    static_cast<unsigned>(communication::kFenceMaxVertices));
+        return std::nullopt;
+    }
+    // 缓存装载与 65018 实时下发共用同一几何/高度带校验闸口，避免旧缓存或
+    // 手工修改的文件绕过自交、重复顶点、倒置高度带与非法高度基准检查。
+    std::string invalid_reason;
+    if (!control::fence::ValidateZone(zone, &invalid_reason)) {
+        SPDLOG_WARN("围栏区域缓存未通过几何/高度带校验，已忽略: path={} "
+                    "zone_id={} version={} vertices={} reason={}",
+                    path, zone.zone_id, zone.version, zone.vertices.size(),
+                    invalid_reason);
         return std::nullopt;
     }
     SPDLOG_INFO("围栏区域缓存已加载: path={} zone_id={} version={} vertices={} "
@@ -106,6 +128,8 @@ bool ZoneStore::Save(const std::string& path, const common::FenceZone& zone) {
     root["altitude_reference"] = zone.altitude_reference;
     root["alt_min_m"] = zone.alt_min_m;
     root["alt_max_m"] = zone.alt_max_m;
+    root["ref_lat_1e7"] = zone.ref_lat_1e7;
+    root["ref_lon_1e7"] = zone.ref_lon_1e7;
     json vertices = json::array();
     for (const auto& vertex : zone.vertices) {
         json item;
@@ -114,6 +138,19 @@ bool ZoneStore::Save(const std::string& path, const common::FenceZone& zone) {
         vertices.push_back(item);
     }
     root["vertices"] = vertices;
+
+    // 父目录不存在时递归创建所需目录；失败直接返回，不触碰已有缓存。
+    const std::filesystem::path target(path);
+    const std::filesystem::path parent = target.parent_path();
+    if (!parent.empty()) {
+        std::error_code directory_error;
+        std::filesystem::create_directories(parent, directory_error);
+        if (directory_error) {
+            SPDLOG_ERROR("围栏区域缓存创建父目录失败: path={} parent={} error={}",
+                         path, parent.string(), directory_error.message());
+            return false;
+        }
+    }
 
     // 原子写：先写临时文件再 rename，避免掉电留下半截 JSON。
     const std::string temporary = path + ".tmp";
@@ -124,7 +161,10 @@ bool ZoneStore::Save(const std::string& path, const common::FenceZone& zone) {
             return false;
         }
         output << root.dump(2) << '\n';
-        if (!output.good()) {
+        output.close();
+        if (output.fail()) {
+            std::error_code cleanup_error;
+            std::filesystem::remove(temporary, cleanup_error);
             SPDLOG_ERROR("围栏区域缓存写入失败: path={}", temporary);
             return false;
         }
@@ -132,8 +172,11 @@ bool ZoneStore::Save(const std::string& path, const common::FenceZone& zone) {
     std::error_code error;
     std::filesystem::rename(temporary, path, error);
     if (error) {
-        std::filesystem::remove(temporary, error);
-        SPDLOG_ERROR("围栏区域缓存落盘失败: path={} error={}", path, error.message());
+        // 先保留 rename 的错误信息，再清理临时文件（避免复用 error 覆盖原因）。
+        const std::string error_text = error.message();
+        std::error_code cleanup_error;
+        std::filesystem::remove(temporary, cleanup_error);
+        SPDLOG_ERROR("围栏区域缓存落盘失败: path={} error={}", path, error_text);
         return false;
     }
     SPDLOG_INFO("围栏区域缓存已保存: path={} zone_id={} version={} vertices={}",

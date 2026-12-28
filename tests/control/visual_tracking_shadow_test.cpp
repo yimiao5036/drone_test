@@ -223,6 +223,106 @@ TEST_F(VisualTrackingShadowTest, RealSemanticsWhenVirtualAttitudeDisabled) {
     EXPECT_EQ(found->reason_code, 103u);  // 姿态超龄降级
 }
 
+// 回归（2026-12-28）：观测快照同样按 ATTITUDE 真实到达时刻判定姿态新鲜度，
+// 不得使用每 100ms 刷新的 header.receive_time_ms；姿态超龄（或缺少到达时间）
+// 时在关闭虚拟姿态兜底的情况下应降级为姿态超龄码，而不是继续正常控制律。
+TEST_F(VisualTrackingShadowTest,
+     AttitudeFreshnessUsesAttitudeTimestampNotHeaderTime) {
+    auto shadow_cfg = MakeShadowConfig();
+    shadow_cfg.virtual_attitude_when_absent = false;
+    BuildShadow(shadow_cfg);
+    shadow_->SetFlightInput(flight_topic_);
+    ASSERT_TRUE(shadow_->Start());
+
+    // 1) 真实姿态时间新鲜 → 正常输出速度意图。
+    std::optional<ControlIntent> fresh_found;
+    ASSERT_TRUE(WaitFor([this, &fresh_found] {
+        const std::int64_t now = NowMs();
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        auto flight = std::make_shared<FlightStateSnapshot>();
+        flight->header.receive_time_ms = static_cast<std::uint64_t>(now);
+        flight->attitude_valid = true;
+        flight->attitude_time_valid = true;
+        flight->attitude_time_ms = static_cast<std::uint64_t>(now);
+        (void)flight_topic_.Publish(flight);
+        auto intent = TakeLatestIntent();
+        if (intent.has_value() &&
+            intent->type == ControlIntentType::kVelocityHeading &&
+            intent->reason_code == 100u) {
+            fresh_found = intent;
+            return true;
+        }
+        return false;
+    }));
+    ASSERT_TRUE(fresh_found.has_value());
+
+    // 2) header 时间新鲜，但 ATTITUDE 已 400ms 未更新（> attitude_stale_ms 300）
+    //    → 必须进入姿态超龄降级（kNone + 103），不得继续输出速度意图。
+    std::optional<ControlIntent> stale_found;
+    ASSERT_TRUE(WaitFor([this, &stale_found] {
+        const std::int64_t now = NowMs();
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        auto flight = std::make_shared<FlightStateSnapshot>();
+        flight->header.receive_time_ms = static_cast<std::uint64_t>(now);
+        flight->attitude_valid = true;
+        flight->attitude_time_valid = true;
+        flight->attitude_time_ms = static_cast<std::uint64_t>(now - 400);
+        (void)flight_topic_.Publish(flight);
+        auto intent = TakeLatestIntent();
+        if (intent.has_value() && intent->type == ControlIntentType::kNone &&
+            intent->reason_code == 103u) {
+            stale_found = intent;
+            return true;
+        }
+        return false;
+    }));
+    ASSERT_TRUE(stale_found.has_value());
+
+    // 3) attitude_time_valid=false（从未记录到达时间）即使 header 新鲜也降级。
+    std::optional<ControlIntent> untimed_found;
+    ASSERT_TRUE(WaitFor([this, &untimed_found] {
+        const std::int64_t now = NowMs();
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        auto flight = std::make_shared<FlightStateSnapshot>();
+        flight->header.receive_time_ms = static_cast<std::uint64_t>(now);
+        flight->attitude_valid = true;
+        flight->attitude_time_valid = false;
+        flight->attitude_time_ms = 0;
+        (void)flight_topic_.Publish(flight);
+        auto intent = TakeLatestIntent();
+        if (intent.has_value() && intent->type == ControlIntentType::kNone &&
+            intent->reason_code == 103u) {
+            untimed_found = intent;
+            return true;
+        }
+        return false;
+    }));
+    ASSERT_TRUE(untimed_found.has_value());
+
+    // 4) 真实 ATTITUDE 时间新鲜（即使 header 时间戳陈旧）→ 恢复输出正常速度意图。
+    //    旧实现按 header 判定会把该场景误判为姿态超龄。
+    std::optional<ControlIntent> recovered_found;
+    ASSERT_TRUE(WaitFor([this, &recovered_found] {
+        const std::int64_t now = NowMs();
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        auto flight = std::make_shared<FlightStateSnapshot>();
+        flight->header.receive_time_ms = 1;  // 刻意陈旧：不得作为姿态新鲜度依据
+        flight->attitude_valid = true;
+        flight->attitude_time_valid = true;
+        flight->attitude_time_ms = static_cast<std::uint64_t>(now);
+        (void)flight_topic_.Publish(flight);
+        auto intent = TakeLatestIntent();
+        if (intent.has_value() &&
+            intent->type == ControlIntentType::kVelocityHeading &&
+            intent->reason_code == 100u) {
+            recovered_found = intent;
+            return true;
+        }
+        return false;
+    }));
+    ASSERT_TRUE(recovered_found.has_value());
+}
+
 TEST_F(VisualTrackingShadowTest, VisionStaleDegradesToNone) {
     BuildShadow();
     ASSERT_TRUE(shadow_->Start());
@@ -425,8 +525,11 @@ TEST_F(VisualTrackingShadowTest, TelemetryCsvMatchesHeaderColumnsAndRecordsVy) {
     constexpr float kHalfPi = 1.57079632679f;
     for (int i = 0; i < 6; ++i) {
         auto flight = std::make_shared<FlightStateSnapshot>();
-        flight->header.receive_time_ms = static_cast<std::uint64_t>(NowMs());
+        const auto stamp = static_cast<std::uint64_t>(NowMs());
+        flight->header.receive_time_ms = stamp;
         flight->attitude_valid = true;
+        flight->attitude_time_valid = true;
+        flight->attitude_time_ms = stamp;
         flight->yaw_rad = kHalfPi;
         flight->vx_mps = 0.1f;
         flight->vy_mps = 0.2f;

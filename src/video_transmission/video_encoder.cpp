@@ -196,12 +196,62 @@ struct VideoEncoderImpl {
         return true;
     }
 
+    /// 释放全部 FFmpeg 会话资源（不冲刷尾帧、不写 trailer）；幂等。
+    // 统一供 Start 失败回滚、Stop 与析构调用，保证失败后不残留编解码器、
+    // 封装器、AVIO、转换上下文或帧/包缓冲。
+    void ReleaseResources() {
+        running = false;
+        if (packet_ != nullptr) {
+            av_packet_free(&packet_);
+            packet_ = nullptr;
+        }
+        if (sws_ctx_ != nullptr) {
+            sws_freeContext(sws_ctx_);
+            sws_ctx_ = nullptr;
+        }
+        if (nv12_in_ != nullptr) {
+            av_frame_free(&nv12_in_);
+            nv12_in_ = nullptr;
+        }
+        if (pic_out_ != nullptr) {
+            av_frame_free(&pic_out_);
+            pic_out_ = nullptr;
+        }
+        if (format_ctx_ != nullptr) {
+            if (format_ctx_->pb != nullptr) {
+                avio_closep(&format_ctx_->pb);
+            }
+            avformat_free_context(format_ctx_);
+            format_ctx_ = nullptr;
+        }
+        stream_ = nullptr;
+        if (codec_ctx_ != nullptr) {
+            avcodec_free_context(&codec_ctx_);
+            codec_ctx_ = nullptr;
+        }
+        encoder_ = nullptr;
+        flushed_ = false;
+        trailer_written_ = false;
+    }
+
     // 启动顺序：选择/打开编码器 → 创建输出封装 → 建立输出流 → 分配帧/包缓冲。
-    // 失败由 catch 统一 Stop 回滚，避免 RTSP 会话或 FFmpeg 对象残留。
+    // 任一失败路径由作用域守卫统一释放已分配资源并返回 false，避免部分会话残留；
+    // 只有全部就绪才置 running=true 提交本次启动。
     bool Start() {
         if (running.load()) {
             return true;  // 幂等
         }
+        // 兜底清掉可能存在的残留资源，重复 Start 不会直接覆盖旧上下文造成泄漏。
+        ReleaseResources();
+        struct StartRollbackGuard {
+            VideoEncoderImpl* self = nullptr;
+            bool committed = false;
+            ~StartRollbackGuard() {
+                if (!committed && self != nullptr) {
+                    self->ReleaseResources();
+                }
+            }
+        } rollback{this};
         try {
             if (!OpenEncoderWithFallback()) {
                 return false;
@@ -317,6 +367,7 @@ struct VideoEncoderImpl {
             }
 
             running = true;
+            rollback.committed = true;  // 启动成功：资源所有权交给正常 Stop/析构路径
             SPDLOG_INFO("图传编码器就绪: {} → {}, {}x{}@{}fps, {}bps",
                         encoder_->name, config.url, config.width, config.height,
                         config.fps, config.bitrate);
@@ -324,7 +375,6 @@ struct VideoEncoderImpl {
         } catch (const std::exception& e) {
             ++error_count;
             SPDLOG_ERROR("图传编码器启动异常: {}", e.what());
-            Stop();
             return false;
         }
     }
@@ -486,10 +536,13 @@ struct VideoEncoderImpl {
         return DrainPackets();
     }
 
-    // 停止顺序：停止接收新帧 → 发送空帧冲刷编码器 → 写 trailer → 释放包/帧/封装器/编码器。
-    // 该顺序保证延迟编码包先写出，再关闭 RTSP 或本地文件会话。
+    // 停止顺序：停止接收新帧 → 发送空帧冲刷编码器 → 写 trailer → 统一释放全部资源。
+    // 正常会话保证延迟编码包先写出再关闭 RTSP/本地文件；未完整启动（running=false）
+    // 时同样调用 ReleaseResources 兜底，避免部分失败或析构泄漏 FFmpeg 对象。
     void Stop() {
-        if (!running.load()) {
+        const bool was_running = running.load();
+        if (!was_running) {
+            ReleaseResources();
             return;
         }
         running = false;
@@ -504,38 +557,7 @@ struct VideoEncoderImpl {
             }
             trailer_written_ = true;
         }
-        if (packet_ != nullptr) {
-            av_packet_free(&packet_);
-            packet_ = nullptr;
-        }
-        if (sws_ctx_ != nullptr) {
-            sws_freeContext(sws_ctx_);
-            sws_ctx_ = nullptr;
-        }
-        if (nv12_in_ != nullptr) {
-            av_frame_free(&nv12_in_);
-            nv12_in_ = nullptr;
-        }
-        if (pic_out_ != nullptr) {
-            av_frame_free(&pic_out_);
-            pic_out_ = nullptr;
-        }
-        if (format_ctx_ != nullptr) {
-            if (format_ctx_->pb != nullptr) {
-                avio_close(format_ctx_->pb);
-                format_ctx_->pb = nullptr;
-            }
-            avformat_free_context(format_ctx_);
-            format_ctx_ = nullptr;
-            stream_ = nullptr;
-        }
-        if (codec_ctx_ != nullptr) {
-            avcodec_free_context(&codec_ctx_);
-            codec_ctx_ = nullptr;
-        }
-        encoder_ = nullptr;
-        flushed_ = false;
-        trailer_written_ = false;
+        ReleaseResources();
         SPDLOG_INFO("图传编码器关闭");
     }
 };

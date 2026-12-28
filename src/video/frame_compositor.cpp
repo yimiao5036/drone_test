@@ -352,7 +352,9 @@ struct FrameCompositor::Impl {
     common::StereoTargetDistance latest_bound_distance;
     bool has_bound_distance = false;
 
-    std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（懒建）
+    std::shared_ptr<VideoFramePool> pool;  // 输出标注帧池（按输入分辨率懒建/重建）
+    std::uint32_t pool_width = 0;   // 当前输出池对应的输入分辨率
+    std::uint32_t pool_height = 0;  // 输入尺寸变化时必须重建输出池
     std::atomic<uint64_t> annotated_count{0};
     std::atomic<uint64_t> dropped_count{0};
     std::atomic<uint64_t> error_count{0};
@@ -367,7 +369,13 @@ struct FrameCompositor::Impl {
         tmpl.hor_stride = AlignUp(width, config.stride_alignment);
         tmpl.ver_stride = height;
         tmpl.format = PixelFormat::kYuv420SpNv12;
-        pool = std::make_shared<VideoFramePool>(config.pool_capacity, tmpl);
+        // 先建新池再替换：创建失败时保留旧池；旧池由在途 FrameHandle 持有的
+        // shared_ptr 保活，直到最后一个旧帧句柄释放才析构，不会悬垂。
+        auto new_pool =
+            std::make_shared<VideoFramePool>(config.pool_capacity, tmpl);
+        pool = std::move(new_pool);
+        pool_width = width;
+        pool_height = height;
         SPDLOG_INFO("叠加器输出池创建: 容量={} 分辨率={}x{} 水平stride={} 槽位={}B",
                     config.pool_capacity, tmpl.width, tmpl.height, tmpl.hor_stride,
                     pool->SlotSize());
@@ -538,7 +546,27 @@ struct FrameCompositor::Impl {
         const VideoFrameInfo& src = in.Info();
         const std::uint32_t w = src.width;
         const std::uint32_t h = src.height;
-        if (pool == nullptr) {
+        // 拷贝前校验源帧元数据与实际缓冲容量：UV 半平面紧跟在 Y 平面
+        // （偏移 hor_stride × height）之后，共需 hor_stride × (height + height/2) 字节。
+        const std::size_t src_stride = src.hor_stride;
+        const std::size_t src_required =
+            src_stride *
+            (static_cast<std::size_t>(h) + static_cast<std::size_t>(h / 2));
+        if (w == 0 || h == 0 || src_stride < w || src.ver_stride < h ||
+            src.format != PixelFormat::kYuv420SpNv12 ||
+            in.Capacity() < src_required) {
+            ++error_count;
+            if (ShouldLogThrottled(error_count)) {
+                SPDLOG_ERROR(
+                    "叠加器输入帧缓冲非法(尺寸={}x{} stride={} ver_stride={} "
+                    "容量={}B 需要>={}B)，累计 {}",
+                    w, h, src.hor_stride, src.ver_stride, in.Capacity(),
+                    src_required, error_count.load());
+            }
+            return;
+        }
+        // 输入分辨率变化时重建输出池，避免沿用旧池的 stride/高度越界或布局错乱。
+        if (pool == nullptr || pool_width != w || pool_height != h) {
             try {
                 CreatePool(w, h);
             } catch (const std::exception& e) {
@@ -563,7 +591,6 @@ struct FrameCompositor::Impl {
         // NV12 拷贝：Y 与 UV 平面按行（源 stride 可能 ≠ 输出 stride）
         const VideoFrameInfo& dst_info = out.Info();
         const unsigned out_stride = dst_info.hor_stride;
-        const unsigned src_stride = src.hor_stride;
         {
             std::byte* dst = out.Data();
             const std::byte* s = in.Data();

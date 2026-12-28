@@ -826,6 +826,16 @@ struct TargetEstimator::Impl {
 
     void HandleGroundTarget(const common::GroundStationTarget& target) {
         const uint64_t now_ms = SteadyNowMs();
+        if (target.session_reset) {
+            // 地面站会话失效事件不是目标数据：必须先于 target_id/时效/锚点/序号校验
+            // 处理，否则会被当作非法目标拒绝，旧滤波状态仍会残留并被新会话继续融合。
+            // 不递增目标更新计数与错误计数；立即清滤波/会话并发布 valid=false 状态。
+            ResetFilterState();
+            PublishInvalidState("地面站会话变化");
+            SPDLOG_INFO("目标估计器收到地面站会话失效事件: boot_id={}，已立即清空目标并发布失效状态",
+                        target.ground_station_boot_id);
+            return;
+        }
         if (target.target_id == 0 || target.header.receive_time_ms == 0 ||
             target.header.valid_for_ms == 0) {
             Reject("目标标识或时效字段非法");
@@ -857,15 +867,23 @@ struct TargetEstimator::Impl {
         // 若先判 observation_time_ms < state_time_ms 再 ResetFilterState()，视觉推前的
         // 旧目标时刻会把新目标首包标为 degraded 并跳过写 state_time_ms，导致 state_time_ms
         // 锁死在 0、后续所有包因 dt > 10s 被卡尔曼永久拒收。
+        // 正常目标跨会话（boot_id 变化）同样必须从新滤波器开始，绝不复用旧会话状态。
+        const bool boot_changed = filter.IsInitialized() &&
+                                  last_ground_boot_id != 0 &&
+                                  target.ground_station_boot_id != last_ground_boot_id;
         if (filter.IsInitialized() &&
-            (target.target_id != target_id || now_ms >= valid_until_ms)) {
+            (target.target_id != target_id || now_ms >= valid_until_ms || boot_changed)) {
             const bool id_changed = target.target_id != target_id;
             ResetFilterState();
             // 目标被换掉/旧目标失效：已发布的旧坐标不再代表当前跟踪对象，
             // 立即发失效状态，避免状态机继续按旧目标坐标引导。
-            PublishInvalidState(id_changed ? "目标ID切换" : "旧目标状态过期");
+            PublishInvalidState(id_changed ? "目标ID切换"
+                                           : (boot_changed ? "地面站会话切换"
+                                                           : "旧目标状态过期"));
             SPDLOG_INFO("目标估计器重新初始化: reason={} target_id={}",
-                        id_changed ? "target_id_changed" : "previous_state_expired",
+                        id_changed ? "target_id_changed"
+                                   : (boot_changed ? "ground_station_boot_changed"
+                                                   : "previous_state_expired"),
                         target.target_id);
         }
 

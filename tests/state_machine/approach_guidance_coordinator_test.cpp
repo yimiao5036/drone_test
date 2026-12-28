@@ -183,6 +183,66 @@ TEST(ApproachGuidanceCoordinatorTest, GuideEdgeHoldAndPredictiveSpeedCap) {
     EXPECT_LE(out.target.max_speed_mps, 0.5f);
 }
 
+// 回归（2026-12-28）：S5 预测性围栏限速命中时，速度前馈必须与位置引导共享
+// 同一允许速度上限（水平保方向等比缩放、垂直保号钳制），不得出现
+// max_speed_mps 已压低而前馈仍按高速律下发的绕过路径。
+TEST(ApproachGuidanceCoordinatorTest,
+     PredictiveFenceSpeedCapBoundsNominalFeedforwardMagnitude) {
+    ScopedLogMute mute;
+    auto cfg = MakeConfig();
+    // 缩短参考点前瞻，保证参考点仍在贴边保持缓冲带之外（只触发预测限速，
+    // 不被贴边保持清零前馈），从而单独验证预测限速对前馈的约束。
+    cfg.approach.speed_law.ref_lead_max_m = 1.0;
+    // 放大垂直速度上限，让垂直前馈能明确超过预测限速并验证保号钳制。
+    cfg.approach.speed_law.vertical_speed_cap_mps = 4.0;
+    cfg.approach.speed_law.vertical_accel_cap_mps2 = 4.0;
+    ApproachGuidanceCoordinator coord(cfg);
+    auto fence = MakeSquareFence(50.0);
+    // 自机在 x=42m 以 8m/s 朝北逼近北边界：预测限速命中（cap≈2.76m/s）。
+    // 目标位于北偏东且高于自机（z=-15m），使水平/垂直前馈均非零。
+    auto f = MakeFlight(42.f, 0.f, -5.f, 8.f, 0.f);
+
+    ApproachPositionInput in;
+    in.state = common::MissionState::kGpsApproach;
+    in.estimation_inputs_active = true;
+    in.command_sender_bound = true;
+    in.has_fresh_estimate = true;
+    in.latest_flight = &f;
+    in.fence_polygon = fence;
+
+    ApproachPositionOutput out;
+    for (int i = 0; i < 12; ++i) {
+        const uint64_t now = 1000 + static_cast<uint64_t>(i) * 100;
+        auto t = MakeTarget(now, 80.f, 10.f, -15.f);
+        in.latest_estimated = &t;
+        in.now_ms = now;
+        coord.BeginTick(now);
+        out = coord.StepPositionIntent(in);
+        ASSERT_TRUE(out.publish_intent);
+    }
+    ASSERT_TRUE(coord.FencePredictedBreach());
+    ASSERT_FALSE(coord.GuideEdgeHold());
+    const float cap = out.target.max_speed_mps;
+    ASSERT_LT(cap, 4.0f);
+    ASSERT_GT(cap, 0.0f);
+    const double ff_xy = std::hypot(
+        static_cast<double>(out.target.feedforward_vx_mps),
+        static_cast<double>(out.target.feedforward_vy_mps));
+    // 水平前馈非零且已按同一 cap 约束（旧实现此处为 ~10m/s，直接绕过限速）。
+    EXPECT_GT(ff_xy, 0.5);
+    EXPECT_LE(ff_xy, static_cast<double>(cap) + 1e-4);
+    EXPECT_EQ(out.target.feedforward_valid_mask, common::kVelocityValidAll);
+    // 保方向：目标相对自机为北偏东，前馈应保持同一 LOS 方向。
+    EXPECT_GT(out.target.feedforward_vx_mps, 0.f);
+    EXPECT_GT(out.target.feedforward_vy_mps, 0.f);
+    EXPECT_NEAR(out.target.feedforward_vy_mps / out.target.feedforward_vx_mps,
+                10.0 / 38.0, 1e-3);
+    // 垂直前馈（向上，NED 为负）同样不得超过同一允许速度上限且保持符号。
+    EXPECT_LT(out.target.feedforward_vz_mps, 0.f);
+    EXPECT_LE(std::fabs(static_cast<double>(out.target.feedforward_vz_mps)),
+              static_cast<double>(cap) + 1e-4);
+}
+
 TEST(ApproachGuidanceCoordinatorTest, HandoverFreezeClearsFeedforwardAndExpiresStaleMemo) {
     ScopedLogMute mute;
     ApproachGuidanceCoordinator coord(MakeConfig());

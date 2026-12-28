@@ -22,6 +22,18 @@ uint64_t NowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+template <typename Predicate>
+bool WaitUntil(Predicate&& predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return predicate();
+}
+
 common::FlightStateSnapshot MakeHome() {
     common::FlightStateSnapshot state;
     state.home_valid = true;
@@ -396,6 +408,134 @@ TEST(TargetEstimatorTest, TargetIdChangeReinitializesFilter) {
     EXPECT_GT(latest->pos_x_m, 220.0F);
     EXPECT_LT(latest->pos_x_m, 223.5F);
     EXPECT_EQ(estimator.UpdateCount(), 2U);
+}
+
+// 回归（B）：地面站会话失效事件必须先于普通目标校验处理；发布后立即 valid=false
+// 且不计目标更新/错误，同 target_id 的新会话目标必须从新滤波器开始，不混旧状态。
+TEST(TargetEstimatorTest, SessionResetInvalidatesImmediatelyAndFreshSessionStartsNewFilter) {
+    TargetEstimatorConfig config;
+    config.publish_interval = std::chrono::milliseconds(10);
+    TargetEstimator estimator(config);
+    common::Topic<common::GroundStationTarget> ground;
+    common::Topic<common::FlightStateSnapshot> flight;
+    estimator.SetGroundTargetInput(ground);
+    estimator.SetFlightStateInput(flight);
+    auto output = estimator.EstimatedOutput().Subscribe(16);
+    ASSERT_TRUE(estimator.Start());
+
+    ASSERT_TRUE(flight.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(MakeHome())).accepted);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto old_target = MakeTarget(1);
+    old_target.ground_station_boot_id = 7;
+    old_target.target_id = 42;
+    old_target.latitude_1e7 = 300010000;  // 约向北 111m
+    ASSERT_TRUE(ground.Publish(
+        std::make_shared<const common::GroundStationTarget>(old_target)).accepted);
+    ASSERT_TRUE(WaitUntil([&] {
+        return estimator.UpdateCount() == 1U && estimator.LastState().valid;
+    }, std::chrono::milliseconds(500)));
+    EXPECT_GT(estimator.LastState().pos_x_m, 105.0F);
+    // 清掉旧目标的有效周期快照，便于断言会话失效事件发布的失效快照。
+    while (output.TryTake()) {
+    }
+
+    // 会话失效事件：故意给非零 target_id/valid_for，验证实现先看 session_reset，
+    // 不会把它当作普通目标校验、更新或计入错误/更新计数。
+    common::GroundStationTarget reset;
+    reset.session_reset = true;
+    reset.ground_station_boot_id = 8;
+    reset.target_id = 42;
+    reset.update_seq = 1;
+    reset.header.receive_time_ms = NowMs();
+    reset.header.valid_for_ms = 1000;
+    ASSERT_TRUE(ground.Publish(
+        std::make_shared<const common::GroundStationTarget>(reset)).accepted);
+    ASSERT_TRUE(WaitUntil([&] { return !estimator.LastState().valid; },
+                          std::chrono::milliseconds(500)))
+        << "收到 session_reset 后目标状态必须立即 valid=false";
+    EXPECT_EQ(estimator.UpdateCount(), 1U);
+    EXPECT_EQ(estimator.ErrorCount(), 0U);
+    std::shared_ptr<const common::TargetState> invalid_message;
+    const auto invalid_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < invalid_deadline) {
+        auto item = output.WaitTakeFor(std::chrono::milliseconds(30));
+        if (item.has_value() && !(*item)->valid && (*item)->target_id == 0U) {
+            invalid_message = *item;
+            break;
+        }
+    }
+    ASSERT_NE(invalid_message, nullptr)
+        << "会话失效必须立即发布一条 valid=false 快照";
+
+    // 重同步后的新会话：同 target_id、新 boot、seq 从 1 开始，必须从新滤波器开始。
+    auto fresh = MakeTarget(1);
+    fresh.ground_station_boot_id = 8;
+    fresh.update_seq = 1;
+    fresh.target_id = 42;
+    fresh.latitude_1e7 = 300020000;  // 约向北 222m
+    fresh.validity_flags = 0;        // 无显式速度/高度/精度
+    fresh.horizontal_accuracy_m = 0.0F;
+    fresh.vertical_accuracy_m = 0.0F;
+    ASSERT_TRUE(ground.Publish(
+        std::make_shared<const common::GroundStationTarget>(fresh)).accepted);
+    ASSERT_TRUE(WaitUntil([&] {
+        return estimator.UpdateCount() == 2U && estimator.LastState().valid;
+    }, std::chrono::milliseconds(500)));
+    const auto state = estimator.LastState();
+    EXPECT_EQ(state.target_id, 42U);
+    EXPECT_GT(state.pos_x_m, 215.0F)
+        << "同 target_id 新会话必须从新滤波器初始化，不得混入旧会话状态";
+    EXPECT_EQ(state.velocity_valid_mask, 0U)
+        << "新滤波器仅一次位置更新，不应继承旧会话或提前给速度有效位";
+    estimator.Stop();
+}
+
+// 防御（B）：即使新会话首个普通目标未经 session_reset 事件先行到达（例如链路
+// 超时后重连，GroundStationLink 已清本地 boot 记录），TargetEstimator 也必须因
+// boot_id 变化重置滤波器，禁止跨会话融合。
+TEST(TargetEstimatorTest, BootChangeOnNormalTargetStartsNewFilter) {
+    TargetEstimatorConfig config;
+    config.publish_interval = std::chrono::milliseconds(10);
+    TargetEstimator estimator(config);
+    common::Topic<common::GroundStationTarget> ground;
+    common::Topic<common::FlightStateSnapshot> flight;
+    estimator.SetGroundTargetInput(ground);
+    estimator.SetFlightStateInput(flight);
+    ASSERT_TRUE(estimator.Start());
+
+    ASSERT_TRUE(flight.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(MakeHome())).accepted);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    auto old_target = MakeTarget(1);
+    old_target.ground_station_boot_id = 7;
+    old_target.target_id = 42;
+    old_target.latitude_1e7 = 300010000;
+    ASSERT_TRUE(ground.Publish(
+        std::make_shared<const common::GroundStationTarget>(old_target)).accepted);
+    ASSERT_TRUE(WaitUntil([&] {
+        return estimator.UpdateCount() == 1U && estimator.LastState().valid;
+    }, std::chrono::milliseconds(500)));
+
+    auto new_session = MakeTarget(1);
+    new_session.ground_station_boot_id = 8;
+    new_session.update_seq = 1;
+    new_session.target_id = 42;
+    new_session.latitude_1e7 = 300020000;
+    new_session.validity_flags = 0;
+    new_session.horizontal_accuracy_m = 0.0F;
+    new_session.vertical_accuracy_m = 0.0F;
+    ASSERT_TRUE(ground.Publish(
+        std::make_shared<const common::GroundStationTarget>(new_session)).accepted);
+    ASSERT_TRUE(WaitUntil([&] {
+        return estimator.UpdateCount() == 2U && estimator.LastState().valid;
+    }, std::chrono::milliseconds(500)));
+    const auto state = estimator.LastState();
+    EXPECT_EQ(state.target_id, 42U);
+    EXPECT_GT(state.pos_x_m, 215.0F)
+        << "boot_id 变化必须重置滤波器，不得与旧会话状态混合";
+    estimator.Stop();
 }
 
 // ---------------------------------------------------------------------------

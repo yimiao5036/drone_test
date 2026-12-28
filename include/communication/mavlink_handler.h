@@ -81,18 +81,23 @@ public:
     [[nodiscard]] uint64_t ReceivedMessageCount() const { return received_message_count_; }
     [[nodiscard]] uint64_t SentByteCount() const { return sent_byte_count_; }
     [[nodiscard]] uint64_t SentMessageCount() const { return sent_message_count_; }
+    /// 累计解析失败次数：坏 CRC/坏签名帧，加上生成库 parse_error
+    /// （如非法 incompat 标志；见 mavlink_frame_char_buffer 的 decoded_status 导出）。
     [[nodiscard]] uint64_t ParseErrorCount() const { return parse_error_count_; }
+    /// 累计生成库报告的 parse_error 次数（逐字节读取返回状态的 packet_rx_drop_count）。
+    /// 语义澄清：本仓库生成库的 mavlink_frame_char_buffer 并未按 MAVLink SEQ 统计丢包，
+    /// 而是把本次字节累计的 status->parse_error 写入该字段后清零；因此这是协议/解析层
+    /// 错误累计，不是序号丢包数。坏 CRC/坏签名走独立 framing 返回码，只计入
+    /// ParseErrorCount，不经过该字段。
     [[nodiscard]] uint64_t DroppedPacketCount() const { return dropped_packet_count_; }
 
 private:
     void ApplyOutputVersion();
-    void UpdateDroppedPacketCount();
 
     MavlinkVersion output_version_ = MavlinkVersion::kV2;
     mavlink_message_t rx_message_buffer_{};
     mavlink_status_t rx_status_{};
     mavlink_status_t tx_status_{};
-    uint16_t last_library_drop_count_ = 0;
 
     uint64_t received_byte_count_ = 0;
     uint64_t received_message_count_ = 0;

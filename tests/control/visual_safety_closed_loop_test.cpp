@@ -90,6 +90,9 @@ public:
         flight_.armed = true;
         flight_.flight_mode = 6;  // Offboard
         flight_.attitude_valid = true;
+        // 姿态真实到达时刻夹具（2026-12-28）：S7 按 ATTITUDE 时刻判超龄。
+        flight_.attitude_time_valid = true;
+        flight_.attitude_time_ms = now_ms_;
         flight_.local_position_valid = true;
         flight_.takeoff_ref_valid = true;
         flight_.takeoff_ref_local_z_m = 0.f;
@@ -162,6 +165,7 @@ public:
         flight_.local_z_m = static_cast<float>(-alt_m_);
         flight_.vz_mps = static_cast<float>(actual_vz_ned_);
         flight_.header.receive_time_ms = now_ms_;
+        flight_.attitude_time_ms = now_ms_;
         px4_link_.SetState(flight_);
 
         if (!is_predicted && vis_state == common::VisualTargetState::kLocked) {

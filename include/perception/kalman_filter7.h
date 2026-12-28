@@ -32,7 +32,7 @@ public:
     /// x = F x；P = F P F^T + Q。
     void Predict();
 
-    /// 有观测更新；失联恢复时自动触发 ORU unfreeze 虚拟轨迹回放。
+    /// 有观测更新；失联恢复时自动触发 ORU unfreeze 虚拟轨迹回放，当前实测只应用一次。
     void Update(const KfMeasurement& z);
 
     /// 本帧无观测：推进缺失步数，首次缺失时 Freeze 保存状态。
@@ -54,7 +54,8 @@ private:
     };
 
     void Freeze();
-    void Unfreeze(const KfMeasurement& current_z);
+    /// 回放 ORU 虚拟轨迹；返回 true 表示 current_z 已由回放末步应用，调用方勿重复更新。
+    bool Unfreeze(const KfMeasurement& current_z);
     void ApplyMeasurement(const KfMeasurement& z);
 
     KfState x_{};

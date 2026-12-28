@@ -1476,6 +1476,16 @@ private:
             take_axis(common::kVelocityValidNorth, intent.feedforward_vx_mps, ff_vx);
             take_axis(common::kVelocityValidEast, intent.feedforward_vy_mps, ff_vy);
             take_axis(common::kVelocityValidDown, intent.feedforward_vz_mps, ff_vz);
+            // 位置引导意图携带相位限速（max_speed_mps>0）时，前馈也必须受同一
+            // 允许速度约束：水平模长不超过 min(max_feedforward_mps,
+            // IntentSpeedCap(...))，垂直分量另受 position_guide_vz_mps 限制，
+            // 防止前馈幅值绕过位置引导限速（2026-12-28 S5 预测性围栏限速回归）。
+            const double speed_cap =
+                std::isfinite(intent.max_speed_mps) && intent.max_speed_mps > 0.f
+                    ? IntentSpeedCap(intent, config_.position_guide_speed_mps)
+                    : std::numeric_limits<double>::infinity();
+            const double max_ff_horizontal =
+                std::min(config_.max_feedforward_mps, speed_cap);
             // 水平模长独立钳制（方向不变）；垂直分量保号钳制。
             // 浮点比较留 1e-4 余量（2026-11-12）：状态机的速度律指令上限与
             // 控制器上限同为 10.0，float 转换误差会让 hypot 得到 10.0000001，
@@ -1484,21 +1494,24 @@ private:
             constexpr double kClampEps = 1e-4;
             const double horizontal =
                 std::hypot(static_cast<double>(ff_vx), static_cast<double>(ff_vy));
-            if (horizontal > config_.max_feedforward_mps + kClampEps) {
-                const double scale = config_.max_feedforward_mps / horizontal;
+            if (horizontal > max_ff_horizontal + kClampEps) {
+                const double scale = max_ff_horizontal / horizontal;
                 ff_vx = static_cast<float>(ff_vx * scale);
                 ff_vy = static_cast<float>(ff_vy * scale);
                 const uint64_t count = ++clamped_count_;
                 if (ShouldLogThrottled(count)) {
                     SPDLOG_WARN(
                         "飞行控制器前馈水平幅值钳制: |v|={:.2f} > max={:.2f} 累计={}",
-                        horizontal, config_.max_feedforward_mps, count);
+                        horizontal, max_ff_horizontal, count);
                 }
             }
             // 2026-12-03 P1-12：垂直前馈上限取 min(max_feedforward_mps, position_guide_vz_mps)，
-            // 避免生产高水平前馈上限（10 m/s）放任垂直前馈超速爬升/急降。
-            const double max_ff_vz = std::min(config_.max_feedforward_mps,
-                                              config_.position_guide_vz_mps);
+            // 避免生产高水平前馈上限（10 m/s）放任垂直前馈超速爬升/急降；
+            // 位置引导相位限速生效时进一步收紧到同一 IntentSpeedCap。
+            const double max_ff_vz =
+                std::min(std::min(config_.max_feedforward_mps,
+                                  config_.position_guide_vz_mps),
+                         speed_cap);
             const double ff_vz_before_clamp = static_cast<double>(ff_vz);
             if ((ff_mask & common::kVelocityValidDown) != 0 &&
                 std::fabs(ff_vz_before_clamp) > max_ff_vz + kClampEps) {

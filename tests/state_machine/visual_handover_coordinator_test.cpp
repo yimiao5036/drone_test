@@ -88,6 +88,8 @@ common::FlightStateSnapshot MakeFlightWithAttitude(uint64_t now_ms) {
     common::FlightStateSnapshot f;
     f.header.receive_time_ms = now_ms;
     f.attitude_valid = true;
+    f.attitude_time_valid = true;
+    f.attitude_time_ms = now_ms;
     f.roll_rad = 0.f;
     f.pitch_rad = 0.f;
     f.yaw_rad = 0.f;
@@ -352,6 +354,7 @@ TEST(VisualHandoverCoordinatorTest,
         coord.OnStereoDistance(
             MakeDist(valid ? 6.0f : 0.f, valid, t + 1, 1));
         flight.header.receive_time_ms = t + 5;
+        flight.attitude_time_ms = t + 5;
         auto sv = coord.StepVisualServo({&flight, std::nullopt, 0.15, t + 5});
         ASSERT_TRUE(sv.intent.has_value());
         EXPECT_TRUE(coord.RangeWindowSatisfied(t + 5));
@@ -434,6 +437,7 @@ TEST(VisualHandoverCoordinatorTest, S7WithoutTrustedRangeHoldsAltitudeAndRequire
         coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
     }
     flight.header.receive_time_ms = t + 10;
+    flight.attitude_time_ms = t + 10;
     auto normal = coord.StepVisualServo({&flight, std::nullopt, 0.15, t + 10});
     ASSERT_TRUE(normal.intent.has_value());
     EXPECT_LT(normal.intent->target_z, 0.f);  // 目标在上方 → 可信测距下允许上升
@@ -446,6 +450,7 @@ TEST(VisualHandoverCoordinatorTest, S7WithoutTrustedRangeHoldsAltitudeAndRequire
         coord.OnStereoDistance(
             MakeDist(range_valid ? 6.0f : 0.f, range_valid, t + 1, 1));
         flight.header.receive_time_ms = t + 10;
+        flight.attitude_time_ms = t + 10;
         return coord.StepVisualServo({&flight, std::nullopt, 0.15, t + 10});
     };
 
@@ -486,6 +491,68 @@ TEST(VisualHandoverCoordinatorTest, S7WithoutTrustedRangeHoldsAltitudeAndRequire
     ASSERT_TRUE(third_valid.intent.has_value());
     EXPECT_LT(third_valid.intent->target_z, 0.f);
     EXPECT_TRUE(coord.RangeWindowSatisfied(t + 10));
+}
+
+// 回归（2026-12-28）：S7 姿态超龄必须使用 ATTITUDE 真实到达时刻
+// （attitude_time_valid/attitude_time_ms），不得使用每 100ms 刷新的快照
+// header.receive_time_ms；header 新鲜但姿态流 300ms 未更新时必须降级停发
+// 视觉伺服意图，真实姿态时间新鲜时恢复正常控制。
+TEST(VisualHandoverCoordinatorTest,
+     S7AttitudeFreshnessUsesAttitudeTimestampNotHeaderTime) {
+    ScopedLogMute mute;
+    auto cfg = MakeConfig();
+    cfg.tracking.control.attitude_stale_ms = 300;
+    VisualHandoverCoordinator coord(cfg);
+    auto flight = MakeFlightWithAttitude(1000);
+    uint64_t t = 1000;
+    for (uint64_t seq = 1; seq <= 5; ++seq) {
+        t += 30;
+        coord.OnVisualStatus(
+            MakeVisual(common::VisualTargetState::kLocked, seq, t, 1, 740.f, 300.f));
+        coord.OnStereoDistance(MakeDist(6.0f, true, t, 1));
+    }
+    uint64_t seq = 5;
+    auto feed = [&](uint64_t at) {
+        coord.OnVisualStatus(MakeVisual(common::VisualTargetState::kLocked,
+                                        ++seq, at, 1, 740.f, 300.f));
+        coord.OnStereoDistance(MakeDist(6.0f, true, at, 1));
+    };
+    const uint64_t now = t + 10;
+    // 1) 合法新鲜姿态（header 与 ATTITUDE 时刻一致）→ 正常控制。
+    feed(now);
+    flight.header.receive_time_ms = now;
+    flight.attitude_time_ms = now;
+    auto fresh = coord.StepVisualServo({&flight, std::nullopt, 0.15, now});
+    ASSERT_TRUE(fresh.intent.has_value());
+    EXPECT_TRUE(fresh.servo_active);
+
+    // 2) header 仍新鲜（模拟每 100ms 刷新），但 ATTITUDE 到达时刻已超 300ms
+    //    → 控制律必须降级保持，不产生控制意图，也不能标记伺服活跃。
+    feed(now + 100);
+    flight.header.receive_time_ms = now + 100;
+    flight.attitude_time_ms = now - 400;
+    auto stale = coord.StepVisualServo({&flight, std::nullopt, 0.15, now + 100});
+    EXPECT_FALSE(stale.intent.has_value());
+    EXPECT_FALSE(stale.servo_active);
+
+    // 3) attitude_time_valid=false 同样不得回退 header 时间。
+    feed(now + 200);
+    auto missing = MakeFlightWithAttitude(now + 200);
+    missing.attitude_time_valid = false;
+    missing.attitude_time_ms = 0;
+    auto untimed =
+        coord.StepVisualServo({&missing, std::nullopt, 0.15, now + 200});
+    EXPECT_FALSE(untimed.intent.has_value());
+    EXPECT_FALSE(untimed.servo_active);
+
+    // 4) 真实姿态时刻恢复新鲜（即使 header 时间陈旧）→ 恢复正常控制。
+    feed(now + 300);
+    flight.header.receive_time_ms = 1000;
+    flight.attitude_time_ms = now + 300;
+    auto recovered =
+        coord.StepVisualServo({&flight, std::nullopt, 0.15, now + 300});
+    ASSERT_TRUE(recovered.intent.has_value());
+    EXPECT_TRUE(recovered.servo_active);
 }
 
 struct VisualAction {

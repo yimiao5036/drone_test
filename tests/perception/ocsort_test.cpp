@@ -5,6 +5,7 @@
 //   - OcSort：空帧老化回收、ID 从 1 开始与 Reset、BYTE 低分续命但不新建、
 //             min_hits 成熟度、ORU 跨缺失保 ID、IoU/GIoU/DIoU/CIoU/ct_dist、
 //             kf_velocity 像素速度导出、10000 帧长飞 observations 缓存有界；
+//   - KalmanFilter7：ORU 重连时当前实测只应用一次，与参考单次更新轨迹一致；
 //   - LockStateMachine：center/area 选目标、锁定防抢占、COASTING 重连、超时跳 ID、尾迹；
 //   - YoloObservationAdapter：类别/阈值/clamp/稳定降序、单目标回退；
 //   - OcSortSession：VisualTargetObservation → OC-SORT → LockStateMachine 端到端。
@@ -20,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "common/types.h"
+#include "perception/kalman_filter7.h"
 #include "perception/lock_state_machine.h"
 #include "perception/ocsort.h"
 #include "perception/ocsort_geometry.h"
@@ -386,6 +388,65 @@ TEST(OcSortTest, SimilarityMetricsAndCenterDistanceMatrix) {
     EXPECT_STREQ(
         AssociationMetricToString(ParseAssociationMetric("diou")), "diou");
     EXPECT_THROW(ParseAssociationMetric("unknown"), std::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------
+// KalmanFilter7 ORU 重连回归
+// ---------------------------------------------------------------------------
+TEST(KalmanFilter7Test, ReconnectAppliesCurrentMeasurementOnlyOnce) {
+    // 确定性 ORU 重连：z2 为漏检前最后一次实测，连续 3 帧漏检后重连，time_gap=4。
+    // 旧实现 Unfreeze 回放末步已应用 current_z，Update 末尾又 ApplyMeasurement(z)
+    // 一次，导致位置/速度被额外拉向当前实测且协方差过度收缩；这里与“每个观测只
+    // 应用一次”的参考轨迹逐项对比 7 维状态。
+    const OcSortBox init_box = MakeBox(80.0, 90.0, 120.0, 110.0);
+    const KfMeasurement z1{120.0, 110.0, 800.0, 2.0};
+    const KfMeasurement z2{130.0, 110.0, 800.0, 2.0};
+    // 重连实测对应框宽 48、高 24：s=1152，r=2。
+    const KfMeasurement z_reconnect{150.0, 130.0, 1152.0, 2.0};
+
+    KalmanFilter7 actual_filter;
+    actual_filter.Initiate(init_box);
+    actual_filter.Predict();
+    actual_filter.Update(z1);
+    actual_filter.Predict();
+    actual_filter.Update(z2);
+    for (int missing = 0; missing < 3; ++missing) {
+        actual_filter.Predict();
+        actual_filter.UpdateMissing();
+    }
+    // 3 帧漏检 + 重连帧的 Predict 使 Unfreeze 回放间隔 time_gap=4。
+    actual_filter.Predict();
+    actual_filter.Update(z_reconnect);
+
+    // 参考轨迹用公开 API 逐帧单次更新：z2 与重连实测之间按 ORU 的 w/h 线性插值
+    // （每步宽 +2、高 +1、中心各 +5）得到 4 个虚拟观测，每个虚拟观测只应用一次，
+    // 等价于无缺失帧的连续观测。
+    KalmanFilter7 reference_filter;
+    reference_filter.Initiate(init_box);
+    reference_filter.Predict();
+    reference_filter.Update(z1);
+    reference_filter.Predict();
+    reference_filter.Update(z2);
+    const KfMeasurement virtual_boxes[] = {
+        {135.0, 115.0, 882.0, 2.0},   // w=42, h=21
+        {140.0, 120.0, 968.0, 2.0},   // w=44, h=22
+        {145.0, 125.0, 1058.0, 2.0},  // w=46, h=23
+        {150.0, 130.0, 1152.0, 2.0},  // w=48, h=24，与重连实测重合
+    };
+    for (const KfMeasurement& virtual_box : virtual_boxes) {
+        reference_filter.Predict();
+        reference_filter.Update(virtual_box);
+    }
+
+    // 新实现回放末步只做一次当前实测更新，状态应与参考轨迹一致；旧实现双更新在
+    // cx/cy/s/vx/vy/vs 上均会产生明显偏差（实测 cx 偏 0.32 px、s 偏 12.6）。
+    const KfState& actual_state = actual_filter.State();
+    const KfState& reference_state = reference_filter.State();
+    for (std::size_t i = 0; i < actual_state.size(); ++i) {
+        EXPECT_NEAR(actual_state[i], reference_state[i], 1e-9)
+            << "state[" << i << "] 与单次更新参考轨迹不一致";
+    }
+    EXPECT_TRUE(actual_filter.Observed());
 }
 
 // ---------------------------------------------------------------------------

@@ -241,9 +241,9 @@ void KalmanFilter7::Freeze() {
     saved_state_ = SavedState{x_, p_, observed_, last_observed_};
 }
 
-void KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
+bool KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
     if (!saved_state_.has_value()) {
-        return;
+        return false;
     }
 
     SavedState saved = std::move(*saved_state_);
@@ -256,7 +256,7 @@ void KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
     // 缺失前必须存在上次实测观测且间隔步数 >= 1 才回放 ORU 虚拟轨迹。
     const std::size_t time_gap = steps_since_last_observed_;
     if (!saved.last_observed.has_value() || time_gap == 0) {
-        return;
+        return false;
     }
 
     const KfMeasurement& box1 = *saved.last_observed;
@@ -296,19 +296,27 @@ void KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
             Predict();
         }
     }
+    // 回放末步的 virtual_box 与 current_z 重合，当前实测已在此处应用一次；
+    // 返回 true 让 Update 跳过末尾的重复 ApplyMeasurement。
+    return true;
 }
 
 void KalmanFilter7::Update(const KfMeasurement& z) {
     if (last_observed_.has_value()) {
         ++steps_since_last_observed_;
     }
+    bool measurement_applied = false;
     if (!observed_) {
-        Unfreeze(z);
+        // 失联恢复：回放已应用当前实测时，Update 不得再次更新；
+        // 无冻结快照、无上次实测或 gap==0 时 Unfreeze 返回 false，仍走常规单次更新。
+        measurement_applied = Unfreeze(z);
     }
     observed_ = true;
     last_observed_ = z;
     steps_since_last_observed_ = 0;
-    ApplyMeasurement(z);
+    if (!measurement_applied) {
+        ApplyMeasurement(z);
+    }
 }
 
 void KalmanFilter7::UpdateMissing() {

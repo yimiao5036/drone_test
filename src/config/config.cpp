@@ -1622,9 +1622,20 @@ AppConfig LoadAppConfig(const std::string& path,
         throw std::invalid_argument(
             "interception.lock_frames 已更名为 interception.enter_s9_lock_frames，请更新配置");
     }
-    config.interception.enter_s9_lock_frames = static_cast<uint32_t>(
-        ReadOptionalPositiveSize(interception, "enter_s9_lock_frames",
-                                 config.interception.enter_s9_lock_frames));
+    // 先按 64 位整数读取并显式校验 1..UINT32_MAX：防止经 size_t 直接窄化到
+    // uint32_t 时高位被截断（4294967297 → 1）绕过 Validate。
+    if (interception.contains("enter_s9_lock_frames")) {
+        const int64_t frames =
+            interception.at("enter_s9_lock_frames").get<int64_t>();
+        if (frames <= 0 ||
+            static_cast<uint64_t>(frames) >
+                static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            throw std::invalid_argument(
+                "interception.enter_s9_lock_frames 必须为 1..4294967295 之间的整数");
+        }
+        config.interception.enter_s9_lock_frames =
+            static_cast<uint32_t>(frames);
+    }
     config.interception.min_range_m = ReadOptionalPositiveDouble(
         interception, "min_range_m", config.interception.min_range_m);
     config.interception.max_range_m = ReadOptionalPositiveDouble(

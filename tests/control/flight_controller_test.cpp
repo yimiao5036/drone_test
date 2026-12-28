@@ -1233,6 +1233,71 @@ TEST_F(FlightControllerFeedforwardTest, HorizontalAndVerticalClampedIndependentl
     EXPECT_EQ(controller_.ClampedCount(), 2u);  // 水平 + 垂直各一次
 }
 
+// 回归（2026-12-28）：位置引导意图携带相位限速（max_speed_mps>0）时，
+// 控制器最终防御性钳制实际下发的前馈：水平模长不超过
+// min(max_feedforward_mps, IntentSpeedCap(...))，垂直分量不超过
+// min(max_feedforward_mps, position_guide_vz_mps, IntentSpeedCap(...))。
+// 旧实现仅按 max_feedforward_mps / position_guide_vz_mps 钳制，小相位上限
+// 仍会下发数倍于限速的前馈，绕过 S5 预测性围栏限速。
+TEST_F(FlightControllerFeedforwardTest, FeedforwardBoundByPositionGuideSpeedCap) {
+    // 1) 小相位上限 0.4m/s：FF=(3,4,-5) 被等比缩放到水平模长 0.4，
+    //    方向保持 (3:4)，垂直保号钳到 -0.4，掩码不丢有效轴。
+    auto capped = MakePositionIntent(10.f, 20.f, -5.f);
+    capped.max_speed_mps = 0.4f;
+    capped.feedforward_vx_mps = 3.f;
+    capped.feedforward_vy_mps = 4.f;
+    capped.feedforward_vz_mps = -5.f;
+    capped.feedforward_valid_mask = common::kVelocityValidAll;
+    PublishIntent(capped);
+    Tick();
+    auto out = TakeOutput();
+    ASSERT_TRUE(out.has_value());
+    ASSERT_EQ(out->feedforward_valid_mask, common::kVelocityValidAll);
+    EXPECT_NEAR(out->feedforward_vx_mps, 0.24f, 1e-4f);
+    EXPECT_NEAR(out->feedforward_vy_mps, 0.32f, 1e-4f);
+    EXPECT_NEAR(std::hypot(static_cast<double>(out->feedforward_vx_mps),
+                           static_cast<double>(out->feedforward_vy_mps)),
+                0.4, 1e-4);
+    EXPECT_NEAR(out->feedforward_vz_mps, -0.4f, 1e-4f);
+    EXPECT_EQ(out->type, common::SetpointType::kPosition);
+
+    // 2) 相位上限不是限制因素（5m/s）：前馈原值透传，不被额外钳制。
+    const uint64_t clamped_before = controller_.ClampedCount();
+    auto uncapped = MakePositionIntent(10.f, 20.f, -5.f);
+    uncapped.max_speed_mps = 5.0f;
+    uncapped.feedforward_vx_mps = 0.3f;
+    uncapped.feedforward_vy_mps = -0.4f;
+    uncapped.feedforward_vz_mps = -0.5f;
+    uncapped.feedforward_valid_mask = common::kVelocityValidAll;
+    PublishIntent(uncapped);
+    Tick();
+    auto keep = TakeOutput();
+    ASSERT_TRUE(keep.has_value());
+    EXPECT_EQ(keep->feedforward_valid_mask, common::kVelocityValidAll);
+    EXPECT_FLOAT_EQ(keep->feedforward_vx_mps, 0.3f);
+    EXPECT_FLOAT_EQ(keep->feedforward_vy_mps, -0.4f);
+    EXPECT_FLOAT_EQ(keep->feedforward_vz_mps, -0.5f);
+    EXPECT_EQ(controller_.ClampedCount(), clamped_before);
+
+    // 3) 掩码/非有限逐轴降级语义不变：坏轴丢弃、有效轴按同一 speed cap 缩放。
+    const uint64_t dropped_before = controller_.FeedforwardDroppedCount();
+    auto mixed = MakePositionIntent(1.f, 2.f, -3.f);
+    mixed.max_speed_mps = 0.4f;
+    mixed.feedforward_vx_mps = 1.0f;
+    mixed.feedforward_vy_mps = std::numeric_limits<float>::quiet_NaN();
+    mixed.feedforward_vz_mps = std::numeric_limits<float>::infinity();
+    mixed.feedforward_valid_mask = common::kVelocityValidAll;
+    PublishIntent(mixed);
+    Tick();
+    auto degraded = TakeOutput();
+    ASSERT_TRUE(degraded.has_value());
+    EXPECT_EQ(degraded->feedforward_valid_mask, common::kVelocityValidNorth);
+    EXPECT_NEAR(degraded->feedforward_vx_mps, 0.4f, 1e-4f);
+    EXPECT_FLOAT_EQ(degraded->feedforward_vy_mps, 0.f);
+    EXPECT_FLOAT_EQ(degraded->feedforward_vz_mps, 0.f);
+    EXPECT_EQ(controller_.FeedforwardDroppedCount(), dropped_before + 2u);
+}
+
 TEST_F(FlightControllerFeedforwardTest, PerAxisFiniteDegradationKeepsPosition) {
     auto intent = MakePositionIntent(1.f, 2.f, -3.f);
     intent.feedforward_vx_mps = 1.f;

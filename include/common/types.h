@@ -236,6 +236,10 @@ struct GroundStationTarget {
     /// 可选字段有效标志：bit0=altitude bit1=vN bit2=vE bit3=vD
     /// bit4=heading bit5=horizontal_accuracy bit6=vertical_accuracy
     uint32_t validity_flags = 0;
+    /// 非目标数据：true 表示地面站会话失效事件（boot_id 变化触发），仅携带
+    /// ground_station_boot_id 用于通知下游立即清旧目标/重置滤波；不是可跟踪目标，
+    /// 不得当作新目标、引导或显示（target_id/update_seq/valid_for_ms 均为 0）。
+    bool session_reset = false;
 };
 
 /// 任务状态（状态机，S0~S16，见 docs/状态机设计.md）。

@@ -168,16 +168,18 @@ struct VisualTrackingShadow::Impl {
             snapshot.distance_time_ms =
                 static_cast<std::int64_t>(last_distance.header.receive_time_ms);
         }
-        // 姿态：真实优先；缺失/超龄且配置允许时零姿态兜底（仅供观察）
+        // 姿态：真实优先；按 ATTITUDE 真实到达时刻判定新鲜度（header 时间每
+        // 100ms 刷新，不能作为姿态超龄依据）；缺失/超龄且配置允许时零姿态
+        // 兜底（仅供观察）
         const bool attitude_fresh =
             has_flight && last_flight.attitude_valid &&
-            last_flight.header.receive_time_ms > 0 &&
-            (now_ms - static_cast<std::int64_t>(last_flight.header.receive_time_ms)) <=
+            last_flight.attitude_time_valid && last_flight.attitude_time_ms > 0 &&
+            (now_ms - static_cast<std::int64_t>(last_flight.attitude_time_ms)) <=
                 tracking_config.control.attitude_stale_ms;
         if (attitude_fresh) {
             snapshot.attitude_present = true;
             snapshot.attitude_time_ms =
-                static_cast<std::int64_t>(last_flight.header.receive_time_ms);
+                static_cast<std::int64_t>(last_flight.attitude_time_ms);
             snapshot.roll_rad = last_flight.roll_rad;
             snapshot.pitch_rad = last_flight.pitch_rad;
             snapshot.yaw_rad = last_flight.yaw_rad;

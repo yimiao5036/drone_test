@@ -50,6 +50,10 @@ common::FlightStateSnapshot MakeNavigationReadyFlight() {
     flight.vz_mps = 0.f;
     flight.header.receive_time_ms = TestMonotonicMs();
     flight.header.valid_for_ms = 1000;
+    // 姿态真实到达时刻夹具（2026-12-28）：S7 姿态超龄按 attitude_time_ms
+    // 判定，不得回退 header 时间；基线视为“刚收到 ATTITUDE”。
+    flight.attitude_time_valid = true;
+    flight.attitude_time_ms = flight.header.receive_time_ms;
     flight.connected = true;
     flight.gps_state_valid = true;
     flight.gps_fix = true;
@@ -259,6 +263,67 @@ TEST(MissionStateMachineTest, TargetWithoutNavigationDoesNotLeaveSelfCheck) {
                      .has_value());
     EXPECT_EQ(machine.CurrentState(), common::MissionState::kSelfCheck);
 
+    machine.Stop();
+}
+
+// 回归（B）：GroundStationTarget::session_reset 是会话失效事件，不是目标数据。
+// 1) 其余字段即使像新鲜目标，也不得把状态机从 READY 推到 GPS_APPROACH；
+// 2) 进入 S5 后收到事件必须清空 latest_ground_target_，下一拍按目标失效告警
+//    bit1，而不是把事件里残留的 target_id/valid_for 当作仍在有效期的新目标。
+TEST(MissionStateMachineTest, GroundSessionResetClearsLatestTargetAndIsNotShownAsTarget) {
+    common::Topic<common::GroundStationTarget> ground_target_topic;
+    common::Topic<common::FlightStateSnapshot> flight_topic;
+    common::Topic<common::HealthStatus> health_topic;
+    state_machine::MissionStateMachine machine;
+    machine.SetInputs(ground_target_topic, flight_topic, health_topic);
+    auto status_subscription = machine.StatusOutput().Subscribe(32);
+
+    ASSERT_TRUE(machine.Start());
+    ASSERT_TRUE(flight_topic.Publish(
+        std::make_shared<const common::FlightStateSnapshot>(
+            MakeNavigationReadyFlight())).accepted);
+    ASSERT_TRUE(WaitForState(status_subscription, common::MissionState::kReady)
+                    .has_value());
+
+    auto fake_target_event = MakeFreshGroundTarget();
+    fake_target_event.session_reset = true;
+    fake_target_event.ground_station_boot_id = 43;
+    ASSERT_TRUE(ground_target_topic.Publish(
+        std::make_shared<const common::GroundStationTarget>(fake_target_event))
+                    .accepted);
+    EXPECT_FALSE(WaitForState(status_subscription,
+                              common::MissionState::kGpsApproach, 350ms)
+                     .has_value())
+        << "session_reset 事件不得被当作新目标推进到 GPS_APPROACH";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kReady);
+
+    ASSERT_TRUE(ground_target_topic.Publish(
+        std::make_shared<const common::GroundStationTarget>(
+            MakeFreshGroundTarget())).accepted);
+    ASSERT_TRUE(WaitForState(status_subscription,
+                             common::MissionState::kGpsApproach)
+                    .has_value());
+
+    auto reset_with_stale_target_fields = MakeFreshGroundTarget();
+    reset_with_stale_target_fields.session_reset = true;
+    reset_with_stale_target_fields.ground_station_boot_id = 43;
+    reset_with_stale_target_fields.header.receive_time_ms = TestMonotonicMs();
+    reset_with_stale_target_fields.header.valid_for_ms = 1000;
+    reset_with_stale_target_fields.target_id = 7;
+    ASSERT_TRUE(ground_target_topic.Publish(
+        std::make_shared<const common::GroundStationTarget>(
+            reset_with_stale_target_fields)).accepted);
+
+    const auto stale_status = WaitForStatus(
+        status_subscription,
+        [](const common::MissionStatus& status) {
+            return status.state == common::MissionState::kGpsApproach &&
+                   (status.active_warning_bits & (1U << 1U)) != 0;
+        },
+        1500ms);
+    ASSERT_TRUE(stale_status.has_value())
+        << "session_reset 必须清空旧目标，使 S5 按目标失效告警，而不是当作新鲜目标";
+    EXPECT_EQ(machine.CurrentState(), common::MissionState::kGpsApproach);
     machine.Stop();
 }
 
@@ -1016,8 +1081,11 @@ double ServoExpectedVx() {
 /// 用例需按期重发刷新接收时间）。
 common::FlightStateSnapshot MakeFlightWithAttitude(double yaw_rad) {
     common::FlightStateSnapshot flight = MakeNavigationReadyFlight();
-    flight.header.receive_time_ms = TestMonotonicMs();
+    const uint64_t stamp = TestMonotonicMs();
+    flight.header.receive_time_ms = stamp;
     flight.attitude_valid = true;
+    flight.attitude_time_valid = true;
+    flight.attitude_time_ms = stamp;
     flight.roll_rad = 0.0F;
     flight.pitch_rad = 0.0F;
     flight.yaw_rad = static_cast<float>(yaw_rad);
@@ -3868,6 +3936,97 @@ TEST(MissionStateMachineTest, TakeoffClimbRampsPositionWithVerticalFeedforward) 
                                        4000ms);
     ASSERT_TRUE(approach.has_value());
     EXPECT_EQ(approach->availability, common::MissionAvailability::kEngaged);
+}
+
+// 回归（2026-12-28）：S4 爬升中局部位置失效时，状态机发布的 kTakeoff 意图
+// 不得把 target_z 直接跳到 goal_z/撤除向上前馈；位置恢复有效后延续 z_cmd_
+// 斜坡，不出现回拉阶跃（旧实现失效当拍即给 goal_z 且无前馈，恢复后回拉）。
+TEST(MissionStateMachineTest,
+     TakeoffClimbLocalPositionLossDoesNotJumpToGoalZ) {
+    AssignmentHarness harness(MakeTakeoffTestConfig(100ms, 2000ms, 2000ms,
+                                                    5000ms, /*height=*/3.0,
+                                                    /*climb=*/0.5));
+    ASSERT_TRUE(harness.Start(/*with_control=*/true,
+                              /*with_estimation=*/true));
+    ASSERT_TRUE(harness.Send(MakeAssignment(109)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kArming)
+                    .has_value());
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 1));
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/false,
+                                                 /*landed=*/true)));
+    ASSERT_TRUE(WaitForCallCount(harness.sender, 2));
+    ASSERT_TRUE(PublishFlight(harness.flight_topic,
+                              MakeOffboardFlight(/*armed=*/true,
+                                                 /*landed=*/false)));
+    ASSERT_TRUE(WaitForState(harness.status_subscription,
+                             common::MissionState::kTakeoff)
+                    .has_value());
+
+    const float goal_z = kTakeoffOriginZ - 3.0f;  // -2.9m
+    // 先正常爬升约 250ms，让 z_cmd_ 离开起点且距 goal_z 仍远。
+    auto valid = MakeOffboardFlight(/*armed=*/true, /*landed=*/false);
+    valid.local_x_m = kTakeoffOriginX;
+    valid.local_y_m = kTakeoffOriginY;
+    valid.local_z_m = 0.05f;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, valid));
+    std::this_thread::sleep_for(250ms);
+    while (harness.intent_subscription.TryTake().has_value()) {
+    }
+
+    // 局部位置失效（旧局部位置停在中间值 0.05m，远未到交接带）。
+    auto lost = valid;
+    lost.local_position_valid = false;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, lost));
+
+    bool saw_takeoff_intent = false;
+    float max_target_z_in_loss = goal_z;
+    const auto loss_deadline = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < loss_deadline) {
+        auto message = harness.intent_subscription.WaitTakeFor(30ms);
+        if (!message) {
+            continue;
+        }
+        const auto& value = **message;
+        if (value.type != common::ControlIntentType::kTakeoff) {
+            continue;
+        }
+        saw_takeoff_intent = true;
+        EXPECT_GT(value.target_z, goal_z + 0.5f)
+            << "局部位置失效期间 target_z 不得跳到 goal_z";
+        EXPECT_EQ(value.feedforward_valid_mask & common::kVelocityValidDown,
+                  common::kVelocityValidDown)
+            << "局部位置失效期间应保持向上爬升前馈";
+        EXPECT_NEAR(value.feedforward_vz_mps, -0.5f, 1e-4f);
+        max_target_z_in_loss = std::max(max_target_z_in_loss, value.target_z);
+    }
+    ASSERT_TRUE(saw_takeoff_intent);
+
+    // 位置恢复有效（仍在中间高度）：目标应延续当前 z_cmd_ 继续向上（NED 不增），
+    // 不得回拉到失效前的旧目标或跳向终点。
+    auto restored = valid;
+    restored.local_position_valid = true;
+    restored.local_z_m = 0.05f;
+    ASSERT_TRUE(PublishFlight(harness.flight_topic, restored));
+    std::optional<common::ControlIntent> first_after;
+    const auto restore_deadline = std::chrono::steady_clock::now() + 400ms;
+    while (std::chrono::steady_clock::now() < restore_deadline) {
+        auto message = harness.intent_subscription.WaitTakeFor(30ms);
+        if (!message) {
+            continue;
+        }
+        const auto& value = **message;
+        if (value.type == common::ControlIntentType::kTakeoff) {
+            first_after = value;
+            break;
+        }
+    }
+    ASSERT_TRUE(first_after.has_value());
+    EXPECT_LE(first_after->target_z, max_target_z_in_loss + 1e-3f)
+        << "局部位置恢复后不得回拉到失效前的更高目标";
+    EXPECT_GT(first_after->target_z, goal_z + 1.5f)
+        << "恢复有效时仍在爬升段应延续 z_cmd_ 斜坡，而非已到终点";
 }
 
 // S4 地面超时：停流；armed+landed 只发一次 DISARM；回 S2 READY。

@@ -24,14 +24,19 @@ namespace drone::config {
 class ZoneStore {
 public:
     /// 区域缓存文件结构版本（与 65018 线格式版本无关）。
+    /// v1 新增可选字段 ref_lat_1e7/ref_lon_1e7：旧缓存缺失时按 0 读取，
+    /// 新缓存仍可被旧版本忽略新键读取，故保持 1 以兼容既有缓存。
     static constexpr int kSchemaVersion = 1;
 
     /// 读取缓存。文件不存在返回 std::nullopt（正常情形：从未下发过区域）；
-    /// 内容非法（JSON 解析失败/顶点不足 3 个/zone_id 或 version 为 0）同样
-    /// 返回 std::nullopt，并记一条 WARN 便于排查。
+    /// 内容非法（JSON 解析失败/顶点不足 3 个/zone_id 或 version 为 0/
+    /// 顶点数超过协议上限 communication::kFenceMaxVertices/未通过
+    /// control::fence::ValidateZone 的几何与高度带校验）同样返回
+    /// std::nullopt，并记一条 WARN 便于排查。
     static std::optional<common::FenceZone> Load(const std::string& path);
 
-    /// 原子写入缓存。父目录不存在时尝试创建（仅一层）；成功返回 true。
+    /// 原子写入缓存（临时文件 + rename）。父目录不存在时自动创建所需目录
+    /// （支持多级）；成功返回 true，失败返回 false 且不破坏已有缓存。
     static bool Save(const std::string& path, const common::FenceZone& zone);
 };
 
