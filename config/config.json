@@ -50,7 +50,7 @@
     },
     "yolo": {
         "_comment": "conf_threshold=0.10 为 YOLO 最低输出置信度（供 OC-SORT BYTE 低分续命区间 [0.10, 0.35)）；nms_threshold=0.45 是 NMS 重叠抑制 IoU 阈值，不是置信度阈值。",
-        "model_path": "models/V8_best-rk3588.rknn",
+        "model_path": "models/yolo26n-drone-v15.rknn",
         "conf_threshold": 0.10,
         "nms_threshold": 0.45,
         "input_queue_capacity": 1,
