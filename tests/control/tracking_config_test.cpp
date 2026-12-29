@@ -123,4 +123,36 @@ TEST(TrackingConfigTest, RejectsBadFeedforwardGroup) {
     EXPECT_NO_THROW(cfg.Validate());
 }
 
+TEST(TrackingConfigTest, RejectsBadInputFilterGroup) {
+    TrackingConfig cfg;
+    cfg.input_filter.enabled = true;
+    EXPECT_NO_THROW(cfg.Validate());
+    for (const double bad_alpha : {0.0, -0.1, 1.01}) {
+        cfg = TrackingConfig{};
+        cfg.input_filter.bearing_alpha = bad_alpha;
+        EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+        cfg = TrackingConfig{};
+        cfg.input_filter.distance_alpha = bad_alpha;
+        EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    }
+    cfg = TrackingConfig{};
+    cfg.input_filter.elevation_max_rate_dps = -1.0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.input_filter.distance_max_rate_mps = -0.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.input_filter.lag_compensation = 1.2;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.input_filter.lag_compensation = -0.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    // 0=不限输入变化率，合法
+    cfg = TrackingConfig{};
+    cfg.input_filter.bearing_max_rate_dps = 0.0;
+    cfg.input_filter.elevation_max_rate_dps = 0.0;
+    cfg.input_filter.distance_max_rate_mps = 0.0;
+    EXPECT_NO_THROW(cfg.Validate());
+}
+
 }  // namespace

@@ -41,12 +41,31 @@ struct ScopedLogMute {
 
 /// 与当前 config/config.json 生产 visual_tracking 参数对齐；
 /// heading/vertical 积分可单独覆盖以便后续整定对照。
+TrackingInputFilterConfig ProductionInputFilterConfig() {
+    TrackingInputFilterConfig filter;
+    filter.enabled = true;
+    filter.bearing_alpha = 0.7;
+    filter.elevation_alpha = 0.7;
+    filter.distance_alpha = 0.7;
+    filter.velocity_alpha = 0.75;
+    filter.feedforward_alpha = 0.75;
+    filter.bearing_max_rate_dps = 90.0;
+    filter.elevation_max_rate_dps = 60.0;
+    filter.distance_max_rate_mps = 12.0;
+    filter.lag_compensation = 1.0;
+    return filter;
+}
+
 TrackingConfig ProductionTrackingConfig(double heading_integral_gain,
                                         double vertical_integral_gain,
-                                        double frequency_hz = 10.0,
+                                        double frequency_hz = 30.0,
                                         bool enable_prediction = false,
                                         bool enable_feedforward = false,
-                                        double prediction_gain = 0.8) {
+                                        double prediction_gain = 0.8,
+                                        bool enable_input_filter = true,
+                                        const TrackingInputFilterConfig&
+                                            filter_override =
+                                                ProductionInputFilterConfig()) {
     TrackingConfig cfg;
     cfg.control.frequency_hz = frequency_hz;
     cfg.prediction.enabled = enable_prediction;
@@ -66,8 +85,8 @@ TrackingConfig ProductionTrackingConfig(double heading_integral_gain,
     cfg.heading.integral_gain = heading_integral_gain;
     cfg.heading.integral_limit = 120.0;
     cfg.heading.integral_separation_deg = 3.0;
-    cfg.heading.yaw_rate_limit_dps = 30.0;
-    cfg.heading.yaw_slew_limit_dps2 = 60.0;
+    cfg.heading.yaw_rate_limit_dps = 60.0;
+    cfg.heading.yaw_slew_limit_dps2 = 180.0;
     cfg.vertical.vz_gain_mps_per_deg = 0.1;
     cfg.vertical.integral_gain = vertical_integral_gain;
     cfg.vertical.integral_limit = 40.0;
@@ -85,6 +104,8 @@ TrackingConfig ProductionTrackingConfig(double heading_integral_gain,
     cfg.distance.no_distance_action = NoDistanceAction::kHold;
     cfg.accel_limit.ax_mps2 = 3.0;
     cfg.accel_limit.az_mps2 = 1.5;
+    cfg.input_filter = filter_override;
+    cfg.input_filter.enabled = enable_input_filter;
     return cfg;
 }
 
@@ -137,8 +158,9 @@ SimMetrics RunTrackingSimulation(bool inject, double heading_integral_gain,
         return (static_cast<double>((rng >> 8u) & 0xFFFFu) / 32767.5) - 1.0;
     };
 
-    const double dt_s = 0.1;
-    const int kTicks = 220;  // 22s
+    // 生产外环 30Hz（2026-12-29）：故障注入与恢复统计同样按 30Hz 执行。
+    const double dt_s = 1.0 / 30.0;
+    const int kTicks = 660;  // 22s
     double prev_vz = 0.0;
     double prev_horiz = 0.0;
     double prev_yaw_rate = 0.0;
@@ -204,7 +226,7 @@ SimMetrics RunTrackingSimulation(bool inject, double heading_integral_gain,
                 last_meas_py = v_noisy;
             }
             // 双目：周期单帧失效 + 两段突发失效 + 单帧远/近野值。
-            if ((k % 13) == 7 || in(t, 6.0, 6.35) || in(t, 14.0, 14.25)) {
+            if ((k % 39) == 7 || in(t, 6.0, 6.35) || in(t, 14.0, 14.25)) {
                 stereo_ok = false;
             }
             if (std::fabs(t - 7.0) < 1e-6) {
@@ -378,14 +400,21 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
                                            bool enable_prediction = false,
                                            bool enable_feedforward = false,
                                            double latency_s = 0.08,
-                                           double prediction_gain = 0.8) {
+                                           double prediction_gain = 0.8,
+                                           double target_velocity_period_s = 1.0 / 30.0,
+                                           bool enable_input_filter = true,
+                                           const TrackingInputFilterConfig&
+                                               filter_override =
+                                                   ProductionInputFilterConfig()) {
     TrackingControlLaw law(
         ProductionTrackingConfig(0.0, 0.0, hz, enable_prediction,
-                                 enable_feedforward, prediction_gain));
+                                 enable_feedforward, prediction_gain,
+                                 enable_input_filter, filter_override));
     FrequencySimMetrics m;
     const double dt_s = 1.0 / hz;
     const double kLatencyS = latency_s;
     const double kVisionPeriodS = 1.0 / 30.0;
+    const double kTargetVelocityPeriodS = target_velocity_period_s;
     const double kDurationS = 20.0;
     const int ticks = static_cast<int>(std::lround(kDurationS / dt_s));
 
@@ -478,7 +507,7 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
             tvel = {tv[0] + tvel_noise * uniform(),
                     tv[1] + tvel_noise * uniform(),
                     tv[2] + tvel_noise * uniform()};
-            next_tvel_s += 0.1;
+            next_tvel_s += kTargetVelocityPeriodS;
         }
 
         while (t >= next_vis_capture_s + kLatencyS) {
@@ -570,7 +599,8 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
             std::max(m.max_yaw_rate_dps, std::fabs(out.yaw_rate_dps));
         m.max_abs_vz_mps = std::max(m.max_abs_vz_mps, std::fabs(out.vz_mps));
         if (t >= 8.0) {
-            if (std::fabs(out.yaw_rate_dps) >= 30.0 - 1e-6) {
+            if (std::fabs(out.yaw_rate_dps) >=
+                cfg.heading.yaw_rate_limit_dps - 1e-6) {
                 ++yaw_sat_ticks;
             }
             yaw_rate_sq_sum += out.yaw_rate_dps * out.yaw_rate_dps;
@@ -698,12 +728,14 @@ TEST(TrackingInstabilitySimTest,
 
     // 所有硬限幅/变化率限幅在故障下仍成立（dt=0.1s）。
     constexpr double kTol = 1e-6;
-    EXPECT_LE(noisy.max_yaw_rate_dps, 30.0 + kTol);
-    EXPECT_LE(noisy.max_yaw_rate_step_dps, 60.0 * 0.1 + kTol);
+    EXPECT_LE(noisy.max_yaw_rate_dps, 60.0 + kTol);
+    // now_ms 按毫秒取整，30Hz 下相邻拍 dt 最大 34ms（33/34ms 交替）。
+    constexpr double kDtMax = 0.034;
+    EXPECT_LE(noisy.max_yaw_rate_step_dps, 180.0 * kDtMax + kTol);
     EXPECT_LE(noisy.max_abs_vz_mps, 2.0 + kTol);
-    EXPECT_LE(noisy.max_vz_step_mps, 1.5 * 0.1 + kTol);
+    EXPECT_LE(noisy.max_vz_step_mps, 1.5 * kDtMax + kTol);
     EXPECT_LE(noisy.max_horiz_speed_mps, 10.0 + kTol);
-    EXPECT_LE(noisy.max_horiz_step_mps, 3.0 * 0.1 + kTol);
+    EXPECT_LE(noisy.max_horiz_step_mps, 3.0 * kDtMax + kTol);
 
     // 故障结束后 2s 内恢复稳定跟踪，不因积分/限幅器残留而失控。
     EXPECT_LT(noisy.tail_range_abs_mean_m, 0.5)
@@ -717,7 +749,7 @@ TEST(TrackingInstabilitySimTest,
         << "故障结束后俯仰应回到纯 P 跟踪误差带，不得持续发散";
     // 试运行 PI 候选（heading 0.25 / vertical 0.05）：稳定性/限幅同样必须保持。
     EXPECT_EQ(pi_noisy.nonfinite_ticks, 0);
-    EXPECT_LE(pi_noisy.max_yaw_rate_dps, 30.0 + kTol);
+    EXPECT_LE(pi_noisy.max_yaw_rate_dps, 60.0 + kTol);
     EXPECT_LE(pi_noisy.max_abs_vz_mps, 2.0 + kTol);
     EXPECT_LT(pi_noisy.tail_range_abs_mean_m, 0.5);
 }
@@ -743,7 +775,7 @@ TEST(TrackingInstabilitySimTest, FrequencySweep10To60HzKeepsStableBounds) {
                   << " nonfinite=" << noisy.nonfinite_ticks << "\n";
         EXPECT_EQ(clean.nonfinite_ticks, 0);
         EXPECT_EQ(noisy.nonfinite_ticks, 0);
-        EXPECT_LE(noisy.max_yaw_rate_dps, 30.0 + 1e-6);
+        EXPECT_LE(noisy.max_yaw_rate_dps, 60.0 + 1e-6);
         EXPECT_LE(noisy.max_abs_vz_mps, 2.0 + 1e-6);
         EXPECT_LT(noisy.tail_range_mae_m, 0.8) << "hz=" << hz;
         EXPECT_LT(noisy.tail_beta_mae_deg, 20.0) << "hz=" << hz;
@@ -785,7 +817,7 @@ TEST(TrackingInstabilitySimTest,
         EXPECT_EQ(both.nonfinite_ticks, 0);
         for (const FrequencySimMetrics* m :
              {&pred_only, &ff_only, &both}) {
-            EXPECT_LE(m->max_yaw_rate_dps, 30.0 + 1e-6);
+            EXPECT_LE(m->max_yaw_rate_dps, 60.0 + 1e-6);
             EXPECT_LE(m->max_abs_vz_mps, 2.0 + 1e-6);
         }
         EXPECT_LT(both.tail_beta_mae_deg, base.tail_beta_mae_deg)
@@ -833,7 +865,7 @@ TEST(TrackingInstabilitySimTest,
                   << " pred_max_vz=" << pred.max_abs_vz_mps
                   << " nonfinite=" << pred.nonfinite_ticks << "\n";
         EXPECT_EQ(pred.nonfinite_ticks, 0);
-        EXPECT_LE(pred.max_yaw_rate_dps, 30.0 + 1e-6);
+        EXPECT_LE(pred.max_yaw_rate_dps, 60.0 + 1e-6);
         EXPECT_LE(pred.max_abs_vz_mps, 2.0 + 1e-6);
         EXPECT_LT(pred.tail_range_mae_m, 0.8) << "hz=" << hz;
         EXPECT_LT(pred.tail_beta_mae_deg, 20.0) << "hz=" << hz;
@@ -842,6 +874,51 @@ TEST(TrackingInstabilitySimTest,
         EXPECT_LT(pred.tail_beta_mae_deg, base.tail_beta_mae_deg) << "hz=" << hz;
         EXPECT_LT(pred.tail_alpha_mae_deg, base.tail_alpha_mae_deg) << "hz=" << hz;
     }
+}
+
+TEST(TrackingInstabilitySimTest,
+     Production30HzFilteredPathComparison) {
+    ScopedLogMute mute;
+    const FrequencySimMetrics old10 = RunFrequencySimulation(
+        10.0, true, true, true, 0.08, 0.8, 0.1, false);
+    const FrequencySimMetrics hz30_nofilter = RunFrequencySimulation(
+        30.0, true, true, true, 0.08, 0.8, 1.0 / 30.0, false);
+    const FrequencySimMetrics hz30_prod = RunFrequencySimulation(
+        30.0, true, true, true, 0.08, 0.8, 1.0 / 30.0, true);
+    const FrequencySimMetrics hz30_clean = RunFrequencySimulation(
+        30.0, false, true, true, 0.08, 0.8, 1.0 / 30.0, true);
+    const FrequencySimMetrics hz30_base = RunFrequencySimulation(
+        30.0, true, false, false, 0.08, 0.8, 1.0 / 30.0, true);
+    auto dump = [](const char* name, const FrequencySimMetrics& m) {
+        std::cout << "[sim30] " << name
+                  << " range=" << m.tail_range_mae_m
+                  << " beta=" << m.tail_beta_mae_deg
+                  << " alpha=" << m.tail_alpha_mae_deg
+                  << " beta_bias=" << m.beta_bias_deg
+                  << " beta_std=" << m.beta_std_deg
+                  << " alpha_std=" << m.alpha_std_deg
+                  << " range_std=" << m.range_std_m
+                  << " sat=" << m.yaw_sat_frac
+                  << " max_yaw=" << m.max_yaw_rate_dps
+                  << " max_vz=" << m.max_abs_vz_mps
+                  << " nonfinite=" << m.nonfinite_ticks << "\n";
+    };
+    dump("old10_nofilter", old10);
+    dump("30hz_nofilter", hz30_nofilter);
+    dump("30hz_base_nofeedforward", hz30_base);
+    dump("30hz_prod", hz30_prod);
+    dump("30hz_clean_prod", hz30_clean);
+    EXPECT_EQ(hz30_prod.nonfinite_ticks, 0);
+    EXPECT_LE(hz30_prod.max_yaw_rate_dps, 60.0 + 1e-6);
+    EXPECT_LE(hz30_prod.max_abs_vz_mps, 2.0 + 1e-6);
+    EXPECT_LT(hz30_prod.tail_range_mae_m, hz30_base.tail_range_mae_m);
+    EXPECT_LT(hz30_prod.tail_beta_mae_deg, hz30_base.tail_beta_mae_deg);
+    EXPECT_LT(hz30_prod.tail_alpha_mae_deg, hz30_base.tail_alpha_mae_deg);
+    EXPECT_LT(hz30_prod.tail_range_mae_m, 0.2);
+    EXPECT_LT(hz30_prod.tail_beta_mae_deg, 10.0);
+    EXPECT_LT(hz30_prod.tail_alpha_mae_deg, 2.0);
+    EXPECT_LT(hz30_clean.tail_beta_mae_deg, hz30_prod.tail_beta_mae_deg);
+    EXPECT_LT(hz30_clean.tail_alpha_mae_deg, hz30_prod.tail_alpha_mae_deg);
 }
 
 }  // namespace drone::control

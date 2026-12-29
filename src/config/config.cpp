@@ -2345,6 +2345,47 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalNonNegativeDouble(
                 feedforward, "range_gain",
                 config.visual_tracking.feedforward.range_gain);
+        // 2026-12-29：30Hz 外环输入滤波与输入变化率限幅（距离/LOS/目标速度/前馈）。
+        const json input_filter =
+            visual_tracking.value("input_filter", json::object());
+        if (input_filter.contains("enabled")) {
+            if (!input_filter.at("enabled").is_boolean()) {
+                throw std::invalid_argument(
+                    "visual_tracking.input_filter.enabled 必须为布尔值");
+            }
+            config.visual_tracking.input_filter.enabled =
+                input_filter.at("enabled").get<bool>();
+        }
+        config.visual_tracking.input_filter.bearing_alpha =
+            input_filter.value("bearing_alpha",
+                               config.visual_tracking.input_filter.bearing_alpha);
+        config.visual_tracking.input_filter.elevation_alpha =
+            input_filter.value("elevation_alpha",
+                               config.visual_tracking.input_filter.elevation_alpha);
+        config.visual_tracking.input_filter.distance_alpha =
+            input_filter.value("distance_alpha",
+                               config.visual_tracking.input_filter.distance_alpha);
+        config.visual_tracking.input_filter.velocity_alpha =
+            input_filter.value("velocity_alpha",
+                               config.visual_tracking.input_filter.velocity_alpha);
+        config.visual_tracking.input_filter.feedforward_alpha =
+            input_filter.value("feedforward_alpha",
+                               config.visual_tracking.input_filter.feedforward_alpha);
+        config.visual_tracking.input_filter.bearing_max_rate_dps =
+            ReadOptionalNonNegativeDouble(
+                input_filter, "bearing_max_rate_dps",
+                config.visual_tracking.input_filter.bearing_max_rate_dps);
+        config.visual_tracking.input_filter.elevation_max_rate_dps =
+            ReadOptionalNonNegativeDouble(
+                input_filter, "elevation_max_rate_dps",
+                config.visual_tracking.input_filter.elevation_max_rate_dps);
+        config.visual_tracking.input_filter.distance_max_rate_mps =
+            ReadOptionalNonNegativeDouble(
+                input_filter, "distance_max_rate_mps",
+                config.visual_tracking.input_filter.distance_max_rate_mps);
+        config.visual_tracking.input_filter.lag_compensation =
+            input_filter.value("lag_compensation",
+                               config.visual_tracking.input_filter.lag_compensation);
         const json camera = visual_tracking.value("camera", json::object());
         config.visual_tracking.camera.image_width = ReadOptionalPositiveInt(
             camera, "image_width", config.visual_tracking.camera.image_width);

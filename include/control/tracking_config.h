@@ -48,7 +48,7 @@ enum class NoDistanceAction : std::uint8_t {
 
 /// control 组：控制周期与各输入超龄阈值（§7）
 struct TrackingControlGroupConfig {
-    double frequency_hz = 10.0;             // 控制频率（Hz）：S7 跟随状态机 10Hz 决策拍
+    double frequency_hz = 30.0;             // 控制频率（Hz）：S7/状态机真实调度频率（生产 30Hz）
     std::int64_t visual_stale_ms = 200;     // 视觉追踪结果超龄阈值（毫秒）
     std::int64_t distance_stale_ms = 500;   // 目标距离超龄阈值（毫秒）
     std::int64_t attitude_stale_ms = 300;   // 自机姿态超龄阈值（毫秒）
@@ -109,6 +109,37 @@ struct TrackingFeedforwardGroupConfig {
     double range_gain = 1.0;     ///< 前向目标速度前馈增益 [0,1]
 };
 
+/// input_filter 组：控制外环输入滤波与输入变化率限幅（2026-12-29，30Hz）。
+///
+/// 背景：OC-SORT 的 7 维卡尔曼只平滑像素框轨迹，双目内部的滑窗中值+EMA
+/// 只平滑原始测距；S7 直接消费的 LOS 像素中心与双目前向距离仍是带残留
+/// 抖动/野值的控制测量。30Hz 外环会把 30Hz 视觉的每一帧抖动都送进控制，
+/// 因此在这里补一层控制端输入滤波：
+///   - 画面方位/俯仰：先一阶低通（alpha 越小滤波越强，1=直通），再做输入
+///     变化率限幅（防单帧误关联大跳变）；只在非预测实测帧更新，Coast 直接
+///     使用追踪器预测框，测距/视觉失效与判丢时复位。
+///   - 距离：一阶低通 + 输入变化率限幅，防单帧远/近野值直接砸进 PID；
+///     距离无效、Coast、判丢或降级时复位，恢复首帧直接取实测值。
+///   - 目标 NED 速度（预测与前馈共用）：一阶低通，抑制 10/30Hz 目标速度
+///     估计噪声；前馈三路输出再各自低通，减小零阶保持台阶。
+/// 所有 alpha ∈ (0,1]；1 等价直通（但仍经过变化率限幅）。enabled=false 时
+/// 与引入前逐位等价，供回滚与旧单测使用。
+struct TrackingInputFilterConfig {
+    bool enabled = false;          ///< 总开关；生产配置显式开启
+    double bearing_alpha = 0.7;    ///< 画面水平 LOS 输入一阶低通（0<α≤1）
+    double elevation_alpha = 0.7;  ///< 画面垂直 LOS 输入一阶低通
+    double distance_alpha = 0.7;   ///< 目标前向距离输入一阶低通
+    double velocity_alpha = 0.75;  ///< 目标 NED 速度（预测/前馈共用）低通
+    double feedforward_alpha = 0.75;///< 三路前馈输出低通
+    double bearing_max_rate_dps = 90.0;   ///< 方位输入变化率限幅（°/s，0=不限）
+    double elevation_max_rate_dps = 60.0; ///< 俯仰输入变化率限幅（°/s，0=不限）
+    double distance_max_rate_mps = 12.0;  ///< 距离输入变化率限幅（m/s，0=不限）
+    /// 输入低通群延迟补偿比例 [0,1]：在预测启用时按一阶低通等效时间常数
+    /// τ=-dt/ln(1-α) 延长 lead，避免 30Hz 滤波把刚补回来的时延又加回去；
+    /// 仅补偿本模块新增的测量滤波，不改变观测年龄上限与位移限幅。
+    double lag_compensation = 1.0;
+};
+
 /// camera 组：标定内参（2026-09-23 物理左目实测 @1280×720，对应 SBS 右半幅 =
 /// `stereo_rectify_uvc_1280x720.json` 的 `K_ref` = 主工程左目 Topic `LeftOutput()`；
 /// 主点 cy 偏离画面中心约 167px，不得假设居中）。
@@ -141,8 +172,14 @@ struct TrackingHeadingGroupConfig {
     /// 2026-12-04 SITL 实测：11°~22° 阶跃时指令未到 30 dps 上限，条件积分不触发，
     /// 积分随阶跃累积并叠加 PI 慢零点导致超调回卷，收敛时间从 4.02 s 恶化至 7.9~10.0 s。
     double integral_separation_deg = 0.0;
-    double yaw_rate_limit_dps = 30.0;   // 偏航角速度上限（度/秒，FR-033）
-    double yaw_slew_limit_dps2 = 60.0;  // 方向变化率上限（度/秒^2，FR-033、S6 首条限幅）
+    /// 偏航角速度上限（度/秒，FR-033）。30Hz 下目标快速横移时视线角速率
+    /// 峰值可达约 30°/s，旧 30dps 上限会长期贴边饱和；提高到 60dps 留出
+    /// 瞬态余量，仍由下游 PX4 姿态/角速率环与 SlewRateLimiter 兜底。
+    double yaw_rate_limit_dps = 60.0;
+    /// 方向变化率上限（度/秒^2，FR-033、S6 首条限幅）。60dps^2 从 0 到
+    /// 60dps 需要 1s，无法跟上快速视线机动；提高到 180dps^2（30Hz 每拍
+    /// 6dps），仍远低于 PX4 offboard 角速度指令变化冲击。
+    double yaw_slew_limit_dps2 = 180.0;
 };
 
 /// vertical 组：垂直/高度控制（§5）
@@ -204,6 +241,7 @@ struct TrackingConfig {
     TrackingControlGroupConfig control;
     TrackingPredictionGroupConfig prediction;
     TrackingFeedforwardGroupConfig feedforward;
+    TrackingInputFilterConfig input_filter;
     TrackingCameraGroupConfig camera;
     TrackingHeadingGroupConfig heading;
     TrackingVerticalGroupConfig vertical;

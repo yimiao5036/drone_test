@@ -82,6 +82,7 @@
         "fallback_max_iqr_px": 2.0
     },
     "target_estimator": {
+        "publish_interval_ms": 33,
         "visual": {
             "max_innovation_m": 6.0,
             "innovation_max_age_ms": 300,
@@ -153,9 +154,9 @@
         "default_alt_max_m": 30.0
     },
     "visual_tracking": {
-        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：prediction（时间戳延迟预测，gain=0.8 欠补偿）与 feedforward（TargetEstimator NED 目标速度三路前馈）按不稳定注入仿真启用；control.frequency_hz 保持 10Hz（10–60Hz 频扫在 80/150ms 采集延迟与快速横移目标下 10Hz 误差最低，提频需重新整定增益后再评估）。",
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：prediction（时间戳延迟预测，gain=0.8 欠补偿）与 feedforward（TargetEstimator NED 目标速度三路前馈）按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），同时启用 input_filter：画面方位/俯仰/距离输入一阶低通+输入变化率限幅、目标 NED 速度与三路前馈低通，并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；目标估计器发布周期同步改 33ms。",
         "control": {
-            "frequency_hz": 10.0
+            "frequency_hz": 30.0
         },
         "prediction": {
             "enabled": true,
@@ -171,11 +172,25 @@
             "vertical_gain": 1.0,
             "range_gain": 1.0
         },
+        "input_filter": {
+            "enabled": true,
+            "bearing_alpha": 0.7,
+            "elevation_alpha": 0.7,
+            "distance_alpha": 0.7,
+            "velocity_alpha": 0.75,
+            "feedforward_alpha": 0.75,
+            "bearing_max_rate_dps": 90.0,
+            "elevation_max_rate_dps": 60.0,
+            "distance_max_rate_mps": 12.0,
+            "lag_compensation": 1.0
+        },
         "heading": {
             "gain": 0.9,
             "integral_gain": 0.0,
             "integral_limit": 120.0,
-            "integral_separation_deg": 3.0
+            "integral_separation_deg": 3.0,
+            "yaw_rate_limit_dps": 60.0,
+            "yaw_slew_limit_dps2": 180.0
         },
         "vertical": {
             "vz_gain_mps_per_deg": 0.1,

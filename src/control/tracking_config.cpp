@@ -62,6 +62,29 @@ void TrackingConfig::Validate() const {
     check_ff_gain(feedforward.heading_gain, "heading_gain");
     check_ff_gain(feedforward.vertical_gain, "vertical_gain");
     check_ff_gain(feedforward.range_gain, "range_gain");
+    const auto check_alpha = [](double value, const char* name) {
+        if (!(value > 0.0 && value <= 1.0)) {
+            throw std::invalid_argument(
+                std::string("visual_tracking.input_filter.") + name +
+                " 必须在 (0, 1] 内（1=直通）");
+        }
+    };
+    check_alpha(input_filter.bearing_alpha, "bearing_alpha");
+    check_alpha(input_filter.elevation_alpha, "elevation_alpha");
+    check_alpha(input_filter.distance_alpha, "distance_alpha");
+    check_alpha(input_filter.velocity_alpha, "velocity_alpha");
+    check_alpha(input_filter.feedforward_alpha, "feedforward_alpha");
+    if (!(input_filter.bearing_max_rate_dps >= 0.0) ||
+        !(input_filter.elevation_max_rate_dps >= 0.0) ||
+        !(input_filter.distance_max_rate_mps >= 0.0)) {
+        throw std::invalid_argument(
+            "visual_tracking.input_filter.*_max_rate_* 不得为负（0=不限）");
+    }
+    if (input_filter.lag_compensation < 0.0 ||
+        input_filter.lag_compensation > 1.0) {
+        throw std::invalid_argument(
+            "visual_tracking.input_filter.lag_compensation 必须在 [0,1] 内");
+    }
     if (camera.image_width <= 0 || camera.image_height <= 0) {
         throw std::invalid_argument("visual_tracking.camera.image_width/height 必须为正");
     }

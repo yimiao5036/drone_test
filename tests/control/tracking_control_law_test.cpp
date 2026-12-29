@@ -1319,4 +1319,236 @@ TEST(TrackingControlLawTest, TargetVelocityFeedforwardRespectsLimitsAndGates) {
     }
 }
 
+TEST(TrackingControlLawTest, LosInputFilterSmoothsJitterAndLimitsJump) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.bearing_alpha = 0.5;
+    cfg.input_filter.elevation_alpha = 0.5;
+    cfg.input_filter.bearing_max_rate_dps = 90.0;
+    cfg.input_filter.elevation_max_rate_dps = 60.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.vertical.vz_limit_mps = 1000.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.track.center_x = 500.0;
+    snap.track.center_y = 500.0;
+    const auto out0 = law.Update(snap, 1000);
+    ASSERT_NEAR(out0.beta_rel_deg, 0.0, 1e-9);
+
+    // 30Hz 下一帧像素抖动 30px：一阶低通后只走一半；变化率限幅未触顶。
+    snap.track.center_x = 530.0;
+    const auto out1 = law.Update(snap, 1033);
+    const double raw_deg = std::atan(30.0 / 500.0) * kRadToDeg;
+    EXPECT_NEAR(out1.beta_rel_deg, 0.5 * raw_deg, 0.03);
+
+    // 单帧误关联大跳变 200px：低通候选 11+°，输入变化率限幅到
+    // 上一拍 + 90dps×0.033s = 1.7168° + 2.97°。
+    snap.track.center_x = 700.0;
+    const auto out2 = law.Update(snap, 1066);
+    EXPECT_NEAR(out2.beta_rel_deg, 0.5 * raw_deg + 90.0 * 0.033, 0.06);
+
+    // 关闭滤波时同一跳变直接进入控制（保留旧行为回滚路径）。
+    cfg.input_filter.enabled = false;
+    TrackingControlLaw plain(cfg);
+    auto plain_snap = MakeSnapshot(1000);
+    plain_snap.track.center_x = 500.0;
+    plain_snap.track.center_y = 500.0;
+    (void)plain.Update(plain_snap, 1000);
+    plain_snap.track.center_x = 700.0;
+    const auto plain_out = plain.Update(plain_snap, 1066);
+    EXPECT_NEAR(plain_out.beta_rel_deg,
+                std::atan(200.0 / 500.0) * kRadToDeg, 0.01);
+}
+
+TEST(TrackingControlLawTest, ElevationInputFilterSmoothsVerticalJitter) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.elevation_alpha = 0.5;
+    cfg.input_filter.elevation_max_rate_dps = 60.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.track.center_x = 500.0;
+    snap.track.center_y = 500.0;
+    snap.distance_valid = true;
+    snap.target_distance_m = 10.0;
+    snap.distance_time_ms = 1000;
+    (void)law.Update(snap, 1000);
+
+    snap.track.center_y = 530.0;  // 垂直偏移 30px → 原始俯仰 3.4336°
+    const auto out = law.Update(snap, 1033);
+    const double expected_deg = 0.5 * std::atan(30.0 / 500.0) * kRadToDeg;
+    EXPECT_NEAR(out.alpha_deg, expected_deg, 0.03);
+    // 垂直速度由滤波后的俯仰角经纯 P（0.1 m/s/deg）得到，抖动被衰减。
+    EXPECT_NEAR(out.vz_mps, 0.1 * expected_deg, 0.01);
+}
+
+TEST(TrackingControlLawTest, DistanceInputFilterSmoothsAndRateLimitsOutliers) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.distance_alpha = 0.5;
+    cfg.input_filter.distance_max_rate_mps = 12.0;
+    cfg.distance.d_exp_m = 10.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
+    snap.target_distance_m = 10.0;
+    auto out = law.Update(snap, 1000);
+    ASSERT_NEAR(out.predicted_distance_m, 10.0, 1e-9);
+
+    // 正常缓变：LPF 权重 0.5 → 10.2m；输入变化率限幅 12m/s×0.033=0.396m 未触顶。
+    snap.distance_time_ms = 1033;
+    snap.target_distance_m = 10.4;
+    out = law.Update(snap, 1033);
+    EXPECT_NEAR(out.predicted_distance_m, 10.2, 1e-6);
+
+    // 单帧 20m 远距野值：LPF 候选 15.1m，被输入变化率限幅到 10.2+0.396=10.596m。
+    snap.distance_time_ms = 1066;
+    snap.target_distance_m = 20.0;
+    out = law.Update(snap, 1066);
+    EXPECT_NEAR(out.predicted_distance_m, 10.596, 1e-6);
+
+    // 恢复到 10.4m：从受限后的滤波状态平滑回落到约 10.498m。
+    snap.distance_time_ms = 1099;
+    snap.target_distance_m = 10.4;
+    out = law.Update(snap, 1099);
+    EXPECT_NEAR(out.predicted_distance_m, 10.498, 1e-6);
+
+    // 距离失效一拍必须复位滤波状态，恢复首帧直接取实测值。
+    snap.distance_valid = false;
+    snap.distance_time_ms = 1132;
+    out = law.Update(snap, 1132);
+    EXPECT_DOUBLE_EQ(out.predicted_distance_m, 0.0);
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1165;
+    snap.target_distance_m = 10.4;
+    out = law.Update(snap, 1165);
+    EXPECT_NEAR(out.predicted_distance_m, 10.4, 1e-6);
+}
+
+TEST(TrackingControlLawTest, CoastBypassesLosFilterAndRearms) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.bearing_alpha = 0.5;
+    cfg.input_filter.bearing_max_rate_dps = 90.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.track.center_x = 600.0;
+    snap.track.center_y = 500.0;
+    const auto measured0 = law.Update(snap, 1000);
+    EXPECT_NEAR(measured0.beta_rel_deg,
+                std::atan(100.0 / 500.0) * kRadToDeg, 0.01);
+
+    // Coast：使用追踪器预测框本身，不再被上一拍滤波拖慢。
+    snap.track.is_predicted = true;
+    snap.observation_time_ms = 1033;
+    snap.track_time_ms = 1000;
+    snap.track.center_x = 650.0;
+    const auto coast = law.Update(snap, 1033);
+    EXPECT_NEAR(coast.beta_rel_deg,
+                std::atan(150.0 / 500.0) * kRadToDeg, 0.01);
+    EXPECT_TRUE(coast.coast_active);
+
+    // 恢复实测首帧：滤波重新初始化，不携带 Coast 前的滤波状态。
+    snap.track.is_predicted = false;
+    snap.observation_time_ms = 1066;
+    snap.track_time_ms = 1066;
+    snap.track.center_x = 600.0;
+    const auto recovered = law.Update(snap, 1066);
+    EXPECT_NEAR(recovered.beta_rel_deg,
+                std::atan(100.0 / 500.0) * kRadToDeg, 0.01);
+}
+
+TEST(TrackingControlLawTest, TargetVelocityAndFeedforwardOutputFiltering) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.feedforward.enabled = true;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.velocity_alpha = 0.75;
+    cfg.input_filter.feedforward_alpha = 0.75;
+    cfg.input_filter.bearing_alpha = 1.0;
+    cfg.input_filter.elevation_alpha = 1.0;
+    cfg.input_filter.distance_alpha = 1.0;
+    cfg.input_filter.bearing_max_rate_dps = 0.0;
+    cfg.input_filter.elevation_max_rate_dps = 0.0;
+    cfg.input_filter.distance_max_rate_mps = 0.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.distance_valid = true;
+    snap.target_distance_m = 10.0;
+    snap.distance_time_ms = 1000;
+    snap.track.consecutive_detected_frames = 10;
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_valid_d = true;
+    snap.target_velocity_n_mps = 1.0;
+    snap.target_velocity_e_mps = 0.0;
+    snap.target_velocity_d_mps = 0.0;
+
+    // 首拍初始化：前向 1m/s 目标 → 距离前馈 1m/s；方位前馈 0。
+    auto out = law.Update(snap, 1000);
+    EXPECT_NEAR(out.heading_feedforward_dps, 0.0, 1e-6);
+    EXPECT_NEAR(out.range_feedforward_mps, 1.0, 1e-6);
+    EXPECT_NEAR(out.vx_mps, 1.0, 1e-6);
+
+    // 目标速度阶跃到 E=1m/s：速度 LPF(0.75) 得到 vN=0.25,vE=0.75，
+    // 原始方位前馈 = 0.075rad/s=4.297dps，输出前馈 LPF(0.75) = 3.223dps；
+    // 原始前向速度 0.25m/s，前馈输出 LPF = 0.75×0.25+0.25×1 = 0.4375m/s。
+    snap.distance_time_ms = 1033;
+    snap.target_velocity_n_mps = 0.0;
+    snap.target_velocity_e_mps = 1.0;
+    out = law.Update(snap, 1033);
+    EXPECT_NEAR(out.heading_feedforward_dps, 0.75 * 4.297183, 0.02);
+    EXPECT_NEAR(out.range_feedforward_mps, 0.4375, 1e-6);
+    EXPECT_NEAR(out.vx_mps, 0.4375, 1e-6);
+}
+
+TEST(TrackingControlLawTest, PredictionCompensatesInputFilterGroupDelay) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 0.8;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.bearing_alpha = 0.5;
+    cfg.input_filter.elevation_alpha = 0.5;
+    cfg.input_filter.distance_alpha = 1.0;  // 最大 τ 来自 LOS 的 α=0.5
+    cfg.input_filter.lag_compensation = 1.0;
+
+    auto snap = MakeSnapshot(1000);
+    snap.capture_time_ms = 920;
+    snap.e2e_latency_ms = 80.0;
+    snap.track.consecutive_detected_frames = 10;
+    snap.distance_valid = true;
+    snap.target_distance_m = 10.0;
+    snap.distance_time_ms = 1000;
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_n_mps = 0.0;
+    snap.target_velocity_e_mps = 1.0;
+
+    const double tau_ms =
+        (1.0 / 30.0) / std::log(2.0) * 1000.0;  // -dt/ln(1-0.5)
+    TrackingControlLaw law(cfg);
+    const auto out = law.Update(snap, 1000);
+    ASSERT_TRUE(out.latency_compensated);
+    EXPECT_NEAR(out.latency_lead_ms, 80.0 * 0.8 + tau_ms, 0.5);
+
+    // 关闭群延迟补偿后，lead 只保留观测年龄×gain。
+    cfg.input_filter.lag_compensation = 0.0;
+    TrackingControlLaw plain(cfg);
+    const auto no_comp = plain.Update(snap, 1000);
+    ASSERT_TRUE(no_comp.latency_compensated);
+    EXPECT_NEAR(no_comp.latency_lead_ms, 80.0 * 0.8, 1e-6);
+}
+
 }  // namespace

@@ -111,7 +111,8 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.ground_station.mission_status_send_interval.count(), 500);
     EXPECT_EQ(config.target_estimator.ground_target_queue_capacity, 4U);
     EXPECT_EQ(config.target_estimator.flight_state_queue_capacity, 2U);
-    EXPECT_EQ(config.target_estimator.publish_interval.count(), 100);
+    // 2026-12-29：外环改 30Hz，TargetEstimator 发布周期同步改 33ms（约 30Hz）。
+    EXPECT_EQ(config.target_estimator.publish_interval.count(), 33);
     EXPECT_DOUBLE_EQ(config.target_estimator.process_acceleration_std_mps2, 8.0);
     EXPECT_DOUBLE_EQ(config.target_estimator.default_horizontal_accuracy_m, 10.0);
     EXPECT_EQ(config.visual_monitor.input_queue_capacity, 2U);
@@ -174,8 +175,8 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.px4.message_interval_requests.size(), 13u);
     EXPECT_EQ(config.ground_station.gps_send_interval.count(), 200);
     EXPECT_EQ(config.ground_station.home_send_interval.count(), 1000);
-    // 2026-11-11：S7 跟随状态机 10Hz；影子独立 20Hz。
-    EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
+    // 2026-12-29：S7/状态机真实调度改 30Hz；影子独立 20Hz。
+    EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 30.0);
     // 2026-12-29：时间戳延迟预测与目标 NED 速度前馈按不稳定注入仿真启用。
     EXPECT_TRUE(config.visual_tracking.prediction.enabled);
     EXPECT_EQ(config.visual_tracking.prediction.max_observation_age_ms, 200);
@@ -187,6 +188,19 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.heading_gain, 1.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.vertical_gain, 1.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.range_gain, 1.0);
+    // 2026-12-29：30Hz 输入滤波与输入变化率限幅启用；偏航限幅放宽至 60dps/180dps²。
+    EXPECT_TRUE(config.visual_tracking.input_filter.enabled);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.bearing_alpha, 0.7);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.elevation_alpha, 0.7);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.distance_alpha, 0.7);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.velocity_alpha, 0.75);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.feedforward_alpha, 0.75);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.bearing_max_rate_dps, 90.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.elevation_max_rate_dps, 60.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.distance_max_rate_mps, 12.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.lag_compensation, 1.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.yaw_rate_limit_dps, 60.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.yaw_slew_limit_dps2, 180.0);
     // 2026-12-04：角度通道积分项待 SITL 斜坡段复核，生产配置暂保持 0（纯 P）
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_gain, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 120.0);
@@ -207,7 +221,7 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     EXPECT_NEAR(config.visual_tracking.camera.cy_px, 526.70, 0.01);
     EXPECT_EQ(config.visual_tracking.heading.mode,
               drone::control::HeadingMode::kRate);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 30.0);
     // 段缺席必须回退纯 P（积分为 0）——既有配置/回滚路径不得被新积分改变行为
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_gain, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 0.0);
@@ -216,6 +230,7 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     // 段缺席回退保守默认：预测与前馈均关闭，保持旧反馈行为。
     EXPECT_FALSE(config.visual_tracking.prediction.enabled);
     EXPECT_FALSE(config.visual_tracking.feedforward.enabled);
+    EXPECT_FALSE(config.visual_tracking.input_filter.enabled);
     EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
     std::filesystem::remove(path);
 }
@@ -228,6 +243,60 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingHeadingMode) {
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, ParsesVisualTrackingInputFilter) {
+    json value = ReadSourceConfig();
+    value["visual_tracking"]["input_filter"]["enabled"] = true;
+    value["visual_tracking"]["input_filter"]["bearing_alpha"] = 0.4;
+    value["visual_tracking"]["input_filter"]["elevation_alpha"] = 0.45;
+    value["visual_tracking"]["input_filter"]["distance_alpha"] = 0.5;
+    value["visual_tracking"]["input_filter"]["velocity_alpha"] = 0.65;
+    value["visual_tracking"]["input_filter"]["feedforward_alpha"] = 0.7;
+    value["visual_tracking"]["input_filter"]["bearing_max_rate_dps"] = 75.0;
+    value["visual_tracking"]["input_filter"]["elevation_max_rate_dps"] = 50.0;
+    value["visual_tracking"]["input_filter"]["distance_max_rate_mps"] = 9.0;
+    value["visual_tracking"]["input_filter"]["lag_compensation"] = 0.5;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_vt_input_filter.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const auto& filter = config.visual_tracking.input_filter;
+    EXPECT_TRUE(filter.enabled);
+    EXPECT_DOUBLE_EQ(filter.bearing_alpha, 0.4);
+    EXPECT_DOUBLE_EQ(filter.elevation_alpha, 0.45);
+    EXPECT_DOUBLE_EQ(filter.distance_alpha, 0.5);
+    EXPECT_DOUBLE_EQ(filter.velocity_alpha, 0.65);
+    EXPECT_DOUBLE_EQ(filter.feedforward_alpha, 0.7);
+    EXPECT_DOUBLE_EQ(filter.bearing_max_rate_dps, 75.0);
+    EXPECT_DOUBLE_EQ(filter.elevation_max_rate_dps, 50.0);
+    EXPECT_DOUBLE_EQ(filter.distance_max_rate_mps, 9.0);
+    EXPECT_DOUBLE_EQ(filter.lag_compensation, 0.5);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, RejectsInvalidVisualTrackingInputFilter) {
+    for (const double bad_alpha : {0.0, -0.1, 1.1}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["input_filter"]["bearing_alpha"] = bad_alpha;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_vt_input_filter_bad_alpha.json");
+        EXPECT_THROW(
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+            std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+    for (const double bad_rate : {-1.0, -0.01}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["input_filter"]["distance_max_rate_mps"] =
+            bad_rate;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_vt_input_filter_bad_rate.json");
+        EXPECT_THROW(
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+            std::invalid_argument);
+        std::filesystem::remove(path);
+    }
 }
 
 TEST(ConfigTest, RejectsVisualTrackingPrincipalPointOutOfFrame) {

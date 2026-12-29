@@ -2169,7 +2169,9 @@ TEST(MissionStateMachineTest, ReturnHomeIgnoresLegacyTotalTimeout) {
 
     common::ControlIntent last{};
     bool have_intent = false;
-    while (auto message = intent_subscription.WaitTakeFor(100ms)) {
+    // 30Hz 外环下意图约 33ms 一条；等待超时必须短于发布周期，否则队列
+    // 边取边补永远不会进入超时分支（旧 10Hz 恰好 100ms 才勉强退出）。
+    while (auto message = intent_subscription.WaitTakeFor(5ms)) {
         const auto& intent = **message;
         if (intent.type == common::ControlIntentType::kPositionGuide &&
             (intent.reason_code & 0xFFU) == 8U) {
@@ -7385,13 +7387,13 @@ TEST(MissionStateMachineTest, S5HoldReleasesAfterThreeFreshFrames) {
                     .has_value());
     DrainIntents(harness.intent_subscription);
 
-    // 只新鲜 150ms（< 3 个决策拍）：仍保持，不得立刻回到引导。
+    // 30Hz 外环下 3 个决策拍约 100ms：只新鲜 60ms（不足 3 拍）仍须保持。
     auto brief = MakeValidEstimatedTarget();
-    brief.header.valid_for_ms = 150;
+    brief.header.valid_for_ms = 60;
     ASSERT_TRUE(harness.estimated_topic
                     .Publish(std::make_shared<const common::TargetState>(brief))
                     .accepted);
-    std::this_thread::sleep_for(250ms);
+    std::this_thread::sleep_for(150ms);
     int guided_during_brief = 0;
     while (auto message = harness.intent_subscription.TryTake()) {
         if (IsPositionIntent(**message) &&
