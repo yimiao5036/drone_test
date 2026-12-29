@@ -144,9 +144,17 @@ struct GroundStationTimeSyncStatus {
     uint64_t request_timeout_count = 0;
 };
 
-/// 地面站数传链路配置。串口、身份和发送周期全部由 JSON 注入。
+/// 地面站串口省略键兜底（旧配置生产默认；JSON serial 可覆盖）。
+inline SerialPortConfig DefaultGroundStationSerialConfig() {
+    SerialPortConfig config;
+    config.device = "/dev/ttyS6";
+    config.read_timeout = std::chrono::milliseconds(20);
+    return config;
+}
+
+/// 地面站数传链路配置。JSON 可覆盖全部字段；省略键回退本结构体默认值。
 struct GroundStationLinkConfig {
-    SerialPortConfig serial;
+    SerialPortConfig serial = DefaultGroundStationSerialConfig();
     uint8_t aircraft_system_id = 1;      ///< 地面站链路同类别飞机编号。
     uint8_t aircraft_component_id = kNetCaptureAircraftComponentId;  ///< 飞机功能类别。
     std::string aircraft_type = "net_capture";
@@ -173,11 +181,13 @@ struct GroundStationLinkConfig {
     std::chrono::milliseconds attitude_send_interval{100};
     std::chrono::milliseconds local_position_send_interval{200};
     std::chrono::milliseconds global_position_send_interval{200};
-    std::chrono::milliseconds gps_send_interval{500};
+    /// 省略键兜底（旧配置生产默认；JSON send_interval_ms.gps 可覆盖）。
+    std::chrono::milliseconds gps_send_interval{200};
     std::chrono::milliseconds extended_state_send_interval{500};
     std::chrono::milliseconds system_status_send_interval{1000};
     std::chrono::milliseconds battery_send_interval{1000};
-    std::chrono::milliseconds home_send_interval{5000};
+    /// 省略键兜底（旧配置生产默认；JSON send_interval_ms.home 可覆盖）。
+    std::chrono::milliseconds home_send_interval{1000};
     /// 下视测距雷达 DISTANCE_SENSOR(132) 下行周期（2026-12-10，默认 2 Hz）；
     /// 仅在飞控快照 distance_valid=true 时发送，未接入雷达不发伪造 0。
     std::chrono::milliseconds distance_sensor_send_interval{500};

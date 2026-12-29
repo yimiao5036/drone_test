@@ -991,14 +991,23 @@ private:
     // 工作线程启动后先离开 BOOT 进入 SELF_CHECK；随后每个周期使用最新输入做一次决策。
     void WorkerLoop() {
         TransitionTo(common::MissionState::kSelfCheck, "初始化完成");
+        // 固定相位调度（2026-12-30）：周期从上一截止时刻累加，而不是在
+        // Evaluate() 返回后再 wait_for(period)。旧写法把 Evaluate 耗时叠加
+        // 进周期，30Hz 实际约 29Hz 且随负载漂移；这里超时后从当前时刻重新
+        // 起算，不连发补偿拍。测试注入的异步任务可提前唤醒本拍。
+        auto next_tick = Clock::now();
         while (running_.load(std::memory_order_acquire)) {
             // 测试钩子任务（ForceStateForTest / SeedAcceptedAssignmentForTest）
             // 统一在决策线程执行，与 Evaluate 共用同一线程串行访问状态机成员。
             ApplyPendingTestTasks();
             DrainInputs();
             Evaluate(NowMs());
+            next_tick += decision_period_;
+            if (next_tick < Clock::now()) {
+                next_tick = Clock::now();
+            }
             std::unique_lock<std::mutex> lock(test_hook_mutex_);
-            test_hook_cv_.wait_for(lock, decision_period_, [this] {
+            test_hook_cv_.wait_until(lock, next_tick, [this] {
                 return !pending_test_tasks_.empty() ||
                        !running_.load(std::memory_order_acquire);
             });

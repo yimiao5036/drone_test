@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -77,7 +78,12 @@ json MergeJsonOverlay(json base, const json& overlay) {
 }
 
 // 展开 extends 链，返回合并后的完整配置对象。
-json ExpandExtends(json value, const std::string& self_path, int depth) {
+// source_files 可选：按“入口文件在前、逐级父文件在后”的顺序记录实际读取的文件。
+json ExpandExtends(json value, const std::string& self_path, int depth,
+                   std::vector<std::string>* source_files) {
+    if (source_files != nullptr) {
+        source_files->push_back(self_path);
+    }
     if (!value.is_object()) {
         return value;
     }
@@ -100,7 +106,8 @@ json ExpandExtends(json value, const std::string& self_path, int depth) {
         std::filesystem::path(self_path).parent_path();
     const std::string parent_path = (self_dir / parent_rel).string();
     value.erase("extends");
-    json parent = ExpandExtends(LoadJson(parent_path), parent_path, depth + 1);
+    json parent = ExpandExtends(LoadJson(parent_path), parent_path, depth + 1,
+                                source_files);
     if (!parent.is_object()) {
         throw std::invalid_argument(
             "配置 " + self_path + " 的 extends 目标根必须是 JSON 对象: " +
@@ -110,9 +117,53 @@ json ExpandExtends(json value, const std::string& self_path, int depth) {
 }
 
 // 读取配置文件并解析 extends 继承链。
-json LoadJsonWithExtends(const std::string& path) {
+json LoadJsonWithExtends(const std::string& path,
+                         std::vector<std::string>* source_files = nullptr) {
     // 先确认原始文件存在/可解析，错误信息指向用户真正给的那个路径。
-    return ExpandExtends(LoadJson(path), path, 0);
+    return ExpandExtends(LoadJson(path), path, 0, source_files);
+}
+
+// 去掉仅用于说明的 _comment 键，得到参与指纹/叶子计数的有效配置视图。
+// 只改注释不应改变配置指纹。
+json StripCommentKeys(json value) {
+    if (value.is_object()) {
+        value.erase("_comment");
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            *it = StripCommentKeys(std::move(*it));
+        }
+    }
+    return value;
+}
+
+std::size_t CountEffectiveLeaves(const json& value) {
+    if (!value.is_object()) {
+        return 1;
+    }
+    std::size_t count = 0;
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        if (it.key() == "_comment" || it.key() == "extends") {
+            continue;
+        }
+        count += CountEffectiveLeaves(it.value());
+    }
+    return count;
+}
+
+// FNV-1a 64 位指纹，只用于启动日志/测试核对配置是否发生变化，不是安全校验。
+std::string FingerprintConfig(const json& effective) {
+    const std::string text = effective.dump();
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const unsigned char byte : text) {
+        hash ^= static_cast<std::uint64_t>(byte);
+        hash *= 1099511628211ULL;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        hex[static_cast<std::size_t>(i)] = kHex[hash & 0xFU];
+        hash >>= 4U;
+    }
+    return hex;
 }
 
 // 读取 1~255 之间的整数（常用于 MAVLink system/component ID 与数据位）。
@@ -207,6 +258,29 @@ double ReadOptionalNonNegativeDouble(const json& object, const char* key,
     return value;
 }
 
+// 控制节拍单一来源（2026-12-30）：S7 视觉伺服频率是控制链路的主节拍。
+// 省略 controller.period_ms、target_estimator.publish_interval_ms 或
+// px4.setpoint_send_interval_ms 时，统一按该频率四舍五入到毫秒派生；
+// 显式提供时仍按显式值（仅用于单测/试验覆盖）。生产 config.json 不再重复写
+// 三份 33ms，避免只改其中一个导致状态机、控制器、估计器与下发节拍漂移。
+std::chrono::milliseconds ControlPeriodFromRoot(const json& root) {
+    const json visual_tracking = root.value("visual_tracking", json::object());
+    const json control_group = visual_tracking.value("control", json::object());
+    const control::TrackingConfig defaults;
+    const double frequency_hz =
+        control_group.value("frequency_hz", defaults.control.frequency_hz);
+    if (!std::isfinite(frequency_hz) || frequency_hz <= 0.0) {
+        throw std::invalid_argument(
+            "visual_tracking.control.frequency_hz 必须为有限正数");
+    }
+    const double period_ms = 1000.0 / frequency_hz;
+    if (!(period_ms >= 1.0) || period_ms > 3600000.0) {
+        throw std::invalid_argument(
+            "visual_tracking.control.frequency_hz 超出可派生的毫秒节拍范围");
+    }
+    return std::chrono::milliseconds(std::llround(period_ms));
+}
+
 // 读取无符号位掩码（estimator_guard 的 flags 掩码字段）。
 // **0 是合法语义**（bad_estimator_flag_mask=0 关闭该判据），因此这里只挡负数与
 // 超出目标类型宽度的值：超出宽度会被 static_cast 静默截断，把"另一组位"当成配置执行，
@@ -230,38 +304,45 @@ uint16_t ReadOptionalUint16(const json& object, const char* key,
 // alt_min > alt_max 时高度门禁恒判超限（每次越界都触发）。与其它必填配置
 // 不同，这里回退安全默认并 WARN，不阻塞起飞流程。
 void NormalizeFenceDefaults(FenceConfig& fence) {
+    // 兜底值与结构体默认同源，避免字段默认改了而这里仍写旧值。
+    const FenceConfig defaults;
     if (fence.default_zone_id == 0U) {
-        SPDLOG_WARN("fence.default_zone_id 为 0，回退默认值 1");
-        fence.default_zone_id = 1U;
+        SPDLOG_WARN("fence.default_zone_id 为 0，回退默认值 {}",
+                    defaults.default_zone_id);
+        fence.default_zone_id = defaults.default_zone_id;
     }
     if (fence.default_version == 0U) {
-        SPDLOG_WARN("fence.default_version 为 0，回退默认值 1");
-        fence.default_version = 1U;
+        SPDLOG_WARN("fence.default_version 为 0，回退默认值 {}",
+                    defaults.default_version);
+        fence.default_version = defaults.default_version;
     }
     if (!std::isfinite(fence.default_half_side_m) ||
         fence.default_half_side_m <= 0.0) {
-        SPDLOG_WARN("fence.default_half_side_m={} 非法，回退默认值 100m",
-                    fence.default_half_side_m);
-        fence.default_half_side_m = 100.0;
+        SPDLOG_WARN("fence.default_half_side_m={} 非法，回退默认值 {}m",
+                    fence.default_half_side_m, defaults.default_half_side_m);
+        fence.default_half_side_m = defaults.default_half_side_m;
     }
     if (!std::isfinite(fence.default_alt_min_m) ||
         !std::isfinite(fence.default_alt_max_m)) {
         SPDLOG_WARN("fence.default_alt_min_m/default_alt_max_m 非有限数，"
-                    "回退默认高度带 [0,30]m");
-        fence.default_alt_min_m = 0.0;
-        fence.default_alt_max_m = 30.0;
+                    "回退默认高度带 [{},{}]m",
+                    defaults.default_alt_min_m, defaults.default_alt_max_m);
+        fence.default_alt_min_m = defaults.default_alt_min_m;
+        fence.default_alt_max_m = defaults.default_alt_max_m;
     } else if (fence.default_alt_max_m > 0.0 &&
                fence.default_alt_min_m > fence.default_alt_max_m) {
         SPDLOG_WARN("fence.default_alt_min_m={} 大于 default_alt_max_m={}，"
-                    "下限回退 0",
-                    fence.default_alt_min_m, fence.default_alt_max_m);
-        fence.default_alt_min_m = 0.0;
+                    "下限回退 {}",
+                    fence.default_alt_min_m, fence.default_alt_max_m,
+                    defaults.default_alt_min_m);
+        fence.default_alt_min_m = defaults.default_alt_min_m;
     }
     if (static_cast<int>(fence.default_action) >
         static_cast<int>(common::FenceAction::kLand)) {
-        SPDLOG_WARN("fence.default_action={} 越界，回退 return(1)",
-                    static_cast<int>(fence.default_action));
-        fence.default_action = common::FenceAction::kReturn;
+        SPDLOG_WARN("fence.default_action={} 越界，回退 return({})",
+                    static_cast<int>(fence.default_action),
+                    static_cast<int>(defaults.default_action));
+        fence.default_action = defaults.default_action;
     }
 }
 
@@ -457,7 +538,8 @@ std::string ResolveVideoOutputRtsp(
 
 // 解析地面站配置节：身份、心跳、时间同步、目标协议、遥测发送周期、串口参数。
 // 协议固定项（地面站 255/190、MAVLink v2、TIMESYNC/target_input/send_interval_ms、
-// 串口 8N1 与读写超时）支持在 JSON 中省略并回退生产默认值；显式提供时仍严格校验。
+// 串口 8N1 与读写超时）支持在 JSON 中省略并回退 GroundStationLinkConfig 的
+// 结构体默认值（本函数不另写一套默认）；显式提供时仍严格校验。
 communication::GroundStationLinkConfig ParseGroundStationConfig(
     const json& root) {
     const json& ground = root.at("ground_station");
@@ -466,14 +548,9 @@ communication::GroundStationLinkConfig ParseGroundStationConfig(
     const json time_sync = ground.value("time_sync", json::object());
     const json target_input = ground.value("target_input", json::object());
 
+    // 所有默认值（gps=200ms/home=1000ms、串口 ttyS6@115200/20ms/100ms 等）
+    // 只在 include/communication/ground_station_link.h 维护。
     communication::GroundStationLinkConfig config;
-    // 生产地面站默认遥测节拍（与 2026-11 定型值一致，覆盖头文件保守旧值）
-    config.gps_send_interval = std::chrono::milliseconds(200);
-    config.home_send_interval = std::chrono::milliseconds(1000);
-    config.serial.device = "/dev/ttyS6";
-    config.serial.baud_rate = 115200;
-    config.serial.read_timeout = std::chrono::milliseconds(20);
-    config.serial.write_timeout = std::chrono::milliseconds(100);
 
     // 飞机二元身份：system=同类型编号，component=功能类别（网捕25/火箭26/干扰27）。
     config.aircraft_system_id = ReadUint8(ground, "aircraft_system_id");
@@ -576,25 +653,15 @@ communication::GroundStationLinkConfig ParseGroundStationConfig(
 
 // 解析 PX4 配置节：传输方式、身份、心跳/遥测/命令/setpoint 参数与串口/UDP。
 // 协议固定项（1/191 → 1/1、MAVLink v2、PX4 1.17.0 默认遥测流表、串口 8N1、默认
-// SITL UDP 端口）支持在 JSON 中省略并回退生产默认值；显式提供时仍严格校验。
+// SITL UDP 端口）支持在 JSON 中省略并回退 Px4LinkConfig 的结构体默认值；
+// 显式提供时仍严格校验。
 communication::Px4LinkConfig ParsePx4Config(const json& root) {
     const json& px4 = root.at("px4");
     const json serial = px4.value("serial", json::object());
     const json udp = px4.value("udp", json::object());
 
+    // 默认值只在 include/communication/px4_link.h 维护（含串口与 SITL UDP）。
     communication::Px4LinkConfig config;
-    // 生产 PX4 1.17.0 默认链路参数（与 2026-11 现网定型值一致）
-    config.setpoint_send_interval = std::chrono::milliseconds(40);
-    config.serial.device = "/dev/ttyS1";
-    config.serial.baud_rate = 921600;
-    config.serial.read_timeout = std::chrono::milliseconds(20);
-    config.serial.write_timeout = std::chrono::milliseconds(100);
-    config.udp.bind_address = "127.0.0.1";
-    config.udp.bind_port = 14540;
-    config.udp.remote_address = "127.0.0.1";
-    config.udp.remote_port = 14580;
-    config.udp.read_timeout = std::chrono::milliseconds(20);
-    config.udp.write_timeout = std::chrono::milliseconds(100);
 
     config.transport = px4.value("transport", config.transport);
     config.firmware_version =
@@ -622,10 +689,18 @@ communication::Px4LinkConfig ParsePx4Config(const json& root) {
         px4, "reconnect_interval_ms", config.reconnect_interval);
     config.command_ack_timeout = ReadOptionalPositiveMilliseconds(
         px4, "command_ack_timeout_ms", config.command_ack_timeout);
+    // 省略时跟随 S7 控制频率派生（与状态机/控制器/估计器同源）。
+    config.setpoint_send_interval = ControlPeriodFromRoot(root);
     config.setpoint_send_interval = ReadOptionalPositiveMilliseconds(
         px4, "setpoint_send_interval_ms", config.setpoint_send_interval);
     config.setpoint_timeout = ReadOptionalPositiveMilliseconds(
         px4, "setpoint_timeout_ms", config.setpoint_timeout);
+    // 电池参数读取请求/超时此前只有结构体字段、JSON 写了也会被静默忽略；
+    // 2026-12-30 补齐解析，缺省仍回退 px4_link.h 默认（1s/5s）。
+    config.parameter_request_interval = ReadOptionalPositiveMilliseconds(
+        px4, "parameter_request_interval_ms", config.parameter_request_interval);
+    config.parameter_timeout = ReadOptionalPositiveMilliseconds(
+        px4, "parameter_timeout_ms", config.parameter_timeout);
 
     // setpoint 丢旧留新，command 有序队列；两者容量都必须为正数。
     config.setpoint_queue_capacity = ReadOptionalPositiveSize(
@@ -635,6 +710,7 @@ communication::Px4LinkConfig ParsePx4Config(const json& root) {
 
     // 一次性遥测请求：AUTOPILOT_VERSION(148) / HOME_POSITION(242) / GPS_GLOBAL_ORIGIN(49)。
     if (px4.contains("one_shot_message_requests")) {
+        config.one_shot_message_requests.clear();
         for (const auto& item : px4.at("one_shot_message_requests")) {
             const int64_t message_id = item.get<int64_t>();
             if (message_id < 0 || message_id > 0xFFFFFF) {
@@ -645,10 +721,14 @@ communication::Px4LinkConfig ParsePx4Config(const json& root) {
                 static_cast<uint32_t>(message_id));
         }
     } else {
-        config.one_shot_message_requests = {148U, 242U, 49U};
+        config.one_shot_message_requests =
+            communication::DefaultPx4OneShotMessageRequests();
     }
-    // 频率性遥测请求：PX4 1.17.0 生产标准流周期表（省略时默认加载，显式提供则整体替换）。
+    // 频率性遥测请求：2026-12-30 生产周期表（与 config/config.json 的
+    // px4.message_interval_requests 保持一致；省略时作为旧配置兜底，显式提供则
+    // 整体替换）。HEARTBEAT(0) 固定 1Hz 且不可设置，禁止加入本表。
     if (px4.contains("message_interval_requests")) {
+        config.message_interval_requests.clear();
         for (const auto& item : px4.at("message_interval_requests")) {
             const int64_t message_id = item.at("message_id").get<int64_t>();
             const int64_t interval_us = item.at("interval_us").get<int64_t>();
@@ -662,12 +742,8 @@ communication::Px4LinkConfig ParsePx4Config(const json& root) {
                  static_cast<int32_t>(interval_us)});
         }
     } else {
-        config.message_interval_requests = {
-            {1U, 1000000},   {24U, 100000},  {30U, 40000},   {32U, 40000},
-            {33U, 200000},   {65U, 200000},  {147U, 1000000}, {245U, 500000},
-            {49U, 1000000},  {141U, 200000}, {230U, 200000}, {241U, 1000000},
-            {132U, 100000},
-        };
+        config.message_interval_requests =
+            communication::DefaultPx4MessageIntervalRequests();
     }
 
     // PX4 生产串口参数（/dev/ttyS1 @921600 8N1）。
@@ -1328,35 +1404,53 @@ AppConfig LoadAppConfig(const std::string& path,
                         const std::string& executable_directory) {
     // `extends` 继承在这里一次性展开：后续所有代码只看合并后的完整对象，
     // 因此各配置节的解析逻辑完全不需要知道继承的存在（2026-12-03 JSON 瘦身）。
-    const json root = LoadJsonWithExtends(path);
     AppConfig config;
+    const json root = LoadJsonWithExtends(
+        path, &config.source_summary.source_files);
+    // 加载可检查性：记录入口/继承文件、合并后有效叶子数与内容指纹。
+    // 指纹忽略 _comment，只反映有效配置内容；仅用于人工核对与测试。
+    config.source_summary.entry_path = path;
+    const json effective = StripCommentKeys(root);
+    config.source_summary.merged_leaf_key_count =
+        CountEffectiveLeaves(effective);
+    config.source_summary.merged_fingerprint = FingerprintConfig(effective);
 
     // 日志配置：输出目录与等级。
     const json log = root.value("log", json::object());
-    config.log.directory = log.value("dir", std::string("logs/"));
-    config.log.level = log.value("level", std::string("info"));
-    config.log.visual_csv_enabled = log.value("visual_csv_enabled", true);
+    config.log.directory = log.value("dir", config.log.directory);
+    config.log.level = log.value("level", config.log.level);
+    config.log.visual_csv_enabled =
+        log.value("visual_csv_enabled", config.log.visual_csv_enabled);
 
     // runtime 开关与一致性校验：控制依赖 PX4 与地面站（状态机意图/目标来源）、
     // 地面站依赖 PX4。`enable_control` 是**运行模式开关**（控制运行 / 只读运行），
     // 定义见 docs/运行模式与模块状态定义.md；它只在这里与装配门禁被读取，
     // 功能代码不得据它分支。
     const json runtime = root.value("runtime", json::object());
-    config.runtime.enable_video = runtime.value("enable_video", true);
-    config.runtime.enable_px4 = runtime.value("enable_px4", true);
+    config.runtime.enable_video =
+        runtime.value("enable_video", config.runtime.enable_video);
+    config.runtime.enable_px4 =
+        runtime.value("enable_px4", config.runtime.enable_px4);
     config.runtime.enable_ground_station =
-        runtime.value("enable_ground_station", false);
+        runtime.value("enable_ground_station",
+                      config.runtime.enable_ground_station);
     config.runtime.enable_target_estimator =
-        runtime.value("enable_target_estimator", false);
+        runtime.value("enable_target_estimator",
+                      config.runtime.enable_target_estimator);
     config.runtime.enable_visual_monitor =
-        runtime.value("enable_visual_monitor", false);
+        runtime.value("enable_visual_monitor",
+                      config.runtime.enable_visual_monitor);
     config.runtime.enable_visual_tracking =
-        runtime.value("enable_visual_tracking", false);
+        runtime.value("enable_visual_tracking",
+                      config.runtime.enable_visual_tracking);
     config.runtime.enable_stereo_ranging =
-        runtime.value("enable_stereo_ranging", false);
+        runtime.value("enable_stereo_ranging",
+                      config.runtime.enable_stereo_ranging);
     config.runtime.enable_visual_position_fusion =
-        runtime.value("enable_visual_position_fusion", false);
-    config.runtime.enable_control = runtime.value("enable_control", false);
+        runtime.value("enable_visual_position_fusion",
+                      config.runtime.enable_visual_position_fusion);
+    config.runtime.enable_control =
+        runtime.value("enable_control", config.runtime.enable_control);
     if (!config.runtime.enable_video && !config.runtime.enable_px4 &&
         !config.runtime.enable_ground_station) {
         throw std::invalid_argument("runtime至少启用一个数据链路模块");
@@ -1425,6 +1519,8 @@ AppConfig LoadAppConfig(const std::string& path,
     config.target_estimator.flight_state_queue_capacity =
         ReadOptionalPositiveSize(target_estimator, "flight_state_queue_capacity",
                                  config.target_estimator.flight_state_queue_capacity);
+    // 省略时跟随 S7 控制频率派生（生产统一 30Hz→33ms）。
+    config.target_estimator.publish_interval = ControlPeriodFromRoot(root);
     config.target_estimator.publish_interval =
         ReadOptionalPositiveMilliseconds(target_estimator, "publish_interval_ms",
                                          config.target_estimator.publish_interval);
@@ -1501,6 +1597,8 @@ AppConfig LoadAppConfig(const std::string& path,
     // Validate 拦负值；slew_transition 语义统一为 >0（与加载路径
     // ReadOptionalPositiveMilliseconds 一致）。
     const json controller = root.value("controller", json::object());
+    // 省略时跟随 S7 控制频率派生（生产统一 30Hz→33ms）。
+    config.controller.period = ControlPeriodFromRoot(root);
     config.controller.period = ReadOptionalPositiveMilliseconds(
         controller, "period_ms", config.controller.period);
     config.controller.max_speed_mps = ReadOptionalPositiveDouble(
@@ -2345,7 +2443,7 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalNonNegativeDouble(
                 feedforward, "range_gain",
                 config.visual_tracking.feedforward.range_gain);
-        // 2026-12-29：30Hz 外环输入滤波与输入变化率限幅（距离/LOS/目标速度/前馈）。
+        // 2026-12-29：30Hz 外环输入滤波与输入变化率限幅（距离/LOS/目标速度）。
         const json input_filter =
             visual_tracking.value("input_filter", json::object());
         if (input_filter.contains("enabled")) {
@@ -2397,7 +2495,13 @@ AppConfig LoadAppConfig(const std::string& path,
         config.visual_tracking.camera.cy_px =
             camera.value("cy_px", config.visual_tracking.camera.cy_px);
         const json heading = visual_tracking.value("heading", json::object());
-        const std::string heading_mode = heading.value("mode", std::string("rate"));
+        // 省略键回退 TrackingHeadingGroupConfig::mode 结构体默认，而非另写字符串。
+        const std::string default_heading_mode =
+            config.visual_tracking.heading.mode == control::HeadingMode::kPosition
+                ? "position"
+                : "rate";
+        const std::string heading_mode =
+            heading.value("mode", default_heading_mode);
         if (heading_mode == "rate") {
             config.visual_tracking.heading.mode = control::HeadingMode::kRate;
         } else if (heading_mode == "position") {
@@ -2470,8 +2574,18 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalPositiveDouble(
                 distance, "retreat_velocity_limit_mps",
                 config.visual_tracking.distance.retreat_velocity_limit_mps);
+        // 省略键回退 TrackingDistanceGroupConfig::no_distance_action 结构体默认
+        // （kHold），不再写死旧解析器的 slow_approach，避免两处默认漂移。
+        const std::string default_no_distance_action =
+            config.visual_tracking.distance.no_distance_action ==
+                    control::NoDistanceAction::kSlowApproach
+                ? "slow_approach"
+                : (config.visual_tracking.distance.no_distance_action ==
+                           control::NoDistanceAction::kExit
+                       ? "exit"
+                       : "hold");
         const std::string no_distance_action =
-            distance.value("no_distance_action", std::string("slow_approach"));
+            distance.value("no_distance_action", default_no_distance_action);
         if (no_distance_action == "hold") {
             config.visual_tracking.distance.no_distance_action =
                 control::NoDistanceAction::kHold;
@@ -2550,12 +2664,13 @@ AppConfig LoadAppConfig(const std::string& path,
 
     // 输入源二选一：rtsp（现有单目链路，默认）| uvc（USB 双目 SBS 链路）。
     config.video_source.camera_source =
-        video.value("camera_source", std::string("rtsp"));
+        video.value("camera_source", config.video_source.camera_source);
     if (config.video_source.camera_source != "rtsp" &&
         config.video_source.camera_source != "uvc") {
         throw std::invalid_argument("video.camera_source仅支持rtsp/uvc");
     }
-    config.video_source.stereo_split = video.value("stereo_split", false);
+    config.video_source.stereo_split =
+        video.value("stereo_split", config.video_source.stereo_split);
     if (config.video_source.stereo_split &&
         config.video_source.camera_source != "uvc") {
         throw std::invalid_argument(
@@ -2563,13 +2678,17 @@ AppConfig LoadAppConfig(const std::string& path,
     }
 
     // UVC 双目采集参数；camera_source=uvc 时强制 SBS 偶数宽（左右拆分前提）。
-    config.uvc_camera.device = video.value("uvc_device", std::string("/dev/video0"));
+    config.uvc_camera.device =
+        video.value("uvc_device", config.uvc_camera.device);
     config.uvc_camera.width = static_cast<std::uint32_t>(
-        ReadOptionalPositiveInt(video, "uvc_width", 2560));
+        ReadOptionalPositiveInt(video, "uvc_width",
+                                static_cast<int>(config.uvc_camera.width)));
     config.uvc_camera.height = static_cast<std::uint32_t>(
-        ReadOptionalPositiveInt(video, "uvc_height", 720));
+        ReadOptionalPositiveInt(video, "uvc_height",
+                                static_cast<int>(config.uvc_camera.height)));
     config.uvc_camera.fps = static_cast<std::uint32_t>(
-        ReadOptionalPositiveInt(video, "uvc_fps", 30));
+        ReadOptionalPositiveInt(video, "uvc_fps",
+                                static_cast<int>(config.uvc_camera.fps)));
     if (config.video_source.camera_source == "uvc" &&
         (config.uvc_camera.width % 2) != 0) {
         throw std::invalid_argument("camera_source=uvc时video.uvc_width必须为偶数");
@@ -2676,16 +2795,20 @@ AppConfig LoadAppConfig(const std::string& path,
 
     config.camera.rtsp_url = video.value(
         "input_rtsp", std::string("rtsp://192.168.1.100:8554/live"));
-    config.camera.rtsp_transport = video.value("rtsp_transport", std::string("tcp"));
-    config.camera.open_timeout = std::chrono::milliseconds(
-        video.value("open_timeout_ms", 5000));
-    config.camera.reconnect_delay = std::chrono::milliseconds(
-        video.value("reconnect_delay_ms", 3000));
+    config.camera.rtsp_transport =
+        video.value("rtsp_transport", config.camera.rtsp_transport);
+    config.camera.open_timeout = std::chrono::milliseconds(video.value(
+        "open_timeout_ms", config.camera.open_timeout.count()));
+    config.camera.reconnect_delay = std::chrono::milliseconds(video.value(
+        "reconnect_delay_ms", config.camera.reconnect_delay.count()));
 
+    // 注意：decoder 池容量旧解析器默认 16，与 VideoDecoderConfig 头默认 8 不同；
+    // 为保持缺省键行为不变暂保留 16，待确认组件默认口径后再统一。
     config.decoder.pool_capacity =
         ReadOptionalPositiveSize(video, "decoder_pool_capacity", 16);
     config.decoder.stride_alignment = static_cast<uint32_t>(
-        ReadOptionalPositiveInt(video, "stride_alignment", 64));
+        ReadOptionalPositiveInt(video, "stride_alignment",
+                                static_cast<int>(config.decoder.stride_alignment)));
     // 2026-12-03 P2-1：`video.stride_alignment` / `video.reconnect_delay_ms` 是
     // 视频链路唯二的水平 stride 与重连间隔来源，此前只写进了 RTSP 侧
     // （decoder/compositor/camera），UVC 采集（`uvc_camera`）与双目拆分
@@ -2693,25 +2816,34 @@ AppConfig LoadAppConfig(const std::string& path,
     // 生产链路完全不生效。统一按单源同步，避免两套 stride 造成下游读脏列。
     config.stereo_splitter.stride_alignment = config.decoder.stride_alignment;
     config.uvc_camera.reconnect_delay = config.camera.reconnect_delay;
-    config.decoder.prefer_hardware = video.value("prefer_hardware_decode", true);
+    config.decoder.prefer_hardware =
+        video.value("prefer_hardware_decode", config.decoder.prefer_hardware);
     config.decoder.prefer_rga_dma_transfer =
-        video.value("prefer_rga_dma_transfer", false);
+        video.value("prefer_rga_dma_transfer",
+                    config.decoder.prefer_rga_dma_transfer);
 
     const json yolo = root.value("yolo", json::object());
+    // model_path 解析器默认指向仓库随附模型，组件头默认为空（“必须注入后端”）；
+    // 为保持旧配置缺省键可启动，此处保留解析器兜底路径。
     config.yolo.model_path = ResolveAssetPath(
         yolo.value("model_path",
                    std::string("models/yolo26n-drone-v13-rk3588.rknn")),
         executable_directory);
-    // 默认与 BYTE 低分续命下限/适配层门限对齐（0.10），避免省略键时新校验失败。
-    config.yolo.conf_threshold = yolo.value("conf_threshold", 0.10f);
-    config.yolo.nms_threshold = yolo.value("nms_threshold", 0.45f);
+    config.yolo.conf_threshold =
+        yolo.value("conf_threshold", config.yolo.conf_threshold);
+    config.yolo.nms_threshold =
+        yolo.value("nms_threshold", config.yolo.nms_threshold);
     config.yolo.input_queue_capacity =
-        ReadOptionalPositiveSize(yolo, "input_queue_capacity", 2);
-    config.yolo.npu_core_mode = yolo.value("npu_core_mode", std::string("all"));
+        ReadOptionalPositiveSize(yolo, "input_queue_capacity",
+                                 config.yolo.input_queue_capacity);
+    config.yolo.npu_core_mode =
+        yolo.value("npu_core_mode", config.yolo.npu_core_mode);
     config.yolo.collect_npu_internal_perf =
-        yolo.value("collect_npu_internal_perf", false);
+        yolo.value("collect_npu_internal_perf",
+                   config.yolo.collect_npu_internal_perf);
     config.yolo.collect_npu_perf_detail =
-        yolo.value("collect_npu_perf_detail", false);
+        yolo.value("collect_npu_perf_detail",
+                   config.yolo.collect_npu_perf_detail);
     if (config.yolo.npu_core_mode != "auto" &&
         config.yolo.npu_core_mode != "core0" &&
         config.yolo.npu_core_mode != "core01" &&
@@ -2733,11 +2865,14 @@ AppConfig LoadAppConfig(const std::string& path,
     }
 
     config.compositor.pool_capacity =
-        ReadOptionalPositiveSize(video, "compositor_pool_capacity", 8);
+        ReadOptionalPositiveSize(video, "compositor_pool_capacity",
+                                 config.compositor.pool_capacity);
     config.compositor.stride_alignment = config.decoder.stride_alignment;
-    config.compositor.draw_text = true;
+    // compositor.draw_text 旧解析路径不读取 JSON，沿用结构体默认（true）。
     config.compositor.max_detection_frame_lag = static_cast<std::uint64_t>(
-        ReadOptionalNonNegativeInt(yolo, "max_detection_frame_lag", 10));
+        ReadOptionalNonNegativeInt(
+            yolo, "max_detection_frame_lag",
+            static_cast<int>(config.compositor.max_detection_frame_lag)));
     const json compositor = root.value("compositor", json::object());
     if (!compositor.is_object()) {
         throw std::invalid_argument("compositor 必须是 JSON 对象");
@@ -2763,9 +2898,11 @@ AppConfig LoadAppConfig(const std::string& path,
     config.video_sender.encode.url = ResolveVideoOutputRtsp(
         video.value("output_rtsp", default_output_rtsp),
         root.find("ground_station") != root.end() ? &config.ground_station : nullptr);
-    config.video_sender.encode.codec = video.value("output_codec", std::string("h264"));
+    config.video_sender.encode.codec =
+        video.value("output_codec", config.video_sender.encode.codec);
     config.video_sender.encode.prefer_hardware =
-        video.value("prefer_hardware_encode", true);
+        video.value("prefer_hardware_encode",
+                    config.video_sender.encode.prefer_hardware);
     // UVC+双目拆分时图传输出分辨率与帧率默认继承单目采集尺寸与 uvc_fps（单一真源，
     // 消除缺省 1920x1080 丢帧及 uvc_fps=30 vs fps=25 导致的 PTS 漂移）。
     const int default_encode_width =
@@ -2781,7 +2918,7 @@ AppConfig LoadAppConfig(const std::string& path,
     const int default_encode_fps =
         config.video_source.camera_source == "uvc"
             ? static_cast<int>(config.uvc_camera.fps)
-            : 25;
+            : config.video_sender.encode.fps;
     config.video_sender.encode.width = static_cast<uint32_t>(
         ReadOptionalPositiveInt(video, "width", default_encode_width));
     config.video_sender.encode.height = static_cast<uint32_t>(
@@ -2798,6 +2935,8 @@ AppConfig LoadAppConfig(const std::string& path,
             config.video_sender.encode.fps, config.uvc_camera.fps);
     }
     {
+        // 注意：旧解析器缺省码率 6MiB/s 与 EncoderBackendConfig 头默认 8MiB/s
+        // 不同；为保持旧配置缺省键行为不变暂保留 6MiB/s。
         const int64_t bitrate = video.value("bitrate", 6LL * 1024 * 1024);
         if (bitrate <= 0) {
             throw std::invalid_argument("video.bitrate 必须为正数");
@@ -2807,7 +2946,8 @@ AppConfig LoadAppConfig(const std::string& path,
     config.video_sender.encode.gop = ReadOptionalPositiveInt(
         video, "gop", config.video_sender.encode.fps * 2);
     config.video_sender.input_queue =
-        ReadOptionalPositiveSize(video, "sender_input_queue", 2);
+        ReadOptionalPositiveSize(video, "sender_input_queue",
+                                 config.video_sender.input_queue);
 
     // 2026-12-03 P2-1：`px4` 节此前无条件解析（`root.at("px4")`），即使
     // `runtime.enable_px4=false`（只跑视频/视觉/图传）也强制整节存在且自洽，

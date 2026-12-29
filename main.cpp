@@ -149,8 +149,21 @@ int main(int argc, char** argv) {
             resolved_log_dir, config.log.visual_csv_enabled);
         drone::common::InitializeVisualDebugCsv(
             resolved_log_dir, config.log.visual_csv_enabled);
-        SPDLOG_INFO("正式主程序加载配置: path={} log_level={}", config_path,
-                    spdlog::level::to_string_view(log_level));
+        // 配置来源摘要：现场改完 JSON 重启后核对指纹/叶子键数是否变化，避免
+        // 改了另一份配置或 extends 覆盖层未生效却误以为参数没起作用。
+        std::string config_sources;
+        for (const auto& source : config.source_summary.source_files) {
+            if (!config_sources.empty()) {
+                config_sources += " -> ";
+            }
+            config_sources += source;
+        }
+        SPDLOG_INFO(
+            "正式主程序加载配置: path={} log_level={} fingerprint={} leaf_keys={} "
+            "sources={}",
+            config_path, spdlog::level::to_string_view(log_level),
+            config.source_summary.merged_fingerprint,
+            config.source_summary.merged_leaf_key_count, config_sources);
 
         // FFmpeg 网络子系统初始化（RTSP 拉流/推流的前提；Linux 上近似 no-op，
         // 但 FFmpeg 文档要求网络使用前调用；进程退出即回收，无需 deinit）

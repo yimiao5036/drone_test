@@ -105,11 +105,49 @@ struct MavlinkMessageIntervalRequest {
     int32_t interval_us = 0;
 };
 
-/// PX4 MAVLink 链路配置。设备名、身份和周期均由 JSON 注入，禁止在实现中写死。
+/// 旧配置省略 px4.one_shot_message_requests 时的兜底：版本 / Home / 原点。
+/// 与 config/config.json 的显式值保持一致；新配置应在 JSON 维护，本函数只服务缺省兼容。
+inline const std::vector<uint32_t>& DefaultPx4OneShotMessageRequests() {
+    static const std::vector<uint32_t> kRequests = {148U, 242U, 49U};
+    return kRequests;
+}
+
+/// 旧配置省略 px4.message_interval_requests 时的兜底（2026-12-30 生产周期表）。
+/// HEARTBEAT(0) 固定 1Hz 且不可设置，禁止加入本表。
+inline const std::vector<MavlinkMessageIntervalRequest>&
+DefaultPx4MessageIntervalRequests() {
+    static const std::vector<MavlinkMessageIntervalRequest> kRequests = {
+        {1U, 200000},   {24U, 100000},   {30U, 20000},   {32U, 20000},
+        {33U, 100000},  {65U, 100000},   {147U, 1000000}, {245U, 200000},
+        {49U, 1000000}, {141U, 100000},  {230U, 200000}, {241U, 1000000},
+        {132U, 50000},  {242U, 1000000},
+    };
+    return kRequests;
+}
+
+/// PX4 串口省略键兜底（与地面站串口不同的旧配置生产默认；JSON serial 可覆盖）。
+inline SerialPortConfig DefaultPx4SerialConfig() {
+    SerialPortConfig config;
+    config.device = "/dev/ttyS1";
+    config.baud_rate = 921600;
+    config.read_timeout = std::chrono::milliseconds(20);
+    return config;
+}
+
+/// PX4 SITL/网络数传 UDP 省略键兜底（SITL 默认端口；JSON udp 可覆盖）。
+inline UdpTransportConfig DefaultPx4UdpConfig() {
+    UdpTransportConfig config;
+    config.remote_address = "127.0.0.1";
+    config.remote_port = 14580;
+    return config;
+}
+
+/// PX4 MAVLink 链路配置。JSON 可覆盖全部字段；省略键回退本结构体默认值，
+/// 解析器（config.cpp）不得另写一套默认。设备名、身份和周期在实现中禁止写死。
 struct Px4LinkConfig {
     std::string transport = "serial";  ///< serial 或 udp
-    SerialPortConfig serial;
-    UdpTransportConfig udp;
+    SerialPortConfig serial = DefaultPx4SerialConfig();
+    UdpTransportConfig udp = DefaultPx4UdpConfig();
     std::string firmware_version = "1.17.0";  ///< 当前适配目标，用于日志与版本核验
     uint8_t onboard_system_id = 1;
     uint8_t onboard_component_id = 191;  ///< MAV_COMP_ID_ONBOARD_COMPUTER
@@ -123,7 +161,9 @@ struct Px4LinkConfig {
     /// 串口连续读错误后关闭端口的重试周期（仅 transport=serial；UDP 不重连）。
     std::chrono::milliseconds reconnect_interval{1000};
     std::chrono::milliseconds command_ack_timeout{1000};
-    std::chrono::milliseconds setpoint_send_interval{50};
+    /// 直接构造 Px4LinkConfig 时的旧配置兜底；经 LoadAppConfig 加载且省略该键
+    /// 时由 visual_tracking.control.frequency_hz 派生（生产 30Hz→33ms）。
+    std::chrono::milliseconds setpoint_send_interval{40};
     std::chrono::milliseconds setpoint_timeout{500};
     /// 电池参数（BAT_LOW_THR/COM_LOW_BAT_ACT）未读到时按此周期重发请求。
     std::chrono::milliseconds parameter_request_interval{1000};

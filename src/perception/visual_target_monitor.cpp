@@ -329,13 +329,14 @@ struct VisualTargetMonitor::Impl {
         const uint64_t now_ms = SteadyNowMs();
         ++observation_count;
         last_observation_ms = now_ms;
-        if (observation.header.source_time_ms > 0) {
-            last_capture_time_ms = observation.header.source_time_ms;
-        }
-        if (std::isfinite(observation.e2e_latency_ms) &&
-            observation.e2e_latency_ms >= 0.f) {
-            last_e2e_latency_ms = observation.e2e_latency_ms;
-        }
+        // 每帧无条件覆盖采集时刻/端到端延迟：当前帧缺失或非法时必须写 0，
+        // 不得沿用上一帧旧值，否则下游会把旧时间戳当成本帧观测年龄。
+        last_capture_time_ms = observation.header.source_time_ms;
+        last_e2e_latency_ms =
+            (std::isfinite(observation.e2e_latency_ms) &&
+             observation.e2e_latency_ms >= 0.f)
+                ? observation.e2e_latency_ms
+                : 0.f;
         if (observation_frame_sequence > 0 &&
             observation.frame_sequence > observation_frame_sequence) {
             const double raw_stride = std::clamp(
@@ -510,6 +511,10 @@ struct VisualTargetMonitor::Impl {
             static_cast<uint64_t>(config.observation_timeout.count())) {
             return;
         }
+        // 观测流已超时：采集时刻/延迟不再对应当前目标，清 0 避免陈旧时间戳
+        // 在状态输出里被消费（预测年龄/延迟诊断）。
+        last_capture_time_ms = 0;
+        last_e2e_latency_ms = 0.f;
         if (state != common::VisualTargetState::kLost) {
             // 观测流断流后清空跟踪器，防止恢复后旧帧残影误关联。
             session.Reset();

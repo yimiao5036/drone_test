@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +31,12 @@ json ReadSourceConfig() {
     return json::parse(input);
 }
 
+json ReadConfigFile(const std::string& path) {
+    std::ifstream input(path);
+    EXPECT_TRUE(input.is_open()) << path;
+    return json::parse(input);
+}
+
 void CopyRectifyMatricesBeside(const std::filesystem::path& config_path) {
     // 预置校正矩阵与 config.json 同目录解析；临时配置也要有伴生矩阵文件
     // （仅 enable_stereo_ranging=true 的用例会读取）。
@@ -57,157 +64,539 @@ std::filesystem::path WriteTemporaryConfig(json value, const char* name) {
     return path;
 }
 
-TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
-    const auto config = drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+// 按 JSON 路径取期望值；键省略时回退调用方给的 C++ 默认值。
+// 生产配置用例用它在 config.json 调参后自动跟随，不再把生产值抄进测试。
+const json* FindConfigValue(const json& root,
+                            std::initializer_list<const char*> path) {
+    const json* current = &root;
+    for (const char* key : path) {
+        if (!current->is_object()) {
+            return nullptr;
+        }
+        const auto it = current->find(key);
+        if (it == current->end()) {
+            return nullptr;
+        }
+        current = &*it;
+    }
+    return current;
+}
 
-    EXPECT_TRUE(config.runtime.enable_video);
-    EXPECT_TRUE(config.runtime.enable_px4);
-    EXPECT_TRUE(config.runtime.enable_ground_station);
-    EXPECT_TRUE(config.runtime.enable_target_estimator);
-    EXPECT_TRUE(config.runtime.enable_visual_monitor);
-    // 2026-10-30 维护者决定：现场实测期仓库默认配置打开控制输出（G5 首飞前），
-    // 不再把 enable_control 锁死为 false；回影子只需改配置重启。
-    EXPECT_TRUE(config.runtime.enable_control);
-    EXPECT_EQ(config.health.cpu_sample_period.count(), 1000);
-    EXPECT_EQ(config.health.startup_grace_period.count(), 5000);
-    EXPECT_EQ(config.health.camera_max_age.count(), 1000);
-    EXPECT_EQ(config.health.decoder_max_age.count(), 1000);
-    EXPECT_EQ(config.health.yolo_max_age.count(), 1000);
-    EXPECT_EQ(config.health.video_max_age.count(), 1000);
-    EXPECT_EQ(config.health.px4_max_age.count(), 3000);
-    EXPECT_EQ(config.health.ground_station_max_age.count(), 3000);
-    EXPECT_EQ(config.px4.transport, "serial");
-    EXPECT_EQ(config.px4.onboard_system_id, 1);
-    EXPECT_EQ(config.px4.onboard_component_id, 191);
-    EXPECT_EQ(config.px4.target_system_id, 1);
-    EXPECT_EQ(config.px4.target_component_id, 1);
-    EXPECT_EQ(config.px4.serial.device, "/dev/ttyS1");
-    EXPECT_EQ(config.ground_station.aircraft_system_id, 1);
-    EXPECT_EQ(config.ground_station.aircraft_component_id, 25);
-    EXPECT_EQ(config.ground_station.aircraft_type, "net_capture");
-    EXPECT_EQ(config.ground_station.aircraft_number, 1);
-    EXPECT_EQ(config.ground_station.callsign, "捕网-01");
-    EXPECT_EQ(config.ground_station.ground_system_id, 255);
-    EXPECT_EQ(config.ground_station.ground_component_id, 190);
-    EXPECT_EQ(config.ground_station.serial.device, "/dev/ttyS6");
-    EXPECT_EQ(config.ground_station.serial.baud_rate, 115200);
-    EXPECT_EQ(config.ground_station.serial.data_bits, 8);
-    EXPECT_EQ(config.ground_station.mavlink_version, 2);
-    EXPECT_TRUE(config.ground_station.enable_time_sync);
-    EXPECT_EQ(config.ground_station.time_sync_acquire_interval.count(), 200);
-    EXPECT_EQ(config.ground_station.time_sync_steady_interval.count(), 1000);
-    EXPECT_EQ(config.ground_station.time_sync_minimum_samples, 5u);
-    EXPECT_EQ(config.ground_station.time_sync_window_capacity, 10u);
-    EXPECT_EQ(config.ground_station.time_sync_timeout.count(), 5000);
-    EXPECT_EQ(config.ground_station.time_sync_max_rtt.count(), 300);
-    EXPECT_EQ(config.ground_station.time_sync_max_offset_jump.count(), 100);
-    EXPECT_EQ(config.ground_station.target_minimum_valid_for.count(), 100);
-    EXPECT_EQ(config.ground_station.target_maximum_valid_for.count(), 5000);
-    EXPECT_EQ(config.ground_station.target_minimum_remaining_valid.count(), 100);
-    EXPECT_EQ(config.ground_station.target_maximum_transport_delay.count(), 1000);
-    EXPECT_EQ(config.ground_station.target_future_tolerance.count(), 200);
-    EXPECT_EQ(config.ground_station.attitude_send_interval.count(), 100);
-    EXPECT_EQ(config.ground_station.health_status_send_interval.count(), 1000);
-    EXPECT_EQ(config.ground_station.mission_status_send_interval.count(), 500);
-    EXPECT_EQ(config.target_estimator.ground_target_queue_capacity, 4U);
-    EXPECT_EQ(config.target_estimator.flight_state_queue_capacity, 2U);
-    // 2026-12-29：外环改 30Hz，TargetEstimator 发布周期同步改 33ms（约 30Hz）。
-    EXPECT_EQ(config.target_estimator.publish_interval.count(), 33);
-    EXPECT_DOUBLE_EQ(config.target_estimator.process_acceleration_std_mps2, 8.0);
-    EXPECT_DOUBLE_EQ(config.target_estimator.default_horizontal_accuracy_m, 10.0);
-    EXPECT_EQ(config.visual_monitor.input_queue_capacity, 2U);
-    EXPECT_EQ(config.visual_monitor.publish_interval.count(), 100);
-    EXPECT_EQ(config.visual_monitor.observation_timeout.count(), 500);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.det_thresh, 0.35);
-    EXPECT_EQ(config.visual_monitor.ocsort.max_age, 45);
-    EXPECT_EQ(config.visual_monitor.ocsort.min_hits, 3);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.iou_threshold, 0.20);
-    EXPECT_EQ(config.visual_monitor.ocsort.delta_t, 3);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.inertia, 0.15);
-    EXPECT_TRUE(config.visual_monitor.ocsort.use_byte);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.low_det_thresh, 0.10);
-    EXPECT_EQ(config.visual_monitor.lock.max_lost_frames, 15);
-    EXPECT_EQ(config.visual_monitor.lock.trail_length, 30);
-    EXPECT_EQ(config.visual_monitor.lock.selection,
-              drone::perception::LockSelection::kCenter);
-    EXPECT_EQ(config.visual_monitor.adapter.target_class_id, 0);
-    EXPECT_EQ(config.visual_monitor.transition_log_interval.count(), 1000);
-    EXPECT_EQ(config.visual_monitor.status_log_interval.count(), 5000);
-    EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
-    EXPECT_EQ(config.stereo_ranger.max_boxes_per_frame, 2u);
-    EXPECT_TRUE(config.decoder.prefer_rga_dma_transfer);
-    // 生产配置已切换 USB 双目 UVC 链路（提交 cd1b4eb），RTSP 为保留备份
-    EXPECT_EQ(config.video_source.camera_source, "uvc");
-    EXPECT_TRUE(config.video_source.stereo_split);
-    EXPECT_EQ(config.uvc_camera.device, "/dev/video0");
-    EXPECT_EQ(config.uvc_camera.width, 2560u);
-    EXPECT_EQ(config.uvc_camera.height, 720u);
-    EXPECT_EQ(config.uvc_camera.fps, 30u);
-    EXPECT_EQ(config.stereo_splitter.width, 2560u);
-    EXPECT_EQ(config.stereo_splitter.height, 720u);
-    // 2026-12-29 生产模型按维护者要求切回 yolo26n-drone-v13-rk3588.rknn（以 config.json 为准）。
-    EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/yolo26n-drone-v13-rk3588.rknn");
-    EXPECT_EQ(config.yolo.input_queue_capacity, 1u);
-    EXPECT_EQ(config.yolo.npu_core_mode, "all");
-    EXPECT_FALSE(config.yolo.collect_npu_internal_perf);
-    EXPECT_FALSE(config.yolo.collect_npu_perf_detail);
-    EXPECT_EQ(config.video_sender.encode.url,
-              "rtsp://127.0.0.1:8554/drone_25_1");
-    // 视觉跟踪控制律：启用双目测距且未显式填 camera 时，单一真源自动从 stereo_rectify.k_ref
-    // （2026-09-23 物理左目 = SBS 右半）派生，并同步视频编码输出为 1280x720@30fps。
-    EXPECT_TRUE(config.runtime.enable_visual_tracking);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px,
-                     config.stereo_rectify.k_ref[0]);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px,
-                     config.stereo_rectify.k_ref[4]);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px,
-                     config.stereo_rectify.k_ref[2]);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px,
-                     config.stereo_rectify.k_ref[5]);
-    EXPECT_EQ(config.visual_tracking.camera.image_width, 1280);
-    EXPECT_EQ(config.visual_tracking.camera.image_height, 720);
-    EXPECT_EQ(config.video_sender.encode.width, 1280u);
-    EXPECT_EQ(config.video_sender.encode.height, 720u);
-    EXPECT_EQ(config.video_sender.encode.fps, 30);
-    EXPECT_EQ(config.px4.setpoint_send_interval.count(), 33);
-    EXPECT_EQ(config.px4.state_publish_interval.count(), 33);
-    EXPECT_EQ(config.px4.one_shot_message_requests.size(), 3u);
-    EXPECT_EQ(config.px4.message_interval_requests.size(), 13u);
-    EXPECT_EQ(config.ground_station.gps_send_interval.count(), 200);
-    EXPECT_EQ(config.ground_station.home_send_interval.count(), 1000);
-    // 2026-12-29：S7/状态机真实调度改 30Hz；影子独立 20Hz。
-    EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 30.0);
-    // 2026-12-29：时间戳延迟预测与目标 NED 速度前馈按不稳定注入仿真启用。
-    EXPECT_TRUE(config.visual_tracking.prediction.enabled);
-    EXPECT_EQ(config.visual_tracking.prediction.max_observation_age_ms, 200);
-    EXPECT_EQ(config.visual_tracking.prediction.attenuation_start_ms, 120);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.prediction.gain, 0.8);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.prediction.max_displacement_m, 0.75);
-    EXPECT_EQ(config.visual_tracking.prediction.min_stable_frames, 2);
-    EXPECT_TRUE(config.visual_tracking.feedforward.enabled);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.heading_gain, 1.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.vertical_gain, 1.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.range_gain, 1.0);
-    // 2026-12-29：30Hz 输入滤波与输入变化率限幅启用；偏航限幅放宽至 60dps/180dps²。
-    EXPECT_TRUE(config.visual_tracking.input_filter.enabled);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.bearing_alpha, 0.7);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.elevation_alpha, 0.7);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.distance_alpha, 0.7);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.velocity_alpha, 0.75);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.bearing_max_rate_dps, 90.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.elevation_max_rate_dps, 60.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.distance_max_rate_mps, 12.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.lag_compensation, 1.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.yaw_rate_limit_dps, 60.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.yaw_slew_limit_dps2, 180.0);
-    // 2026-12-04：角度通道积分项待 SITL 斜坡段复核，生产配置暂保持 0（纯 P）
-    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_gain, 0.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 120.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_gain, 0.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_limit, 40.0);
-    EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
-    EXPECT_TRUE(config.visual_tracking_shadow.virtual_attitude_when_absent);
+template <typename T>
+T ConfigValueOr(const json& root, std::initializer_list<const char*> path,
+                const T& fallback) {
+    const json* value = FindConfigValue(root, path);
+    return value != nullptr ? value->get<T>() : fallback;
+}
+
+// extends 合并期望：子配置显式给出优先，否则取父配置，最后回退 C++ 默认。
+template <typename T>
+T ResolvedConfigValueOr(const json& child, const json& parent,
+                        std::initializer_list<const char*> path,
+                        const T& fallback) {
+    if (const json* value = FindConfigValue(child, path)) {
+        return value->get<T>();
+    }
+    return ConfigValueOr<T>(parent, path, fallback);
+}
+
+long long ConfigMsOr(const json& root,
+                     std::initializer_list<const char*> path,
+                     long long fallback) {
+    const json* value = FindConfigValue(root, path);
+    return value != nullptr ? value->get<long long>() : fallback;
+}
+
+// 控制链路节拍单一来源：三个毫秒周期均省略时由 S7 频率四舍五入派生。
+long long ControlPeriodMsFromJson(const json& root) {
+    const double hz = ConfigValueOr<double>(
+        root, {"visual_tracking", "control", "frequency_hz"}, 30.0);
+    EXPECT_GT(hz, 0.0);
+    return static_cast<long long>(std::llround(1000.0 / hz));
+}
+
+long long ExplicitOrControlPeriodMs(
+    const json& root, std::initializer_list<const char*> path) {
+    if (const json* value = FindConfigValue(root, path)) {
+        return value->get<long long>();
+    }
+    return ControlPeriodMsFromJson(root);
+}
+
+long long ResolvedExplicitOrControlPeriodMs(
+    const json& child, const json& parent,
+    std::initializer_list<const char*> path) {
+    if (const json* value = FindConfigValue(child, path)) {
+        return value->get<long long>();
+    }
+    if (const json* value = FindConfigValue(parent, path)) {
+        return value->get<long long>();
+    }
+    const double hz = ResolvedConfigValueOr<double>(
+        child, parent, {"visual_tracking", "control", "frequency_hz"}, 30.0);
+    EXPECT_GT(hz, 0.0);
+    return static_cast<long long>(std::llround(1000.0 / hz));
+}
+
+// 与生产实现一致的有效叶子计数：忽略 _comment/extends，数组按一个叶子计。
+std::size_t EffectiveJsonLeaves(const json& value) {
+    if (!value.is_object()) {
+        return 1;
+    }
+    std::size_t count = 0;
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        if (it.key() == "_comment" || it.key() == "extends") {
+            continue;
+        }
+        count += EffectiveJsonLeaves(it.value());
+    }
+    return count;
+}
+
+std::vector<std::pair<uint32_t, int32_t>> IntervalRequestsFromJson(
+    const json& items) {
+    std::vector<std::pair<uint32_t, int32_t>> result;
+    for (const auto& item : items) {
+        result.emplace_back(item.at("message_id").get<uint32_t>(),
+                            item.at("interval_us").get<int32_t>());
+    }
+    return result;
+}
+
+TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
+    const auto source = ReadSourceConfig();
+    const auto config =
+        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+    const drone::config::AppConfig defaults;
+
+    // 加载来源摘要：入口文件、有效叶子数、指纹（改注释不变，改有效值才变）。
+    EXPECT_EQ(config.source_summary.entry_path, SourceConfigPath());
+    ASSERT_EQ(config.source_summary.source_files.size(), 1u);
+    EXPECT_EQ(config.source_summary.source_files.front(), SourceConfigPath());
+    EXPECT_EQ(config.source_summary.merged_leaf_key_count,
+              EffectiveJsonLeaves(source));
+    EXPECT_EQ(config.source_summary.merged_fingerprint.size(), 16u);
+
+    // runtime 开关以 JSON 为准（省略时用结构体默认）；只断言依赖约束，不锁死开关值。
+    EXPECT_EQ(config.runtime.enable_video,
+              ConfigValueOr<bool>(source, {"runtime", "enable_video"},
+                                  defaults.runtime.enable_video));
+    EXPECT_EQ(config.runtime.enable_px4,
+              ConfigValueOr<bool>(source, {"runtime", "enable_px4"},
+                                  defaults.runtime.enable_px4));
+    EXPECT_EQ(config.runtime.enable_ground_station,
+              ConfigValueOr<bool>(source, {"runtime", "enable_ground_station"},
+                                  defaults.runtime.enable_ground_station));
+    EXPECT_EQ(config.runtime.enable_target_estimator,
+              ConfigValueOr<bool>(source, {"runtime", "enable_target_estimator"},
+                                  defaults.runtime.enable_target_estimator));
+    EXPECT_EQ(config.runtime.enable_visual_monitor,
+              ConfigValueOr<bool>(source, {"runtime", "enable_visual_monitor"},
+                                  defaults.runtime.enable_visual_monitor));
+    EXPECT_EQ(config.runtime.enable_visual_tracking,
+              ConfigValueOr<bool>(source, {"runtime", "enable_visual_tracking"},
+                                  defaults.runtime.enable_visual_tracking));
+    EXPECT_EQ(config.runtime.enable_stereo_ranging,
+              ConfigValueOr<bool>(source, {"runtime", "enable_stereo_ranging"},
+                                  defaults.runtime.enable_stereo_ranging));
+    EXPECT_EQ(config.runtime.enable_visual_position_fusion,
+              ConfigValueOr<bool>(source,
+                                  {"runtime", "enable_visual_position_fusion"},
+                                  defaults.runtime.enable_visual_position_fusion));
+    EXPECT_EQ(config.runtime.enable_control,
+              ConfigValueOr<bool>(source, {"runtime", "enable_control"},
+                                  defaults.runtime.enable_control));
+    if (config.runtime.enable_control) {
+        EXPECT_TRUE(config.runtime.enable_px4);
+        EXPECT_TRUE(config.runtime.enable_ground_station);
+    }
+    if (config.runtime.enable_ground_station) {
+        EXPECT_TRUE(config.runtime.enable_px4);
+    }
+    if (config.runtime.enable_stereo_ranging) {
+        EXPECT_TRUE(config.runtime.enable_video);
+        EXPECT_EQ(config.video_source.camera_source, "uvc");
+        EXPECT_TRUE(config.video_source.stereo_split);
+        EXPECT_TRUE(config.runtime.enable_visual_tracking);
+    }
+    if (config.runtime.enable_visual_position_fusion) {
+        EXPECT_TRUE(config.runtime.enable_target_estimator);
+        EXPECT_TRUE(config.runtime.enable_stereo_ranging);
+        EXPECT_TRUE(config.runtime.enable_px4);
+    }
+
+    // 安全红线：仓库默认配置不得开启自动拦截或地面站直控发射。
+    EXPECT_FALSE(config.actuator.gcs_fire_enabled);
+    EXPECT_FALSE(config.interception.enabled);
+
+    // 日志。
+    EXPECT_EQ(config.log.directory,
+              ConfigValueOr<std::string>(source, {"log", "dir"},
+                                         defaults.log.directory));
+    EXPECT_EQ(config.log.level,
+              ConfigValueOr<std::string>(source, {"log", "level"},
+                                         defaults.log.level));
+    EXPECT_EQ(config.log.visual_csv_enabled,
+              ConfigValueOr<bool>(source, {"log", "visual_csv_enabled"},
+                                  defaults.log.visual_csv_enabled));
+
+    // PX4：调参/串口值直接对照 JSON；省略时回退结构体默认。
+    EXPECT_EQ(config.px4.transport,
+              ConfigValueOr<std::string>(source, {"px4", "transport"},
+                                         defaults.px4.transport));
+    EXPECT_EQ(config.px4.setpoint_send_interval.count(),
+              ExplicitOrControlPeriodMs(source,
+                                        {"px4", "setpoint_send_interval_ms"}));
+    EXPECT_EQ(config.px4.state_publish_interval.count(),
+              ConfigMsOr(source, {"px4", "state_publish_interval_ms"},
+                         defaults.px4.state_publish_interval.count()));
+    EXPECT_EQ(config.px4.serial.device,
+              ConfigValueOr<std::string>(source, {"px4", "serial", "device"},
+                                         defaults.px4.serial.device));
+    EXPECT_EQ(config.px4.serial.baud_rate,
+              ConfigValueOr<int>(source, {"px4", "serial", "baud_rate"},
+                                 defaults.px4.serial.baud_rate));
+    EXPECT_EQ(config.px4.serial.read_timeout.count(),
+              ConfigMsOr(source, {"px4", "serial", "read_timeout_ms"},
+                         defaults.px4.serial.read_timeout.count()));
+
+    ASSERT_TRUE(source.contains("px4"));
+    const auto& px4_json = source.at("px4");
+    if (px4_json.contains("one_shot_message_requests")) {
+        const auto expected = px4_json.at("one_shot_message_requests")
+                                  .get<std::vector<uint32_t>>();
+        EXPECT_EQ(config.px4.one_shot_message_requests, expected);
+    } else {
+        EXPECT_EQ(config.px4.one_shot_message_requests,
+                  drone::communication::DefaultPx4OneShotMessageRequests());
+    }
+    if (px4_json.contains("message_interval_requests")) {
+        const auto& items = px4_json.at("message_interval_requests");
+        const auto expected = IntervalRequestsFromJson(items);
+        ASSERT_EQ(config.px4.message_interval_requests.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(config.px4.message_interval_requests[i].message_id,
+                      expected[i].first);
+            EXPECT_EQ(config.px4.message_interval_requests[i].interval_us,
+                      expected[i].second);
+        }
+        // 20ms（30/32）与 50ms（132）项的间隔必须与 JSON 完全一致，
+        // 防止改 JSON 后解析器仍用旧兜底表。
+        for (const uint32_t id : {30U, 32U, 132U}) {
+            const auto expected_item = std::find_if(
+                items.begin(), items.end(), [id](const json& item) {
+                    return item.at("message_id").get<uint32_t>() == id;
+                });
+            const auto actual = std::find_if(
+                config.px4.message_interval_requests.begin(),
+                config.px4.message_interval_requests.end(),
+                [id](const auto& item) { return item.message_id == id; });
+            if (expected_item == items.end()) {
+                continue;
+            }
+            ASSERT_NE(actual, config.px4.message_interval_requests.end());
+            EXPECT_EQ(actual->interval_us,
+                      expected_item->at("interval_us").get<int32_t>());
+        }
+    } else {
+        const auto& expected =
+            drone::communication::DefaultPx4MessageIntervalRequests();
+        ASSERT_EQ(config.px4.message_interval_requests.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(config.px4.message_interval_requests[i].message_id,
+                      expected[i].message_id);
+            EXPECT_EQ(config.px4.message_interval_requests[i].interval_us,
+                      expected[i].interval_us);
+        }
+    }
+
+    // 地面站：身份键必填，必须与 JSON 完全一致；串口/周期省略时取结构体默认。
+    ASSERT_TRUE(source.contains("ground_station"));
+    const auto& ground = source.at("ground_station");
+    EXPECT_EQ(config.ground_station.aircraft_system_id,
+              ground.at("aircraft_system_id").get<int>());
+    EXPECT_EQ(config.ground_station.aircraft_component_id,
+              ground.at("aircraft_component_id").get<int>());
+    EXPECT_EQ(config.ground_station.aircraft_type,
+              ground.at("aircraft_type").get<std::string>());
+    EXPECT_EQ(config.ground_station.aircraft_number,
+              ground.at("aircraft_number").get<int>());
+    EXPECT_EQ(config.ground_station.callsign,
+              ground.at("callsign").get<std::string>());
+    EXPECT_EQ(config.ground_station.serial.device,
+              ConfigValueOr<std::string>(source,
+                                         {"ground_station", "serial", "device"},
+                                         defaults.ground_station.serial.device));
+    EXPECT_EQ(config.ground_station.serial.baud_rate,
+              ConfigValueOr<int>(source,
+                                 {"ground_station", "serial", "baud_rate"},
+                                 defaults.ground_station.serial.baud_rate));
+    EXPECT_EQ(config.ground_station.gps_send_interval.count(),
+              ConfigMsOr(source, {"ground_station", "send_interval_ms", "gps"},
+                         defaults.ground_station.gps_send_interval.count()));
+    EXPECT_EQ(config.ground_station.home_send_interval.count(),
+              ConfigMsOr(source, {"ground_station", "send_interval_ms", "home"},
+                         defaults.ground_station.home_send_interval.count()));
+
+    // 视频/编码：源参数从 JSON 读取；UVC+拆分时分辨率/帧率由单一真源派生。
+    EXPECT_EQ(config.video_source.camera_source,
+              ConfigValueOr<std::string>(source, {"video", "camera_source"},
+                                         defaults.video_source.camera_source));
+    EXPECT_EQ(config.video_source.stereo_split,
+              ConfigValueOr<bool>(source, {"video", "stereo_split"},
+                                  defaults.video_source.stereo_split));
+    EXPECT_EQ(config.uvc_camera.device,
+              ConfigValueOr<std::string>(source, {"video", "uvc_device"},
+                                         defaults.uvc_camera.device));
+    EXPECT_EQ(config.uvc_camera.width,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"video", "uvc_width"},
+                  static_cast<int>(defaults.uvc_camera.width))));
+    EXPECT_EQ(config.uvc_camera.height,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"video", "uvc_height"},
+                  static_cast<int>(defaults.uvc_camera.height))));
+    EXPECT_EQ(config.uvc_camera.fps,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"video", "uvc_fps"},
+                  static_cast<int>(defaults.uvc_camera.fps))));
+    EXPECT_EQ(config.decoder.prefer_rga_dma_transfer,
+              ConfigValueOr<bool>(source,
+                                  {"video", "prefer_rga_dma_transfer"},
+                                  defaults.decoder.prefer_rga_dma_transfer));
+    if (config.video_source.camera_source == "uvc") {
+        EXPECT_EQ(config.stereo_splitter.width, config.uvc_camera.width);
+        EXPECT_EQ(config.stereo_splitter.height, config.uvc_camera.height);
+        EXPECT_EQ(config.decoder.width, config.uvc_camera.width);
+        EXPECT_EQ(config.decoder.height, config.uvc_camera.height);
+        if (config.video_source.stereo_split &&
+            FindConfigValue(source, {"video", "width"}) == nullptr) {
+            EXPECT_EQ(config.video_sender.encode.width,
+                      config.uvc_camera.width / 2U);
+        }
+        if (FindConfigValue(source, {"video", "height"}) == nullptr) {
+            EXPECT_EQ(config.video_sender.encode.height,
+                      config.uvc_camera.height);
+        }
+        if (FindConfigValue(source, {"video", "fps"}) == nullptr) {
+            EXPECT_EQ(static_cast<uint32_t>(config.video_sender.encode.fps),
+                      config.uvc_camera.fps);
+        }
+    }
+    EXPECT_FLOAT_EQ(config.yolo.conf_threshold,
+                    ConfigValueOr<float>(source, {"yolo", "conf_threshold"},
+                                         defaults.yolo.conf_threshold));
+    EXPECT_EQ(config.yolo.input_queue_capacity,
+              static_cast<std::size_t>(ConfigValueOr<int>(
+                  source, {"yolo", "input_queue_capacity"},
+                  static_cast<int>(defaults.yolo.input_queue_capacity))));
+    EXPECT_EQ(config.yolo.npu_core_mode,
+              ConfigValueOr<std::string>(source, {"yolo", "npu_core_mode"},
+                                         defaults.yolo.npu_core_mode));
+    if (FindConfigValue(source, {"yolo", "model_path"}) != nullptr) {
+        EXPECT_EQ(config.yolo.model_path,
+                  "/opt/drone/" +
+                      ConfigValueOr<std::string>(source, {"yolo", "model_path"},
+                                                 defaults.yolo.model_path));
+    }
+
+    // 控制器/估计器/视觉跟踪关键节拍与调参：直接对照 JSON（省略回退结构体默认）。
+    EXPECT_EQ(config.controller.period.count(),
+              ExplicitOrControlPeriodMs(source, {"controller", "period_ms"}));
+    EXPECT_DOUBLE_EQ(config.controller.max_speed_mps,
+                     ConfigValueOr<double>(source, {"controller", "max_speed_mps"},
+                                           defaults.controller.max_speed_mps));
+    EXPECT_EQ(config.target_estimator.publish_interval.count(),
+              ExplicitOrControlPeriodMs(
+                  source, {"target_estimator", "publish_interval_ms"}));
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.max_innovation_m,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "max_innovation_m"},
+                              defaults.target_estimator.visual.max_innovation_m));
+    EXPECT_EQ(config.target_estimator.visual.innovation_max_age_ms.count(),
+              ConfigMsOr(source,
+                         {"target_estimator", "visual", "innovation_max_age_ms"},
+                         defaults.target_estimator.visual.innovation_max_age_ms
+                             .count()));
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.mount.yaw_deg,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "mount_yaw_deg"},
+                              defaults.target_estimator.visual.mount.yaw_deg));
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.mount.y_m,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "mount_y_m"},
+                              defaults.target_estimator.visual.mount.y_m));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking", "control", "frequency_hz"},
+                         defaults.visual_tracking.control.frequency_hz));
+    EXPECT_EQ(config.visual_tracking.prediction.enabled,
+              ConfigValueOr<bool>(
+                  source, {"visual_tracking", "prediction", "enabled"},
+                  defaults.visual_tracking.prediction.enabled));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.prediction.gain,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking", "prediction", "gain"},
+                         defaults.visual_tracking.prediction.gain));
+    EXPECT_EQ(config.visual_tracking.feedforward.enabled,
+              ConfigValueOr<bool>(
+                  source, {"visual_tracking", "feedforward", "enabled"},
+                  defaults.visual_tracking.feedforward.enabled));
+    EXPECT_EQ(config.visual_tracking.input_filter.enabled,
+              ConfigValueOr<bool>(
+                  source, {"visual_tracking", "input_filter", "enabled"},
+                  defaults.visual_tracking.input_filter.enabled));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.input_filter.bearing_alpha,
+        ConfigValueOr<double>(source, {"visual_tracking", "input_filter",
+                                       "bearing_alpha"},
+                              defaults.visual_tracking.input_filter.bearing_alpha));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.gain,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking", "heading", "gain"},
+                         defaults.visual_tracking.heading.gain));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.heading.yaw_rate_limit_dps,
+                     ConfigValueOr<double>(
+                         source,
+                         {"visual_tracking", "heading", "yaw_rate_limit_dps"},
+                         defaults.visual_tracking.heading.yaw_rate_limit_dps));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.distance.kp,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking", "distance", "kp"},
+                         defaults.visual_tracking.distance.kp));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.distance.ki,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking", "distance", "ki"},
+                         defaults.visual_tracking.distance.ki));
+    EXPECT_DOUBLE_EQ(config.visual_tracking.distance.kd,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking", "distance", "kd"},
+                         defaults.visual_tracking.distance.kd));
+    EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz,
+                     ConfigValueOr<double>(
+                         source, {"visual_tracking_shadow", "frequency_hz"},
+                         defaults.visual_tracking_shadow.frequency_hz));
+
+    // 派生关系：显式配置 camera 时以 JSON 为准，否则从校正矩阵基准目 K_ref 派生。
+    if (config.runtime.enable_stereo_ranging) {
+        ASSERT_GT(config.stereo_rectify.fxb_m_px, 0.0);
+        if (FindConfigValue(source, {"visual_tracking", "camera"}) == nullptr) {
+            EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px,
+                             config.stereo_rectify.k_ref[0]);
+            EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px,
+                             config.stereo_rectify.k_ref[4]);
+            EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px,
+                             config.stereo_rectify.k_ref[2]);
+            EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px,
+                             config.stereo_rectify.k_ref[5]);
+            EXPECT_EQ(static_cast<int>(config.visual_tracking.camera.image_width),
+                      config.stereo_rectify.view_width);
+            EXPECT_EQ(static_cast<int>(config.visual_tracking.camera.image_height),
+                      config.stereo_rectify.view_height);
+        }
+    }
+    if (config.runtime.enable_visual_position_fusion) {
+        EXPECT_TRUE(config.target_estimator.visual.enabled);
+        EXPECT_DOUBLE_EQ(config.target_estimator.visual.fxb_m_px,
+                         config.stereo_rectify.fxb_m_px);
+    }
+}
+
+TEST(ConfigTest, Px4OmittedFieldsFallBackToComponentDefaults) {
+    // 旧配置省略键兼容：PX4 串口/流表回退 px4_link.h 的组件默认；
+    // setpoint 周期跟随 S7 控制频率派生（不再复制固定 33ms）。
+    json value = ReadSourceConfig();
+    ASSERT_TRUE(value.contains("px4"));
+    value["px4"].erase("serial");
+    value["px4"].erase("setpoint_send_interval_ms");
+    value["px4"].erase("state_publish_interval_ms");
+    value["px4"].erase("one_shot_message_requests");
+    value["px4"].erase("message_interval_requests");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_px4_defaults.json");
+    const auto config =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const drone::communication::Px4LinkConfig defaults;
+    EXPECT_EQ(config.px4.serial.device, defaults.serial.device);
+    EXPECT_EQ(config.px4.serial.baud_rate, defaults.serial.baud_rate);
+    EXPECT_EQ(config.px4.serial.read_timeout, defaults.serial.read_timeout);
+    EXPECT_EQ(config.px4.serial.write_timeout, defaults.serial.write_timeout);
+    EXPECT_EQ(config.px4.setpoint_send_interval.count(),
+              ControlPeriodMsFromJson(value));
+    EXPECT_EQ(defaults.setpoint_send_interval.count(), 40);  // 直接构造兜底
+    EXPECT_EQ(config.px4.state_publish_interval,
+              defaults.state_publish_interval);
+    EXPECT_EQ(config.px4.one_shot_message_requests,
+              drone::communication::DefaultPx4OneShotMessageRequests());
+    const auto& expected_intervals =
+        drone::communication::DefaultPx4MessageIntervalRequests();
+    ASSERT_EQ(config.px4.message_interval_requests.size(),
+              expected_intervals.size());
+    for (std::size_t i = 0; i < expected_intervals.size(); ++i) {
+        EXPECT_EQ(config.px4.message_interval_requests[i].message_id,
+                  expected_intervals[i].message_id);
+        EXPECT_EQ(config.px4.message_interval_requests[i].interval_us,
+                  expected_intervals[i].interval_us);
+    }
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, ControlCadenceDerivesFromS7FrequencyWithExplicitOverride) {
+    // 单一节拍源：只改 S7 频率，控制器/估计器/PX4 setpoint 三个周期自动跟随。
+    json value = ReadSourceConfig();
+    ASSERT_TRUE(value.contains("visual_tracking"));
+    value["visual_tracking"]["control"]["frequency_hz"] = 20.0;
+    value["controller"].erase("period_ms");
+    value["px4"].erase("setpoint_send_interval_ms");
+    value["target_estimator"].erase("publish_interval_ms");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_cadence_20hz.json");
+    const auto config =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_EQ(config.controller.period.count(), 50);
+    EXPECT_EQ(config.target_estimator.publish_interval.count(), 50);
+    EXPECT_EQ(config.px4.setpoint_send_interval.count(), 50);
+    EXPECT_EQ(drone::config::LoadPx4LinkConfig(path.string())
+                  .setpoint_send_interval.count(),
+              50);
+    std::filesystem::remove(path);
+
+    // 显式实验覆写仍优先，且不影响其余两个派生值。
+    value["controller"]["period_ms"] = 45;
+    const auto override_path =
+        WriteTemporaryConfig(value, "drone_config_cadence_override.json");
+    const auto overridden =
+        drone::config::LoadAppConfig(override_path.string(), "/opt/drone");
+    EXPECT_EQ(overridden.controller.period.count(), 45);
+    EXPECT_EQ(overridden.target_estimator.publish_interval.count(), 50);
+    EXPECT_EQ(overridden.px4.setpoint_send_interval.count(), 50);
+    std::filesystem::remove(override_path);
+}
+
+TEST(ConfigTest, Px4ParameterTimingParsesAndRejectsNonPositive) {
+    // 这两个键此前只在结构体里存在、JSON 写了会被静默忽略；现补齐解析，
+    // 避免“改了配置却不生效”的 shadow config。
+    json value = ReadSourceConfig();
+    value["px4"]["parameter_request_interval_ms"] = 750;
+    value["px4"]["parameter_timeout_ms"] = 3000;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_px4_parameter_timing.json");
+    const auto config =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_EQ(config.px4.parameter_request_interval.count(), 750);
+    EXPECT_EQ(config.px4.parameter_timeout.count(), 3000);
+    std::filesystem::remove(path);
+
+    value["px4"]["parameter_timeout_ms"] = 0;
+    const auto invalid_path =
+        WriteTemporaryConfig(value, "drone_config_px4_parameter_timeout_bad.json");
+    EXPECT_THROW((void)drone::config::LoadAppConfig(invalid_path.string(),
+                                                   "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(invalid_path);
 }
 
 TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
@@ -841,16 +1230,32 @@ TEST(ConfigTest, StereoRangerRejectsMissingRectifyMatricesWhenEnabled) {
 }
 
 TEST(ConfigTest, VisualFusionParsesAndCopiesFxb) {
-    // 生产配置已启用融合：fxb 由校正矩阵装配拷贝（单一真源，不进 JSON）
+    // 生产配置启用融合时：fxb 由校正矩阵装配拷贝（单一真源，不进 JSON）；
+    // 其余调参值对照 JSON，省略键回退结构体默认，避免改 JSON 后测试失配。
+    const auto source = ReadSourceConfig();
     const auto config = drone::config::LoadAppConfig(SourceConfigPath(),
                                                      std::string(TEST_SOURCE_DIR));
-    ASSERT_TRUE(config.runtime.enable_visual_position_fusion);
-    EXPECT_TRUE(config.target_estimator.visual.enabled);
-    EXPECT_NEAR(config.target_estimator.visual.fxb_m_px, 63.5665, 1e-3);
-    // 子组默认值（生产配置显式给出 mount 全 0 = 准直安装假设）
-    EXPECT_DOUBLE_EQ(config.target_estimator.visual.disparity_std_px, 0.5);
-    EXPECT_DOUBLE_EQ(config.target_estimator.visual.max_innovation_m, 6.0);
-    EXPECT_DOUBLE_EQ(config.target_estimator.visual.mount.yaw_deg, 0.0);
+    const drone::config::AppConfig defaults;
+    if (config.runtime.enable_visual_position_fusion) {
+        EXPECT_TRUE(config.target_estimator.visual.enabled);
+        EXPECT_DOUBLE_EQ(config.target_estimator.visual.fxb_m_px,
+                         config.stereo_rectify.fxb_m_px);
+    }
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.disparity_std_px,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "disparity_std_px"},
+                              defaults.target_estimator.visual.disparity_std_px));
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.max_innovation_m,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "max_innovation_m"},
+                              defaults.target_estimator.visual.max_innovation_m));
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.mount.yaw_deg,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "mount_yaw_deg"},
+                              defaults.target_estimator.visual.mount.yaw_deg));
 }
 
 TEST(ConfigTest, VisualFusionRequiresEstimatorRangingAndPx4) {
@@ -979,78 +1384,236 @@ TEST(ConfigTest, VisualTrackingStaleFieldsAreParsed) {
     const auto path = WriteTemporaryConfig(value, "drone_config_vt_stale.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const drone::config::AppConfig defaults;
     EXPECT_EQ(config.visual_tracking.control.distance_stale_ms, 250);
-    EXPECT_EQ(config.visual_tracking.control.visual_stale_ms, 200);
-    EXPECT_EQ(config.visual_tracking.control.attitude_stale_ms, 300);
+    EXPECT_EQ(config.visual_tracking.control.visual_stale_ms,
+              defaults.visual_tracking.control.visual_stale_ms);
+    EXPECT_EQ(config.visual_tracking.control.attitude_stale_ms,
+              defaults.visual_tracking.control.attitude_stale_ms);
     std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
-    // 生产配置（2026-11-02 起）已声明 controller/approach 节：逐项核对解析结果。
-    const auto config = drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
-    EXPECT_EQ(config.controller.period, std::chrono::milliseconds(33));
-    EXPECT_DOUBLE_EQ(config.controller.max_speed_mps, 10.0);
-    // P0-2：位置型意图按 position_guide_* 从当前位置推进（限制跳变速度）；
-    // 前馈与上限用于追运动目标。2026-11-11 起三者缺省同源于 max_speed_mps。
-    EXPECT_TRUE(config.controller.enable_position_velocity_feedforward);
-    EXPECT_DOUBLE_EQ(config.controller.max_feedforward_mps, 10.0);
-    EXPECT_DOUBLE_EQ(config.controller.position_guide_speed_mps, 10.0);
-    EXPECT_DOUBLE_EQ(config.controller.position_guide_vz_mps, 1.5);
-    // 2026-11-11：S5 改为接近速度律；旧 speed_mps/lead_time/guide_lowpass 已删除。
-    // 速度上限由 controller.max_speed_mps 注入，speed_law 不重复定义。
-    EXPECT_DOUBLE_EQ(config.approach.speed_law.standoff_m, 2.9);
-    EXPECT_DOUBLE_EQ(config.approach.speed_law.brake_safety, 1.3);
-    EXPECT_TRUE(config.approach.speed_law.speed_match);
-    EXPECT_TRUE(config.approach.speed_law.auto_boost);
-    EXPECT_DOUBLE_EQ(config.approach.speed_law.ref_lead_s, 0.3);
-    EXPECT_DOUBLE_EQ(config.approach.speed_law.ref_lead_max_m, 6.0);
-    EXPECT_EQ(config.target_estimator.min_velocity_position_updates, 5u);
-    // S9/S10 入口默认关闭；返航默认启用以保证发射后有收口。
+    // 生产配置的 controller/approach 等节：调参值从 config.json 读取期望，
+    // 省略键回退 AppConfig 默认；不再把生产调参抄成测试常量。
+    const auto source = ReadSourceConfig();
+    const auto config =
+        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+    const drone::config::AppConfig defaults;
+
+    EXPECT_EQ(config.controller.period.count(),
+              ExplicitOrControlPeriodMs(source, {"controller", "period_ms"}));
+    EXPECT_DOUBLE_EQ(config.controller.max_speed_mps,
+                     ConfigValueOr<double>(source, {"controller", "max_speed_mps"},
+                                           defaults.controller.max_speed_mps));
+    EXPECT_EQ(config.controller.enable_position_velocity_feedforward,
+              ConfigValueOr<bool>(source,
+                                  {"controller", "enable_position_velocity_feedforward"},
+                                  defaults.controller.enable_position_velocity_feedforward));
+    // 上限省略时同源于 max_speed_mps；显式给出时按 JSON。
+    EXPECT_DOUBLE_EQ(
+        config.controller.max_feedforward_mps,
+        ConfigValueOr<double>(source, {"controller", "max_feedforward_mps"},
+                              config.controller.max_speed_mps));
+    EXPECT_DOUBLE_EQ(
+        config.controller.position_guide_speed_mps,
+        ConfigValueOr<double>(source, {"controller", "position_guide_speed_mps"},
+                              config.controller.max_speed_mps));
+    EXPECT_DOUBLE_EQ(config.controller.position_guide_vz_mps,
+                     ConfigValueOr<double>(source, {"controller", "position_guide_vz_mps"},
+                                           defaults.controller.position_guide_vz_mps));
+
+    // 接近段：standoff 不读 JSON（装配期由 handover.arrival_radius-0.1 推导），
+    // 解析层保留头文件兜底；其余字段按 JSON 或默认。
+    EXPECT_DOUBLE_EQ(config.approach.speed_law.standoff_m,
+                     defaults.approach.speed_law.standoff_m);
+    EXPECT_DOUBLE_EQ(
+        config.approach.speed_law.brake_safety,
+        ConfigValueOr<double>(source, {"approach", "speed_law", "brake_safety"},
+                              defaults.approach.speed_law.brake_safety));
+    EXPECT_EQ(config.approach.speed_law.speed_match,
+              ConfigValueOr<bool>(source, {"approach", "speed_law", "speed_match"},
+                                  defaults.approach.speed_law.speed_match));
+    EXPECT_EQ(config.approach.speed_law.auto_boost,
+              ConfigValueOr<bool>(source, {"approach", "speed_law", "auto_boost"},
+                                  defaults.approach.speed_law.auto_boost));
+    EXPECT_DOUBLE_EQ(
+        config.approach.speed_law.ref_lead_s,
+        ConfigValueOr<double>(source, {"approach", "speed_law", "ref_lead_s"},
+                              defaults.approach.speed_law.ref_lead_s));
+    EXPECT_DOUBLE_EQ(
+        config.approach.speed_law.ref_lead_max_m,
+        ConfigValueOr<double>(source, {"approach", "speed_law", "ref_lead_max_m"},
+                              defaults.approach.speed_law.ref_lead_max_m));
+
+    EXPECT_EQ(config.target_estimator.min_velocity_position_updates,
+              static_cast<size_t>(ConfigValueOr<int>(
+                  source, {"target_estimator", "min_velocity_position_updates"},
+                  static_cast<int>(defaults.target_estimator
+                                       .min_velocity_position_updates))));
+
+    // 安全开关/默认策略：自动拦截默认关闭，返航默认开启作为发射后的收口。
     EXPECT_FALSE(config.interception.enabled);
-    EXPECT_TRUE(config.interception.auto_authorize);
-    EXPECT_EQ(config.interception.enter_s9_lock_frames, 10u);
-    EXPECT_DOUBLE_EQ(config.interception.min_range_m, 2.0);
-    EXPECT_DOUBLE_EQ(config.interception.max_range_m, 8.0);
-    EXPECT_DOUBLE_EQ(config.interception.min_battery_percent, 0.0);
     EXPECT_TRUE(config.return_home.enabled);
-    EXPECT_DOUBLE_EQ(config.return_home.altitude_m, 5.0);
-    EXPECT_DOUBLE_EQ(config.return_home.final_zone_m, 0.0);
-    EXPECT_DOUBLE_EQ(config.return_home.arrival_radius_m, 0.30);
-    EXPECT_DOUBLE_EQ(config.return_home.arrival_speed_mps, 0.20);
-    EXPECT_EQ(config.return_home.arrival_hold, std::chrono::milliseconds(500));
-    EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 2.1);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
-    EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
-    EXPECT_DOUBLE_EQ(config.handover.fow_margin_deg, 8.0);
-    EXPECT_EQ(config.handover.exit_lost_frames, 30u);
-    EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
-    // 2026-12-24 安全门禁：测距时间窗、过期三维创新、无距离 hold、速度模式高度包线。
-    EXPECT_EQ(config.handover.enter_s6_range_window_frames, 8u);
-    EXPECT_EQ(config.handover.enter_s6_range_min_valid_frames, 5u);
-    EXPECT_EQ(config.handover.enter_s6_range_window_max_age,
-              std::chrono::milliseconds(1000));
-    EXPECT_DOUBLE_EQ(config.handover.enter_s6_range_max_jump_m, 1.5);
-    EXPECT_EQ(config.handover.s7_range_dropout_bridge,
-              std::chrono::milliseconds(150));
-    EXPECT_EQ(config.handover.s6_revoke_grace, std::chrono::milliseconds(300));
-    EXPECT_EQ(config.target_estimator.visual.innovation_max_age_ms,
-              std::chrono::milliseconds(300));
-    EXPECT_DOUBLE_EQ(config.target_estimator.visual.max_innovation_m, 6.0);
-    EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
-              drone::control::NoDistanceAction::kHold);
-    EXPECT_TRUE(config.stereo_ranger.size_geometry_gate_enabled);
-    EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_min_target_extent_m, 0.10);
-    EXPECT_DOUBLE_EQ(config.stereo_ranger.size_gate_max_target_extent_m, 2.0);
-    EXPECT_TRUE(config.stereo_ranger.low_texture_fallback_enabled);
-    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_uniqueness_ratio, 1.02);
-    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_lr_tol_px, 2.0);
-    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_max_iqr_px, 2.0);
-    EXPECT_TRUE(config.controller.velocity_altitude_guard_enabled);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 25.0);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_min_above_takeoff_m, 0.5);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_margin_m, 0.5);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_brake_fraction, 0.5);
-    EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_response_lag_s, 0.2);
+    EXPECT_EQ(config.interception.auto_authorize,
+              ConfigValueOr<bool>(source, {"interception", "auto_authorize"},
+                                  defaults.interception.auto_authorize));
+    EXPECT_EQ(config.interception.enter_s9_lock_frames,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"interception", "enter_s9_lock_frames"},
+                  static_cast<int>(defaults.interception.enter_s9_lock_frames))));
+    EXPECT_DOUBLE_EQ(config.interception.min_range_m,
+                     ConfigValueOr<double>(source, {"interception", "min_range_m"},
+                                           defaults.interception.min_range_m));
+    EXPECT_DOUBLE_EQ(config.interception.max_range_m,
+                     ConfigValueOr<double>(source, {"interception", "max_range_m"},
+                                           defaults.interception.max_range_m));
+    EXPECT_DOUBLE_EQ(
+        config.interception.min_battery_percent,
+        ConfigValueOr<double>(source, {"interception", "min_battery_percent"},
+                              defaults.interception.min_battery_percent));
+
+    EXPECT_DOUBLE_EQ(config.return_home.altitude_m,
+                     ConfigValueOr<double>(source, {"return_home", "altitude_m"},
+                                           defaults.return_home.altitude_m));
+    EXPECT_DOUBLE_EQ(config.return_home.final_zone_m,
+                     ConfigValueOr<double>(source, {"return_home", "final_zone_m"},
+                                           defaults.return_home.final_zone_m));
+    EXPECT_DOUBLE_EQ(
+        config.return_home.arrival_radius_m,
+        ConfigValueOr<double>(source, {"return_home", "arrival_radius_m"},
+                              defaults.return_home.arrival_radius_m));
+    EXPECT_DOUBLE_EQ(
+        config.return_home.arrival_speed_mps,
+        ConfigValueOr<double>(source, {"return_home", "arrival_speed_mps"},
+                              defaults.return_home.arrival_speed_mps));
+    EXPECT_EQ(config.return_home.arrival_hold.count(),
+              ConfigMsOr(source, {"return_home", "arrival_hold_ms"},
+                         defaults.return_home.arrival_hold.count()));
+
+    EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m,
+                     ConfigValueOr<double>(source, {"handover", "arrival_radius_m"},
+                                           defaults.handover.arrival_radius_m));
+    EXPECT_DOUBLE_EQ(config.handover.fow_margin_deg,
+                     ConfigValueOr<double>(source, {"handover", "fow_margin_deg"},
+                                           defaults.handover.fow_margin_deg));
+    EXPECT_EQ(config.handover.enter_s6_lock_frames,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"handover", "enter_s6_lock_frames"},
+                  static_cast<int>(defaults.handover.enter_s6_lock_frames))));
+    EXPECT_EQ(config.handover.exit_lost_frames,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"handover", "exit_lost_frames"},
+                  static_cast<int>(defaults.handover.exit_lost_frames))));
+    EXPECT_EQ(config.handover.distance_lost_ms.count(),
+              ConfigMsOr(source, {"handover", "distance_lost_ms"},
+                         defaults.handover.distance_lost_ms.count()));
+    EXPECT_EQ(config.handover.enter_s6_range_window_frames,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"handover", "enter_s6_range_window_frames"},
+                  static_cast<int>(defaults.handover.enter_s6_range_window_frames))));
+    EXPECT_EQ(config.handover.enter_s6_range_min_valid_frames,
+              static_cast<uint32_t>(ConfigValueOr<int>(
+                  source, {"handover", "enter_s6_range_min_valid_frames"},
+                  static_cast<int>(defaults.handover.enter_s6_range_min_valid_frames))));
+    EXPECT_EQ(config.handover.enter_s6_range_window_max_age.count(),
+              ConfigMsOr(source, {"handover", "enter_s6_range_window_max_age_ms"},
+                         defaults.handover.enter_s6_range_window_max_age.count()));
+    EXPECT_DOUBLE_EQ(
+        config.handover.enter_s6_range_max_jump_m,
+        ConfigValueOr<double>(source, {"handover", "enter_s6_range_max_jump_m"},
+                              defaults.handover.enter_s6_range_max_jump_m));
+    EXPECT_EQ(config.handover.s7_range_dropout_bridge.count(),
+              ConfigMsOr(source, {"handover", "s7_range_dropout_bridge_ms"},
+                         defaults.handover.s7_range_dropout_bridge.count()));
+    EXPECT_EQ(config.handover.s6_revoke_grace.count(),
+              ConfigMsOr(source, {"handover", "s6_revoke_grace_ms"},
+                         defaults.handover.s6_revoke_grace.count()));
+
+    EXPECT_EQ(config.target_estimator.visual.innovation_max_age_ms.count(),
+              ConfigMsOr(source,
+                         {"target_estimator", "visual", "innovation_max_age_ms"},
+                         defaults.target_estimator.visual.innovation_max_age_ms
+                             .count()));
+    EXPECT_DOUBLE_EQ(
+        config.target_estimator.visual.max_innovation_m,
+        ConfigValueOr<double>(source,
+                              {"target_estimator", "visual", "max_innovation_m"},
+                              defaults.target_estimator.visual.max_innovation_m));
+
+    const std::string no_distance_action = ConfigValueOr<std::string>(
+        source, {"visual_tracking", "distance", "no_distance_action"}, "");
+    if (no_distance_action == "hold") {
+        EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
+                  drone::control::NoDistanceAction::kHold);
+    } else if (no_distance_action == "slow_approach") {
+        EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
+                  drone::control::NoDistanceAction::kSlowApproach);
+    } else if (no_distance_action == "exit") {
+        EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
+                  drone::control::NoDistanceAction::kExit);
+    }
+
+    EXPECT_EQ(config.stereo_ranger.size_geometry_gate_enabled,
+              ConfigValueOr<bool>(source,
+                                  {"stereo_ranger", "size_geometry_gate_enabled"},
+                                  defaults.stereo_ranger.size_geometry_gate_enabled));
+    EXPECT_DOUBLE_EQ(
+        config.stereo_ranger.size_gate_min_target_extent_m,
+        ConfigValueOr<double>(source,
+                              {"stereo_ranger", "size_gate_min_target_extent_m"},
+                              defaults.stereo_ranger.size_gate_min_target_extent_m));
+    EXPECT_DOUBLE_EQ(
+        config.stereo_ranger.size_gate_max_target_extent_m,
+        ConfigValueOr<double>(source,
+                              {"stereo_ranger", "size_gate_max_target_extent_m"},
+                              defaults.stereo_ranger.size_gate_max_target_extent_m));
+    EXPECT_EQ(config.stereo_ranger.low_texture_fallback_enabled,
+              ConfigValueOr<bool>(source,
+                                  {"stereo_ranger", "low_texture_fallback_enabled"},
+                                  defaults.stereo_ranger.low_texture_fallback_enabled));
+    EXPECT_DOUBLE_EQ(
+        config.stereo_ranger.fallback_uniqueness_ratio,
+        ConfigValueOr<double>(source, {"stereo_ranger", "fallback_uniqueness_ratio"},
+                              defaults.stereo_ranger.fallback_uniqueness_ratio));
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_lr_tol_px,
+                     ConfigValueOr<double>(source,
+                                           {"stereo_ranger", "fallback_lr_tol_px"},
+                                           defaults.stereo_ranger.fallback_lr_tol_px));
+    EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_max_iqr_px,
+                     ConfigValueOr<double>(source,
+                                           {"stereo_ranger", "fallback_max_iqr_px"},
+                                           defaults.stereo_ranger.fallback_max_iqr_px));
+
+    EXPECT_EQ(config.controller.velocity_altitude_guard_enabled,
+              ConfigValueOr<bool>(source,
+                                  {"controller", "velocity_altitude_guard_enabled"},
+                                  defaults.controller.velocity_altitude_guard_enabled));
+    EXPECT_DOUBLE_EQ(
+        config.controller.velocity_altitude_max_above_takeoff_m,
+        ConfigValueOr<double>(
+            source, {"controller", "velocity_altitude_max_above_takeoff_m"},
+            defaults.controller.velocity_altitude_max_above_takeoff_m));
+    EXPECT_DOUBLE_EQ(
+        config.controller.velocity_altitude_min_above_takeoff_m,
+        ConfigValueOr<double>(
+            source, {"controller", "velocity_altitude_min_above_takeoff_m"},
+            defaults.controller.velocity_altitude_min_above_takeoff_m));
+    EXPECT_DOUBLE_EQ(
+        config.controller.velocity_altitude_margin_m,
+        ConfigValueOr<double>(source,
+                              {"controller", "velocity_altitude_margin_m"},
+                              defaults.controller.velocity_altitude_margin_m));
+    EXPECT_DOUBLE_EQ(
+        config.controller.velocity_altitude_brake_fraction,
+        ConfigValueOr<double>(
+            source, {"controller", "velocity_altitude_brake_fraction"},
+            defaults.controller.velocity_altitude_brake_fraction));
+    EXPECT_DOUBLE_EQ(
+        config.controller.velocity_altitude_response_lag_s,
+        ConfigValueOr<double>(
+            source, {"controller", "velocity_altitude_response_lag_s"},
+            defaults.controller.velocity_altitude_response_lag_s));
 }
 
 TEST(ConfigTest, ControllerAndApproachFallBackToDefaultsWhenAbsent) {
@@ -1062,7 +1625,10 @@ TEST(ConfigTest, ControllerAndApproachFallBackToDefaultsWhenAbsent) {
     const auto path = WriteTemporaryConfig(value, "drone_config_no_controller.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_EQ(config.controller.period, std::chrono::milliseconds(50));
+    // controller 节缺席：其余 controller 参数回退保守默认；节拍仍跟随
+    // visual_tracking.control.frequency_hz 单一来源，而不是固定 50ms。
+    EXPECT_EQ(config.controller.period.count(),
+              ControlPeriodMsFromJson(value));
     EXPECT_DOUBLE_EQ(config.controller.max_speed_mps, 2.0);
     EXPECT_FALSE(config.controller.enable_position_velocity_feedforward);
     EXPECT_DOUBLE_EQ(config.controller.max_feedforward_mps, 2.0);
@@ -1178,10 +1744,28 @@ TEST(ConfigTest, RejectsInvalidRangeWindowAndVelocityAltitudeGuard) {
 TEST(ConfigTest, GcsNetFireDefaultsDisabled) {
     // 直控发射（65016）默认关闭：生产配置不声明 gcs_fire 字段时必须回退默认值，
     // 避免"装配即生效"把捕网通道挂到地面站任意帧上。
+    const auto source = ReadSourceConfig();
     const auto config =
         drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+    const drone::config::AppConfig defaults;
     EXPECT_FALSE(config.actuator.gcs_fire_enabled);
-    EXPECT_EQ(config.actuator.gcs_fire_cooldown, std::chrono::milliseconds(3000));
+    EXPECT_EQ(config.actuator.gcs_fire_cooldown.count(),
+              ConfigMsOr(source, {"actuator", "gcs_fire_cooldown_ms"},
+                         defaults.actuator.gcs_fire_cooldown.count()));
+
+    // 显式删键：仍回退结构体默认 false + 默认冷却，而不是依赖 JSON 现值。
+    ASSERT_TRUE(source.contains("actuator"));
+    json value = source;
+    value["actuator"].erase("gcs_fire_enabled");
+    value["actuator"].erase("gcs_fire_cooldown_ms");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_gcs_fire_default.json");
+    const auto fallback =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_FALSE(fallback.actuator.gcs_fire_enabled);
+    EXPECT_EQ(fallback.actuator.gcs_fire_cooldown,
+              drone::config::ActuatorConfig{}.gcs_fire_cooldown);
+    std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, RejectsGcsFireWithInterceptionBothEnabled) {
@@ -1393,11 +1977,19 @@ TEST(ConfigTest, RejectsInterceptionEnabledWithoutReturnHome) {
 // 捕网执行器（actuator 节）：机载只保存 Actuator Set N 与归一化控制量；
 // PWM 输出功能/映射区间在 PX4 侧配置。单发默认 -0.7 发射、0.0 待机。
 TEST(ConfigTest, ActuatorSectionDefaultsParse) {
-    const auto config = drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
-    EXPECT_EQ(config.actuator.type, "single_pwm");
-    EXPECT_EQ(config.actuator.net_channel, 1);
-    EXPECT_DOUBLE_EQ(config.actuator.net_fire_norm, -0.7);
-    EXPECT_DOUBLE_EQ(config.actuator.net_idle_norm, 0.0);
+    // 缺省解析测试：整节缺席时回退 ActuatorConfig 结构体默认，不依赖生产 JSON。
+    json value = ReadSourceConfig();
+    value.erase("actuator");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_actuator_default.json");
+    const auto config =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const drone::config::ActuatorConfig defaults;
+    EXPECT_EQ(config.actuator.type, defaults.type);
+    EXPECT_EQ(config.actuator.net_channel, defaults.net_channel);
+    EXPECT_DOUBLE_EQ(config.actuator.net_fire_norm, defaults.net_fire_norm);
+    EXPECT_DOUBLE_EQ(config.actuator.net_idle_norm, defaults.net_idle_norm);
+    std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, ParsesActuatorSection) {
@@ -1473,10 +2065,18 @@ TEST(ConfigTest, RejectsEqualActuatorNorm) {
 // 捕网执行器 ACK 复位时序：发射 ACK 后保持 reset_delay 再发复位，
 // 复位 ACK 后再稳定 reset_settle 才回 Ready（多发用，单发默认 0）。
 TEST(ConfigTest, ActuatorResetTimingDefaults) {
+    // 删键解析：回退 ActuatorConfig 结构体默认时序。
+    json value = ReadSourceConfig();
+    value["actuator"].erase("reset_delay_ms");
+    value["actuator"].erase("reset_settle_ms");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_actuator_timing_default.json");
     const auto config =
-        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
-    EXPECT_EQ(config.actuator.reset_delay, std::chrono::milliseconds(1500));
-    EXPECT_EQ(config.actuator.reset_settle, std::chrono::milliseconds(0));
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const drone::config::ActuatorConfig defaults;
+    EXPECT_EQ(config.actuator.reset_delay, defaults.reset_delay);
+    EXPECT_EQ(config.actuator.reset_settle, defaults.reset_settle);
+    std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, ParsesActuatorResetTiming) {
@@ -1520,15 +2120,22 @@ TEST(ConfigTest, RejectsConfigurationWithNoEnabledDataLink) {
 // 自动起飞（takeoff 节，2026-10-22）：默认值与生产配置解析；
 // 低电门限不使用本地电量百分比。
 TEST(ConfigTest, TakeoffDefaultsAndParse) {
+    // 缺省解析测试：整节缺席时逐项等于 TakeoffConfig 结构体默认。
+    json value = ReadSourceConfig();
+    value.erase("takeoff");
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_takeoff_default.json");
     const auto config =
-        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
-    EXPECT_DOUBLE_EQ(config.takeoff.height_m, 2.0);
-    EXPECT_DOUBLE_EQ(config.takeoff.climb_rate_mps, 0.5);
-    EXPECT_EQ(config.takeoff.bootstrap_lead.count(), 300);
-    EXPECT_EQ(config.takeoff.mode_timeout.count(), 2000);
-    EXPECT_EQ(config.takeoff.arm_timeout.count(), 3000);
-    EXPECT_EQ(config.takeoff.bootstrap_timeout.count(), 6000);
-    EXPECT_EQ(config.takeoff.target_hold_max.count(), 60000);
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const drone::config::TakeoffConfig defaults;
+    EXPECT_DOUBLE_EQ(config.takeoff.height_m, defaults.height_m);
+    EXPECT_DOUBLE_EQ(config.takeoff.climb_rate_mps, defaults.climb_rate_mps);
+    EXPECT_EQ(config.takeoff.bootstrap_lead, defaults.bootstrap_lead);
+    EXPECT_EQ(config.takeoff.mode_timeout, defaults.mode_timeout);
+    EXPECT_EQ(config.takeoff.arm_timeout, defaults.arm_timeout);
+    EXPECT_EQ(config.takeoff.bootstrap_timeout, defaults.bootstrap_timeout);
+    EXPECT_EQ(config.takeoff.target_hold_max, defaults.target_hold_max);
+    std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, RejectsBadTakeoffTimeouts) {
@@ -1558,7 +2165,8 @@ TEST(ConfigTest, TakeoffHoldMaxDefaultsWhenAbsent) {
         WriteTemporaryConfig(value, "drone_config_takeoff_hold_default.json");
     const auto config =
         drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_EQ(config.takeoff.target_hold_max.count(), 60000);
+    EXPECT_EQ(config.takeoff.target_hold_max,
+              drone::config::TakeoffConfig{}.target_hold_max);
     std::filesystem::remove(path);
 }
 
@@ -1706,32 +2314,49 @@ TEST(ConfigTest, ReturnHomeHeadingDefaultsToVelocityDirection) {
     value["return_home"].erase("heading_mode");
     const auto path = WriteTemporaryConfig(value, "drone_config_heading_default.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_EQ(config.return_home.heading_mode, 1U);
-    EXPECT_DOUBLE_EQ(config.return_home.heading_rate_limit_dps, 30.0);
-    EXPECT_DOUBLE_EQ(config.return_home.heading_accel_limit_dps2, 60.0);
+    const drone::config::ReturnHomeConfig defaults;
+    EXPECT_EQ(config.return_home.heading_mode, defaults.heading_mode);
+    EXPECT_DOUBLE_EQ(config.return_home.heading_rate_limit_dps,
+                     defaults.heading_rate_limit_dps);
+    EXPECT_DOUBLE_EQ(config.return_home.heading_accel_limit_dps2,
+                     defaults.heading_accel_limit_dps2);
     std::filesystem::remove(path);
 }
 
 // 降落两段（landing 节，2026-12-23 分层降落重构）：生产配置解析 + 显式覆盖 + 老键静默忽略。
 TEST(ConfigTest, LandingDefaultsAndParse) {
-    const auto baseline = ReadSourceConfig();
-    const auto baseline_path =
-        WriteTemporaryConfig(baseline, "drone_config_landing_default.json");
-    const auto defaults =
-        drone::config::LoadAppConfig(baseline_path.string(), "/opt/drone");
-    EXPECT_TRUE(defaults.landing.enabled);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_target_ag_m, 5.0);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_speed_mps, 1.0);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_speed_mps, 0.25);
-    EXPECT_DOUBLE_EQ(defaults.landing.descend_slow_zone_m, 7.0);
-    EXPECT_DOUBLE_EQ(defaults.landing.handover_alt_tolerance_m, 0.15);
-    EXPECT_DOUBLE_EQ(defaults.landing.handover_vz_mps, 0.3);
-    EXPECT_DOUBLE_EQ(defaults.landing.handover_horizontal_m, 0.40);
-    EXPECT_EQ(defaults.landing.handover_hold.count(), 200);
-    EXPECT_EQ(defaults.landing.descent_timeout.count(), 120000);
-    std::filesystem::remove(baseline_path);
+    // 缺省解析：整节缺席时逐项等于 LandingConfig 结构体默认，不读取生产调参值。
+    {
+        json value = ReadSourceConfig();
+        value.erase("landing");
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_landing_default.json");
+        const auto config =
+            drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        const drone::config::LandingConfig defaults;
+        EXPECT_EQ(config.landing.enabled, defaults.enabled);
+        EXPECT_DOUBLE_EQ(config.landing.descend_target_ag_m,
+                         defaults.descend_target_ag_m);
+        EXPECT_DOUBLE_EQ(config.landing.descend_speed_mps,
+                         defaults.descend_speed_mps);
+        EXPECT_DOUBLE_EQ(config.landing.descend_slow_speed_mps,
+                         defaults.descend_slow_speed_mps);
+        EXPECT_DOUBLE_EQ(config.landing.descend_slow_zone_m,
+                         defaults.descend_slow_zone_m);
+        EXPECT_DOUBLE_EQ(config.landing.handover_alt_tolerance_m,
+                         defaults.handover_alt_tolerance_m);
+        EXPECT_DOUBLE_EQ(config.landing.handover_vz_mps,
+                         defaults.handover_vz_mps);
+        EXPECT_DOUBLE_EQ(config.landing.handover_horizontal_m,
+                         defaults.handover_horizontal_m);
+        EXPECT_EQ(config.landing.handover_hold, defaults.handover_hold);
+        EXPECT_EQ(config.landing.descent_timeout, defaults.descent_timeout);
+        std::filesystem::remove(path);
+    }
 
-    json value = baseline;
+    // 显式覆盖：全部给定值必须原样解析；老配置残留键静默忽略，不抛异常。
+    json value = ReadSourceConfig();
+    value["landing"] = json::object();
     value["landing"]["enabled"] = false;
     value["landing"]["descend_target_ag_m"] = 2.0;
     value["landing"]["descend_speed_mps"] = 1.0;
@@ -1742,7 +2367,6 @@ TEST(ConfigTest, LandingDefaultsAndParse) {
     value["landing"]["handover_horizontal_m"] = 0.8;
     value["landing"]["handover_hold_ms"] = 800;
     value["landing"]["descent_timeout_ms"] = 60000;
-    // 老配置残留键应静默忽略，不抛异常。
     value["landing"]["baro_mismatch_m"] = 99.0;
     value["landing"]["baro_mismatch_hold_ms"] = 1;
     value["landing"]["landed_max_agl_m"] = 99.0;
@@ -1798,14 +2422,18 @@ TEST(ConfigTest, RadarConfigParsesAllKeys) {
         WriteTemporaryConfig(defaults_json, "drone_config_radar_default.json");
     const auto defaults =
         drone::config::LoadAppConfig(defaults_path.string(), "/opt/drone");
+    const drone::config::RadarConfig struct_defaults;
     EXPECT_FALSE(defaults.radar.enabled) << "硬件未到时默认不进高度链";
     EXPECT_FALSE(defaults.radar.preflight_required);
-    EXPECT_EQ(defaults.radar.min_signal_quality, 30U);
-    EXPECT_EQ(defaults.radar.stale.count(), 200);
+    EXPECT_EQ(defaults.radar.min_signal_quality,
+              struct_defaults.min_signal_quality);
+    EXPECT_EQ(defaults.radar.stale, struct_defaults.stale);
     const auto default_gate = defaults.radar.ToGateParams();
-    EXPECT_FALSE(default_gate.enabled);
-    EXPECT_EQ(default_gate.min_signal_quality, 30U);
-    EXPECT_EQ(default_gate.stale_ms, 200U);
+    EXPECT_EQ(default_gate.enabled, struct_defaults.enabled);
+    EXPECT_EQ(default_gate.min_signal_quality,
+              struct_defaults.min_signal_quality);
+    EXPECT_EQ(default_gate.stale_ms,
+              static_cast<uint32_t>(struct_defaults.stale.count()));
     std::filesystem::remove(defaults_path);
 
     json value = ReadSourceConfig();
@@ -2458,41 +3086,170 @@ TEST(ConfigTest, ExtendsRejectsCycleOverDepthLimit) {
 }
 
 TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
-    // 仓库内全部 SITL 配置均走 extends 继承 config.json：合并结果必须与主配置口径一致
-    // （左目 K_ref 内参、controller.max_speed_mps 等不漂移），且仅覆盖 SITL 差异项。
+    // 仓库内全部 SITL 配置均走 extends 继承 config.json：期望值由
+    // “子覆盖 → 父配置 → C++ 默认”动态解析，生产调参变化无需同步改测试；
+    // 重点验证 SITL 差异项真正生效、继承未丢失派生关系。
     const std::string config_dir = std::string(TEST_SOURCE_DIR) + "/config";
+    const json base = ReadSourceConfig();
+    const drone::config::AppConfig defaults;
+    auto resolved_ms = [&base](const json& child,
+                               std::initializer_list<const char*> path,
+                               long long fallback) -> long long {
+        if (const json* value = FindConfigValue(child, path)) {
+            return value->get<long long>();
+        }
+        return ConfigMsOr(base, path, fallback);
+    };
+    auto expect_derived_camera = [&base](const json& child,
+                                         const std::string& label,
+                                         const drone::config::AppConfig& config) {
+        if (!config.runtime.enable_stereo_ranging ||
+            FindConfigValue(child, {"visual_tracking", "camera"}) != nullptr ||
+            FindConfigValue(base, {"visual_tracking", "camera"}) != nullptr) {
+            return;
+        }
+        EXPECT_EQ(static_cast<int>(config.visual_tracking.camera.image_width),
+                  config.stereo_rectify.view_width)
+            << label;
+        EXPECT_EQ(static_cast<int>(config.visual_tracking.camera.image_height),
+                  config.stereo_rectify.view_height)
+            << label;
+        EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fx_px,
+                         config.stereo_rectify.k_ref[0])
+            << label;
+        EXPECT_DOUBLE_EQ(config.visual_tracking.camera.fy_px,
+                         config.stereo_rectify.k_ref[4])
+            << label;
+        EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cx_px,
+                         config.stereo_rectify.k_ref[2])
+            << label;
+        EXPECT_DOUBLE_EQ(config.visual_tracking.camera.cy_px,
+                         config.stereo_rectify.k_ref[5])
+            << label;
+    };
 
+    // px4_sitl_assignment.json：继承主配置，仅覆盖指定差异项。
+    const std::string assignment_file = config_dir + "/px4_sitl_assignment.json";
+    const json assignment_json = ReadConfigFile(assignment_file);
     const auto assignment =
-        drone::config::LoadAppConfig(config_dir + "/px4_sitl_assignment.json", "/opt/drone");
-    EXPECT_EQ(assignment.px4.transport, "udp");
-    EXPECT_TRUE(assignment.runtime.enable_control);
-    EXPECT_NEAR(assignment.visual_tracking.camera.cx_px, 674.76, 0.01);
-    EXPECT_DOUBLE_EQ(assignment.controller.max_speed_mps, 10.0);
-    EXPECT_DOUBLE_EQ(assignment.interception.max_range_m, 8.0);
+        drone::config::LoadAppConfig(assignment_file, "/opt/drone");
+    EXPECT_EQ(assignment.px4.transport,
+              ResolvedConfigValueOr<std::string>(
+                  assignment_json, base, {"px4", "transport"},
+                  defaults.px4.transport));
+    EXPECT_EQ(assignment.runtime.enable_visual_position_fusion,
+              ResolvedConfigValueOr<bool>(
+                  assignment_json, base,
+                  {"runtime", "enable_visual_position_fusion"},
+                  defaults.runtime.enable_visual_position_fusion));
+    EXPECT_EQ(assignment.radar.enabled,
+              ResolvedConfigValueOr<bool>(assignment_json, base,
+                                          {"radar", "enabled"},
+                                          defaults.radar.enabled));
+    EXPECT_EQ(assignment.ground_station.serial.device,
+              ResolvedConfigValueOr<std::string>(
+                  assignment_json, base,
+                  {"ground_station", "serial", "device"},
+                  defaults.ground_station.serial.device));
+    EXPECT_DOUBLE_EQ(
+        assignment.controller.max_speed_mps,
+        ResolvedConfigValueOr<double>(assignment_json, base,
+                                      {"controller", "max_speed_mps"},
+                                      defaults.controller.max_speed_mps));
+    EXPECT_DOUBLE_EQ(
+        assignment.interception.max_range_m,
+        ResolvedConfigValueOr<double>(assignment_json, base,
+                                      {"interception", "max_range_m"},
+                                      defaults.interception.max_range_m));
+    expect_derived_camera(assignment_json, "assignment", assignment);
 
-    const auto sitl =
-        drone::config::LoadAppConfig(config_dir + "/px4_sitl.json", "/opt/drone");
-    EXPECT_EQ(sitl.px4.transport, "udp");
-    EXPECT_NEAR(sitl.visual_tracking.camera.cx_px, 674.76, 0.01);
-    EXPECT_DOUBLE_EQ(sitl.controller.max_speed_mps, 10.0);
-    EXPECT_DOUBLE_EQ(sitl.controller.max_accel_mps2, 3.0);
-    EXPECT_TRUE(sitl.controller.enable_position_velocity_feedforward);
-    EXPECT_DOUBLE_EQ(sitl.visual_tracking.distance.d_exp_m, 10.0);
-    EXPECT_EQ(sitl.handover.distance_lost_ms.count(), 3000);
-    // LoadPx4LinkConfig 与 LoadAppConfig 共享同一 extends+协议默认解析路径
-    const auto sitl_px4 =
-        drone::config::LoadPx4LinkConfig(config_dir + "/px4_sitl.json");
-    EXPECT_EQ(sitl_px4.transport, "udp");
-    EXPECT_EQ(sitl_px4.setpoint_send_interval.count(), 33);
-    EXPECT_EQ(sitl_px4.message_interval_requests.size(), 13u);
+    // px4_sitl.json：SITL 整定覆盖项 + 共享的 PX4 解析路径。
+    const std::string sitl_file = config_dir + "/px4_sitl.json";
+    const json sitl_json = ReadConfigFile(sitl_file);
+    const auto sitl = drone::config::LoadAppConfig(sitl_file, "/opt/drone");
+    EXPECT_EQ(sitl.px4.transport,
+              ResolvedConfigValueOr<std::string>(sitl_json, base,
+                                                 {"px4", "transport"},
+                                                 defaults.px4.transport));
+    expect_derived_camera(sitl_json, "sitl", sitl);
+    EXPECT_DOUBLE_EQ(sitl.controller.max_speed_mps,
+                     ResolvedConfigValueOr<double>(
+                         sitl_json, base, {"controller", "max_speed_mps"},
+                         defaults.controller.max_speed_mps));
+    EXPECT_DOUBLE_EQ(sitl.controller.max_accel_mps2,
+                     ResolvedConfigValueOr<double>(
+                         sitl_json, base, {"controller", "max_accel_mps2"},
+                         defaults.controller.max_accel_mps2));
+    EXPECT_EQ(sitl.controller.enable_position_velocity_feedforward,
+              ResolvedConfigValueOr<bool>(
+                  sitl_json, base,
+                  {"controller", "enable_position_velocity_feedforward"},
+                  defaults.controller.enable_position_velocity_feedforward));
+    EXPECT_DOUBLE_EQ(sitl.visual_tracking.distance.d_exp_m,
+                     ResolvedConfigValueOr<double>(
+                         sitl_json, base,
+                         {"visual_tracking", "distance", "d_exp_m"},
+                         defaults.visual_tracking.distance.d_exp_m));
+    EXPECT_EQ(sitl.handover.distance_lost_ms.count(),
+              resolved_ms(sitl_json, {"handover", "distance_lost_ms"},
+                          defaults.handover.distance_lost_ms.count()));
 
+    // LoadPx4LinkConfig 与 LoadAppConfig 共享同一 extends+协议默认解析路径。
+    const auto sitl_px4 = drone::config::LoadPx4LinkConfig(sitl_file);
+    EXPECT_EQ(sitl_px4.transport,
+              ResolvedConfigValueOr<std::string>(sitl_json, base,
+                                                 {"px4", "transport"},
+                                                 defaults.px4.transport));
+    EXPECT_EQ(sitl_px4.setpoint_send_interval.count(),
+              ResolvedExplicitOrControlPeriodMs(
+                  sitl_json, base, {"px4", "setpoint_send_interval_ms"}));
+    // 遥测请求表：条数与每一项都来自子配置/父配置的显式列表，未显式给出时
+    // 才回退 DefaultPx4MessageIntervalRequests()（含 20ms 与 50ms 项）。
+    std::vector<std::pair<uint32_t, int32_t>> expected_requests;
+    if (const json* items =
+            FindConfigValue(sitl_json, {"px4", "message_interval_requests"})) {
+        expected_requests = IntervalRequestsFromJson(*items);
+    } else if (const json* items =
+                   FindConfigValue(base, {"px4", "message_interval_requests"})) {
+        expected_requests = IntervalRequestsFromJson(*items);
+    } else {
+        for (const auto& item :
+             drone::communication::DefaultPx4MessageIntervalRequests()) {
+            expected_requests.emplace_back(item.message_id, item.interval_us);
+        }
+    }
+    ASSERT_EQ(sitl_px4.message_interval_requests.size(),
+              expected_requests.size());
+    for (std::size_t i = 0; i < expected_requests.size(); ++i) {
+        EXPECT_EQ(sitl_px4.message_interval_requests[i].message_id,
+                  expected_requests[i].first);
+        EXPECT_EQ(sitl_px4.message_interval_requests[i].interval_us,
+                  expected_requests[i].second);
+    }
+
+    // px4_sitl_return.json：仅显式开启拦截并用父配置的返航/接近参数。
+    const std::string return_file = config_dir + "/px4_sitl_return.json";
+    const json return_json = ReadConfigFile(return_file);
     const auto sitl_return =
-        drone::config::LoadAppConfig(config_dir + "/px4_sitl_return.json", "/opt/drone");
-    EXPECT_EQ(sitl_return.px4.transport, "udp");
-    EXPECT_TRUE(sitl_return.interception.enabled);
-    EXPECT_NEAR(sitl_return.visual_tracking.camera.cx_px, 674.76, 0.01);
-    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.distance.d_exp_m, 2.0);
-    EXPECT_DOUBLE_EQ(sitl_return.controller.max_speed_mps, 10.0);
+        drone::config::LoadAppConfig(return_file, "/opt/drone");
+    EXPECT_EQ(sitl_return.px4.transport,
+              ResolvedConfigValueOr<std::string>(
+                  return_json, base, {"px4", "transport"},
+                  defaults.px4.transport));
+    EXPECT_EQ(sitl_return.interception.enabled,
+              ResolvedConfigValueOr<bool>(return_json, base,
+                                          {"interception", "enabled"},
+                                          defaults.interception.enabled));
+    expect_derived_camera(return_json, "return", sitl_return);
+    EXPECT_DOUBLE_EQ(sitl_return.visual_tracking.distance.d_exp_m,
+                     ResolvedConfigValueOr<double>(
+                         return_json, base,
+                         {"visual_tracking", "distance", "d_exp_m"},
+                         defaults.visual_tracking.distance.d_exp_m));
+    EXPECT_DOUBLE_EQ(sitl_return.controller.max_speed_mps,
+                     ResolvedConfigValueOr<double>(
+                         return_json, base, {"controller", "max_speed_mps"},
+                         defaults.controller.max_speed_mps));
 }
 
 TEST(ConfigTest, RejectsStereoCameraIntrinsicsOrResolutionMismatch) {
@@ -2675,6 +3432,76 @@ TEST(ConfigTest, VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority) {
         << "handover.distance_lost_ms=" << config.handover.distance_lost_ms.count()
         << "ms 与 visual_tracking.control.distance_stale_ms=" << stale_ms
         << "ms 之间没有足够层级余量";
+}
+
+TEST(ConfigTest, ConfigSourceSummaryTracksEffectiveContentOnly) {
+    const auto source = ReadSourceConfig();
+    const auto baseline =
+        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+    const auto again =
+        drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+    EXPECT_EQ(baseline.source_summary.entry_path, SourceConfigPath());
+    EXPECT_EQ(baseline.source_summary.source_files,
+              (std::vector<std::string>{SourceConfigPath()}));
+    EXPECT_EQ(baseline.source_summary.merged_fingerprint,
+              again.source_summary.merged_fingerprint);
+    EXPECT_EQ(baseline.source_summary.merged_leaf_key_count,
+              EffectiveJsonLeaves(source));
+    EXPECT_EQ(baseline.source_summary.merged_fingerprint.size(), 16u);
+
+    // 只改注释：指纹与叶子计数都不变（注释不是有效配置内容）。
+    json comment_only = source;
+    comment_only["_comment"] = "只改说明文字不应改变配置指纹";
+    auto path = WriteTemporaryConfig(
+        comment_only, "drone_config_summary_comment.json");
+    const auto commented =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_EQ(commented.source_summary.merged_fingerprint,
+              baseline.source_summary.merged_fingerprint);
+    EXPECT_EQ(commented.source_summary.merged_leaf_key_count,
+              baseline.source_summary.merged_leaf_key_count);
+    std::filesystem::remove(path);
+
+    // 改一个有效调参值：指纹必须变化，叶子计数不变。
+    json tuned = source;
+    const std::string old_level = ConfigValueOr<std::string>(
+        source, {"log", "level"}, "info");
+    tuned["log"]["level"] = old_level == "debug" ? "info" : "debug";
+    path = WriteTemporaryConfig(tuned, "drone_config_summary_tuned.json");
+    const auto changed =
+        drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    EXPECT_NE(changed.source_summary.merged_fingerprint,
+              baseline.source_summary.merged_fingerprint);
+    EXPECT_EQ(changed.source_summary.merged_leaf_key_count,
+              baseline.source_summary.merged_leaf_key_count);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, ConfigSourceSummaryListsExtendsChainInReadOrder) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("drone_config_summary_extends_" +
+                      std::to_string(static_cast<long>(getpid())));
+    std::filesystem::create_directories(dir);
+    const json parent = ReadSourceConfig();
+    WriteJsonFile(dir, "parent.json", parent);
+    json child = json::object();
+    child["extends"] = "parent.json";
+    child["log"] = {{"level", "debug"}};
+    const auto child_path = WriteJsonFile(dir, "child.json", child);
+    CopyRectifyMatricesBeside(child_path);
+
+    const auto config =
+        drone::config::LoadAppConfig(child_path.string(), "/opt/drone");
+    // 入口文件在前、父文件在后；extends 键本身不算有效叶子。
+    EXPECT_EQ(config.source_summary.source_files,
+              (std::vector<std::string>{child_path.string(),
+                                        (dir / "parent.json").string()}));
+    json merged = parent;
+    merged["log"]["level"] = "debug";
+    EXPECT_EQ(config.source_summary.merged_leaf_key_count,
+              EffectiveJsonLeaves(merged));
+    EXPECT_EQ(config.log.level, "debug");
+    std::filesystem::remove_all(dir);
 }
 
 TEST(ZoneStoreTest, MissingFileIsSilentNullopt) {

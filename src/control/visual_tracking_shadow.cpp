@@ -174,8 +174,8 @@ struct VisualTrackingShadow::Impl {
             snapshot.distance_time_ms =
                 static_cast<std::int64_t>(last_distance.header.receive_time_ms);
         }
-        // 姿态：真实优先；按 ATTITUDE 真实到达时刻判定新鲜度（header 时间每
-        // 100ms 刷新，不能作为姿态超龄依据）；缺失/超龄且配置允许时零姿态
+        // 姿态：真实优先；按 ATTITUDE 真实到达时刻判定新鲜度（header 时间按
+        // 配置周期刷新，不能作为姿态超龄依据）；缺失/超龄且配置允许时零姿态
         // 兜底（仅供观察）
         const bool attitude_fresh =
             has_flight && last_flight.attitude_valid &&
@@ -319,7 +319,7 @@ struct VisualTrackingShadow::Impl {
             DrainLatest(visual_sub, last_status, has_status);
             DrainLatest(flight_sub, last_flight, has_flight);
             // 未接线时 distance_sub 为空 Subscription，TryTake 恒 nullopt，安全；
-            // 仅用有效测距更新缓存，避免偶发单帧 valid=false（如帧未配）把 100ms 前的
+            // 仅用有效测距更新缓存，避免偶发单帧 valid=false（如帧未配）把上一拍有效
             // 有效距离立即覆盖成无效；持续无有效测距由 distance_stale_ms 统一收口。
             while (auto msg = distance_sub.TryTake()) {
                 if ((*msg)->valid && (*msg)->header.receive_time_ms > 0) {

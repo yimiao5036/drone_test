@@ -343,6 +343,133 @@ TEST(LandingSupervisorTest, TouchdownInS13aHandsOverAutoLandAndNeverDisarms) {
     }
 }
 
+TEST(LandingSupervisorTest, RadarAcquireHoldIsWallClock500ms) {
+    ScopedLogMute mute;
+    config::LandingConfig lcfg;
+    config::RadarConfig rcfg;
+    rcfg.enabled = true;
+    rcfg.stale = std::chrono::milliseconds(200);
+    FakeCommandSender sender;
+    LandingSupervisor sup(lcfg, rcfg, std::chrono::milliseconds(500));
+    sup.Enter(1000, /*has_command_sender=*/true, /*px4_takeover=*/false);
+
+    const auto step = [&](uint64_t now_ms, float radar_agl, bool radar_valid) {
+        auto f = MakeAirborneLandingFlight(now_ms, -8.0f, 0.0f);
+        f.distance_m = radar_agl;
+        f.distance_valid = radar_valid;
+        f.distance_time_ms = now_ms;
+        LandingStepInput in;
+        in.flight = &f;
+        in.home_xy = common::Vec2Ned{0.0, 0.0};
+        in.base_z = 0.0;
+        in.command_sender = &sender;
+        in.now_ms = now_ms;
+        return sup.Step(in);
+    };
+
+    // 雷达 6.0m 落入 (5.0, 7.5] 迟滞带：未满 500ms 仍用 EKF（8m → target_z -5m）。
+    auto d0 = step(1000, 6.0f, true);
+    ASSERT_TRUE(d0.intent.has_value());
+    EXPECT_NEAR(d0.intent->target_z, -5.0, 1e-6);
+    auto d1 = step(1499, 6.0f, true);
+    ASSERT_TRUE(d1.intent.has_value());
+    EXPECT_NEAR(d1.intent->target_z, -5.0, 1e-6)
+        << "499ms 未满锁定保持时间，不得提前切雷达";
+
+    // 满 500ms 当拍锁定：雷达 AGL 6m → target_z = -8 + (6-5) = -7m。
+    auto d2 = step(1500, 6.0f, true);
+    ASSERT_TRUE(d2.intent.has_value());
+    EXPECT_NEAR(d2.intent->target_z, -7.0, 1e-6)
+        << "500ms 边界当拍应已锁定雷达";
+    EXPECT_TRUE(sup.InDescentPhase());
+}
+
+TEST(LandingSupervisorTest, RadarReleaseHoldIsWallClock500ms) {
+    ScopedLogMute mute;
+    config::LandingConfig lcfg;
+    config::RadarConfig rcfg;
+    rcfg.enabled = true;
+    rcfg.stale = std::chrono::milliseconds(200);
+    FakeCommandSender sender;
+    LandingSupervisor sup(lcfg, rcfg, std::chrono::milliseconds(500));
+    sup.Enter(1000, /*has_command_sender=*/true, /*px4_takeover=*/false);
+
+    const auto step = [&](uint64_t now_ms, float radar_agl, bool radar_valid) {
+        auto f = MakeAirborneLandingFlight(now_ms, -8.0f, 0.0f);
+        f.distance_m = radar_agl;
+        f.distance_valid = radar_valid;
+        f.distance_time_ms = now_ms;
+        LandingStepInput in;
+        in.flight = &f;
+        in.home_xy = common::Vec2Ned{0.0, 0.0};
+        in.base_z = 0.0;
+        in.command_sender = &sender;
+        in.now_ms = now_ms;
+        return sup.Step(in);
+    };
+
+    // 先用 5.5m 走满 500ms 锁定（5.5 > 5.0 不会进入 5m 交接，且 > 5.15 交段容差）。
+    auto d0 = step(1000, 5.5f, true);
+    ASSERT_TRUE(d0.intent.has_value());
+    EXPECT_NEAR(d0.intent->target_z, -5.0, 1e-6);
+    auto d1 = step(1500, 5.5f, true);
+    ASSERT_TRUE(d1.intent.has_value());
+    EXPECT_NEAR(d1.intent->target_z, -7.5, 1e-6);
+    ASSERT_TRUE(sup.InDescentPhase());
+
+    // 雷达丢失后 500ms 内保持上次雷达 AGL（沿 EKF 高度变化补偿）：499ms 仍为雷达高度。
+    auto lost0 = step(1501, 5.5f, false);
+    ASSERT_TRUE(lost0.intent.has_value());
+    EXPECT_NEAR(lost0.intent->target_z, -7.5, 1e-6);
+    auto lost1 = step(2000, 5.5f, false);
+    ASSERT_TRUE(lost1.intent.has_value());
+    EXPECT_NEAR(lost1.intent->target_z, -7.5, 1e-6)
+        << "丢雷达 499ms 未满释放保持时间，不得提前退 EKF";
+
+    // 满 500ms 释放：退回 EKF 8m → target_z=-5m。
+    auto released = step(2001, 5.5f, false);
+    ASSERT_TRUE(released.intent.has_value());
+    EXPECT_NEAR(released.intent->target_z, -5.0, 1e-6)
+        << "丢雷达满 500ms 应退回 EKF 高度源";
+    EXPECT_TRUE(sup.InDescentPhase());
+}
+
+TEST(LandingSupervisorTest, IntentUnusableTimeoutIsWallClock1000ms) {
+    ScopedLogMute mute;
+    config::LandingConfig lcfg;
+    config::RadarConfig rcfg;
+    FakeCommandSender sender;
+    LandingSupervisor sup(lcfg, rcfg, std::chrono::milliseconds(500));
+    sup.Enter(1000, /*has_command_sender=*/true, /*px4_takeover=*/false);
+
+    const auto step_unusable = [&](uint64_t now_ms) {
+        auto f = MakeAirborneLandingFlight(now_ms, -8.0f, 0.0f);
+        f.local_position_valid = false;  // 局部位置不可用 → ComputeGeometry 失败
+        LandingStepInput in;
+        in.flight = &f;
+        in.home_xy = common::Vec2Ned{0.0, 0.0};
+        in.base_z = 0.0;
+        in.command_sender = &sender;
+        in.now_ms = now_ms;
+        return sup.Step(in);
+    };
+
+    auto d0 = step_unusable(1000);
+    EXPECT_FALSE(d0.intent.has_value());
+    EXPECT_TRUE(sup.InDescentPhase());
+    auto d1 = step_unusable(1999);
+    EXPECT_FALSE(d1.intent.has_value());
+    EXPECT_TRUE(sup.InDescentPhase())
+        << "下降意图不可用 999ms 未满 1000ms 门限，不得提前交 PX4";
+
+    // 满 1000ms 当拍提前交 PX4 AUTO.LAND(176)，结束 S13a。
+    auto d2 = step_unusable(2000);
+    EXPECT_FALSE(d2.intent.has_value());
+    EXPECT_FALSE(sup.InDescentPhase());
+    ASSERT_GE(sender.CallCount(), 1U);
+    EXPECT_EQ(sender.LastCommand(), 176U);
+}
+
 struct LandingStep {
     bool reenter = false;
     bool offboard = true;

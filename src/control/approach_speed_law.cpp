@@ -205,7 +205,9 @@ ApproachOutput ApproachSpeedLaw::Update(const ApproachInput& input,
         return out;
     }
 
-    double dt = 0.1;  // 10 Hz 决策拍兜底；异常节拍由上下限夹住
+    // 首拍/异常时钟的保守兜底步长（0.1s）；正常路径使用上方实测 dt 并夹在
+    // [0.02, 0.25]s，不代表生产决策频率。
+    double dt = 0.1;
     if (last_now_ms_ > 0 && now_ms > last_now_ms_) {
         dt = Clamp(static_cast<double>(now_ms - last_now_ms_) / 1000.0, 0.02,
                    0.25);

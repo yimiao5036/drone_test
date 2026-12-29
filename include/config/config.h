@@ -602,6 +602,22 @@ struct ApproachConfig {
     void Validate() const;
 };
 
+/// 配置来源摘要（加载期生成，仅用于启动日志/诊断，不是 JSON 配置键）。
+///
+/// 生产调参值只维护在 config/config.json（及其 extends 覆盖层）；结构体默认值
+/// 只作为省略键/旧配置的兜底。本摘要用于在启动日志中确认“到底加载了哪些文件、
+/// 合并后的配置指纹是什么”，便于现场核对改配置是否生效。
+struct ConfigSourceSummary {
+    /// 入口配置文件路径（调用 LoadAppConfig 时传入的路径）。
+    std::string entry_path;
+    /// 实际读取的配置文件顺序：入口文件在前，随后逐级 extends 父文件。
+    std::vector<std::string> source_files;
+    /// 合并后 JSON 的 FNV-1a 64 位指纹（16 位十六进制字符串），仅用于人工核对。
+    std::string merged_fingerprint;
+    /// 合并后有效叶子键数（忽略 _comment / extends，数组按一个叶子计）。
+    std::size_t merged_leaf_key_count = 0;
+};
+
 struct AppConfig {
     LogConfig log;
     RuntimeConfig runtime;
@@ -637,6 +653,8 @@ struct AppConfig {
     TakeoffConfig takeoff;              ///< S3/S4 自动起飞时序（2026-10-22）
     FenceConfig fence;                  ///< 多边形围栏（2026-10-29）
     ApproachConfig approach;            ///< S5/S6 接近段速率与预测（2026-11-02）
+    /// 加载来源摘要（非 JSON 字段；由 LoadAppConfig 填充，供启动日志回显）。
+    ConfigSourceSummary source_summary;
 };
 
 /// 按“可执行文件旁 config/config.json → 当前目录 config/config.json”查找配置。
@@ -644,6 +662,8 @@ std::string ResolveConfigPath(const std::string& executable_directory,
                               const std::string& requested_path = {});
 
 /// 加载并校验正式主程序配置。资源相对路径按可执行文件目录解析。
+/// 返回的 AppConfig::source_summary 记录入口/extends 文件、合并后 JSON 指纹与
+/// 有效叶子键数，供调用方（main/DroneApplication）在启动日志中回显。
 AppConfig LoadAppConfig(const std::string& path,
                         const std::string& executable_directory);
 

@@ -154,6 +154,8 @@ def discover_link_targets() -> list[str]:
 
 def strip_code(text: str) -> str:
     # 先移除围栏代码块，再移除行内代码，避免示例代码里的 [a](b) 误报断链。
+    # 注意：链接标签里的行内代码也会被移除，`[`x.md`](x.md)` 会变成
+    # `[](x.md)`；因此下面的 link_re 必须允许空标签，否则这类真实链接会被漏检。
     text = re.sub(r"```.*?```", "", text, flags=re.S)
     text = re.sub(r"`[^`\n]+`", "", text)
     return text
@@ -161,7 +163,7 @@ def strip_code(text: str) -> str:
 
 def check_links() -> list[str]:
     errors = []
-    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
     for rel in discover_link_targets():
         path = ROOT / rel
         if not path.exists():

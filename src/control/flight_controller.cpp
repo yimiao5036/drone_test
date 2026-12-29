@@ -19,6 +19,7 @@
  */
 #include "control/flight_controller.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -189,6 +190,11 @@ public:
         if (!running_.compare_exchange_strong(expected, true)) {
             return true;  // 幂等：已启动直接成功
         }
+        // 新线程首拍重新按标称 period 保守起步，不继承上次停止前的 tick 基准
+        // （重启时 now_ms 可能已过去很久，按实测会直接落到上限）。
+        tick_clock_initialized_ = false;
+        last_tick_ms_ = 0;
+        tick_dt_s_ = 0.0;
         worker_ = std::thread([this] { Run(); });
         SPDLOG_INFO("飞行控制器启动: period={}ms intent_timeout={}ms coast_timeout={}ms "
                     "bootstrap_timeout={}ms feedforward={} speed_cap={:.2f} "
@@ -275,6 +281,29 @@ public:
 private:
     /// 意图订阅队列容量：周期消费，4 条足够吸收突发，溢出丢旧保新。
     static constexpr std::size_t kIntentQueueCapacity = 4;
+    /// 实测 tick 间隔上限（秒）：异常停摆时防止 slew/位置引导一次推进过大；
+    /// 正常调度下 33ms 周期远低于该上限。
+    static constexpr double kMaxMeasuredDtS = 0.2;
+
+    /// 实测/保守 tick 间隔（秒）：首拍取标称 period（now=0 时 0），时钟回退或
+    /// 同拍为 0（冻结输出），正常间隔按 now_ms 实测并钳制到 kMaxMeasuredDtS。
+    double UpdateMeasuredTickDtSeconds(uint64_t now_ms) {
+        const double nominal_s =
+            static_cast<double>(config_.period.count()) / 1000.0;
+        if (!tick_clock_initialized_) {
+            tick_clock_initialized_ = true;
+            last_tick_ms_ = now_ms;
+            return now_ms == 0 ? 0.0 : std::min(nominal_s, kMaxMeasuredDtS);
+        }
+        if (now_ms <= last_tick_ms_) {
+            last_tick_ms_ = now_ms;
+            return 0.0;  // 时钟回退/同拍：冻结输出，下一拍按回退后基准恢复
+        }
+        const double measured_s =
+            static_cast<double>(now_ms - last_tick_ms_) / 1000.0;
+        last_tick_ms_ = now_ms;
+        return std::min(measured_s, kMaxMeasuredDtS);
+    }
 
     /// 固定周期线程：每 period 执行一次 Tick()。
     void Run() {
@@ -292,6 +321,9 @@ private:
     }
 
     void Tick(uint64_t now_ms) {
+        // 本拍 slew/位置引导的 dt 取实测 tick 间隔：首拍按标称 period 保守起步，
+        // 时钟回退或同拍为 0（冻结输出），异常停摆钳制到 kMaxMeasuredDtS。
+        tick_dt_s_ = UpdateMeasuredTickDtSeconds(now_ms);
         // 1) 排干意图队列，只留最新（入口门禁在排干时执行，拒绝即计数；
         //    最新通过门禁的意图同步刷新"状态机显式请求"锁存）
         DrainIntents(now_ms);
@@ -694,10 +726,7 @@ private:
             vy_slew_ = SlewRateLimiter(config_.max_accel_mps2, last_output_.y);
             vz_slew_ = SlewRateLimiter(config_.max_accel_mps2, last_output_.z);
         }
-        double dt_s = static_cast<double>(config_.period.count()) / 1000.0;
-        if (now_ms <= last_output_ms_) {
-            dt_s = 0.0;  // 时钟回退：冻结输出，保持上一值
-        }
+        const double dt_s = tick_dt_s_;
         common::Px4Setpoint setpoint;
         setpoint.type = common::SetpointType::kVelocity;
         setpoint.x = static_cast<float>(vx_slew_.Limit(0.0, dt_s));
@@ -975,12 +1004,9 @@ private:
             vz_slew_ = SlewRateLimiter(config_.max_accel_mps2,
                                        from_velocity ? last_output_.z : 0.0);
         }
-        // ③ slew 加速度限幅：dt<=0（时钟回退/首拍）时 SlewRateLimiter 冻结
-        //    输出——既有语义，勿改。
-        double dt_s = static_cast<double>(config_.period.count()) / 1000.0;
-        if (now_ms <= last_output_ms_) {
-            dt_s = 0.0;  // 时钟回退：冻结输出，保持上一值
-        }
+        // ③ slew 加速度限幅：使用本拍实测 tick 间隔；时钟回退/同拍 dt=0
+        //    时 SlewRateLimiter 冻结输出，保持上一值。
+        const double dt_s = tick_dt_s_;
         common::Px4Setpoint setpoint;
         setpoint.type = common::SetpointType::kVelocity;
         setpoint.x = static_cast<float>(vx_slew_.Limit(vx, dt_s));
@@ -1272,8 +1298,7 @@ private:
         if (std::isfinite(intent.max_speed_mps) && intent.max_speed_mps > 0.f) {
             const double cap =
                 IntentSpeedCap(intent, config_.position_guide_speed_mps);
-            const double dt_s =
-                static_cast<double>(config_.period.count()) / 1000.0;
+            const double dt_s = tick_dt_s_;
             const uint32_t guide_reason = intent.reason_code & 0xFFU;
             const bool ff_active =
                 config_.enable_position_velocity_feedforward &&
@@ -1652,7 +1677,10 @@ private:
     uint8_t last_source_ = 0;  ///< 上一拍意图控制来源（无扰衔接判定）
     common::ControlIntentType last_type_ = common::ControlIntentType::kNone;
     common::Px4Setpoint last_output_{};   ///< 上一拍实际输出（衔接斜坡起点）
-    uint64_t last_output_ms_ = 0;         ///< 上一拍输出时刻（时钟回退检测）
+    uint64_t last_output_ms_ = 0;         ///< 上一拍输出时刻（诊断/时间一致性）
+    bool tick_clock_initialized_ = false; ///< 首拍标称 dt 只使用一次
+    uint64_t last_tick_ms_ = 0;           ///< 上一拍 Tick 时刻（实测 dt 基准）
+    double tick_dt_s_ = 0.0;              ///< 本拍实测/保守 dt（秒）
 };
 
 FlightController::FlightController(const config::FlightControllerConfig& config)

@@ -547,6 +547,38 @@ TEST_F(FlightControllerPipelineTest, ClockRegressionFreezesOutput) {
     EXPECT_GT(out4->x, out3->x);
 }
 
+TEST_F(FlightControllerPipelineTest, SlewUsesMeasuredTickIntervalAndCapsStall) {
+    auto intent = MakeVelocityIntent(2.0, 0.0, 0.0);
+    intent.control_source = 1;
+    PublishIntent(intent);
+
+    // 首拍：保守使用标称 period（20ms）；随后按实际 Tick 间隔推进 slew。
+    controller_.TestTick(now_ms_);
+    auto out0 = TakeOutput();
+    ASSERT_TRUE(out0.has_value());
+
+    controller_.TestTick(now_ms_ + 33);
+    auto out1 = TakeOutput();
+    ASSERT_TRUE(out1.has_value());
+    EXPECT_NEAR(out1->x - out0->x, 2.0 * 0.033, 1e-5);
+
+    controller_.TestTick(now_ms_ + 33 + 50);
+    auto out2 = TakeOutput();
+    ASSERT_TRUE(out2.has_value());
+    EXPECT_NEAR(out2->x - out1->x, 2.0 * 0.050, 1e-5);
+
+    controller_.TestTick(now_ms_ + 33 + 50 + 100);
+    auto out3 = TakeOutput();
+    ASSERT_TRUE(out3.has_value());
+    EXPECT_NEAR(out3->x - out2->x, 2.0 * 0.100, 1e-5);
+
+    // 异常停摆（500ms 间隔）只按上限 0.2s 推进，防止单拍大跳。
+    controller_.TestTick(now_ms_ + 33 + 50 + 100 + 500);
+    auto out4 = TakeOutput();
+    ASSERT_TRUE(out4.has_value());
+    EXPECT_NEAR(out4->x - out3->x, 2.0 * 0.2, 1e-5);
+}
+
 TEST_F(FlightControllerPipelineTest, UnknownControlSourceTreatedAsSafe) {
     // Review Focus #3：未定义 control_source（如 99）→ 按安全降级处理 +
     // 节流 WARN，不崩溃不直通；仅刹停类意图生效

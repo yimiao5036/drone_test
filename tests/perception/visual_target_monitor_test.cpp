@@ -11,11 +11,13 @@
  *   raw_match_valid=false、不推进 frame_sequence/last_seen_ms），超过 max_lost_frames 进入 LOST
  * - 抗抢占：锁定主目标后不被远处更高置信度干扰框抢占
  * - 观测超时：有观测后流中断判定 LOST
- * - 摘要静默抑制与即时发布 / 36 列遥测 CSV 对齐
+ * - 摘要静默抑制与即时发布 / 43 列遥测 CSV 对齐
+ * - 时间戳语义：每帧覆盖 capture/e2e（缺失即 0）、观测超时清 0
  */
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -683,6 +685,71 @@ TEST_F(VisualTargetMonitorTest, OruPreservesTrackIdAfterTimeoutLostWithinMaxAge)
     EXPECT_EQ(monitor_->LastStatus().state, common::VisualTargetState::kLocked);
     EXPECT_EQ(monitor_->LastStatus().track_id, original_id);
     EXPECT_FALSE(monitor_->LastStatus().is_predicted);
+}
+
+TEST_F(VisualTargetMonitorTest, TimestampFieldsDoNotReusePreviousFrameValues) {
+    ASSERT_TRUE(monitor_->Start());
+
+    auto with_ts = MakeObservation(1, true, 640.f, 360.f, 0.9f);
+    with_ts.header.source_time_ms = 12345;
+    with_ts.e2e_latency_ms = 42.0f;
+    Publish(with_ts);
+    ASSERT_TRUE(WaitFor([this] {
+        const auto status = monitor_->LastStatus();
+        return status.frame_sequence == 1u &&
+               status.capture_time_ms == 12345u &&
+               status.e2e_latency_ms == 42.0f;
+    }));
+
+    // 下一帧没有采集时间戳、延迟为负：必须归 0，不能沿用上一帧的 12345/42。
+    auto no_ts = MakeObservation(2, true, 642.f, 360.f, 0.9f);
+    no_ts.header.source_time_ms = 0;
+    no_ts.e2e_latency_ms = -1.0f;
+    Publish(no_ts);
+    ASSERT_TRUE(WaitFor([this] {
+        const auto status = monitor_->LastStatus();
+        return status.frame_sequence == 2u && status.capture_time_ms == 0u &&
+               status.e2e_latency_ms == 0.0f;
+    }));
+
+    // 延迟为 NaN 同样按非法处理为 0。
+    auto nan_delay = MakeObservation(3, true, 644.f, 360.f, 0.9f);
+    nan_delay.header.source_time_ms = 0;
+    nan_delay.e2e_latency_ms = std::numeric_limits<float>::quiet_NaN();
+    Publish(nan_delay);
+    ASSERT_TRUE(WaitFor([this] {
+        const auto status = monitor_->LastStatus();
+        return status.frame_sequence == 3u && status.capture_time_ms == 0u &&
+               status.e2e_latency_ms == 0.0f;
+    }));
+}
+
+TEST(VisualTargetMonitorTimeoutTimestampTest,
+     ObservationTimeoutClearsCaptureAndLatencyFields) {
+    VisualTargetMonitorConfig config = MakeConfig();
+    config.publish_interval = std::chrono::milliseconds(5);
+    config.observation_timeout = std::chrono::milliseconds(250);
+    VisualTargetMonitor monitor(config);
+    common::Topic<common::VisualTargetObservation> topic;
+    monitor.SetInput(topic);
+    ASSERT_TRUE(monitor.Start());
+
+    auto obs = MakeObservation(1, true, 640.f, 360.f, 0.9f);
+    obs.header.source_time_ms = 12345;
+    obs.e2e_latency_ms = 42.0f;
+    (void)topic.Publish(
+        std::make_shared<const common::VisualTargetObservation>(obs));
+    ASSERT_TRUE(WaitFor([&monitor] {
+        return monitor.LastStatus().capture_time_ms == 12345u &&
+               monitor.LastStatus().e2e_latency_ms == 42.0f;
+    }));
+
+    ASSERT_TRUE(WaitFor([&monitor] {
+        const auto status = monitor.LastStatus();
+        return status.state == common::VisualTargetState::kLost &&
+               status.capture_time_ms == 0u && status.e2e_latency_ms == 0.0f;
+    }));
+    monitor.Stop();
 }
 
 }  // namespace

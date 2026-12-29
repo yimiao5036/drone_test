@@ -677,6 +677,17 @@ private:
         auto next_heartbeat = std::chrono::steady_clock::now();
         auto next_state_publish = next_heartbeat;
         auto next_setpoint_send = next_heartbeat;
+        // 固定相位推进：发送时刻由上一截止时刻累加周期决定，而不是“本次
+        // 发送完成时刻 + 周期”。后者会把循环/阻塞读取的抖动永久累积进
+        // 周期，33ms 目标常退化为 40ms（25Hz）。若已经落后超过一个周期，
+        // 则从当前时刻重新起算，不连发补偿帧。
+        const auto advance_deadline = [](auto& deadline, const auto period,
+                                         const auto now) {
+            deadline += period;
+            if (deadline <= now) {
+                deadline = now + period;
+            }
+        };
         last_setpoint_stat_ms_ = MonotonicMs();
         std::array<uint8_t, 512> read_buffer{};
 
@@ -741,18 +752,21 @@ private:
 
             if (now >= next_setpoint_send) {
                 SendSetpointIfDue(now_ms);
-                next_setpoint_send = now + config_.setpoint_send_interval;
+                advance_deadline(next_setpoint_send,
+                                 config_.setpoint_send_interval, now);
             }
             if (now_ms - last_setpoint_stat_ms_ >= kSetpointStatPeriodMs) {
                 ReportSetpointRate(now_ms);
             }
             if (now >= next_heartbeat) {
                 SendHeartbeat();
-                next_heartbeat = now + config_.heartbeat_send_interval;
+                advance_deadline(next_heartbeat,
+                                 config_.heartbeat_send_interval, now);
             }
             if (now >= next_state_publish) {
                 PublishState(now_ms);
-                next_state_publish = now + config_.state_publish_interval;
+                advance_deadline(next_state_publish,
+                                 config_.state_publish_interval, now);
             }
         }
 

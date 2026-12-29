@@ -1,5 +1,5 @@
 {
-    "_comment": "正式主程序配置（2026-12-07 瘦身）：仅显式列出外场装机、安全开关与核心调参项；其余协议流表、队列容量、防抖/容差与算法定型默认值收口在 C++ 结构体与 config.cpp（仍支持在此文件按需覆写）。",
+    "_comment": "正式主程序生产配置唯一入口：外场装机、安全开关、核心调参、所有链路节拍与 PX4 遥测流表均在此显式维护；修改这些生产值只需改本文件并重启。C++ 结构体默认值仅作为单测/配置缺省兜底，不是生产配置来源。",
     "log": {
         "dir": "logs/",
         "level": "info",
@@ -17,14 +17,31 @@
         "enable_visual_position_fusion": true
     },
     "px4": {
-        "_comment": "PX4 1.17.0 协议流表、1/191→1/1 身份、串口 8N1 与 SITL UDP 端口走 config.cpp 默认值；为配合 30Hz 外环，setpoint 发送与 FlightState 发布在 present 配置中显式对齐 33ms（C++ 回退默认仍 40ms/100ms）。",
+        "_comment": "2026-12-30：ATTITUDE/LOCAL_POSITION_NED 提升到 50Hz（20ms），SYS_STATUS/EXTENDED_SYS_STATE 5Hz，ALTITUDE/GLOBAL_POSITION_INT/RC_CHANNELS 10Hz，DISTANCE_SENSOR 20Hz，HOME_POSITION 1Hz 周期自愈，FlightState 快照 20ms；外环 30Hz 每拍都能拿到比上一拍更新的飞控状态。setpoint 固定相位 30Hz（33ms），setpoint_send_interval_ms 省略时跟随 visual_tracking.control.frequency_hz 派生，只有试验独立覆写时才显式填写。串口读取超时降到 5ms，避免阻塞读取把 33ms 发送网格量化为 40ms。按 PX4 v1.17 语义，HEARTBEAT(0) 固定 1Hz 且不可用 SET_MESSAGE_INTERVAL 设置，禁止加入本表；本表只列请求流，单位微秒。one_shot 为版本/Home/原点单次请求（Home 同时有 1Hz 周期流）。请求流总带宽约 8.4kB/s，921600 8N1 理论 92.2kB/s，裕量充足；实际能否达到请求频率仍需实机 mavlink status streams 核对（PX4 未请求的默认流可能占用带宽并触发 rate_mult）。",
         "transport": "serial",
-        "setpoint_send_interval_ms": 33,
-        "state_publish_interval_ms": 33,
+        "state_publish_interval_ms": 20,
         "serial": {
             "device": "/dev/ttyS1",
-            "baud_rate": 921600
-        }
+            "baud_rate": 921600,
+            "read_timeout_ms": 5
+        },
+        "one_shot_message_requests": [148, 242, 49],
+        "message_interval_requests": [
+            { "message_id": 1, "interval_us": 200000 },
+            { "message_id": 24, "interval_us": 100000 },
+            { "message_id": 30, "interval_us": 20000 },
+            { "message_id": 32, "interval_us": 20000 },
+            { "message_id": 33, "interval_us": 100000 },
+            { "message_id": 65, "interval_us": 100000 },
+            { "message_id": 147, "interval_us": 1000000 },
+            { "message_id": 245, "interval_us": 200000 },
+            { "message_id": 49, "interval_us": 1000000 },
+            { "message_id": 141, "interval_us": 100000 },
+            { "message_id": 230, "interval_us": 200000 },
+            { "message_id": 241, "interval_us": 1000000 },
+            { "message_id": 132, "interval_us": 50000 },
+            { "message_id": 242, "interval_us": 1000000 }
+        ]
     },
     "ground_station": {
         "_comment": "多机换机只需改下方身份字段与串口；地面站 255/190、TIMESYNC、target_input 与遥测回传周期均走生产默认值。",
@@ -84,7 +101,7 @@
         "fallback_max_iqr_px": 2.0
     },
     "target_estimator": {
-        "publish_interval_ms": 33,
+        "_comment": "publish_interval_ms 省略时由 visual_tracking.control.frequency_hz 派生（30Hz→33ms），与 S7 外环同拍；只有试验独立覆写时才显式填写。",
         "visual": {
             "max_innovation_m": 6.0,
             "innovation_max_age_ms": 300,
@@ -95,8 +112,7 @@
         }
     },
     "controller": {
-        "_comment": "period_ms=33 使飞行控制器真实按 30Hz 消费 S7 意图（C++ 回退默认 50ms）。max_feedforward_mps 与 position_guide_speed_mps 省略时自动继承 max_speed_mps（单一真源）。",
-        "period_ms": 33,
+        "_comment": "period_ms 省略时由 visual_tracking.control.frequency_hz 派生（30Hz→33ms），飞行控制器据此消费 S7 意图；max_feedforward_mps 与 position_guide_speed_mps 省略时自动继承 max_speed_mps（单一真源）。",
         "max_speed_mps": 10.0,
         "max_accel_mps2": 3.0,
         "enable_position_velocity_feedforward": true,
