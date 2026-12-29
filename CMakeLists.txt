@@ -505,6 +505,7 @@ if(BUILD_TESTING)
                 frame_transform_test
                 tracking_config_test
                 tracking_control_law_test
+                tracking_instability_sim_test
                 approach_speed_law_test
                 return_speed_law_test
                 visual_control_law_test

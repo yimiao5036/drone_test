@@ -21,9 +21,10 @@ namespace drone::control {
 PidController::PidController(const PidParams& params) : params_(params) {}
 
 double PidController::Update(double error, double dt_s) {
-    if (dt_s <= 0.0) {
-        // 异常节拍保护：保持上次输出；本拍没有真正计算，分解标记为无效，
-        // 避免整定 CSV 把"沿用上一拍"误读成"本拍三项算出来就是这样"。
+    if (!std::isfinite(dt_s) || dt_s <= 0.0 || !std::isfinite(error)) {
+        // 异常节拍/输入保护：保持上次输出；本拍没有真正计算，分解标记为无效，
+        // 避免整定 CSV 把"沿用上一拍"误读成"本拍三项算出来就是这样"，
+        // 也避免 NaN/Inf 污染积分、微分历史和输出。
         last_terms_.valid = false;
         return last_output_;
     }
@@ -108,6 +109,9 @@ double PidController::Update(double error, double dt_s) {
 
 void PidController::ResetIntegral() {
     integral_ = 0.0;  // §6.4：Coast 清积分，防积分饱和
+    // 诊断快照同步失效：避免调用方在 ResetIntegral 之后仍读到复位前的
+    // i_term/integral/valid=true，把旧闭环数据误当成复位后的状态。
+    last_terms_ = PidTerms{};
 }
 
 void PidController::Reset() {

@@ -9,6 +9,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
+
 #include "control/pid_controller.h"
 
 namespace {
@@ -103,12 +106,41 @@ TEST(PidControllerTest, ZeroOrNegativeDtHoldsLastOutput) {
     EXPECT_DOUBLE_EQ(pid.Update(99.0, -1.0), 2.0);
 }
 
+TEST(PidControllerTest, NonFiniteDtOrErrorHoldsLastOutputWithoutStatePollution) {
+    PidController pid(MakeParams(1.0, 1.0, 1.0, 10.0, 0.0));
+    ASSERT_DOUBLE_EQ(pid.Update(2.0, 0.5), 3.0);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_DOUBLE_EQ(pid.Update(99.0, nan), 3.0);
+    EXPECT_DOUBLE_EQ(pid.Update(99.0, inf), 3.0);
+    EXPECT_DOUBLE_EQ(pid.Update(nan, 0.5), 3.0);
+    EXPECT_DOUBLE_EQ(pid.Update(inf, 0.5), 3.0);
+    EXPECT_FALSE(pid.LastTerms().valid);
+    // 输入恢复有限后：积分/微分历史未被 NaN 污染（积分仍为 1.0，prev_error=2.0）。
+    const double out = pid.Update(2.0, 0.5);
+    EXPECT_TRUE(std::isfinite(out));
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 2.0);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().d_term, 0.0);
+}
+
 TEST(PidControllerTest, ResetIntegralClearsOnlyIntegral) {
     PidController pid(MakeParams(0.0, 1.0, 1.0, 0.0, 0.0));
     pid.Update(2.0, 1.0);  // 积分 = 2
     pid.ResetIntegral();
     // 积分清零、微分历史保留：输出应为 kd×(0−2)/1 = −2
     EXPECT_DOUBLE_EQ(pid.Update(0.0, 1.0), -2.0);
+}
+
+TEST(PidControllerTest, ResetIntegralInvalidatesStaleTerms) {
+    PidController pid(MakeParams(0.0, 1.0, 0.0, 10.0, 0.0));
+    pid.Update(2.0, 1.0);
+    ASSERT_TRUE(pid.LastTerms().valid);
+    ASSERT_DOUBLE_EQ(pid.LastTerms().integral, 2.0);
+    pid.ResetIntegral();
+    EXPECT_FALSE(pid.LastTerms().valid);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 0.0);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().i_term, 0.0);
+    EXPECT_DOUBLE_EQ(pid.Update(0.0, 1.0), 0.0);
 }
 
 TEST(PidControllerTest, ResetClearsEverything) {

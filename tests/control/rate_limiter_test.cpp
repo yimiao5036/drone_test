@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "control/rate_limiter.h"
 
 namespace {
@@ -50,6 +52,19 @@ TEST(SlewRateLimiterTest, ZeroOrNegativeDtHolds) {
     lim.Limit(10.0, 1.0);  // 输出 2.0
     EXPECT_DOUBLE_EQ(lim.Limit(10.0, 0.0), 2.0);
     EXPECT_DOUBLE_EQ(lim.Limit(10.0, -1.0), 2.0);
+}
+
+TEST(SlewRateLimiterTest, NonFiniteDtOrTargetHoldsWithoutPoisoningState) {
+    SlewRateLimiter lim(2.0);
+    ASSERT_DOUBLE_EQ(lim.Limit(10.0, 1.0), 2.0);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_DOUBLE_EQ(lim.Limit(10.0, nan), 2.0);
+    EXPECT_DOUBLE_EQ(lim.Limit(10.0, inf), 2.0);
+    EXPECT_DOUBLE_EQ(lim.Limit(nan, 1.0), 2.0);
+    EXPECT_DOUBLE_EQ(lim.Limit(inf, 1.0), 2.0);
+    EXPECT_DOUBLE_EQ(lim.LastOutput(), 2.0);
+    EXPECT_DOUBLE_EQ(lim.Limit(10.0, 1.0), 4.0);
 }
 
 TEST(SlewRateLimiterTest, ZeroRateLimitFreezesOutput) {

@@ -1,0 +1,413 @@
+// =============================================================================
+// tracking_instability_sim_test.cpp —— 视觉追踪控制律不稳定注入闭环仿真
+//
+// 目标：在确定性运动学闭环中同时注入 YOLO 与双目测距不稳定，验证
+// TrackingControlLaw 的硬限幅、加速度限幅、超龄降级、判丢刹车与恢复行为：
+//   - YOLO：像素中心抖动、单帧误关联大跳变、短时预测 Coast、推理挂起超龄、
+//     短时判丢；
+//   - 双目：测距噪声、周期/突发失效、单帧 6m 远距野值与 0.5m 近距野值。
+//
+// 本测试不接触硬件/PX4，只驱动真实 TrackingControlLaw + 简化一阶响应运动学，
+// 用确定性伪随机/时间表生成故障，因而可重复、可快速回归。
+// =============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+
+#include <gtest/gtest.h>
+#include <spdlog/spdlog.h>
+
+#include "control/tracking_control_law.h"
+#include "control/tracking_config.h"
+#include "control/tracking_types.h"
+
+namespace drone::control {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kDegToRad = kPi / 180.0;
+
+struct ScopedLogMute {
+    spdlog::level::level_enum prev = spdlog::get_level();
+    ScopedLogMute() { spdlog::set_level(spdlog::level::off); }
+    ~ScopedLogMute() { spdlog::set_level(prev); }
+};
+
+/// 与当前 config/config.json 生产 visual_tracking 参数对齐；
+/// heading/vertical 积分可单独覆盖以便后续整定对照。
+TrackingConfig ProductionTrackingConfig(double heading_integral_gain,
+                                        double vertical_integral_gain) {
+    TrackingConfig cfg;
+    cfg.control.frequency_hz = 10.0;
+    cfg.control.visual_stale_ms = 200;
+    cfg.control.distance_stale_ms = 500;
+    cfg.control.attitude_stale_ms = 300;
+    cfg.camera.image_width = 1280;
+    cfg.camera.image_height = 720;
+    cfg.camera.fx_px = 1006.59;
+    cfg.camera.fy_px = 1006.07;
+    cfg.camera.cx_px = 674.76;
+    cfg.camera.cy_px = 526.70;
+    cfg.heading.mode = HeadingMode::kRate;
+    cfg.heading.gain = 0.9;
+    cfg.heading.integral_gain = heading_integral_gain;
+    cfg.heading.integral_limit = 120.0;
+    cfg.heading.integral_separation_deg = 3.0;
+    cfg.heading.yaw_rate_limit_dps = 30.0;
+    cfg.heading.yaw_slew_limit_dps2 = 60.0;
+    cfg.vertical.vz_gain_mps_per_deg = 0.1;
+    cfg.vertical.integral_gain = vertical_integral_gain;
+    cfg.vertical.integral_limit = 40.0;
+    cfg.vertical.integral_separation_deg = 3.0;
+    cfg.vertical.vz_limit_mps = 2.0;
+    cfg.distance.d_exp_m = 2.0;
+    cfg.distance.kp = 1.8;
+    cfg.distance.ki = 0.25;
+    cfg.distance.kd = 0.1;
+    cfg.distance.integral_limit = 6.0;
+    cfg.distance.derivative_filter_coef = 0.6;
+    cfg.distance.integral_separation_m = 1.0;
+    cfg.distance.approach_velocity_limit_mps = 10.0;
+    cfg.distance.retreat_velocity_limit_mps = 1.0;
+    cfg.distance.no_distance_action = NoDistanceAction::kHold;
+    cfg.accel_limit.ax_mps2 = 3.0;
+    cfg.accel_limit.az_mps2 = 1.5;
+    return cfg;
+}
+
+struct SimMetrics {
+    int ticks = 0;
+    int degraded_ticks = 0;
+    int brake_ticks = 0;
+    int coast_ticks = 0;
+    int nonfinite_ticks = 0;
+    double max_yaw_rate_dps = 0.0;
+    double max_yaw_rate_step_dps = 0.0;
+    double max_abs_vz_mps = 0.0;
+    double max_vz_step_mps = 0.0;
+    double max_vz_step_t_s = 0.0;
+    double max_horiz_speed_mps = 0.0;
+    double max_horiz_step_mps = 0.0;
+    double max_horiz_step_t_s = 0.0;
+    double tail_range_abs_mean_m = 0.0;
+    double tail_beta_abs_mean_deg = 0.0;
+    double tail_alpha_abs_mean_deg = 0.0;
+};
+
+/// 简化运动学闭环：
+/// - 目标在 N/E/D 三维做平滑周期机动，起点 (2.7,-,0.0)m，期望距离 2m；
+/// - 本机只执行控制律输出的 NED 速度（一阶滞后 0.15s）与偏航角速度（0.12s）；
+/// - 相机零 roll/pitch，像素由相对几何投影生成。
+/// inject=false 为无故障基线；inject=true 注入 YOLO/双目不稳定。
+SimMetrics RunTrackingSimulation(bool inject, double heading_integral_gain,
+                                 double vertical_integral_gain) {
+    TrackingControlLaw law(ProductionTrackingConfig(
+        heading_integral_gain, vertical_integral_gain));
+    SimMetrics m;
+
+    double self_n = 0.0;
+    double self_e = 0.0;
+    double self_d = 0.0;
+    double self_vn = 0.0;
+    double self_ve = 0.0;
+    double self_vd = 0.0;
+    double yaw_rad = 0.0;
+    double yaw_rate_dps = 0.0;
+
+    double last_meas_px = 0.0;
+    double last_meas_py = 0.0;
+    std::int64_t last_meas_track_ms = 0;
+    std::int64_t last_obs_ms = 0;
+    std::uint32_t rng = 0x12345678u;
+    auto uniform = [&rng]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<double>((rng >> 8u) & 0xFFFFu) / 32767.5) - 1.0;
+    };
+
+    const double dt_s = 0.1;
+    const int kTicks = 220;  // 22s
+    double prev_vz = 0.0;
+    double prev_horiz = 0.0;
+    double prev_yaw_rate = 0.0;
+    ControlMode prev_mode = ControlMode::kDegradedHold;
+    bool prev_stereo_ok = false;
+    double tail_range_sum = 0.0;
+    double tail_beta_sum = 0.0;
+    double tail_alpha_sum = 0.0;
+    int tail_count = 0;
+
+    auto in = [](double t, double lo, double hi) {
+        return t >= lo && t < hi;
+    };
+
+    for (int k = 0; k < kTicks; ++k) {
+        const double t = static_cast<double>(k) * dt_s;
+        const std::int64_t now_ms = 10000 + static_cast<std::int64_t>(t * 1000.0);
+        // 目标三维复合机动：横向摆幅 ±0.8m、前向 ±0.25m、高度 ±0.25m。
+        const double target_n = 2.7 + 0.25 * std::sin(0.5 * t);
+        const double target_e = 0.8 * std::sin(0.65 * t);
+        const double target_d = 0.25 * std::sin(0.9 * t);
+
+        const double rn = target_n - self_n;
+        const double re = target_e - self_e;
+        const double rd = target_d - self_d;
+        const double cy = std::cos(yaw_rad);
+        const double sy = std::sin(yaw_rad);
+        const double forward = rn * cy + re * sy;
+        const double right = -rn * sy + re * cy;
+        const double forward_safe = std::max(0.3, forward);
+        const double true_u =
+            ProductionTrackingConfig(0.0, 0.0).camera.cx_px +
+            ProductionTrackingConfig(0.0, 0.0).camera.fx_px * right / forward_safe;
+        const double true_v =
+            ProductionTrackingConfig(0.0, 0.0).camera.cy_px +
+            ProductionTrackingConfig(0.0, 0.0).camera.fy_px * rd / forward_safe;
+
+        bool yolo_lost = false;
+        bool yolo_coast = false;
+        bool yolo_hang = false;
+        bool yolo_misassoc = false;
+        bool stereo_ok = true;
+        bool stereo_outlier = false;
+        double stereo_distance = forward_safe;
+
+        if (inject) {
+            // 像素抖动 ±2px。
+            double u_noisy = true_u + 2.0 * uniform();
+            double v_noisy = true_v + 2.0 * uniform();
+            // YOLO 短时预测 Coast、推理挂起超龄、短时判丢。
+            yolo_coast = in(t, 4.0, 4.3) || in(t, 9.0, 9.2);
+            yolo_hang = in(t, 13.0, 13.35);
+            yolo_lost = in(t, 17.0, 17.12);
+            yolo_misassoc = std::fabs(t - 5.0) < 1e-6 ||
+                            std::fabs(t - 11.0) < 1e-6;
+            if (yolo_misassoc) {
+                // 单帧误关联：像素中心大幅跳变，下一帧恢复正常。
+                u_noisy += 55.0;
+                v_noisy -= 35.0;
+            }
+            if (!yolo_coast && !yolo_hang && !yolo_lost) {
+                last_meas_px = u_noisy;
+                last_meas_py = v_noisy;
+            }
+            // 双目：周期单帧失效 + 两段突发失效 + 单帧远/近野值。
+            if ((k % 13) == 7 || in(t, 6.0, 6.35) || in(t, 14.0, 14.25)) {
+                stereo_ok = false;
+            }
+            if (std::fabs(t - 7.0) < 1e-6) {
+                stereo_distance = 6.0;
+                stereo_outlier = true;
+            }
+            if (std::fabs(t - 15.0) < 1e-6) {
+                stereo_distance = 0.5;
+                stereo_outlier = true;
+            }
+            if (stereo_ok && !stereo_outlier) {
+                stereo_distance += 0.04 * uniform();
+            }
+        } else {
+            last_meas_px = true_u;
+            last_meas_py = true_v;
+        }
+
+        ControlSnapshot snap;
+        snap.attitude_present = true;
+        snap.attitude_time_ms = now_ms;
+        snap.roll_rad = 0.0;
+        snap.pitch_rad = 0.0;
+        snap.yaw_rad = yaw_rad;
+        snap.yaw_rate_radps = yaw_rate_dps * kDegToRad;
+
+        if (yolo_lost) {
+            last_obs_ms = now_ms;
+            snap.track.tracked = false;
+            snap.track_time_ms = now_ms;
+            snap.observation_time_ms = now_ms;
+        } else if (yolo_coast || yolo_hang) {
+            snap.track.tracked = true;
+            snap.track.is_predicted = true;
+            snap.track.center_x = last_meas_px;
+            snap.track.center_y = last_meas_py;
+            if (yolo_hang) {
+                // 推理线程挂起：不再刷新 observation，超过 200ms 视觉超龄。
+                snap.observation_time_ms = last_obs_ms;
+            } else {
+                last_obs_ms = now_ms;
+                snap.observation_time_ms = now_ms;
+            }
+            snap.track_time_ms = last_meas_track_ms;
+        } else {
+            last_obs_ms = now_ms;
+            last_meas_track_ms = now_ms;
+            snap.track.tracked = true;
+            snap.track.is_predicted = false;
+            snap.track.center_x = last_meas_px;
+            snap.track.center_y = last_meas_py;
+            snap.track_time_ms = now_ms;
+            snap.observation_time_ms = now_ms;
+        }
+        snap.distance_valid = stereo_ok;
+        snap.target_distance_m = stereo_ok ? stereo_distance : 0.0;
+        snap.distance_time_ms = now_ms;
+
+        const ControlOutput out = law.Update(snap, now_ms);
+        ++m.ticks;
+        if (!std::isfinite(out.vx_mps) || !std::isfinite(out.vy_mps) ||
+            !std::isfinite(out.vz_mps) || !std::isfinite(out.yaw_rate_dps)) {
+            ++m.nonfinite_ticks;
+            continue;
+        }
+        if (out.mode == ControlMode::kDegradedHold) {
+            ++m.degraded_ticks;
+        }
+        if (out.mode == ControlMode::kBrakeHover) {
+            ++m.brake_ticks;
+        }
+        if (out.coast_active) {
+            ++m.coast_ticks;
+        }
+        const double horiz = std::hypot(out.vx_mps, out.vy_mps);
+        m.max_yaw_rate_dps =
+            std::max(m.max_yaw_rate_dps, std::fabs(out.yaw_rate_dps));
+        m.max_abs_vz_mps = std::max(m.max_abs_vz_mps, std::fabs(out.vz_mps));
+        m.max_horiz_speed_mps = std::max(m.max_horiz_speed_mps, horiz);
+        // 变化率限幅只约束连续正常速度航向拍；安全降级/刹车的零输出跳变
+        // 属于主动停机，不纳入 slew 上界。
+        // 无距离 hold 会把速度安全归零（不受加速度限幅约束），因此 slew 断言
+        // 只覆盖连续“测距有效 + 正常速度航向”拍。
+        if (stereo_ok && prev_stereo_ok &&
+            out.mode == ControlMode::kVelocityHeading &&
+            prev_mode == ControlMode::kVelocityHeading) {
+            m.max_yaw_rate_step_dps =
+                std::max(m.max_yaw_rate_step_dps,
+                         std::fabs(out.yaw_rate_dps - prev_yaw_rate));
+            m.max_vz_step_mps =
+                std::max(m.max_vz_step_mps, std::fabs(out.vz_mps - prev_vz));
+            m.max_horiz_step_mps =
+                std::max(m.max_horiz_step_mps, std::fabs(horiz - prev_horiz));
+            if (std::fabs(out.vz_mps - prev_vz) >= m.max_vz_step_mps - 1e-12) {
+                m.max_vz_step_t_s = t;
+            }
+            if (std::fabs(horiz - prev_horiz) >= m.max_horiz_step_mps - 1e-12) {
+                m.max_horiz_step_t_s = t;
+            }
+        }
+        prev_vz = out.vz_mps;
+        prev_horiz = horiz;
+        prev_yaw_rate = out.yaw_rate_dps;
+        prev_mode = out.mode;
+        prev_stereo_ok = stereo_ok;
+
+        // 一阶滞后执行机构模型：无效/降级输出按零速度处理。
+        const double cmd_vn = out.valid ? out.vx_mps : 0.0;
+        const double cmd_ve = out.valid ? out.vy_mps : 0.0;
+        const double cmd_vd = out.valid ? out.vz_mps : 0.0;
+        const double cmd_yaw_rate = out.valid ? out.yaw_rate_dps : 0.0;
+        const double alpha_v = std::min(1.0, dt_s / 0.15);
+        const double alpha_yaw = std::min(1.0, dt_s / 0.12);
+        self_vn += (cmd_vn - self_vn) * alpha_v;
+        self_ve += (cmd_ve - self_ve) * alpha_v;
+        self_vd += (cmd_vd - self_vd) * alpha_v;
+        yaw_rate_dps += (cmd_yaw_rate - yaw_rate_dps) * alpha_yaw;
+        yaw_rad += yaw_rate_dps * kDegToRad * dt_s;
+        self_n += self_vn * dt_s;
+        self_e += self_ve * dt_s;
+        self_d += self_vd * dt_s;
+
+        // 末 2s（故障均已结束）统计稳态残差。
+        if (t >= 20.0) {
+            const double tail_range =
+                (target_n - self_n) * std::cos(yaw_rad) +
+                (target_e - self_e) * std::sin(yaw_rad);
+            tail_range_sum += std::fabs(tail_range - 2.0);
+            tail_beta_sum += std::fabs(out.beta_rel_deg);
+            tail_alpha_sum += std::fabs(out.alpha_deg);
+            ++tail_count;
+        }
+    }
+    if (tail_count > 0) {
+        m.tail_range_abs_mean_m = tail_range_sum / tail_count;
+        m.tail_beta_abs_mean_deg = tail_beta_sum / tail_count;
+        m.tail_alpha_abs_mean_deg = tail_alpha_sum / tail_count;
+    }
+    return m;
+}
+
+}  // namespace
+
+TEST(TrackingInstabilitySimTest,
+     YoloAndStereoInstabilityStayWithinLimitsAndRecover) {
+    ScopedLogMute mute;
+    const SimMetrics clean = RunTrackingSimulation(false, 0.0, 0.0);
+    const SimMetrics noisy = RunTrackingSimulation(true, 0.0, 0.0);
+    const SimMetrics pi_noisy = RunTrackingSimulation(true, 0.25, 0.05);
+
+    std::cout << "[sim] clean: tail_range_mae=" << clean.tail_range_abs_mean_m
+              << " tail_beta_mae=" << clean.tail_beta_abs_mean_deg
+              << " tail_alpha_mae=" << clean.tail_alpha_abs_mean_deg
+              << " max_horiz=" << clean.max_horiz_speed_mps
+              << " max_vz=" << clean.max_abs_vz_mps << "\n";
+    std::cout << "[sim] noisy: degraded=" << noisy.degraded_ticks
+              << " brake=" << noisy.brake_ticks
+              << " coast=" << noisy.coast_ticks
+              << " nonfinite=" << noisy.nonfinite_ticks
+              << " tail_range_mae=" << noisy.tail_range_abs_mean_m
+              << " tail_beta_mae=" << noisy.tail_beta_abs_mean_deg
+              << " tail_alpha_mae=" << noisy.tail_alpha_abs_mean_deg
+              << " max_yaw_rate=" << noisy.max_yaw_rate_dps
+              << " max_yaw_step=" << noisy.max_yaw_rate_step_dps
+              << " max_vz=" << noisy.max_abs_vz_mps
+              << " max_vz_step=" << noisy.max_vz_step_mps
+              << "@" << noisy.max_vz_step_t_s << "s"
+              << " max_horiz=" << noisy.max_horiz_speed_mps
+              << " max_horiz_step=" << noisy.max_horiz_step_mps
+              << "@" << noisy.max_horiz_step_t_s << "s\n";
+    std::cout << "[sim] pi_noisy: tail_range_mae="
+              << pi_noisy.tail_range_abs_mean_m
+              << " tail_beta_mae=" << pi_noisy.tail_beta_abs_mean_deg
+              << " tail_alpha_mae=" << pi_noisy.tail_alpha_abs_mean_deg
+              << " max_yaw_rate=" << pi_noisy.max_yaw_rate_dps
+              << " max_yaw_step=" << pi_noisy.max_yaw_rate_step_dps
+              << " max_vz=" << pi_noisy.max_abs_vz_mps
+              << " max_vz_step=" << pi_noisy.max_vz_step_mps
+              << " max_horiz=" << pi_noisy.max_horiz_speed_mps
+              << " max_horiz_step=" << pi_noisy.max_horiz_step_mps
+              << " nonfinite=" << pi_noisy.nonfinite_ticks << "\n";
+
+    // 故障确实被注入并触发各条安全路径。
+    EXPECT_GT(noisy.coast_ticks, 0);
+    EXPECT_GT(noisy.brake_ticks, 0);
+    EXPECT_GT(noisy.degraded_ticks, 0)
+        << "YOLO 推理挂起 0.35s 应触发视觉超龄降级";
+    EXPECT_EQ(noisy.nonfinite_ticks, 0);
+
+    // 所有硬限幅/变化率限幅在故障下仍成立（dt=0.1s）。
+    constexpr double kTol = 1e-6;
+    EXPECT_LE(noisy.max_yaw_rate_dps, 30.0 + kTol);
+    EXPECT_LE(noisy.max_yaw_rate_step_dps, 60.0 * 0.1 + kTol);
+    EXPECT_LE(noisy.max_abs_vz_mps, 2.0 + kTol);
+    EXPECT_LE(noisy.max_vz_step_mps, 1.5 * 0.1 + kTol);
+    EXPECT_LE(noisy.max_horiz_speed_mps, 10.0 + kTol);
+    EXPECT_LE(noisy.max_horiz_step_mps, 3.0 * 0.1 + kTol);
+
+    // 故障结束后 2s 内恢复稳定跟踪，不因积分/限幅器残留而失控。
+    EXPECT_LT(noisy.tail_range_abs_mean_m, 0.5)
+        << "故障结束后距离环应恢复稳态";
+    // 当前生产航向/垂直还是纯 P（integral_gain=0），对持续机动目标留有
+    // 稳态角误差是已知设计缺口（约 10°/2° 量级，见 docs/物理追踪思路.md）；
+    // 这里只验证不稳定注入后仍回到正常纯 P 跟踪带内，不把整定缺口误判成回归。
+    EXPECT_LT(noisy.tail_beta_abs_mean_deg, 15.0)
+        << "故障结束后航向应回到纯 P 跟踪误差带，不得持续发散";
+    EXPECT_LT(noisy.tail_alpha_abs_mean_deg, 5.0)
+        << "故障结束后俯仰应回到纯 P 跟踪误差带，不得持续发散";
+    // 试运行 PI 候选（heading 0.25 / vertical 0.05）：稳定性/限幅同样必须保持。
+    EXPECT_EQ(pi_noisy.nonfinite_ticks, 0);
+    EXPECT_LE(pi_noisy.max_yaw_rate_dps, 30.0 + kTol);
+    EXPECT_LE(pi_noisy.max_abs_vz_mps, 2.0 + kTol);
+    EXPECT_LT(pi_noisy.tail_range_abs_mean_m, 0.5);
+}
+
+}  // namespace drone::control

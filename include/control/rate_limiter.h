@@ -15,6 +15,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <cmath>
 
 namespace drone::control {
 
@@ -32,9 +33,11 @@ public:
         : rate_limit_(rate_limit), output_(initial) {}
 
     /// 朝 target 推进一个节拍：单步变化不超过 rate_limit·dt_s。
-    /// dt_s <= 0 或 rate_limit <= 0 时保持当前输出（异常节拍保护）。
+    /// dt_s 非有限/<=0、rate_limit<=0 或 target 非有限时保持当前输出（异常保护），
+    /// 不把 NaN/Inf 写入限幅器状态。
     double Limit(double target, double dt_s) {
-        if (dt_s <= 0.0 || rate_limit_ <= 0.0) {
+        if (!std::isfinite(dt_s) || dt_s <= 0.0 || rate_limit_ <= 0.0 ||
+            !std::isfinite(target)) {
             return output_;
         }
         const double max_step = rate_limit_ * dt_s;
