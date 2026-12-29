@@ -333,6 +333,50 @@ TEST(StereoRangerCoreTest, WholeRoiClusterFallbackOnlyAllowedForLargeBox) {
 }
 
 // ---------------------------------------------------------------------------
+// 大框整框回退的鲁棒聚合（2026-12-29）：中心主体点少、边缘背景点多时，
+// 中心加权中位数应选中主体深度，而不是被多数边缘背景点拉到背景深度。
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, WholeRoiFallbackUsesCenterWeightedMedian) {
+    const auto ref = MakeRefImage();
+    std::vector<int> disp_for_col(kSynthW, 8);
+    for (int x = 500; x < 750; ++x) {
+        disp_for_col[x] = 16;  // 画面中心区域：目标主体（仅 20 个点）
+    }
+    const auto aux = MakeAuxImage(disp_for_col);
+
+    std::vector<std::pair<float, float>> keypoints;
+    for (float x : {600.0f, 620.0f, 640.0f, 660.0f}) {
+        for (float y : {80.0f, 100.0f, 120.0f, 140.0f, 160.0f}) {
+            keypoints.emplace_back(x, y);
+        }
+    }
+    for (float x : {230.0f, 250.0f, 270.0f, 290.0f,
+                    1010.0f, 1030.0f, 1050.0f, 1070.0f}) {
+        for (float y : {40.0f, 60.0f, 180.0f, 200.0f}) {
+            keypoints.emplace_back(x, y);
+        }
+    }
+    ASSERT_EQ(keypoints.size(), 52u);
+
+    StereoRangerCore core(TestConfig(), IdentityMatrices());
+    core.SetKeypointsOverride(keypoints);
+    const auto res = core.Process(
+        ViewSynth(ref), ViewSynth(aux), {MakeBox(200, 20, 1100, 220)});
+    ASSERT_EQ(res.size(), 1u);
+    ASSERT_TRUE(res[0].available)
+        << "reject=" << static_cast<int>(res[0].reject_reason)
+        << " cluster=" << res[0].cluster_points;
+    EXPECT_TRUE(res[0].used_cluster_fallback);
+    EXPECT_FALSE(res[0].used_fallback);
+    // 近端簇只有 20 个主体点 < 30，必须走整框回退；
+    // 普通中位数会被 32 个远处边缘背景点拉到 d=8，中心加权后应回到 d=16。
+    EXPECT_NEAR(res[0].disparity_px, 16.0, 0.5);
+    EXPECT_NEAR(res[0].raw_z_m,
+                IdentityMatrices().fxb_m_px / 16.0, 0.01);
+    EXPECT_GE(res[0].cluster_points, 52);
+}
+
+// ---------------------------------------------------------------------------
 // Census 编码规格：内部列（常量展开）与边界列（通用裁剪）两条路径逐像素对拍
 // 规格实现——位序 win×win 行主序跳过中心、邻域 >= 中心、越界复制延拓
 // ---------------------------------------------------------------------------

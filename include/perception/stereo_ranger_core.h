@@ -70,9 +70,10 @@ struct StereoRangerConfig {
     int max_points_per_target = 80;  ///< 每目标最大关键点数
     int grid_cells = 4;          ///< 关键点网格分散（4→4×4 轮转取点）
     // ---- 低纹理/运动模糊回退匹配（2026-12-28 实飞复盘）----
-    /// 严格匹配（uniqueness_ratio + lr_tol_px）在框内有效点不足 min_points 时，
-    /// 允许再按更宽松的唯一性/左右一致性门限尝试一次；回退结果仍须通过
-    /// 近端簇点数与 IQR 紧致度门限，不满足则照旧判 kInsufficientPoints。
+    /// 严格匹配（uniqueness_ratio + lr_tol_px）无法产出有效测距（框内有效点不足
+    /// min_points，或近端簇点数/紧致度失败）时，允许再按更宽松的唯一性/左右
+    /// 一致性门限尝试一次；回退结果仍须通过近端簇点数与 IQR 紧致度门限，
+    /// 不满足则照旧判 kInsufficientPoints。
     bool low_texture_fallback_enabled = true;
     double fallback_uniqueness_ratio = 1.02;  ///< 回退唯一性下限（必须 ≤ uniqueness_ratio）
     double fallback_lr_tol_px = 2.0;          ///< 回退左右一致性容差（px）
@@ -184,9 +185,9 @@ struct StereoRangeResult {
     int valid_points_in_roi = 0;  ///< 落在腐蚀后 ROI 内、通过当前匹配门限的点数
     double raw_z_m = std::numeric_limits<double>::quiet_NaN();  ///< EMA/中值平滑前原始 Z（m）
     bool used_fallback = false; ///< 是否通过低纹理回退匹配得到结果
-    /// 严格匹配的近端簇点数不足时，是否退回用 ROI 内全部有效点中位数（2026-12-29）。
+    /// 严格匹配的近端簇点数不足时，是否退回用 ROI 内全部有效点（2026-12-29）。
     /// 仅允许在 ROI 足够大（目标近距离充满框）时启用并单独统计，避免中远距小框
-    /// 把前景簇与背景/杂点混成一个"有效测距"。
+    /// 把前景簇与背景/杂点混成一个"有效测距"；聚合使用框中心距离加权中位数。
     bool used_cluster_fallback = false;
 };
 
