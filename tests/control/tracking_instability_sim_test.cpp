@@ -316,8 +316,11 @@ SimMetrics RunTrackingSimulation(bool inject, double heading_integral_gain,
         const double cmd_ve = out.valid ? out.vy_mps : 0.0;
         const double cmd_vd = out.valid ? out.vz_mps : 0.0;
         const double cmd_yaw_rate = out.valid ? out.yaw_rate_dps : 0.0;
-        const double alpha_v = std::min(1.0, dt_s / 0.15);
-        const double alpha_yaw = std::min(1.0, dt_s / 0.12);
+        // 一阶执行机构用与步长无关的精确零阶保持离散（1 - exp(-dt/τ)）；
+        // 旧写法 min(1, dt/τ) 在 10Hz 时等效 τ 只有 0.056s，会把低频外环
+        // 误模拟得比高频“更灵敏”，不能用于跨频率对比。
+        const double alpha_v = 1.0 - std::exp(-dt_s / 0.15);
+        const double alpha_yaw = 1.0 - std::exp(-dt_s / 0.12);
         self_vn += (cmd_vn - self_vn) * alpha_v;
         self_ve += (cmd_ve - self_ve) * alpha_v;
         self_vd += (cmd_vd - self_vd) * alpha_v;
@@ -351,6 +354,14 @@ struct FrequencySimMetrics {
     double tail_range_mae_m = 0.0;
     double tail_beta_mae_deg = 0.0;
     double tail_alpha_mae_deg = 0.0;
+    double beta_bias_deg = 0.0;
+    double beta_std_deg = 0.0;
+    double beta_p95_deg = 0.0;
+    double alpha_std_deg = 0.0;
+    double range_std_m = 0.0;
+    double mean_age_ms = 0.0;
+    double yaw_sat_frac = 0.0;
+    double yaw_rate_rms_dps = 0.0;
     double max_yaw_rate_dps = 0.0;
     double max_abs_vz_mps = 0.0;
 };
@@ -358,6 +369,9 @@ struct FrequencySimMetrics {
 /// 多频率外环对比（30Hz 视觉、采集→状态延迟、10–60Hz 控制外环）：
 /// 视觉测量按 30Hz 更新并携带采集时刻；控制循环以 hz 运行。用于挑一个
 /// 在延迟/抖动下误差较低、且不低于现有安全约束的调度频率。
+/// 注意：频扫只衡量“当前输入链 + 当前增益”下的总误差，不能据此断言
+/// “提频本身让控制变差”——高外环频率会更充分地采样 30Hz 视觉抖动、
+/// 10Hz 目标速度的保持台阶，并更频繁触及 30dps 偏航限幅。
 /// enable_prediction=true 时按真实控制链路喂入目标 NED 速度与本机地速，
 /// 控制律用观测年龄做延迟预测；latency_s 为采集→状态可见延迟。
 FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
@@ -391,7 +405,10 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
     double meas_px = 0.0, meas_py = 0.0;
     double meas_dist = 0.0;
     std::array<double, 3> tvel{0.0, 0.0, 0.0};
-    double next_tvel_s = 0.0;
+    // 目标速度相位与 10Hz 控制节拍错开：若两者同相，10Hz 控制每一拍都恰好
+    // 拿到最新速度，而 20–60Hz 有部分拍吃到最多 100ms 旧速度，频扫会得到
+    // “10Hz 更好”的假象（真实系统中两者线程独立、相位不固定）。
+    double next_tvel_s = 0.037;
     bool stereo_ok = true;
     bool has_meas = false;
     std::int64_t last_meas_ms = 0;
@@ -439,6 +456,11 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
     };
 
     double range_sum = 0.0, beta_sum = 0.0, alpha_sum = 0.0;
+    double beta_signed_sum = 0.0, beta_sq_sum = 0.0;
+    double alpha_signed_sum = 0.0, alpha_sq_sum = 0.0;
+    double range_signed_sum = 0.0, range_sq_sum = 0.0, age_sum = 0.0;
+    double yaw_sat_ticks = 0.0, yaw_rate_sq_sum = 0.0;
+    std::vector<double> beta_abs_hist, alpha_abs_hist;
     int tail_n = 0;
     const TrackingConfig cfg = ProductionTrackingConfig(0.0, 0.0, hz);
     for (int k = 0; k < ticks; ++k) {
@@ -447,12 +469,15 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
         const std::int64_t now_ms =
             10000 + static_cast<std::int64_t>(std::llround(t * 1000.0));
 
-        // TargetEstimator 以 10Hz 发布 TargetState：目标速度每 100ms 更新
-        // 一次并保持，叠加 ±0.08m/s 估计误差；控制外环提频不会重新采样噪声。
+        // TargetEstimator 以 10Hz 发布 TargetState（相位与控制错开）：目标速度
+        // 每 100ms 更新一次并保持；仅故障注入场景叠加 ±0.08m/s 估计误差，
+        // 干净场景必须无噪声，否则不能作为“理想输入”对照。
         if (t >= next_tvel_s) {
             const auto tv = target_vel_at(t);
-            tvel = {tv[0] + 0.08 * uniform(), tv[1] + 0.08 * uniform(),
-                    tv[2] + 0.08 * uniform()};
+            const double tvel_noise = inject ? 0.08 : 0.0;
+            tvel = {tv[0] + tvel_noise * uniform(),
+                    tv[1] + tvel_noise * uniform(),
+                    tv[2] + tvel_noise * uniform()};
             next_tvel_s += 0.1;
         }
 
@@ -545,12 +570,18 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
             std::max(m.max_yaw_rate_dps, std::fabs(out.yaw_rate_dps));
         m.max_abs_vz_mps = std::max(m.max_abs_vz_mps, std::fabs(out.vz_mps));
         if (t >= 8.0) {
+            if (std::fabs(out.yaw_rate_dps) >= 30.0 - 1e-6) {
+                ++yaw_sat_ticks;
+            }
+            yaw_rate_sq_sum += out.yaw_rate_dps * out.yaw_rate_dps;
             const auto tgt = target_at(t);
             const double rn = tgt[0] - self_n;
             const double re = tgt[1] - self_e;
             const double rd = tgt[2] - self_d;
             const double fwd = rn * std::cos(yaw) + re * std::sin(yaw);
             range_sum += std::fabs(fwd - 2.0);
+            range_signed_sum += fwd - 2.0;
+            range_sq_sum += (std::fabs(fwd - 2.0)) * (std::fabs(fwd - 2.0));
             // 跟踪性能用真值误差评价（控制律内部 beta/alpha 在延迟下是
             // 旧观测或预测值，不能作为跨频率/跨预测开关的统一口径）。
             double true_beta = std::atan2(re, rn) - yaw;
@@ -560,14 +591,24 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
                 std::atan2(rd, std::hypot(rn, re));
             beta_sum += std::fabs(true_beta) * kRadToDeg;
             alpha_sum += std::fabs(true_alpha) * kRadToDeg;
+            beta_signed_sum += true_beta * kRadToDeg;
+            alpha_signed_sum += true_alpha * kRadToDeg;
+            const double beta_deg = true_beta * kRadToDeg;
+            const double alpha_deg = true_alpha * kRadToDeg;
+            beta_sq_sum += beta_deg * beta_deg;
+            alpha_sq_sum += alpha_deg * alpha_deg;
+            beta_abs_hist.push_back(std::fabs(beta_deg));
+            alpha_abs_hist.push_back(std::fabs(alpha_deg));
+            age_sum += static_cast<double>(now_ms - last_capture_ms);
             ++tail_n;
         }
         const double cmd_vn = out.valid ? out.vx_mps : 0.0;
         const double cmd_ve = out.valid ? out.vy_mps : 0.0;
         const double cmd_vd = out.valid ? out.vz_mps : 0.0;
         const double cmd_yaw = out.valid ? out.yaw_rate_dps : 0.0;
-        const double av = std::min(1.0, dt_s / 0.15);
-        const double ay = std::min(1.0, dt_s / 0.12);
+        // 精确零阶保持离散，保证不同外环频率下执行机构等效时间常数一致。
+        const double av = 1.0 - std::exp(-dt_s / 0.15);
+        const double ay = 1.0 - std::exp(-dt_s / 0.12);
         self_vn += (cmd_vn - self_vn) * av;
         self_ve += (cmd_ve - self_ve) * av;
         self_vd += (cmd_vd - self_vd) * av;
@@ -581,6 +622,28 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
         m.tail_range_mae_m = range_sum / tail_n;
         m.tail_beta_mae_deg = beta_sum / tail_n;
         m.tail_alpha_mae_deg = alpha_sum / tail_n;
+        m.beta_bias_deg = beta_signed_sum / tail_n;
+        m.beta_std_deg = std::sqrt(std::max(
+            0.0, beta_sq_sum / tail_n - m.beta_bias_deg * m.beta_bias_deg));
+        const double alpha_bias_deg = alpha_signed_sum / tail_n;
+        m.alpha_std_deg = std::sqrt(
+            std::max(0.0, alpha_sq_sum / tail_n - alpha_bias_deg * alpha_bias_deg));
+        const double range_bias_m = range_signed_sum / tail_n;
+        m.range_std_m = std::sqrt(std::max(
+            0.0, range_sq_sum / tail_n - range_bias_m * range_bias_m));
+        auto p95 = [](std::vector<double>& v) {
+            if (v.empty()) {
+                return 0.0;
+            }
+            std::sort(v.begin(), v.end());
+            return v[std::min(v.size() - 1,
+                              static_cast<std::size_t>(0.95 * (v.size() - 1)))];
+        };
+        m.beta_p95_deg = p95(beta_abs_hist);
+        (void)p95(alpha_abs_hist);
+        m.mean_age_ms = age_sum / tail_n;
+        m.yaw_sat_frac = yaw_sat_ticks / tail_n;
+        m.yaw_rate_rms_dps = std::sqrt(yaw_rate_sq_sum / tail_n);
     }
     return m;
 }
@@ -671,6 +734,10 @@ TEST(TrackingInstabilitySimTest, FrequencySweep10To60HzKeepsStableBounds) {
                   << " noisy_range=" << noisy.tail_range_mae_m
                   << " noisy_beta=" << noisy.tail_beta_mae_deg
                   << " noisy_alpha=" << noisy.tail_alpha_mae_deg
+                  << " beta_std=" << noisy.beta_std_deg
+                  << " alpha_std=" << noisy.alpha_std_deg
+                  << " beta_p95=" << noisy.beta_p95_deg
+                  << " sat=" << noisy.yaw_sat_frac
                   << " max_yaw=" << noisy.max_yaw_rate_dps
                   << " max_vz=" << noisy.max_abs_vz_mps
                   << " nonfinite=" << noisy.nonfinite_ticks << "\n";
@@ -743,15 +810,25 @@ TEST(TrackingInstabilitySimTest,
     for (double hz : {10.0, 20.0, 30.0, 40.0, 50.0, 60.0}) {
         const FrequencySimMetrics base =
             RunFrequencySimulation(hz, true, false, false, 0.08);
+        const FrequencySimMetrics pred_clean =
+            RunFrequencySimulation(hz, false, true, true, 0.08, 0.8);
         const FrequencySimMetrics pred =
             RunFrequencySimulation(hz, true, true, true, 0.08, 0.8);
         std::cout << "[simpredfreq] hz=" << hz
                   << " base_range=" << base.tail_range_mae_m
                   << " base_beta=" << base.tail_beta_mae_deg
                   << " base_alpha=" << base.tail_alpha_mae_deg
+                  << " clean_beta=" << pred_clean.tail_beta_mae_deg
+                  << " clean_alpha=" << pred_clean.tail_alpha_mae_deg
+                  << " clean_range=" << pred_clean.tail_range_mae_m
                   << " pred_range=" << pred.tail_range_mae_m
                   << " pred_beta=" << pred.tail_beta_mae_deg
                   << " pred_alpha=" << pred.tail_alpha_mae_deg
+                  << " pred_beta_bias=" << pred.beta_bias_deg
+                  << " pred_beta_std=" << pred.beta_std_deg
+                  << " pred_alpha_std=" << pred.alpha_std_deg
+                  << " pred_range_std=" << pred.range_std_m
+                  << " pred_sat=" << pred.yaw_sat_frac
                   << " pred_max_yaw=" << pred.max_yaw_rate_dps
                   << " pred_max_vz=" << pred.max_abs_vz_mps
                   << " nonfinite=" << pred.nonfinite_ticks << "\n";
