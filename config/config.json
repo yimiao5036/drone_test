@@ -17,7 +17,7 @@
         "enable_visual_position_fusion": true
     },
     "px4": {
-        "_comment": "2026-12-30：ATTITUDE/LOCAL_POSITION_NED 提升到 50Hz（20ms），SYS_STATUS/EXTENDED_SYS_STATE 5Hz，ALTITUDE/GLOBAL_POSITION_INT/RC_CHANNELS 10Hz，DISTANCE_SENSOR 20Hz，HOME_POSITION 1Hz 周期自愈，FlightState 快照 20ms；外环 30Hz 每拍都能拿到比上一拍更新的飞控状态。setpoint 固定相位 30Hz（33ms），setpoint_send_interval_ms 省略时跟随 visual_tracking.control.frequency_hz 派生，只有试验独立覆写时才显式填写。串口读取超时降到 5ms，避免阻塞读取把 33ms 发送网格量化为 40ms。按 PX4 v1.17 语义，HEARTBEAT(0) 固定 1Hz 且不可用 SET_MESSAGE_INTERVAL 设置，禁止加入本表；本表只列请求流，单位微秒。one_shot 为版本/Home/原点单次请求（Home 同时有 1Hz 周期流）。请求流总带宽约 8.4kB/s，921600 8N1 理论 92.2kB/s，裕量充足；实际能否达到请求频率仍需实机 mavlink status streams 核对（PX4 未请求的默认流可能占用带宽并触发 rate_mult）。",
+        "_comment": "2026-12-30：ATTITUDE/LOCAL_POSITION_NED 提升到 50Hz（20ms），SYS_STATUS/EXTENDED_SYS_STATE 5Hz，ALTITUDE/GLOBAL_POSITION_INT/RC_CHANNELS 10Hz，DISTANCE_SENSOR 20Hz，HOME_POSITION 1Hz 周期自愈，FlightState 快照 20ms；外环 30Hz 每拍都能拿到比上一拍更新的飞控状态。setpoint 固定相位 30Hz（33ms），setpoint_send_interval_ms 省略时跟随 visual_tracking.control.frequency_hz 派生，只有试验独立覆写时才显式填写。串口读取超时降到 5ms，避免阻塞读取把 33ms 发送网格量化为 40ms。按 PX4 v1.17 语义，HEARTBEAT(0) 固定 1Hz 且不可用 SET_MESSAGE_INTERVAL 设置，禁止加入本表；本表只列请求流，单位微秒。one_shot 为版本/Home/原点单次请求（Home 同时有 1Hz 周期流）。请求流合计约 7.9kB/s（含 setpoint 约 9.9kB/s），921600 8N1 理论 92.2kB/s，裕量充足；实际能否达到请求频率仍需实机 mavlink status streams 核对（PX4 未请求的默认流可能占用带宽并触发 rate_mult）。",
         "transport": "serial",
         "state_publish_interval_ms": 20,
         "serial": {

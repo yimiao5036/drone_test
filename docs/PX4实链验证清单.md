@@ -102,7 +102,7 @@ echo "退出码=$?"
   与 Home 漂移同一议题；现行高度出口为 雷达 AGL → EKF 差分（裸气压仅交叉校验/诊断）。
 - **链路余量**：2026-10-15 25Hz 遥测时代实测无 `健康数据源超时: px4`、无丢包告警（该次 ground_station
   一次 13s 超时为地面站设备重启，属预期）。**2026-12-30 起 ATTITUDE/LOCAL_POSITION_NED 提至 50Hz（20ms）、
-  FlightState 快照 20ms**：显式请求流约 6–8kB/s 量级（估算约 8.4kB/s），921600 线路理论 ≈92.2kB/s；但 PX4 默认 onboard 流可能占用带宽、
+  FlightState 快照 20ms**：显式请求流约 7.9kB/s（含 setpoint 约 9.9kB/s），921600 线路理论 ≈92.2kB/s；但 PX4 默认 onboard 流可能占用带宽、
   非 const-rate 流可能被整体套 `rate_mult`——实链必须用 PX4 shell `mavlink status streams` 核对各流
   actual rate 与 rate multiplier（期望 ATTITUDE/LOCAL_POSITION_NED ≈50Hz 且串口不饱和）。
 - **GS 心跳/时间同步偶发中断**（2026-10-19 0041 两次：16:02:26 `SYNCHRONIZED→DEGRADED`、16:02:45 心跳超时
