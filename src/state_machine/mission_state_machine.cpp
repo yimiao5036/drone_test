@@ -78,8 +78,19 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-/// 状态机工作周期。当前影子阶段只做状态/新鲜度判断，100ms足够且不会造成CPU压力。
-constexpr auto kDecisionPeriod = 100ms;
+/// 状态机工作周期由 visual_tracking.control.frequency_hz 驱动（默认 10Hz→100ms）。
+/// 该周期同时决定 S7 视觉伺服外环实际更新率，不再只是 TrackingControlLaw 的 dt 兜底。
+Clock::duration DecisionPeriodFor(const control::TrackingConfig& tracking) {
+    const double hz = tracking.control.frequency_hz;
+    return std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(1.0 / hz));
+}
+
+uint64_t DecisionPeriodMsFor(const control::TrackingConfig& tracking) {
+    const double hz = tracking.control.frequency_hz;
+    return std::max<uint64_t>(
+        1, static_cast<uint64_t>(1000.0 / hz + 0.5));
+}
 /// MissionStatus周期回传间隔。状态切换会立即发布，周期发布用于地面站持续显示。
 constexpr uint64_t kStatusPublishIntervalMs = 500;
 /// 预测允许速度低于该值时按"贴边悬停"处理（视觉速度意图清零）。
@@ -301,6 +312,7 @@ public:
     explicit Impl(const MissionStateMachineConfig& config)
         : intent_valid_for_ms_(
               static_cast<uint64_t>(config.intent_valid_for.count())),
+          decision_period_(DecisionPeriodFor(config.tracking)),
           handover_(config.handover),
           visual_handover_(VisualHandoverConfig{
               config.handover, config.visual_stale.count(),
@@ -312,7 +324,7 @@ public:
           return_home_(config.return_home),
           return_home_guidance_(
               config.return_home,
-              static_cast<uint64_t>(kDecisionPeriod.count())),
+              DecisionPeriodMsFor(config.tracking)),
           landing_(config.landing),
           landing_supervisor_(config.landing, config.radar,
                               config.return_home.command_retry),
@@ -986,7 +998,7 @@ private:
             DrainInputs();
             Evaluate(NowMs());
             std::unique_lock<std::mutex> lock(test_hook_mutex_);
-            test_hook_cv_.wait_for(lock, kDecisionPeriod, [this] {
+            test_hook_cv_.wait_for(lock, decision_period_, [this] {
                 return !pending_test_tasks_.empty() ||
                        !running_.load(std::memory_order_acquire);
             });
@@ -3616,6 +3628,8 @@ private:
 
     /// 控制意图有效期（构造注入，与 controller.intent_timeout 对齐）。
     const uint64_t intent_valid_for_ms_;
+    /// 状态机/视觉伺服外环周期（由 visual_tracking.control.frequency_hz 构造注入）。
+    const Clock::duration decision_period_;
     /// 交接判据配置（构造注入，供到点等待追踪器与日志使用）。
     const config::HandoverConfig handover_;
     /// S5~S7 视觉交接与视觉伺服制导独立模块。

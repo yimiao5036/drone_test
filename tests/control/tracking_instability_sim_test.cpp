@@ -12,10 +12,12 @@
 // =============================================================================
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
@@ -39,9 +41,10 @@ struct ScopedLogMute {
 /// 与当前 config/config.json 生产 visual_tracking 参数对齐；
 /// heading/vertical 积分可单独覆盖以便后续整定对照。
 TrackingConfig ProductionTrackingConfig(double heading_integral_gain,
-                                        double vertical_integral_gain) {
+                                        double vertical_integral_gain,
+                                        double frequency_hz = 10.0) {
     TrackingConfig cfg;
-    cfg.control.frequency_hz = 10.0;
+    cfg.control.frequency_hz = frequency_hz;
     cfg.control.visual_stale_ms = 200;
     cfg.control.distance_stale_ms = 500;
     cfg.control.attitude_stale_ms = 300;
@@ -336,6 +339,193 @@ SimMetrics RunTrackingSimulation(bool inject, double heading_integral_gain,
     return m;
 }
 
+struct FrequencySimMetrics {
+    int nonfinite_ticks = 0;
+    double tail_range_mae_m = 0.0;
+    double tail_beta_mae_deg = 0.0;
+    double tail_alpha_mae_deg = 0.0;
+    double max_yaw_rate_dps = 0.0;
+    double max_abs_vz_mps = 0.0;
+};
+
+/// 多频率外环对比（30Hz 视觉、80ms 采集→状态延迟、10–60Hz 控制外环）：
+/// 视觉测量按 30Hz 更新并携带采集时刻；控制循环以 hz 运行。用于挑一个
+/// 在延迟/抖动下误差较低、且不低于现有安全约束的调度频率。
+FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
+    TrackingControlLaw law(ProductionTrackingConfig(0.0, 0.0, hz));
+    FrequencySimMetrics m;
+    const double dt_s = 1.0 / hz;
+    const double kLatencyS = 0.08;
+    const double kVisionPeriodS = 1.0 / 30.0;
+    const double kDurationS = 20.0;
+    const int ticks = static_cast<int>(std::lround(kDurationS / dt_s));
+
+    struct Hist {
+        double t;
+        double self_n;
+        double self_e;
+        double self_d;
+        double yaw;
+    };
+    std::vector<Hist> hist;
+    hist.reserve(static_cast<std::size_t>(ticks) + 2);
+
+    double self_n = 0.0, self_e = 0.0, self_d = 0.0;
+    double self_vn = 0.0, self_ve = 0.0, self_vd = 0.0;
+    double yaw = 0.0, yaw_rate_dps = 0.0;
+    double meas_px = 0.0, meas_py = 0.0;
+    double meas_dist = 0.0;
+    bool stereo_ok = true;
+    bool has_meas = false;
+    std::int64_t last_meas_ms = 0;
+    double next_vis_s = 0.2;
+    std::uint64_t vis_index = 0;
+    std::uint32_t rng = 0x9E3779B9u;
+    auto uniform = [&rng]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<double>((rng >> 8u) & 0xFFFFu) / 32767.5) - 1.0;
+    };
+    auto target_at = [](double t) {
+        return std::array<double, 3>{
+            2.7 + 0.25 * std::sin(0.5 * t),
+            0.8 * std::sin(0.65 * t),
+            0.25 * std::sin(0.9 * t)};
+    };
+    auto interp_hist = [&hist](double t) {
+        if (hist.empty()) {
+            return Hist{0.0, 0.0, 0.0, 0.0, 0.0};
+        }
+        if (t <= hist.front().t) {
+            return hist.front();
+        }
+        for (std::size_t i = 1; i < hist.size(); ++i) {
+            if (hist[i].t >= t) {
+                const Hist& a = hist[i - 1];
+                const Hist& b = hist[i];
+                const double u = (b.t > a.t) ? (t - a.t) / (b.t - a.t) : 0.0;
+                return Hist{t, a.self_n + (b.self_n - a.self_n) * u,
+                            a.self_e + (b.self_e - a.self_e) * u,
+                            a.self_d + (b.self_d - a.self_d) * u,
+                            a.yaw + (b.yaw - a.yaw) * u};
+            }
+        }
+        return hist.back();
+    };
+
+    double range_sum = 0.0, beta_sum = 0.0, alpha_sum = 0.0;
+    int tail_n = 0;
+    const TrackingConfig cfg = ProductionTrackingConfig(0.0, 0.0, hz);
+    for (int k = 0; k < ticks; ++k) {
+        const double t = static_cast<double>(k) * dt_s;
+        hist.push_back(Hist{t, self_n, self_e, self_d, yaw});
+        const std::int64_t now_ms =
+            10000 + static_cast<std::int64_t>(std::llround(t * 1000.0));
+
+        if (t >= next_vis_s) {
+            const double t_cap = std::max(0.0, t - kLatencyS);
+            const Hist h = interp_hist(t_cap);
+            const auto tgt = target_at(t_cap);
+            const double rn = tgt[0] - h.self_n;
+            const double re = tgt[1] - h.self_e;
+            const double rd = tgt[2] - h.self_d;
+            const double cy = std::cos(h.yaw);
+            const double sy = std::sin(h.yaw);
+            const double fwd = std::max(0.3, rn * cy + re * sy);
+            const double right = -rn * sy + re * cy;
+            double u = cfg.camera.cx_px + cfg.camera.fx_px * right / fwd;
+            double v = cfg.camera.cy_px + cfg.camera.fy_px * rd / fwd;
+            double dist = fwd;
+            stereo_ok = true;
+            if (inject) {
+                u += 2.0 * uniform();
+                v += 2.0 * uniform();
+                if ((vis_index % 17u) == 5u) {
+                    u += 55.0;
+                    v -= 35.0;
+                }
+                if ((vis_index % 13u) == 7u || (t >= 6.0 && t < 6.35) ||
+                    (t >= 14.0 && t < 14.25)) {
+                    stereo_ok = false;
+                }
+                if (t >= 7.0 && t < 7.08) {
+                    dist = 6.0;
+                } else if (t >= 15.0 && t < 15.08) {
+                    dist = 0.5;
+                } else if (stereo_ok) {
+                    dist += 0.04 * uniform();
+                }
+            }
+            meas_px = u;
+            meas_py = v;
+            meas_dist = dist;
+            last_meas_ms = now_ms;
+            has_meas = true;
+            ++vis_index;
+            next_vis_s += kVisionPeriodS;
+        }
+
+        ControlSnapshot snap;
+        snap.attitude_present = true;
+        snap.attitude_time_ms = now_ms;
+        snap.yaw_rad = yaw;
+        snap.yaw_rate_radps = yaw_rate_dps * kDegToRad;
+        snap.track.tracked = has_meas;
+        snap.track.is_predicted = false;
+        snap.track.center_x = meas_px;
+        snap.track.center_y = meas_py;
+        snap.track_time_ms = last_meas_ms;
+        snap.observation_time_ms = now_ms;
+        snap.capture_time_ms =
+            last_meas_ms > 0
+                ? last_meas_ms - static_cast<std::int64_t>(kLatencyS * 1000.0)
+                : 0;
+        snap.e2e_latency_ms = kLatencyS * 1000.0;
+        snap.distance_valid = stereo_ok && has_meas;
+        snap.target_distance_m = snap.distance_valid ? meas_dist : 0.0;
+        snap.distance_time_ms = now_ms;
+
+        const ControlOutput out = law.Update(snap, now_ms);
+        if (!std::isfinite(out.vx_mps) || !std::isfinite(out.vy_mps) ||
+            !std::isfinite(out.vz_mps) || !std::isfinite(out.yaw_rate_dps)) {
+            ++m.nonfinite_ticks;
+            continue;
+        }
+        m.max_yaw_rate_dps =
+            std::max(m.max_yaw_rate_dps, std::fabs(out.yaw_rate_dps));
+        m.max_abs_vz_mps = std::max(m.max_abs_vz_mps, std::fabs(out.vz_mps));
+        if (t >= 8.0) {
+            const double rn = target_at(t)[0] - self_n;
+            const double re = target_at(t)[1] - self_e;
+            const double rd = target_at(t)[2] - self_d;
+            const double fwd = rn * std::cos(yaw) + re * std::sin(yaw);
+            range_sum += std::fabs(fwd - 2.0);
+            beta_sum += std::fabs(out.beta_rel_deg);
+            alpha_sum += std::fabs(out.alpha_deg);
+            ++tail_n;
+        }
+        const double cmd_vn = out.valid ? out.vx_mps : 0.0;
+        const double cmd_ve = out.valid ? out.vy_mps : 0.0;
+        const double cmd_vd = out.valid ? out.vz_mps : 0.0;
+        const double cmd_yaw = out.valid ? out.yaw_rate_dps : 0.0;
+        const double av = std::min(1.0, dt_s / 0.15);
+        const double ay = std::min(1.0, dt_s / 0.12);
+        self_vn += (cmd_vn - self_vn) * av;
+        self_ve += (cmd_ve - self_ve) * av;
+        self_vd += (cmd_vd - self_vd) * av;
+        yaw_rate_dps += (cmd_yaw - yaw_rate_dps) * ay;
+        yaw += yaw_rate_dps * kDegToRad * dt_s;
+        self_n += self_vn * dt_s;
+        self_e += self_ve * dt_s;
+        self_d += self_vd * dt_s;
+    }
+    if (tail_n > 0) {
+        m.tail_range_mae_m = range_sum / tail_n;
+        m.tail_beta_mae_deg = beta_sum / tail_n;
+        m.tail_alpha_mae_deg = alpha_sum / tail_n;
+    }
+    return m;
+}
+
 }  // namespace
 
 TEST(TrackingInstabilitySimTest,
@@ -408,6 +598,31 @@ TEST(TrackingInstabilitySimTest,
     EXPECT_LE(pi_noisy.max_yaw_rate_dps, 30.0 + kTol);
     EXPECT_LE(pi_noisy.max_abs_vz_mps, 2.0 + kTol);
     EXPECT_LT(pi_noisy.tail_range_abs_mean_m, 0.5);
+}
+
+TEST(TrackingInstabilitySimTest, FrequencySweep10To60HzKeepsStableBounds) {
+    ScopedLogMute mute;
+    for (double hz : {10.0, 20.0, 30.0, 40.0, 50.0, 60.0}) {
+        const FrequencySimMetrics clean = RunFrequencySimulation(hz, false);
+        const FrequencySimMetrics noisy = RunFrequencySimulation(hz, true);
+        std::cout << "[simfreq] hz=" << hz
+                  << " clean_range=" << clean.tail_range_mae_m
+                  << " clean_beta=" << clean.tail_beta_mae_deg
+                  << " clean_alpha=" << clean.tail_alpha_mae_deg
+                  << " noisy_range=" << noisy.tail_range_mae_m
+                  << " noisy_beta=" << noisy.tail_beta_mae_deg
+                  << " noisy_alpha=" << noisy.tail_alpha_mae_deg
+                  << " max_yaw=" << noisy.max_yaw_rate_dps
+                  << " max_vz=" << noisy.max_abs_vz_mps
+                  << " nonfinite=" << noisy.nonfinite_ticks << "\n";
+        EXPECT_EQ(clean.nonfinite_ticks, 0);
+        EXPECT_EQ(noisy.nonfinite_ticks, 0);
+        EXPECT_LE(noisy.max_yaw_rate_dps, 30.0 + 1e-6);
+        EXPECT_LE(noisy.max_abs_vz_mps, 2.0 + 1e-6);
+        EXPECT_LT(noisy.tail_range_mae_m, 0.8) << "hz=" << hz;
+        EXPECT_LT(noisy.tail_beta_mae_deg, 20.0) << "hz=" << hz;
+        EXPECT_LT(noisy.tail_alpha_mae_deg, 6.0) << "hz=" << hz;
+    }
 }
 
 }  // namespace drone::control

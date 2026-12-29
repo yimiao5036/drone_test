@@ -185,6 +185,23 @@ TEST_F(VisualTargetMonitorTest, ConsecutiveDetectionsLockAfterMinHits) {
     EXPECT_EQ(st.frame_height, 720u);
 }
 
+TEST_F(VisualTargetMonitorTest, PropagatesCaptureTimestampAndE2eLatency) {
+    ASSERT_TRUE(monitor_->Start());
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        auto observation = MakeObservation(seq, true);
+        observation.header.source_time_ms = 12345;
+        observation.e2e_latency_ms = 42.5f;
+        Publish(observation);
+    }
+    ASSERT_TRUE(WaitFor([this] {
+        return monitor_->LastStatus().state ==
+               common::VisualTargetState::kLocked;
+    }));
+    const auto st = monitor_->LastStatus();
+    EXPECT_EQ(st.capture_time_ms, 12345u);
+    EXPECT_FLOAT_EQ(st.e2e_latency_ms, 42.5f);
+}
+
 TEST_F(VisualTargetMonitorTest, ByteLowScoreKeepsLockedWithoutCoasting) {
     ASSERT_TRUE(monitor_->Start());
     for (uint64_t i = 1; i <= 3; ++i) {

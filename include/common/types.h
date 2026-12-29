@@ -131,6 +131,10 @@ struct VisualTargetStatus {
     VisualTargetState state = VisualTargetState::kSearching;
     uint64_t frame_sequence = 0;        ///< 最近一次观测对应的图像帧序号
     uint64_t last_seen_ms = 0;          ///< 最近一次有效检测的单调时钟时间；从未检测为0
+    /// 最近一次实测观测的图像采集/源时间（单调时钟毫秒；Coast 期间不伪造推进）。
+    /// 与 last_seen_ms/header.receive_time_ms（monitor 处理到达时刻）分开，供时延补偿使用。
+    uint64_t capture_time_ms = 0;
+    float e2e_latency_ms = 0.f;         ///< 最近一次实测观测 ingress→推理完成延迟（ms）
     int consecutive_detected_frames = 0;///< 连续检测到目标的帧数
     int consecutive_missed_frames = 0;  ///< 连续未检测到目标的帧数
     float confidence = 0.f;             ///< 平滑后置信度

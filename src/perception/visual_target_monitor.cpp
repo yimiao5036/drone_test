@@ -211,6 +211,8 @@ struct VisualTargetMonitor::Impl {
     double velocity_y = 0.0;
     uint64_t last_seen_ms = 0;
     uint64_t last_observation_ms = 0;
+    uint64_t last_capture_time_ms = 0;
+    float last_e2e_latency_ms = 0.f;
     uint64_t frame_sequence = 0;
     uint64_t observation_frame_sequence = 0;
     double inference_frame_stride = 1.0;
@@ -292,6 +294,8 @@ struct VisualTargetMonitor::Impl {
         ClearActiveTrackFields();
         last_seen_ms = 0;
         last_observation_ms = 0;
+        last_capture_time_ms = 0;
+        last_e2e_latency_ms = 0.f;
         frame_sequence = 0;
         observation_frame_sequence = 0;
         inference_frame_stride = 1.0;
@@ -325,6 +329,13 @@ struct VisualTargetMonitor::Impl {
         const uint64_t now_ms = SteadyNowMs();
         ++observation_count;
         last_observation_ms = now_ms;
+        if (observation.header.source_time_ms > 0) {
+            last_capture_time_ms = observation.header.source_time_ms;
+        }
+        if (std::isfinite(observation.e2e_latency_ms) &&
+            observation.e2e_latency_ms >= 0.f) {
+            last_e2e_latency_ms = observation.e2e_latency_ms;
+        }
         if (observation_frame_sequence > 0 &&
             observation.frame_sequence > observation_frame_sequence) {
             const double raw_stride = std::clamp(
@@ -531,6 +542,8 @@ struct VisualTargetMonitor::Impl {
         status.state = state;
         status.frame_sequence = frame_sequence;
         status.last_seen_ms = last_seen_ms;
+        status.capture_time_ms = last_capture_time_ms;
+        status.e2e_latency_ms = last_e2e_latency_ms;
         status.consecutive_detected_frames = consecutive_detected;
         status.consecutive_missed_frames = consecutive_missed;
         status.confidence = static_cast<float>(smoothed_confidence);

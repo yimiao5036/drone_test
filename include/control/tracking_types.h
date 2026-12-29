@@ -64,6 +64,10 @@ struct ControlSnapshot {
     // Coast 期间 track_time_ms 保持最后实测时刻（P1-01），observation_time_ms 继续随空帧推进，
     // 用于区分"YOLO 仍在推理的合法 Coast"与"视觉线程卡死/断流"。
     std::int64_t observation_time_ms = 0;
+    /// 最近一次实测观测的图像采集/源时间（单调时钟毫秒）；0=未提供。
+    /// 与 track_time_ms/observation_time_ms（到达/处理时刻）分开，供时延补偿与诊断使用。
+    std::int64_t capture_time_ms = 0;
+    double e2e_latency_ms = 0.0;        ///< 最近一次实测观测 ingress→推理完成延迟（ms）
 
     // ---- 目标距离（双目立体测距，§6.3：distance_valid == false 时不得
     //      当作目标距离） ----

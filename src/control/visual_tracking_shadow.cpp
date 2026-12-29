@@ -157,6 +157,10 @@ struct VisualTrackingShadow::Impl {
                 static_cast<std::int64_t>(last_status.header.receive_time_ms);
             snapshot.observation_time_ms =
                 static_cast<std::int64_t>(last_status.last_observation_ms);
+            snapshot.capture_time_ms =
+                static_cast<std::int64_t>(last_status.capture_time_ms);
+            snapshot.e2e_latency_ms =
+                static_cast<double>(last_status.e2e_latency_ms);
         }
         // 距离：双目测距影子输入（可选）；有效则透传，超龄判定由控制律执行
         snapshot.distance_valid = false;

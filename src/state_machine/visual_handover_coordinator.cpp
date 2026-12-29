@@ -760,6 +760,10 @@ VisualHandoverCoordinator::BuildVisualIntent(
             latest_visual_status_->header.receive_time_ms);
         snapshot.observation_time_ms = static_cast<int64_t>(
             latest_visual_status_->last_observation_ms);
+        snapshot.capture_time_ms = static_cast<int64_t>(
+            latest_visual_status_->capture_time_ms);
+        snapshot.e2e_latency_ms =
+            static_cast<double>(latest_visual_status_->e2e_latency_ms);
     }
     // S7 距离授权分层：
     // 1) 当前帧实测锁定 + 当前测距新鲜有效 + 测距窗口新鲜一致满足 → 直接使用当前测距
