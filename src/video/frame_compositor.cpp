@@ -447,19 +447,6 @@ struct FrameCompositor::Impl {
             !(latest_visual_status.bbox_h > 0.f)) {
             return false;
         }
-        // 2026-12-28：低置信/极小框只保留任务观测，不在图传上画成“锁定框”。
-        const float visual_conf = latest_visual_status.confidence;
-        const float min_short_side = static_cast<float>(
-            config.visual_overlay_min_bbox_short_side_px);
-        if (!std::isfinite(visual_conf) ||
-            visual_conf < config.visual_overlay_min_confidence) {
-            return false;
-        }
-        if (min_short_side > 0.f &&
-            std::min(latest_visual_status.bbox_w,
-                     latest_visual_status.bbox_h) < min_short_side) {
-            return false;
-        }
         const std::uint64_t ref_sequence =
             latest_visual_status.observation_frame_sequence > 0
                 ? latest_visual_status.observation_frame_sequence

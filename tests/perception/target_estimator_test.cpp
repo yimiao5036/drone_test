@@ -749,6 +749,29 @@ TEST(TargetEstimatorFusionTest, VisualUpdatesPullEstimateTowardObservation) {
     EXPECT_NEAR(state.pos_y_m, 0.0F, 1.0F);
 }
 
+TEST(TargetEstimatorFusionTest, LowConfidenceMeasuredObservationStillFused) {
+    // BYTE 低分续命的 LOCKED 实测帧仍应进入三维融合；置信度不在估计器二次截断。
+    TargetEstimatorConfig cfg = MakeFusionConfig();
+    cfg.visual.max_innovation_m = 6.0;
+    FusionFixture f(cfg);
+    ASSERT_TRUE(f.estimator.Start());
+    f.InitByGroundTarget();  // 初始化于 NED 原点
+    ASSERT_TRUE(f.WaitGroundUpdates(1));
+    const uint64_t errors_before = f.estimator.ErrorCount();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    auto observation = MakeVisual(1, 3.0F);
+    observation.confidence = 0.16F;  // 位于 BYTE [0.10, 0.35) 低分续命带
+    f.PublishVisual(observation);
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    f.estimator.Stop();
+    EXPECT_EQ(f.estimator.ErrorCount(), errors_before);
+    EXPECT_GT(f.estimator.LastState().pos_x_m, 1.5F);
+    EXPECT_NEAR(f.estimator.LastVisualInnovationM(), 3.0, 0.5);
+}
+
 TEST(TargetEstimatorFusionTest, VisualOlderThanStateRejected) {
     FusionFixture f;
     ASSERT_TRUE(f.estimator.Start());

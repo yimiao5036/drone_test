@@ -130,7 +130,6 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.visual_monitor.lock.selection,
               drone::perception::LockSelection::kCenter);
     EXPECT_EQ(config.visual_monitor.adapter.target_class_id, 0);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.10);
     EXPECT_EQ(config.visual_monitor.transition_log_interval.count(), 1000);
     EXPECT_EQ(config.visual_monitor.status_log_interval.count(), 5000);
     EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
@@ -444,7 +443,6 @@ TEST(ConfigTest, ParsesVisualMonitorOcSortLockAdapterOverrides) {
     };
     value["visual_monitor"]["adapter"] = {
         {"target_class_id", -1},
-        {"conf_threshold", 0.12},
     };
     const auto path = WriteTemporaryConfig(
         value, "drone_config_visual_monitor_ocsort_overrides.json");
@@ -465,7 +463,6 @@ TEST(ConfigTest, ParsesVisualMonitorOcSortLockAdapterOverrides) {
     EXPECT_EQ(config.visual_monitor.lock.selection,
               drone::perception::LockSelection::kArea);
     EXPECT_EQ(config.visual_monitor.adapter.target_class_id, -1);
-    EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.12);
     std::filesystem::remove(path);
 }
 
@@ -760,7 +757,6 @@ TEST(ConfigTest, VisualFusionParsesAndCopiesFxb) {
     EXPECT_NEAR(config.target_estimator.visual.fxb_m_px, 63.5665, 1e-3);
     // 子组默认值（生产配置显式给出 mount 全 0 = 准直安装假设）
     EXPECT_DOUBLE_EQ(config.target_estimator.visual.disparity_std_px, 0.5);
-    EXPECT_DOUBLE_EQ(config.target_estimator.visual.min_confidence, 0.4);
     EXPECT_DOUBLE_EQ(config.target_estimator.visual.max_innovation_m, 6.0);
     EXPECT_DOUBLE_EQ(config.target_estimator.visual.mount.yaw_deg, 0.0);
 }
@@ -802,15 +798,6 @@ TEST(ConfigTest, VisualFusionRejectsInvalidValues) {
         value["target_estimator"]["visual"]["disparity_std_px"] = 0.0;
         const auto path =
             WriteTemporaryConfig(value, "drone_config_fusion_disp_std.json");
-        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                     std::invalid_argument);
-        std::filesystem::remove(path);
-    }
-    {
-        json value = ReadSourceConfig();
-        value["target_estimator"]["visual"]["min_confidence"] = 1.5;
-        const auto path =
-            WriteTemporaryConfig(value, "drone_config_fusion_conf_invalid.json");
         EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                      std::invalid_argument);
         std::filesystem::remove(path);
@@ -942,7 +929,6 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.handover.arrival_radius_m, 2.1);
     EXPECT_DOUBLE_EQ(config.visual_tracking.distance.d_exp_m, 2.0);
     EXPECT_EQ(config.handover.enter_s6_lock_frames, 10u);
-    EXPECT_DOUBLE_EQ(config.handover.enter_s6_min_confidence, 0.4);
     EXPECT_DOUBLE_EQ(config.handover.fow_margin_deg, 8.0);
     EXPECT_EQ(config.handover.exit_lost_frames, 30u);
     EXPECT_EQ(config.handover.distance_lost_ms, std::chrono::milliseconds(1000));
@@ -967,8 +953,6 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_uniqueness_ratio, 1.02);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_lr_tol_px, 2.0);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.fallback_max_iqr_px, 2.0);
-    EXPECT_FLOAT_EQ(config.compositor.visual_overlay_min_confidence, 0.40f);
-    EXPECT_EQ(config.compositor.visual_overlay_min_bbox_short_side_px, 10);
     EXPECT_TRUE(config.controller.velocity_altitude_guard_enabled);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_max_above_takeoff_m, 25.0);
     EXPECT_DOUBLE_EQ(config.controller.velocity_altitude_min_above_takeoff_m, 0.5);
@@ -1029,61 +1013,6 @@ TEST(ConfigTest, RejectsHandoverExitNotGreaterThanEnter) {
     value["handover"]["exit_lost_frames"] = 10;
     const auto path = WriteTemporaryConfig(value, "drone_config_handover_bad.json");
 
-    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                 std::invalid_argument);
-    std::filesystem::remove(path);
-}
-
-TEST(ConfigTest, HandoverConfidenceGateParsesAndValidatesAgainstEstimator) {
-    {
-        json value = ReadSourceConfig();
-        value["handover"]["enter_s6_min_confidence"] = 0.45;
-        const auto path = WriteTemporaryConfig(
-            value, "drone_config_handover_conf_override.json");
-        const auto config =
-            drone::config::LoadAppConfig(path.string(), "/opt/drone");
-        EXPECT_DOUBLE_EQ(config.handover.enter_s6_min_confidence, 0.45);
-        EXPECT_DOUBLE_EQ(config.visual_monitor.adapter.conf_threshold, 0.10);
-        std::filesystem::remove(path);
-    }
-    {
-        // 低于估计器观测采纳门限：拒绝，避免 S6 接受估计器已拒绝的观测。
-        json value = ReadSourceConfig();
-        value["handover"]["enter_s6_min_confidence"] = 0.35;
-        const auto path = WriteTemporaryConfig(
-            value, "drone_config_handover_conf_below_estimator.json");
-        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                     std::invalid_argument);
-        std::filesystem::remove(path);
-    }
-    {
-        // 估计器门限单独调高后，原交接门限也不再满足不低于估计器的约束。
-        json value = ReadSourceConfig();
-        value["target_estimator"]["visual"]["min_confidence"] = 0.5;
-        const auto path = WriteTemporaryConfig(
-            value, "drone_config_estimator_conf_above_handover.json");
-        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                     std::invalid_argument);
-        std::filesystem::remove(path);
-    }
-    for (const double bad : {0.0, 1.01}) {
-        json value = ReadSourceConfig();
-        value["handover"]["enter_s6_min_confidence"] = bad;
-        const auto path = WriteTemporaryConfig(
-            value, "drone_config_handover_conf_out_of_range.json");
-        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                     std::invalid_argument);
-        std::filesystem::remove(path);
-    }
-}
-
-TEST(ConfigTest, RejectsAdapterThresholdAboveByteLow) {
-    json value = ReadSourceConfig();
-    value["visual_monitor"]["adapter"]["conf_threshold"] = 0.20;
-    // 适配层先于 BYTE 过滤；高于 low_det_thresh 会让 [low, adapter) 低分框
-    // 到不了追踪器，必须加载期拒绝。
-    const auto path = WriteTemporaryConfig(
-        value, "drone_config_adapter_above_byte_low.json");
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);

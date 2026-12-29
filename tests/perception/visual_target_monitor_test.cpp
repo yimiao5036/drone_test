@@ -124,7 +124,7 @@ TEST(VisualTargetMonitorConfigTest, RejectsInvalidValues) {
     EXPECT_THROW(VisualTargetMonitor monitor(bad_byte), std::invalid_argument);
 
     VisualTargetMonitorConfig bad_adapter;
-    bad_adapter.adapter.conf_threshold = 1.5;
+    bad_adapter.adapter.target_class_id = -2;
     EXPECT_THROW(VisualTargetMonitor monitor(bad_adapter), std::invalid_argument);
 
     VisualTargetMonitorConfig zero_queue;

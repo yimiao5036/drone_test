@@ -424,33 +424,24 @@ TEST(VisualHandoverCoordinatorTest, S6ContinuesUntilRevokeGraceThenFallsBack) {
               HandoverStepAction::kFallbackToGpsApproach);
 }
 
-TEST(VisualHandoverCoordinatorTest, S5RejectsLowConfidenceAndAcceptsBoundary) {
+TEST(VisualHandoverCoordinatorTest, S5LowConfidenceMeasuredFramesCountAndEnterS6) {
     ScopedLogMute mute;
     VisualHandoverCoordinator coord(MakeConfig());
-    // 低于 handover.enter_s6_min_confidence(0.4) 的 LOCKED 帧不能凑成 S6 入口。
+    // BYTE 低分续命的非预测 LOCKED 帧属于实测锁定，仍应累计连锁并允许进入 S6。
     for (uint64_t seq = 1; seq <= 3; ++seq) {
         const uint64_t t = 1000 + seq * 30;
         coord.OnVisualStatus(MakeVisual(common::VisualTargetState::kLocked, seq,
-                                        t, 1, 640.f, 360.f, 0.399f));
+                                        t, 1, 640.f, 360.f, 0.16f));
         coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
     }
     EXPECT_EQ(coord.ConsecutiveLockFrames(), 3U);
     EXPECT_EQ(coord.StepHandover(
                       {common::MissionState::kGpsApproach, true, 1.0, 1110})
                   .action,
-              HandoverStepAction::kStay);
-
-    // 达到门限（等于 0.4）后，配合当前有效测距才允许进入 S6。
-    coord.OnVisualStatus(MakeVisual(common::VisualTargetState::kLocked, 4,
-                                    1120, 1, 640.f, 360.f, 0.4f));
-    coord.OnStereoDistance(MakeDist(6.0f, true, 1121, 1));
-    EXPECT_EQ(coord.StepHandover(
-                      {common::MissionState::kGpsApproach, true, 1.0, 1130})
-                  .action,
               HandoverStepAction::kEnterVisualHandover);
 }
 
-TEST(VisualHandoverCoordinatorTest, S6LowConfidenceUsesGraceThenFallsBack) {
+TEST(VisualHandoverCoordinatorTest, S6LowConfidenceMeasuredFrameStillVerifies) {
     ScopedLogMute mute;
     VisualHandoverCoordinator coord(MakeConfig());
     for (uint64_t seq = 1; seq <= 3; ++seq) {
@@ -464,25 +455,16 @@ TEST(VisualHandoverCoordinatorTest, S6LowConfidenceUsesGraceThenFallsBack) {
                   .action,
               HandoverStepAction::kEnterVisualHandover);
 
-    // 进入 S6 后置信度跌到 0.16：即使仍有新实测帧与有效测距，也不满足
-    // 交接入口/保持共用判据，宽限内先留在 S6，不得进入 S7。
+    // 进入 S6 后置信度跌到 0.16，但仍是新实测帧且测距/创新合格：
+    // 应继续视为实测锁定并完成 S6→S7 验证，不因低分续命回退 S5。
     coord.OnVisualStatus(MakeVisual(common::VisualTargetState::kLocked, 4,
                                     1140, 1, 640.f, 360.f, 0.16f));
     coord.OnStereoDistance(MakeDist(6.0f, true, 1141, 1));
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 4U);
     EXPECT_EQ(coord.StepHandover(
                       {common::MissionState::kVisualHandover, true, 1.0, 1150})
                   .action,
-              HandoverStepAction::kStay);
-    // 宽限 150ms 内仍留在 S6。
-    EXPECT_EQ(coord.StepHandover(
-                      {common::MissionState::kVisualHandover, true, 1.0, 1290})
-                  .action,
-              HandoverStepAction::kStay);
-    // 连续低置信超过宽限后回退 S5，不能靠低分预测/实测框进入 S7。
-    EXPECT_EQ(coord.StepHandover(
-                      {common::MissionState::kVisualHandover, true, 1.0, 1310})
-                  .action,
-              HandoverStepAction::kFallbackToGpsApproach);
+              HandoverStepAction::kEnterVisualTracking);
 }
 
 TEST(VisualHandoverCoordinatorTest, PredictedFramesBreakMeasuredLockStreak) {

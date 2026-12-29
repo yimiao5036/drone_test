@@ -112,13 +112,6 @@ bool HandoverEntryConditionsMet(const HandoverInputs& in,
     if (in.visual.state != common::VisualTargetState::kLocked) {
         return false;
     }
-    // 置信度门限同时约束 S5→S6 入口与 S6 保持期：低置信背景框即使被
-    // OC-SORT 标为 LOCKED，也不能进入交接或继续验证。
-    if (!std::isfinite(static_cast<double>(in.visual.confidence)) ||
-        static_cast<double>(in.visual.confidence) <
-            cfg.enter_s6_min_confidence) {
-        return false;
-    }
     if (!in.distance_valid || !in.distance_fresh) {
         return false;
     }
@@ -577,11 +570,6 @@ void VisualHandoverCoordinator::MaybeLogHandoverDiag(
         in.visual.is_predicted) {
         add_blocker("预测帧");
     }
-    if (!std::isfinite(static_cast<double>(in.visual.confidence)) ||
-        static_cast<double>(in.visual.confidence) <
-            handover_.enter_s6_min_confidence) {
-        add_blocker("置信度不足");
-    }
     if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames) {
         add_blocker("连锁不足");
     }
@@ -624,13 +612,12 @@ void VisualHandoverCoordinator::MaybeLogHandoverDiag(
         innov_text = buf;
     }
     SPDLOG_INFO(
-        "S5 交接门禁: state={} 连锁={}/{} conf={:.2f} 门限={:.2f} 中心=({:.0f},{:.0f}) "
+        "S5 交接门禁: state={} 连锁={}/{} conf={:.2f} 中心=({:.0f},{:.0f}) "
         "视线角=({:.1f},{:.1f})°/([-{:.1f},+{:.1f}],[-{:.1f},+{:.1f}])° "
         "双目={} 残差={} 阻断=[{}]",
         VisualTargetStateName(in.visual.state), consecutive_lock_frames_,
         handover_.enter_s6_lock_frames,
         static_cast<double>(in.visual.confidence),
-        handover_.enter_s6_min_confidence,
         static_cast<double>(in.visual.center_pixel_x),
         static_cast<double>(in.visual.center_pixel_y), in.los_azimuth_deg,
         in.los_elevation_deg,

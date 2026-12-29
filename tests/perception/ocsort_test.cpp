@@ -578,7 +578,7 @@ TEST(LockStateMachineTest, TrailRespectsConfiguredLength) {
 // ---------------------------------------------------------------------------
 // YoloObservationAdapter 与 OcSortSession 单测
 // ---------------------------------------------------------------------------
-TEST(YoloObservationAdapterTest, FiltersClassConfidenceClampsAndSorts) {
+TEST(YoloObservationAdapterTest, FiltersClassClampsAndSortsWithoutConfidenceCutoff) {
     const std::vector<common::VisualDetectionBox> boxes{
         MakeVisualDetection(10, 10, 30, 30, 0.5, 0),
         MakeVisualDetection(0, 0, 10, 10, 0.8, 1),
@@ -588,7 +588,8 @@ TEST(YoloObservationAdapterTest, FiltersClassConfidenceClampsAndSorts) {
     };
     const auto observation = MakeObservation(0, 100, 80, boxes);
     const auto detections = AdaptYoloObservation(observation);
-    ASSERT_EQ(detections.size(), 3u);
+    // 适配层不再按置信度二次过滤：0.05/0.10 低分检测仍交给 OC-SORT 分层处理。
+    ASSERT_EQ(detections.size(), 4u);
     EXPECT_NEAR(detections[0].conf, 0.9, 1e-6);
     EXPECT_NEAR(detections[0].x1, 0.0, 1e-6);
     EXPECT_NEAR(detections[0].y1, 10.0, 1e-6);
@@ -597,6 +598,7 @@ TEST(YoloObservationAdapterTest, FiltersClassConfidenceClampsAndSorts) {
     EXPECT_EQ(detections[0].cls_id, 0);
     EXPECT_NEAR(detections[1].conf, 0.5, 1e-6);
     EXPECT_NEAR(detections[2].conf, 0.10, 1e-6);
+    EXPECT_NEAR(detections[3].conf, 0.05, 1e-6);
 }
 
 TEST(YoloObservationAdapterTest, TargetClassMinusOneKeepsAllClassesAndFallback) {
@@ -633,7 +635,6 @@ TEST(OcSortSessionTest, MainObservationToOcSortToLockStateMachine) {
     config.lock.max_lost_frames = 3;
     config.lock.trail_length = 30;
     config.adapter.target_class_id = 0;
-    config.adapter.conf_threshold = 0.10;
     OcSortSession session(config);
 
     const auto frame0 = session.Process(MakeObservation(

@@ -772,10 +772,6 @@ void ApproachConfig::Validate() const {
 void HandoverConfig::Validate() const {
     if (enter_s6_lock_frames == 0)
         throw std::invalid_argument("handover.enter_s6_lock_frames 必须为正");
-    if (!std::isfinite(enter_s6_min_confidence) ||
-        enter_s6_min_confidence <= 0.0 || enter_s6_min_confidence > 1.0)
-        throw std::invalid_argument(
-            "handover.enter_s6_min_confidence 必须在 (0, 1]");
     if (enter_s6_range_window_frames == 0 ||
         enter_s6_range_min_valid_frames == 0)
         throw std::invalid_argument(
@@ -1480,8 +1476,6 @@ AppConfig LoadAppConfig(const std::string& path,
         visual_cfg.flight_state_max_age_ms);
     visual_cfg.disparity_std_px = ReadOptionalPositiveDouble(
         visual_fusion, "disparity_std_px", visual_cfg.disparity_std_px);
-    visual_cfg.min_confidence = ReadOptionalNonNegativeDouble(
-        visual_fusion, "min_confidence", visual_cfg.min_confidence);
     visual_cfg.max_innovation_m = ReadOptionalNonNegativeDouble(
         visual_fusion, "max_innovation_m", visual_cfg.max_innovation_m);
     visual_cfg.innovation_max_age_ms = ReadOptionalPositiveMilliseconds(
@@ -1568,9 +1562,6 @@ AppConfig LoadAppConfig(const std::string& path,
         ReadOptionalPositiveInt(
             handover, "enter_s6_lock_frames",
             static_cast<int>(config.handover.enter_s6_lock_frames)));
-    config.handover.enter_s6_min_confidence = ReadOptionalPositiveDouble(
-        handover, "enter_s6_min_confidence",
-        config.handover.enter_s6_min_confidence);
     config.handover.enter_s6_range_window_frames = static_cast<uint32_t>(
         ReadOptionalPositiveInt(
             handover, "enter_s6_range_window_frames",
@@ -1617,14 +1608,6 @@ AppConfig LoadAppConfig(const std::string& path,
     config.handover.visual_wait_abort_ms = ReadOptionalNonNegativeMilliseconds(
         handover, "visual_wait_abort_ms", config.handover.visual_wait_abort_ms);
     config.handover.Validate();
-    // 交接门限不得低于 S5 估计器的观测采纳门限：否则 S6 会接受估计器已经
-    // 拒绝的视觉观测，交接验证与位置估计对同一帧给出相反结论。
-    if (config.handover.enter_s6_min_confidence <
-        config.target_estimator.visual.min_confidence) {
-        throw std::invalid_argument(
-            "handover.enter_s6_min_confidence 不得低于 "
-            "target_estimator.visual.min_confidence");
-    }
 
     // 拦截入口/授权（interception 节，2026-10-19）：默认关闭；射程上限已按
     // 双目测距极限冻结为 8m（2026-10-23），下限仍占位；现场本地副本开启前
@@ -2170,8 +2153,6 @@ AppConfig LoadAppConfig(const std::string& path,
     }
     config.visual_monitor.adapter.target_class_id = adapter.value(
         "target_class_id", config.visual_monitor.adapter.target_class_id);
-    config.visual_monitor.adapter.conf_threshold = adapter.value(
-        "conf_threshold", config.visual_monitor.adapter.conf_threshold);
 
     config.visual_monitor.transition_log_interval =
         ReadOptionalPositiveMilliseconds(visual_monitor,
@@ -2667,27 +2648,6 @@ AppConfig LoadAppConfig(const std::string& path,
     config.compositor.draw_text = true;
     config.compositor.max_detection_frame_lag = static_cast<std::uint64_t>(
         ReadOptionalNonNegativeInt(yolo, "max_detection_frame_lag", 10));
-    const json compositor = root.value("compositor", json::object());
-    if (!compositor.is_object()) {
-        throw std::invalid_argument("compositor 必须是 JSON 对象");
-    }
-    config.compositor.visual_overlay_min_confidence = compositor.value(
-        "visual_overlay_min_confidence",
-        config.compositor.visual_overlay_min_confidence);
-    if (!std::isfinite(
-            static_cast<double>(config.compositor.visual_overlay_min_confidence)) ||
-        config.compositor.visual_overlay_min_confidence < 0.0f ||
-        config.compositor.visual_overlay_min_confidence > 1.0f) {
-        throw std::invalid_argument(
-            "compositor.visual_overlay_min_confidence 必须在 [0, 1]");
-    }
-    config.compositor.visual_overlay_min_bbox_short_side_px = compositor.value(
-        "visual_overlay_min_bbox_short_side_px",
-        config.compositor.visual_overlay_min_bbox_short_side_px);
-    if (config.compositor.visual_overlay_min_bbox_short_side_px < 0) {
-        throw std::invalid_argument(
-            "compositor.visual_overlay_min_bbox_short_side_px 不得为负（0=不限）");
-    }
     const auto class_names = yolo.find("class_names");
     if (class_names != yolo.end()) {
         if (!class_names->is_array() || class_names->empty()) {

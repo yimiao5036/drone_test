@@ -46,7 +46,7 @@ struct VisualTargetMonitorConfig {
     OcSortConfig ocsort;
     /// 单目标锁定状态机配置（默认：max_lost_frames=15, trail_length=30, selection=center）。
     LockStateMachineConfig lock;
-    /// YOLO 观测适配配置（默认：target_class_id=0, conf_threshold=0.10）。
+    /// YOLO 观测适配配置（默认：target_class_id=0；置信度分层由 YOLO/OC-SORT 负责）。
     YoloAdapterConfig adapter;
     /// 状态变化日志的最小间隔（按时间节流，确保最终状态不丢失）。
     std::chrono::milliseconds transition_log_interval{1000};

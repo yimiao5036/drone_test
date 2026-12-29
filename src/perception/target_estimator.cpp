@@ -74,10 +74,6 @@ void VisualFusionConfig::Validate() const {
     if (!IsPositiveFinite(disparity_std_px)) {
         throw std::invalid_argument("视觉融合视差误差std必须为有限正数");
     }
-    if (!std::isfinite(min_confidence) || min_confidence < 0.0 ||
-        min_confidence > 1.0) {
-        throw std::invalid_argument("视觉融合置信度下限必须在[0,1]");
-    }
     if (!std::isfinite(max_innovation_m) || max_innovation_m < 0.0) {
         throw std::invalid_argument("视觉融合最大三维创新门限必须为非负有限数");
     }
@@ -208,7 +204,6 @@ struct TargetEstimator::Impl {
     uint64_t visual_reject_stale = 0;
     uint64_t visual_reject_out_of_order = 0;
     uint64_t visual_reject_ambiguous_frame = 0;
-    uint64_t visual_reject_low_confidence = 0;
     uint64_t visual_reject_innovation = 0;
     uint64_t visual_reject_attitude = 0;
     uint64_t visual_reject_local_position = 0;
@@ -531,10 +526,6 @@ struct TargetEstimator::Impl {
         if (now_ms - obs_time_ms >
             static_cast<uint64_t>(config.visual.max_observation_age_ms.count())) {
             VisualReject(visual_reject_stale, "视觉观测超龄");
-            return;
-        }
-        if (static_cast<double>(msg.confidence) < config.visual.min_confidence) {
-            VisualReject(visual_reject_low_confidence, "视觉观测置信度低于下限");
             return;
         }
         if (visual_frame_seen && msg.frame_sequence == visual_last_frame_sequence) {

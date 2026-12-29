@@ -10,10 +10,6 @@ void YoloAdapterConfig::Validate() const {
     if (target_class_id < -1) {
         throw std::invalid_argument("adapter.target_class_id 必须 >= -1");
     }
-    if (!std::isfinite(conf_threshold) || conf_threshold < 0.0 ||
-        conf_threshold > 1.0) {
-        throw std::invalid_argument("adapter.conf_threshold 必须在 [0, 1]");
-    }
 }
 
 std::vector<OcSortDetection> ConvertYoloDetections(
@@ -28,8 +24,9 @@ std::vector<OcSortDetection> ConvertYoloDetections(
             continue;
         }
         const double confidence = static_cast<double>(box.confidence);
-        if (!std::isfinite(confidence) ||
-            confidence < config.conf_threshold) {
+        // 仅在适配层剔除非有限分数（排序前提）；低分下限由 YOLO 输出阈值与
+        // OC-SORT 的 det_thresh/low_det_thresh 负责，避免再次截断 BYTE 续命带。
+        if (!std::isfinite(confidence)) {
             continue;
         }
         double x1 = static_cast<double>(box.x1);

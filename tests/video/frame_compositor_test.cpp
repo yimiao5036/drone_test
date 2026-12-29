@@ -726,7 +726,7 @@ TEST_F(FrameCompositorTest, SearchingOrLostVisualStatusDrawsNoRawBoxes) {
     compositor.Stop();
 }
 
-TEST_F(FrameCompositorTest, LowConfidenceOrTinyTrackedBoxIsNotOverlaid) {
+TEST_F(FrameCompositorTest, LowConfidenceAndTinyTrackedBoxStillOverlaid) {
     CompositorConfig config;
     config.pool_capacity = 4;
     config.draw_text = false;
@@ -740,7 +740,7 @@ TEST_F(FrameCompositorTest, LowConfidenceOrTinyTrackedBoxIsNotOverlaid) {
     auto out_sub = compositor.AnnotatedOutput().Subscribe(4);
     ASSERT_TRUE(compositor.Start());
 
-    auto verify = [&](float conf, float w, float h, bool expect_drawn) {
+    auto verify = [&](float conf, float w, float h) {
         auto frame = source_pool_->Acquire();
         ASSERT_TRUE(frame.Valid());
         const std::uint64_t seq = frame.Info().sequence;
@@ -769,16 +769,13 @@ TEST_F(FrameCompositorTest, LowConfidenceOrTinyTrackedBoxIsNotOverlaid) {
         const std::size_t y0 = static_cast<std::size_t>(32.f - h * 0.5f);
         const std::size_t px = y0 * annotated.Info().hor_stride + x0;
         const auto y = std::to_integer<unsigned char>(annotated.Data()[px]);
-        if (expect_drawn) {
-            EXPECT_EQ(y, 82u) << "高置信足够尺寸框应按主目标红色框绘制";
-        } else {
-            EXPECT_EQ(y, 128u) << "低置信/极小框不得在图传上画成锁定框";
-        }
+        EXPECT_EQ(y, 82u)
+            << "LOCKED 主目标（含 BYTE 低分续命和小框）都应按实测锁定框绘制";
     };
 
-    verify(0.20f, 20.f, 20.f, false);  // 低置信（BYTE 续命/背景误锁）
-    verify(0.80f, 6.f, 6.f, false);    // 框短边 <10px（天空小框）
-    verify(0.80f, 20.f, 20.f, true);   // 正常目标仍绘制
+    verify(0.20f, 20.f, 20.f);  // BYTE 低分续命实测锁定仍绘制
+    verify(0.80f, 6.f, 6.f);    // 小框锁定仍绘制，不按尺寸隐藏
+    verify(0.80f, 20.f, 20.f);  // 正常目标仍绘制
     compositor.Stop();
 }
 

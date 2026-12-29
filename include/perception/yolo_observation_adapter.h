@@ -4,9 +4,10 @@
 // yolo_observation_adapter.h —— 主工程 YOLO 帧级观测 → OC-SORT 检测适配层
 //
 // 自 oc_sort_pc/include/ocsort_pc/yolo_observation_adapter.h 移植至主工程：
-//   - 按 target_class_id（-1 表示全部类别）和 conf_threshold 过滤；
+//   - 按 target_class_id（-1 表示全部类别）过滤；
 //   - 图像边界 clamp，过滤非有限/退化框；
 //   - 按置信度稳定降序排序；
+//   - 置信度阈值不在此层重复过滤：YOLO 输出下限与 OC-SORT BYTE 低分带负责分层；
 //   - 兼容仅填单目标字段（detections 为空且 detected=true）的历史单测输入。
 // =============================================================================
 
@@ -20,8 +21,6 @@ namespace drone::perception {
 struct YoloAdapterConfig {
     /// 目标类别；-1 表示不按类别过滤。主工程无人机类别为 0。
     int target_class_id = 0;
-    /// 适配层接收检测的最低置信度，默认 0.10（与 BYTE low_det_thresh 对齐）。
-    double conf_threshold = 0.10;
 
     void Validate() const;
 };
