@@ -8,6 +8,7 @@
 - **当前状态与门禁**：见 [`docs/开发进度.md`](docs/开发进度.md)
 - **文档入口与更新矩阵**：见 [`docs/README.md`](docs/README.md)
 - **开发与 AI 协作规则**：见 [`AGENTS.md`](AGENTS.md)
+- **团队合作开发规范**：见 [`docs/合作开发规范.md`](docs/合作开发规范.md)
 
 ## 安全基线
 
@@ -173,6 +174,7 @@ cd tools/web平台 && npm run dev
 
 统一入口见 [`docs/README.md`](docs/README.md)，日常维护最常用的文档：
 
+- [`docs/合作开发规范.md`](docs/合作开发规范.md)：分工、分支、任务卡、PR、审核、验证、冲突与合并规则
 - [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md)：`enable_control` 与六种模块状态定义
 - [`docs/项目总览与数据流.md`](docs/项目总览与数据流.md)：模块状态、数据流、线程、Topic 总表
 - [`docs/模块索引.md`](docs/模块索引.md)：按类名/Topic/配置/测试定位代码
