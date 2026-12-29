@@ -272,6 +272,67 @@ TEST(StereoRangerCoreTest, NearClusterPicksForeground) {
 }
 
 // ---------------------------------------------------------------------------
+// 整框回退边界（2026-12-29）：近端簇不足时，仅近距离大框允许退回 ROI 全点中位数；
+// 中远距/中小框必须判点不足，防止前景簇与背景混合被当成有效测距。
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, WholeRoiClusterFallbackOnlyAllowedForLargeBox) {
+    const auto ref = MakeRefImage();
+    std::vector<int> disp_for_col(kSynthW, 8);
+    for (int x = 0; x < 150; ++x) {
+        disp_for_col[x] = 16;  // 近处前景仅占少量列
+    }
+    const auto aux = MakeAuxImage(disp_for_col);
+
+    std::vector<std::pair<float, float>> keypoints;
+    for (float x : {121.0f, 124.0f, 127.0f, 130.0f}) {
+        for (float y : {112.0f, 124.0f, 136.0f}) {
+            keypoints.emplace_back(x, y);
+        }
+    }
+    for (int col = 0; col < 10; ++col) {
+        const float x = 151.0f + static_cast<float>(col) * 3.0f;
+        for (float y : {112.0f, 124.0f, 136.0f, 148.0f}) {
+            keypoints.emplace_back(x, y);
+        }
+    }
+
+    // min_points=50：大框有效点下限 50；中小框按面积缩放到约 37。
+    // 52 个有效点中近端簇约 28 点 → 中小框必须拒绝整框回退。
+    StereoRangerConfig cfg = TestConfig();
+    cfg.min_points = 50;
+    StereoRangerCore small_core(cfg, IdentityMatrices());
+    small_core.SetKeypointsOverride(keypoints);
+    const auto small = small_core.Process(
+        ViewSynth(ref), ViewSynth(aux), {MakeBox(112, 102, 187, 177)});
+    ASSERT_EQ(small.size(), 1u);
+    EXPECT_FALSE(small[0].available)
+        << "中小框近端簇不足时不得退回整框混合背景; roi="
+        << small[0].roi_width_px << "x" << small[0].roi_height_px
+        << " kp=" << small[0].keypoints_in_roi
+        << " valid=" << small[0].valid_points_in_roi
+        << " cluster=" << small[0].cluster_points
+        << " disp=" << small[0].disparity_px
+        << " iqr=" << small[0].iqr_px
+        << " cluster_fb=" << small[0].used_cluster_fallback;
+    EXPECT_EQ(small[0].reject_reason, StereoRejectReason::kInsufficientPoints);
+    EXPECT_FALSE(small[0].used_cluster_fallback);
+
+    // 大框（近距离目标充满 bbox）：允许显式整框回退并打标，不得伪装成紧致近端簇。
+    StereoRangerCore large_core(cfg, IdentityMatrices());
+    large_core.SetKeypointsOverride(keypoints);
+    const auto large = large_core.Process(
+        ViewSynth(ref), ViewSynth(aux),
+        {MakeBox(20, 20, kSynthW - 15, 225)});
+    ASSERT_EQ(large.size(), 1u);
+    ASSERT_TRUE(large[0].available)
+        << "reject=" << static_cast<int>(large[0].reject_reason)
+        << " cluster=" << large[0].cluster_points;
+    EXPECT_TRUE(large[0].used_cluster_fallback);
+    EXPECT_FALSE(large[0].used_fallback);
+    EXPECT_GT(large[0].iqr_px, 2.0);
+}
+
+// ---------------------------------------------------------------------------
 // Census 编码规格：内部列（常量展开）与边界列（通用裁剪）两条路径逐像素对拍
 // 规格实现——位序 win×win 行主序跳过中心、邻域 >= 中心、越界复制延拓
 // ---------------------------------------------------------------------------

@@ -139,6 +139,7 @@ struct StereoRanger::Impl {
         std::uint64_t reject_invalid_disparity_window = 0;
         std::uint64_t reject_size_inconsistent_window = 0;
         std::uint64_t fallback_used_window = 0;
+        std::uint64_t cluster_fallback_used_window = 0;
 
     // ---- 帧缓冲 -------------------------------------------------------------
 
@@ -338,6 +339,9 @@ struct StereoRanger::Impl {
                 msg.clipped = range.clipped;
                 if (range.used_fallback) {
                     ++fallback_used_window;
+                }
+                if (range.used_cluster_fallback) {
+                    ++cluster_fallback_used_window;
                 }
                 msg.valid = true;
                 ++valid_published_count;
@@ -541,6 +545,13 @@ struct StereoRanger::Impl {
                 static_cast<unsigned long long>(fallback_used_window));
             reject_note += buf;
         }
+        if (cluster_fallback_used_window > 0) {
+            char buf[64];
+            std::snprintf(
+                buf, sizeof(buf), " 整框回退=%llu",
+                static_cast<unsigned long long>(cluster_fallback_used_window));
+            reject_note += buf;
+        }
         if (distance_sample_count > 0) {
             SPDLOG_INFO("双目测距摘要: 帧={} 匹配帧={} 批次={} 发布={} 有效测距={} "
                         "有效占比={:.1f}% 距离 min/avg/max={:.3f}/{:.3f}/{:.3f}m "
@@ -564,6 +575,7 @@ struct StereoRanger::Impl {
         reject_invalid_disparity_window = 0;
         reject_size_inconsistent_window = 0;
         fallback_used_window = 0;
+        cluster_fallback_used_window = 0;
         // 阶段耗时细分（滚动窗口 avg/p95，开发机基准与板上定位热点用）
         const StereoStageLatency stage = core.StageLatency();
         if (stage.remap.window_count > 0) {
@@ -688,6 +700,7 @@ bool StereoRanger::Start() {
         impl_->reject_invalid_disparity_window = 0;
         impl_->reject_size_inconsistent_window = 0;
         impl_->fallback_used_window = 0;
+        impl_->cluster_fallback_used_window = 0;
     impl_->last_summary_ms = SteadyNowMs();
     // 摘要静默抑制基准：以当前累计计数为起点，首个窗口必打印（§19）
     impl_->summary_base_frames = impl_->core.ProcessedFrameCount();

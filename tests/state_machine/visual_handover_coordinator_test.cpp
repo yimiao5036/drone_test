@@ -540,6 +540,45 @@ TEST(VisualHandoverCoordinatorTest, S6PredictedFrameThenMeasuredStillVerifies) {
               HandoverStepAction::kEnterVisualTracking);
 }
 
+TEST(VisualHandoverCoordinatorTest, S6NonLockedFrameThenMeasuredStillVerifies) {
+    ScopedLogMute mute;
+    VisualHandoverCoordinator coord(MakeConfig());
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        const uint64_t t = 1000 + seq * 30;
+        coord.OnVisualStatus(
+            MakeVisual(common::VisualTargetState::kLocked, seq, t, 1));
+        coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
+    }
+    ASSERT_EQ(coord.StepHandover(
+                      {common::MissionState::kGpsApproach, true, 1.0, 1095})
+                  .action,
+              HandoverStepAction::kEnterVisualHandover);
+
+    // S6 验证期内一帧非 LOCKED（如短暂 ACQUIRING）：宽限内留在 S6，
+    // 同时连续实测链与 S6 验证基线一起清零。
+    coord.OnVisualStatus(
+        MakeVisual(common::VisualTargetState::kAcquiring, 4, 1125, 1));
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 0U);
+    EXPECT_EQ(coord.StepHandover(
+                      {common::MissionState::kVisualHandover, true, 1.0, 1130})
+                  .action,
+              HandoverStepAction::kStay);
+
+    // 恢复后重新攒够连续实测帧与测距窗口（3/5），应直接完成 S6→S7，
+    // 不能再受打断前基线影响而额外等待。
+    for (uint64_t seq = 5; seq <= 7; ++seq) {
+        const uint64_t t = 1140 + (seq - 5) * 30;
+        coord.OnVisualStatus(
+            MakeVisual(common::VisualTargetState::kLocked, seq, t, 1));
+        coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
+    }
+    EXPECT_EQ(coord.ConsecutiveLockFrames(), 3U);
+    EXPECT_EQ(coord.StepHandover(
+                      {common::MissionState::kVisualHandover, true, 1.0, 1210})
+                  .action,
+              HandoverStepAction::kEnterVisualTracking);
+}
+
 TEST(VisualHandoverCoordinatorTest, StricterFovMarginRejectsEdgeTarget) {
     HandoverInputs in;
     in.visual.state = common::VisualTargetState::kLocked;

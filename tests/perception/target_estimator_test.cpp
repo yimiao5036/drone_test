@@ -880,6 +880,28 @@ TEST(TargetEstimatorFusionTest, RejectsSecondBoxOfSameFrame) {
     EXPECT_GT(f.estimator.ErrorCount(), errors_before);
 }
 
+TEST(TargetEstimatorFusionTest, PredictedReuseIsSkippedWithoutAmbiguousError) {
+    FusionFixture f;
+    ASSERT_TRUE(f.estimator.Start());
+    f.InitByGroundTarget();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(100, 10.0F));
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+    const uint64_t errors_before = f.estimator.ErrorCount();
+    const uint64_t updates_before = f.estimator.VisualUpdateCount();
+
+    // COASTING 期间 binder 复用的旧帧测距：不是新观测，应静默跳过，
+    // 既不能重复融合，也不能被统计成"同一帧多框歧义"错误。
+    auto reuse = MakeVisual(100, 10.0F);
+    reuse.is_predicted_reuse = true;
+    f.PublishVisual(reuse);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    f.estimator.Stop();
+    EXPECT_EQ(f.estimator.VisualUpdateCount(), updates_before);
+    EXPECT_EQ(f.estimator.ErrorCount(), errors_before);
+}
+
 TEST(TargetEstimatorFusionTest, VisualRejectedWhenAttitudeOrPositionInvalid) {
     FusionFixture f;
     ASSERT_TRUE(f.estimator.Start());

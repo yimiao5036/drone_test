@@ -199,6 +199,9 @@ struct StereoTargetDistance {
     int32_t keypoints_in_roi = 0;   ///< 落在腐蚀后 ROI 内的关键点总数
     int32_t valid_points_in_roi = 0;  ///< 通过当前匹配门限的 ROI 内点数
     float raw_z_m = std::numeric_limits<float>::quiet_NaN();  ///< 平滑前原始距离（m）
+    /// 绑定期预测复用标记（2026-12-29）：COASTING 帧复用上一帧有效测距时置 true，
+    /// 仅供诊断与避免重复融合；不是新测量，不得刷新帧去重或计数为有效新观测。
+    bool is_predicted_reuse = false;
 };
 
 /// 光流结果（光流估计 → 感知融合）。

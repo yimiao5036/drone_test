@@ -1561,6 +1561,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const double d_near = PercentileSorted(inside, cfg.near_pct);
         std::vector<double> cluster;
         cluster.reserve(inside.size());
+        bool used_cluster_fallback = false;
         for (double d : inside) {
             if (d >= d_near - cfg.near_tol_px) {
                 cluster.push_back(d);
@@ -1572,7 +1573,15 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                 out.reject_reason = StereoRejectReason::kInsufficientPoints;
                 continue;
             }
-            cluster = inside;  // 近端簇太小：目标可能充满 bbox，退回全体
+            // 2026-12-29：近端簇不足时只允许近距离大框（目标充满 bbox）退回
+            // ROI 内全部有效点的中位数，并显式标记 used_cluster_fallback；
+            // 中远距/小框不得绕过近端簇门把前景与背景混合成"有效测距"。
+            if (inner_area < kSmallBoxAreaThreshold) {
+                out.reject_reason = StereoRejectReason::kInsufficientPoints;
+                continue;
+            }
+            cluster = inside;
+            used_cluster_fallback = true;
         }
         const double d_med = MedianSorted(cluster);
         if (!(d_med > 0.0)) {
@@ -1592,6 +1601,7 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         const double y_raw = (v - cy) * z_raw / fy;
         out.raw_z_m = z_raw;
         out.used_fallback = fallback_used;
+        out.used_cluster_fallback = used_cluster_fallback;
 
         // 时序滤波：近邻中心关联（避免跨 40px 网格断链）→ 滑窗中值抗野值尖峰 → EMA 平滑；
         // 按时长/帧距过期清理，防跨架次或旧目标残影污染新目标。

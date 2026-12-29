@@ -504,6 +504,17 @@ TEST(ConfigTest, RejectsInvalidTargetEstimatorNoise) {
     std::filesystem::remove(path);
 }
 
+TEST(ConfigTest, RejectsNonObjectCompositorSection) {
+    json value = ReadSourceConfig();
+    value["compositor"] = "legacy-string";
+    const auto path = WriteTemporaryConfig(
+        value, "drone_config_compositor_invalid_type.json");
+
+    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                 std::invalid_argument);
+    std::filesystem::remove(path);
+}
+
 TEST(ConfigTest, RejectsGroundStationWithoutPx4StateSource) {
     json value = ReadSourceConfig();
     value["runtime"]["enable_px4"] = false;

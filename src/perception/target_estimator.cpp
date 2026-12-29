@@ -509,6 +509,11 @@ struct TargetEstimator::Impl {
             ++visual_skipped_invalid;
             return;
         }
+        // 预测帧复用上一帧测距不是新观测：binder 会保留旧 frame_sequence 与旧
+        // source_time 用于图传/诊断，估计器直接跳过，不能按"同帧多框歧义"计错误。
+        if (msg.is_predicted_reuse) {
+            return;
+        }
         if (!std::isfinite(msg.forward_distance_m) ||
             !std::isfinite(msg.camera_x_m) || !std::isfinite(msg.camera_y_m)) {
             VisualReject(visual_reject_nan, "视觉距离字段非有限");

@@ -314,6 +314,9 @@ void VisualHandoverCoordinator::UpdateVisualHysteresis(
         return;
     }
     consecutive_lock_frames_ = 0;
+    // 非 LOCKED 帧同样打断实测锁定链：必须同步清零 S6 验证基线，
+    // 否则宽限期内恢复实测后需等待 N+1 帧才能完成验证（与预测帧语义不一致）。
+    s6_lock_baseline_ = 0;
     if (status.state == common::VisualTargetState::kLost) {
         ++consecutive_lost_frames_;
     } else {

@@ -184,6 +184,10 @@ struct StereoRangeResult {
     int valid_points_in_roi = 0;  ///< 落在腐蚀后 ROI 内、通过当前匹配门限的点数
     double raw_z_m = std::numeric_limits<double>::quiet_NaN();  ///< EMA/中值平滑前原始 Z（m）
     bool used_fallback = false; ///< 是否通过低纹理回退匹配得到结果
+    /// 严格匹配的近端簇点数不足时，是否退回用 ROI 内全部有效点中位数（2026-12-29）。
+    /// 仅允许在 ROI 足够大（目标近距离充满框）时启用并单独统计，避免中远距小框
+    /// 把前景簇与背景/杂点混成一个"有效测距"。
+    bool used_cluster_fallback = false;
 };
 
 /// 双目测距纯算法核心。线程不安全，由组件壳独占调用。

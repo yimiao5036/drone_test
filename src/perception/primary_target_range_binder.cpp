@@ -421,11 +421,13 @@ struct PrimaryTargetRangeBinder::Impl {
 
     void PublishValid(const common::StereoTargetDistance& base,
                       const common::VisualTargetStatus& visual,
-                      std::int64_t now_ms, const char* match) {
+                      std::int64_t now_ms, const char* match,
+                      bool is_predicted_reuse = false) {
         common::StereoTargetDistance out = base;
         out.header.sequence = ++publish_sequence;
         out.track_id = static_cast<std::uint32_t>(visual.track_id);
         out.valid = true;
+        out.is_predicted_reuse = is_predicted_reuse;
         // receive_time_ms 保留原始测距样本的接收时刻：预测复用不得伪造新鲜度。
         // 先记账再发布：消费者收到消息后读取计数必须已经可见（避免测试/诊断
         // 在线程调度边界看到“消息已到、计数未增”的假失败）。
@@ -509,7 +511,7 @@ struct PrimaryTargetRangeBinder::Impl {
                         config.reuse_stale.count();
                 if (can_reuse) {
                     PublishValid(*last_bound_valid, visual, now_ms,
-                                 "predicted_reuse");
+                                 "predicted_reuse", true);
                 } else {
                     last_bound_valid.reset();
                     last_bound_track = -1;

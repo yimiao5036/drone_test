@@ -2648,6 +2648,10 @@ AppConfig LoadAppConfig(const std::string& path,
     config.compositor.draw_text = true;
     config.compositor.max_detection_frame_lag = static_cast<std::uint64_t>(
         ReadOptionalNonNegativeInt(yolo, "max_detection_frame_lag", 10));
+    const json compositor = root.value("compositor", json::object());
+    if (!compositor.is_object()) {
+        throw std::invalid_argument("compositor 必须是 JSON 对象");
+    }
     const auto class_names = yolo.find("class_names");
     if (class_names != yolo.end()) {
         if (!class_names->is_array() || class_names->empty()) {
