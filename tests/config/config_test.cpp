@@ -144,9 +144,9 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.uvc_camera.fps, 30u);
     EXPECT_EQ(config.stereo_splitter.width, 2560u);
     EXPECT_EQ(config.stereo_splitter.height, 720u);
-    // 2026-12-28 17:47 维护者最终切回 yolo26n-drone-v15-rk3588.rknn（以 config.json 为准）。
+    // 2026-12-29 生产模型切换为 yolo26n-drone-v13-rk3588.rknn（以 config.json 为准）。
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/yolo26n-drone-v15-rk3588.rknn");
+              "/opt/drone/models/yolo26n-drone-v13-rk3588.rknn");
     EXPECT_EQ(config.yolo.input_queue_capacity, 1u);
     EXPECT_EQ(config.yolo.npu_core_mode, "all");
     EXPECT_FALSE(config.yolo.collect_npu_internal_perf);
@@ -1001,7 +1001,7 @@ TEST(ConfigTest, YoloDefaultsAlignWithByteWindowWhenSectionAbsent) {
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
     EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/yolo26n-drone-v15-rk3588.rknn");
+              "/opt/drone/models/yolo26n-drone-v13-rk3588.rknn");
     std::filesystem::remove(path);
 }
 
