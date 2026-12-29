@@ -2610,7 +2610,7 @@ AppConfig LoadAppConfig(const std::string& path,
     const json yolo = root.value("yolo", json::object());
     config.yolo.model_path = ResolveAssetPath(
         yolo.value("model_path",
-                   std::string("models/V8_best-rk3588.rknn")),
+                   std::string("models/yolo26n-drone-v13-rk3588.rknn")),
         executable_directory);
     // 默认与 BYTE 低分续命下限/适配层门限对齐（0.10），避免省略键时新校验失败。
     config.yolo.conf_threshold = yolo.value("conf_threshold", 0.10f);

@@ -144,9 +144,9 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.uvc_camera.fps, 30u);
     EXPECT_EQ(config.stereo_splitter.width, 2560u);
     EXPECT_EQ(config.stereo_splitter.height, 720u);
-    // 2026-12-29 生产模型按维护者要求切回 V8_best（从 git 历史恢复，以 config.json 为准）。
+    // 2026-12-29 生产模型按维护者要求切回 yolo26n-drone-v13-rk3588.rknn（以 config.json 为准）。
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/V8_best-rk3588.rknn");
+              "/opt/drone/models/yolo26n-drone-v13-rk3588.rknn");
     EXPECT_EQ(config.yolo.input_queue_capacity, 1u);
     EXPECT_EQ(config.yolo.npu_core_mode, "all");
     EXPECT_FALSE(config.yolo.collect_npu_internal_perf);
@@ -994,14 +994,14 @@ TEST(ConfigTest, ControllerAndApproachFallBackToDefaultsWhenAbsent) {
 
 TEST(ConfigTest, YoloDefaultsAlignWithByteWindowWhenSectionAbsent) {
     // yolo 节缺席时默认值与新的一致性校验兼容：0.10 ≤ low_det_thresh(0.10)，
-    // 默认模型路径指向当前生产 V8 模型（2026-12-29 从 git 历史恢复）。
+    // 默认模型路径指向当前生产 v13 模型（2026-12-29 最终切换）。
     json value = ReadSourceConfig();
     value.erase("yolo");
     const auto path = WriteTemporaryConfig(value, "drone_config_no_yolo.json");
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
     EXPECT_FLOAT_EQ(config.yolo.conf_threshold, 0.10f);
     EXPECT_EQ(config.yolo.model_path,
-              "/opt/drone/models/V8_best-rk3588.rknn");
+              "/opt/drone/models/yolo26n-drone-v13-rk3588.rknn");
     std::filesystem::remove(path);
 }
 
