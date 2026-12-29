@@ -8,6 +8,7 @@
 #include <deque>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -514,6 +515,31 @@ inline std::uint64_t CensusPixelAt(const std::uint8_t* img, int width,
     return CensusPixelClamped(row_ptr, win, r, x, width);
 }
 
+/// 行区间并行执行（最多 1 个工作线程 + 当前线程）：仅当总像素达到门限时启用，
+/// 小图保持串行避免线程创建开销；线程创建失败时自动退回全串行。
+template <typename Fn>
+void RunRowRangeParallel(int rows, std::size_t pixels, Fn&& fn) {
+    constexpr std::size_t kMinParallelPixels = 12000;
+    if (rows < 2 || pixels < kMinParallelPixels) {
+        fn(0, rows);
+        return;
+    }
+    const int mid = rows / 2;
+    std::thread worker;
+    bool parallel = true;
+    try {
+        worker = std::thread([&fn, mid, rows] { fn(mid, rows); });
+    } catch (...) {
+        parallel = false;  // 资源不足时退回串行，保证实时线程不中断
+    }
+    if (!parallel) {
+        fn(0, rows);
+        return;
+    }
+    fn(0, mid);
+    worker.join();
+}
+
 /// 按行区间计算 Census 到复用缓冲（仅计算 row_x0[y]..row_x1[y] 覆盖的列，
 /// 未触及行与列直接跳过；与全带计算在所有被访问像素上逐位等价）。
 void CensusTransformRowSpans(const std::uint8_t* img, int width, int img_height,
@@ -524,7 +550,8 @@ void CensusTransformRowSpans(const std::uint8_t* img, int width, int img_height,
     out->resize(static_cast<std::size_t>(img_height) * width);
     const int inner_lo = ClampInt(r, 0, width);
     const int inner_hi = ClampInt(width - r, inner_lo, width);
-    for (int y = 0; y < img_height; ++y) {
+    auto process_rows = [&](int y_begin, int y_end) {
+    for (int y = y_begin; y < y_end; ++y) {
         const int span_x0 = ClampInt(row_x0[y], 0, width);
         const int span_x1 = ClampInt(row_x1[y], span_x0, width);
         if (span_x0 >= span_x1) {
@@ -554,6 +581,11 @@ void CensusTransformRowSpans(const std::uint8_t* img, int width, int img_height,
             }
         }
     }
+    };
+    RunRowRangeParallel(
+        img_height,
+        static_cast<std::size_t>(img_height) * static_cast<std::size_t>(width),
+        process_rows);
 }
 
 /// Census 变换（win×win 邻域，>= 判据，跳过中心；边界复制延拓；供单测对拍）。
@@ -1032,33 +1064,41 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
     // ---- 3. 行带 remap（基准/辅助按各自列区间双线性采样）+ 黑帧检查 ----
     impl_->band_ref.resize(static_cast<std::size_t>(band_h) * ref_w);
     impl_->band_aux.resize(static_cast<std::size_t>(band_h) * aux_w);
+    auto remap_rows = [&](int ly_begin, int ly_end) {
+        for (int ly = ly_begin; ly < ly_end; ++ly) {
+            const int y = band_y0 + ly;
+            const float* mxr =
+                impl_->map_ref_x.data() + static_cast<std::size_t>(y) * view_w;
+            const float* myr =
+                impl_->map_ref_y.data() + static_cast<std::size_t>(y) * view_w;
+            const float* mxa =
+                impl_->map_aux_x.data() + static_cast<std::size_t>(y) * view_w;
+            const float* mya =
+                impl_->map_aux_y.data() + static_cast<std::size_t>(y) * view_w;
+            std::uint8_t* dr =
+                impl_->band_ref.data() + static_cast<std::size_t>(ly) * ref_w;
+            std::uint8_t* da =
+                impl_->band_aux.data() + static_cast<std::size_t>(ly) * aux_w;
+            for (int x = ref_x0; x < ref_x1; ++x) {
+                dr[x - ref_x0] = static_cast<std::uint8_t>(std::lround(
+                    SampleBilinearFast(ref.data, ref.width, ref.height, ref.stride,
+                                       mxr[x], myr[x])));
+            }
+            for (int x = aux_x0; x < aux_x1; ++x) {
+                da[x - aux_x0] = static_cast<std::uint8_t>(std::lround(
+                    SampleBilinearFast(aux.data, aux.width, aux.height, aux.stride,
+                                       mxa[x], mya[x])));
+            }
+        }
+    };
+    RunRowRangeParallel(
+        band_h,
+        static_cast<std::size_t>(band_h) *
+            static_cast<std::size_t>(ref_w + aux_w),
+        remap_rows);
     double mean_sum = 0.0;
-    for (int ly = 0; ly < band_h; ++ly) {
-        const int y = band_y0 + ly;
-        const float* mxr =
-            impl_->map_ref_x.data() + static_cast<std::size_t>(y) * view_w;
-        const float* myr =
-            impl_->map_ref_y.data() + static_cast<std::size_t>(y) * view_w;
-        const float* mxa =
-            impl_->map_aux_x.data() + static_cast<std::size_t>(y) * view_w;
-        const float* mya =
-            impl_->map_aux_y.data() + static_cast<std::size_t>(y) * view_w;
-        std::uint8_t* dr =
-            impl_->band_ref.data() + static_cast<std::size_t>(ly) * ref_w;
-        std::uint8_t* da =
-            impl_->band_aux.data() + static_cast<std::size_t>(ly) * aux_w;
-        for (int x = ref_x0; x < ref_x1; ++x) {
-            const std::uint8_t v = static_cast<std::uint8_t>(std::lround(
-                SampleBilinearFast(ref.data, ref.width, ref.height, ref.stride,
-                                   mxr[x], myr[x])));
-            dr[x - ref_x0] = v;
-            mean_sum += v;
-        }
-        for (int x = aux_x0; x < aux_x1; ++x) {
-            da[x - aux_x0] = static_cast<std::uint8_t>(std::lround(
-                SampleBilinearFast(aux.data, aux.width, aux.height, aux.stride,
-                                   mxa[x], mya[x])));
-        }
+    for (const std::uint8_t v : impl_->band_ref) {
+        mean_sum += static_cast<double>(v);
     }
     const double band_mean = mean_sum / (static_cast<double>(band_h) * ref_w);
     if (collect) {
@@ -1249,8 +1289,11 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
 
         // 单关键点单视差代价：窗口完全落在 aux 内部时走连续无分支快路径，
         // 边界点回退精确逐槽裁剪（与全幅语义逐位等价）。
+        // cutoff：早停上界（非负代价累加只会增大）。候选代价一旦 >= 当前最优，
+        // 不可能再严格更优，直接返回；并列时仍保留先出现的候选，结果逐位等价。
         const std::uint64_t* aux_census = impl_->census_aux.data();
-        auto point_cost = [&](int i, int di) -> int {
+        auto point_cost = [&](int i, int di,
+                              int cutoff = std::numeric_limits<int>::max()) -> int {
             const std::uint64_t* win =
                 impl_->ref_window.data() + static_cast<std::size_t>(i) * k;
             const int px = kp_px[static_cast<std::size_t>(i)];
@@ -1269,6 +1312,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                     for (int ox = 0; ox < win_side; ++ox) {
                         sum += Popcount64(wptr[ox] ^ trow[ox]);
                     }
+                    if (sum >= cutoff) {
+                        return sum;
+                    }
                     wptr += win_side;
                 }
                 return sum;
@@ -1279,6 +1325,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             for (int slot = 0; slot < k; ++slot) {
                 const int nx = ClampInt(cols[slot] - di, aux_x0, aux_x1 - 1);
                 sum += Popcount64(win[slot] ^ aux_census[bases[slot] + nx]);
+                if (sum >= cutoff) {
+                    return sum;
+                }
             }
             return sum;
         };
@@ -1306,7 +1355,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             int best_c = 0;
             int best_cost = point_cost(i, coarse_rounded[0]);
             for (std::size_t c = 1; c < coarse.size(); ++c) {
-                const int cost = point_cost(i, coarse_rounded[c]);
+                // 粗搜索候选远多于精搜索：用当前最优做早停，随机错误视差通常在
+                // 第一/第二行 Census 累加后即被剪掉，正确峰位不受影响。
+                const int cost = point_cost(i, coarse_rounded[c], best_cost);
                 if (cost < best_cost) {  // 严格小于：并列取先出现（同 np.argmin）
                     best_cost = cost;
                     best_c = static_cast<int>(c);
@@ -1404,6 +1455,10 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                     const double cand = std::max(
                         d0, std::min(d1, disp[static_cast<std::size_t>(i)] + (j - hr)));
                     const int d_back = RintToInt(cand);
+                    const int cutoff =
+                        std::isfinite(best_cost)
+                            ? static_cast<int>(best_cost)
+                            : std::numeric_limits<int>::max();
                     int sum = 0;
                     for (int s = 0; s < k; ++s) {
                         const int nx = ClampInt(
@@ -1412,6 +1467,9 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                         const std::uint64_t t = get_ref_census(
                             back_y[static_cast<std::size_t>(s)], nx - ref_x0);
                         sum += Popcount64(back_win[static_cast<std::size_t>(s)] ^ t);
+                        if (sum >= cutoff) {
+                            break;
+                        }
                     }
                     if (static_cast<double>(sum) < best_cost) {
                         best_cost = static_cast<double>(sum);
