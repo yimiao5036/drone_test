@@ -120,8 +120,9 @@ struct TrackingFeedforwardGroupConfig {
 ///     使用追踪器预测框，测距/视觉失效与判丢时复位。
 ///   - 距离：一阶低通 + 输入变化率限幅，防单帧远/近野值直接砸进 PID；
 ///     距离无效、Coast、判丢或降级时复位，恢复首帧直接取实测值。
-///   - 目标 NED 速度（预测与前馈共用）：一阶低通，抑制 10/30Hz 目标速度
-///     估计噪声；前馈三路输出再各自低通，减小零阶保持台阶。
+///   - 目标 NED 速度（预测与前馈共用）：只做这一层一阶低通，抑制 10/30Hz 目标
+///     速度估计噪声与零阶保持台阶；三路前馈输出不再级联第二层低通，避免重复
+///     滤波叠加相位滞后（输出变化率由下游 slew/硬限幅约束）。
 /// 所有 alpha ∈ (0,1]；1 等价直通（但仍经过变化率限幅）。enabled=false 时
 /// 与引入前逐位等价，供回滚与旧单测使用。
 struct TrackingInputFilterConfig {
@@ -130,13 +131,13 @@ struct TrackingInputFilterConfig {
     double elevation_alpha = 0.7;  ///< 画面垂直 LOS 输入一阶低通
     double distance_alpha = 0.7;   ///< 目标前向距离输入一阶低通
     double velocity_alpha = 0.75;  ///< 目标 NED 速度（预测/前馈共用）低通
-    double feedforward_alpha = 0.75;///< 三路前馈输出低通
     double bearing_max_rate_dps = 90.0;   ///< 方位输入变化率限幅（°/s，0=不限）
     double elevation_max_rate_dps = 60.0; ///< 俯仰输入变化率限幅（°/s，0=不限）
     double distance_max_rate_mps = 12.0;  ///< 距离输入变化率限幅（m/s，0=不限）
-    /// 输入低通群延迟补偿比例 [0,1]：在预测启用时按一阶低通等效时间常数
-    /// τ=-dt/ln(1-α) 延长 lead，避免 30Hz 滤波把刚补回来的时延又加回去；
-    /// 仅补偿本模块新增的测量滤波，不改变观测年龄上限与位移限幅。
+    /// 位置观测低通滞后补偿比例 [0,1]：在预测启用时按离散一阶低通对匀速斜坡
+    /// 的稳态滞后 dt·(1-α)/α 延长 lead（LOS/距离并联取最大，不含目标速度滤波），
+    /// 避免 30Hz 滤波把刚补回来的时延又加回去；仅补偿本模块新增的位置观测滤波，
+    /// 不改变观测年龄上限与位移限幅。
     double lag_compensation = 1.0;
 };
 

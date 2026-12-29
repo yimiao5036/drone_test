@@ -27,12 +27,15 @@ constexpr uint8_t kPx4FlightMainModeOffboard = 6;
 constexpr uint8_t kPx4FlightSubModeOffboard = 0;
 
 constexpr uint64_t kIntentRepublishIntervalMs = 100;
-constexpr uint64_t kIntentUnusableFrames = 10;
+/// 这些阈值必须按墙钟而非控制拍计数：状态机外环由 10Hz 调到 30Hz 后，
+/// 原“10 拍/5 拍”会从 1000ms/500ms 缩短到 333ms/167ms，导致雷达仅 2 个
+/// 样本即锁定、意图不可用 0.33s 就提前交 PX4 AUTO.LAND。
+constexpr uint64_t kIntentUnusableTimeoutMs = 1000;
 constexpr uint64_t kDiagIntervalMs = 1000;
 constexpr double kRadarAcquireMaxM = 7.5;
 constexpr double kRadarImmediateLockM = 5.0;
-constexpr uint32_t kRadarAcquireFrames = 5;
-constexpr uint32_t kRadarReleaseFrames = 5;
+constexpr uint64_t kRadarAcquireHoldMs = 500;
+constexpr uint64_t kRadarReleaseHoldMs = 500;
 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
 
 }  // namespace
@@ -90,12 +93,15 @@ void LandingSupervisor::Reset() {
     handover_confirmed_ = false;
     handover_confirmed_logged_ = false;
     intent_unusable_streak_ = 0;
+    intent_unusable_since_ms_ = 0;
     descent_timeout_warned_ = false;
     height_source_logged_ = false;
     radar_locked_ = false;
     radar_hold_valid_ = false;
     radar_acquire_streak_ = 0;
     radar_lost_streak_ = 0;
+    radar_acquire_since_ms_ = 0;
+    radar_lost_since_ms_ = 0;
     last_radar_agl_m_ = 0.0;
     last_radar_local_z_m_ = 0.0;
     px4_reject_warned_ = false;
@@ -131,10 +137,13 @@ void LandingSupervisor::EnterHandover() {
     descent_phase_ = false;
     handover_hold_since_ms_ = 0;
     intent_unusable_streak_ = 0;
+    intent_unusable_since_ms_ = 0;
     radar_locked_ = false;
     radar_hold_valid_ = false;
     radar_acquire_streak_ = 0;
     radar_lost_streak_ = 0;
+    radar_acquire_since_ms_ = 0;
+    radar_lost_since_ms_ = 0;
 }
 
 void LandingSupervisor::LockYawOnly(
@@ -217,6 +226,7 @@ void LandingSupervisor::ApplyRadarHysteresis(
     if (radar_locked_) {
         if (radar_raw.has_value()) {
             radar_lost_streak_ = 0;
+            radar_lost_since_ms_ = 0;
             last_radar_agl_m_ = *radar_raw;
             last_radar_local_z_m_ = static_cast<double>(flight.local_z_m);
             radar_hold_valid_ = true;
@@ -226,7 +236,13 @@ void LandingSupervisor::ApplyRadarHysteresis(
             return;
         }
         ++radar_lost_streak_;
-        if (radar_lost_streak_ < kRadarReleaseFrames && radar_hold_valid_) {
+        if (radar_lost_since_ms_ == 0) {
+            radar_lost_since_ms_ = now_ms;
+        }
+        const bool release_hold =
+            now_ms >= radar_lost_since_ms_ &&
+            now_ms - radar_lost_since_ms_ < kRadarReleaseHoldMs;
+        if (release_hold && radar_hold_valid_) {
             const double held_agl = std::max(
                 0.0, last_radar_agl_m_ + (last_radar_local_z_m_ -
                                           static_cast<double>(flight.local_z_m)));
@@ -239,30 +255,43 @@ void LandingSupervisor::ApplyRadarHysteresis(
         radar_hold_valid_ = false;
         radar_acquire_streak_ = 0;
         SPDLOG_INFO(
-            "S13a 雷达连续无效 {} 拍，高度源退化为 {}（{:.2f}m，原因={}）",
+            "S13a 雷达连续无效约 {}ms（{} 个决策拍），高度源退化为 {}（{:.2f}m，原因={}）",
+            radar_lost_streak_ > 0 && now_ms >= radar_lost_since_ms_
+                ? now_ms - radar_lost_since_ms_
+                : 0,
             radar_lost_streak_, common::HeightSourceText(geo.height_source),
             geo.relative_alt_m, common::RadarRejectReasonText(radar_reject));
+        radar_lost_since_ms_ = 0;
         return;
     }
 
     if (radar_raw.has_value()) {
         if (*radar_raw <= kRadarImmediateLockM) {
             radar_locked_ = true;
-            radar_acquire_streak_ = kRadarAcquireFrames;
+            radar_acquire_streak_ += 1;
+            radar_acquire_since_ms_ = 0;
         } else if (*radar_raw <= kRadarAcquireMaxM) {
             ++radar_acquire_streak_;
-            if (radar_acquire_streak_ >= kRadarAcquireFrames) {
+            if (radar_acquire_since_ms_ == 0) {
+                radar_acquire_since_ms_ = now_ms;
+            }
+            if (now_ms >= radar_acquire_since_ms_ &&
+                now_ms - radar_acquire_since_ms_ >= kRadarAcquireHoldMs) {
                 radar_locked_ = true;
             }
         } else {
             radar_acquire_streak_ = 0;
+            radar_acquire_since_ms_ = 0;
         }
     } else {
         radar_acquire_streak_ = 0;
+        radar_acquire_since_ms_ = 0;
     }
 
     if (radar_locked_) {
         radar_lost_streak_ = 0;
+        radar_lost_since_ms_ = 0;
+        radar_acquire_since_ms_ = 0;
         last_radar_agl_m_ = *radar_raw;
         last_radar_local_z_m_ = static_cast<double>(flight.local_z_m);
         radar_hold_valid_ = true;
@@ -328,15 +357,20 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
     auto geo = ComputeGeometry(input);
     if (!geo.has_value()) {
         ++intent_unusable_streak_;
+        if (intent_unusable_since_ms_ == 0) {
+            intent_unusable_since_ms_ = now_ms;
+        }
         const uint64_t count = ++intent_fail_count_;
         if (ShouldLogThrottled(count)) {
             SPDLOG_WARN(
                 "S13a 下降意图停发: 局部位置或高度基准不可用（连续 {} 拍）累计={}",
                 intent_unusable_streak_, count);
         }
-        if (intent_unusable_streak_ >= kIntentUnusableFrames) {
-            SPDLOG_WARN("S13a 连续 {} 拍无法发布下降意图，提前交 PX4",
-                        intent_unusable_streak_);
+        if (now_ms >= intent_unusable_since_ms_ &&
+            now_ms - intent_unusable_since_ms_ >= kIntentUnusableTimeoutMs) {
+            SPDLOG_WARN(
+                "S13a 连续约 {}ms（{} 拍）无法发布下降意图，提前交 PX4",
+                now_ms - intent_unusable_since_ms_, intent_unusable_streak_);
             EnterHandover();
             StepHandover(input, decision);
         }
@@ -447,6 +481,7 @@ void LandingSupervisor::StepDescent(const LandingStepInput& input,
     cmd.yaw_deg = locked_yaw_deg_;
     decision.intent = cmd;
     intent_unusable_streak_ = 0;
+    intent_unusable_since_ms_ = 0;
 
     // 交段判据：落入交接高度内（≤ 5.0m + 容差）、垂速已随线性斜坡收敛（≤ handover_vz_mps）
     // 且相对 Home 点水平稳定在允许半径内，持续 handover_hold 后切 PX4 AUTO.LAND(4/6)。

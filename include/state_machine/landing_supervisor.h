@@ -153,12 +153,15 @@ private:
     bool handover_confirmed_ = false;
     bool handover_confirmed_logged_ = false;
     uint64_t intent_unusable_streak_ = 0;
+    uint64_t intent_unusable_since_ms_ = 0;
     bool descent_timeout_warned_ = false;
     bool height_source_logged_ = false;
     bool radar_locked_ = false;
     bool radar_hold_valid_ = false;
     uint32_t radar_acquire_streak_ = 0;
     uint32_t radar_lost_streak_ = 0;
+    uint64_t radar_acquire_since_ms_ = 0;
+    uint64_t radar_lost_since_ms_ = 0;
     double last_radar_agl_m_ = 0.0;
     double last_radar_local_z_m_ = 0.0;
     bool px4_reject_warned_ = false;

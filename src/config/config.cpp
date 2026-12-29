@@ -2368,9 +2368,6 @@ AppConfig LoadAppConfig(const std::string& path,
         config.visual_tracking.input_filter.velocity_alpha =
             input_filter.value("velocity_alpha",
                                config.visual_tracking.input_filter.velocity_alpha);
-        config.visual_tracking.input_filter.feedforward_alpha =
-            input_filter.value("feedforward_alpha",
-                               config.visual_tracking.input_filter.feedforward_alpha);
         config.visual_tracking.input_filter.bearing_max_rate_dps =
             ReadOptionalNonNegativeDouble(
                 input_filter, "bearing_max_rate_dps",

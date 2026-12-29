@@ -63,7 +63,7 @@ namespace drone::control {
 /// 影子适配层配置（控制律参数在 TrackingConfig；此处只含影子行为）。
 struct VisualTrackingShadowConfig {
     /// 影子节拍频率（Hz）。与 S7 视觉伺服的 `TrackingConfig.control.frequency_hz`
-    /// 解耦：S7 跟随状态机 10Hz 决策拍，影子保留 20Hz 观察节拍。
+    /// 解耦：S7 生产跟随状态机 30Hz 决策拍，影子保留独立 20Hz 观察节拍。
     double frequency_hz = 20.0;
     /// 姿态缺失/超龄时是否以零姿态继续计算（现场无 PX4 的观察开关）。
     bool virtual_attitude_when_absent = true;

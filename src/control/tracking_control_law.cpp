@@ -232,10 +232,6 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         distance_input_limiter_.Reset(0.0);
         target_velocity_h_filter_initialized_ = false;
         target_velocity_d_filter_initialized_ = false;
-        feedforward_filter_initialized_ = false;
-        filtered_heading_ff_dps_ = 0.0;
-        filtered_vertical_ff_mps_ = 0.0;
-        filtered_range_ff_mps_ = 0.0;
     }
 
     // ---- ④ 像素坐标 → 视线角（§4.1 水平 / §5.1 垂直） ----
@@ -349,9 +345,12 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         filtered_distance_m = filtered_distance_m_;
     }
 
-    // 目标 NED 速度（预测与前馈共用）先做一阶低通：TargetEstimator 的目标
+    // 目标 NED 速度（预测与前馈共用）只做这一层一阶低通：TargetEstimator 的目标
     // 速度按固定周期发布并零阶保持，30Hz 外环会直接看到其台阶/噪声。
     // 缺轴或 Coast/判丢/降级时复位，恢复后从原始速度重新初始化。
+    // 前馈输出不再做第二层低通（2026-12-30）：速度已被本层平滑，再滤波会额外
+    // 引入一级相位滞后（离散斜坡稳态约 11.1ms，连续等效时间常数约 24ms）；
+    // 输出变化率由下游 slew/硬限幅约束。
     const bool target_velocity_h_valid =
         snapshot.target_velocity_valid_n &&
         snapshot.target_velocity_valid_e &&
@@ -458,29 +457,35 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                              0.0, 1.0);
         const double prediction_gain =
             std::clamp(pred_cfg.gain, 0.0, 1.0);
-        // 输入低通群延迟补偿（2026-12-29）：一阶低通 y[n]=αx[n]+(1-α)y[n-1]
-        // 对缓变信号的等效时间常数为 τ=-dt/ln(1-α)。预测若只用观测年龄，
-        // 30Hz 控制端的输入滤波会把刚补偿掉的时延重新加回来；这里把本模块
-        // 新增的测量/距离滤波群延迟按比例加回 lead，仅作用于本拍预测，
-        // 不改变观测年龄上限、新鲜度判定和位移限幅。
+        // 位置观测低通滞后补偿（2026-12-29，2026-12-30 修正）：
+        // 一阶低通 y[n]=αx[n]+(1-α)y[n-1] 对匀速斜坡输入的稳态滞后为
+        //   lag = dt·(1-α)/α（离散精确值，不是连续等效时间常数）
+        // 位置观测（LOS/距离）经滤波后 r0 滞后 v·lag，用 v·lag 延长 lead 可抵消。
+        // 目标速度滤波不进入本项：匀速目标的速度 EMA 稳态输出恒等于真速度，
+        // 不含位置滞后；把它当位置时延只会造成恒定过预测。速度滤波对匀速无
+        // 误差，对加速目标仅产生二阶残差（前馈单独承担其相位），不在此补偿。
+        // LOS/距离是并联观测路径，取各自离散滞后最大值；前馈输出已取消第二层
+        // 低通。仅作用于本拍预测，不改变观测年龄上限、新鲜度判定和位移限幅。
         double filter_lead_ms = 0.0;
         if (cfg_.input_filter.enabled &&
             cfg_.input_filter.lag_compensation > 0.0) {
-            const auto filter_tau_s = [dt_s](double alpha) {
+            const auto filter_lag_s = [dt_s](double alpha) {
                 if (!(alpha > 0.0) || alpha >= 1.0) {
                     return 0.0;
                 }
-                return -dt_s / std::log(1.0 - alpha);
+                return dt_s * (1.0 - alpha) / alpha;
             };
-            const double tau_s = std::max(
-                {filter_tau_s(cfg_.input_filter.bearing_alpha),
-                 filter_tau_s(cfg_.input_filter.elevation_alpha),
-                 filter_tau_s(cfg_.input_filter.distance_alpha)});
-            filter_lead_ms = tau_s * 1000.0 *
+            const double lag_s = std::max(
+                {filter_lag_s(cfg_.input_filter.bearing_alpha),
+                 filter_lag_s(cfg_.input_filter.elevation_alpha),
+                 filter_lag_s(cfg_.input_filter.distance_alpha)});
+            filter_lead_ms = lag_s * 1000.0 *
                 std::clamp(cfg_.input_filter.lag_compensation, 0.0, 1.0);
         }
+        // 衰减系数统一作用于观测年龄项与位置滤波补偿项：到最大观测年龄时
+        // 两者一起归零，避免门限前后滤波 lead 突然跳变。
         const double lead_ms =
-            observation_age_ms * prediction_gain * fade + filter_lead_ms;
+            (observation_age_ms * prediction_gain + filter_lead_ms) * fade;
         const double age_s = observation_age_ms / 1000.0;
         const double lead_s = lead_ms / 1000.0;
 
@@ -662,36 +667,9 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
             }
         }
     }
-    // 三路前馈输出再做一层一阶低通：上游目标速度即使已 33ms 更新仍会有
-    // 台阶/噪声，直接叠加到角速度和速度通道会在 30Hz 下形成抖动；门控
-    // 关闭（Coast/失锁/测距无效）时立即清零并复位，不做拖尾。
-    if (!ff_gate) {
-        feedforward_filter_initialized_ = false;
-        filtered_heading_ff_dps_ = 0.0;
-        filtered_vertical_ff_mps_ = 0.0;
-        filtered_range_ff_mps_ = 0.0;
-    } else if (cfg_.input_filter.enabled) {
-        const double alpha = cfg_.input_filter.feedforward_alpha;
-        if (!feedforward_filter_initialized_) {
-            filtered_heading_ff_dps_ = out.heading_feedforward_dps;
-            filtered_vertical_ff_mps_ = out.vertical_feedforward_mps;
-            filtered_range_ff_mps_ = out.range_feedforward_mps;
-            feedforward_filter_initialized_ = true;
-        } else {
-            filtered_heading_ff_dps_ =
-                alpha * out.heading_feedforward_dps +
-                (1.0 - alpha) * filtered_heading_ff_dps_;
-            filtered_vertical_ff_mps_ =
-                alpha * out.vertical_feedforward_mps +
-                (1.0 - alpha) * filtered_vertical_ff_mps_;
-            filtered_range_ff_mps_ =
-                alpha * out.range_feedforward_mps +
-                (1.0 - alpha) * filtered_range_ff_mps_;
-        }
-        out.heading_feedforward_dps = filtered_heading_ff_dps_;
-        out.vertical_feedforward_mps = filtered_vertical_ff_mps_;
-        out.range_feedforward_mps = filtered_range_ff_mps_;
-    }
+    // 前馈输出不再级联第二层低通（2026-12-30）：目标 NED 速度已经过 velocity_alpha
+    // 低通，门控关闭（Coast/失锁/测距无效）时上面已清零；输出的变化率由下游
+    // yaw_rate_limiter_/vz_limiter_/vx_limiter_ 与硬限幅约束，避免双重滤波叠加相位滞后。
 
     // 视觉目标像素速度前馈（2026-12-04，默认 0.0 关闭）：
     // 警示（2026-12-07 审查）：此处为未补偿自机角速率的图像表观光流，在接入 IMU
@@ -887,10 +865,6 @@ void TrackingControlLaw::ResetInputFilters() {
     filtered_target_vn_mps_ = 0.0;
     filtered_target_ve_mps_ = 0.0;
     filtered_target_vd_mps_ = 0.0;
-    feedforward_filter_initialized_ = false;
-    filtered_heading_ff_dps_ = 0.0;
-    filtered_vertical_ff_mps_ = 0.0;
-    filtered_range_ff_mps_ = 0.0;
 }
 
 void TrackingControlLaw::Reset() {

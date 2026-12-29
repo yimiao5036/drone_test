@@ -73,7 +73,6 @@ void TrackingConfig::Validate() const {
     check_alpha(input_filter.elevation_alpha, "elevation_alpha");
     check_alpha(input_filter.distance_alpha, "distance_alpha");
     check_alpha(input_filter.velocity_alpha, "velocity_alpha");
-    check_alpha(input_filter.feedforward_alpha, "feedforward_alpha");
     if (!(input_filter.bearing_max_rate_dps >= 0.0) ||
         !(input_filter.elevation_max_rate_dps >= 0.0) ||
         !(input_filter.distance_max_rate_mps >= 0.0)) {

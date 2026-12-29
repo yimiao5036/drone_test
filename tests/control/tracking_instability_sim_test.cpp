@@ -48,11 +48,34 @@ TrackingInputFilterConfig ProductionInputFilterConfig() {
     filter.elevation_alpha = 0.7;
     filter.distance_alpha = 0.7;
     filter.velocity_alpha = 0.75;
-    filter.feedforward_alpha = 0.75;
     filter.bearing_max_rate_dps = 90.0;
     filter.elevation_max_rate_dps = 60.0;
     filter.distance_max_rate_mps = 12.0;
     filter.lag_compensation = 1.0;
+    return filter;
+}
+
+/// 频扫时保持输入滤波的连续时间带宽不随外环频率变化：把 30Hz 生产 α 按
+/// τ_ref = -dt_ref/ln(1-α_ref) 换算到目标频率的等效 α(hz)=1-exp(-dt/τ_ref)。
+/// 否则 10Hz 时同一 α 的滤波时间常数会是 30Hz 的 3 倍，跨频率排名不公平。
+TrackingInputFilterConfig NormalizeFilterAlphaForFrequency(
+    TrackingInputFilterConfig filter, double hz, double reference_hz = 30.0) {
+    if (std::fabs(hz - reference_hz) < 1e-9) {
+        return filter;
+    }
+    const double dt_ref = 1.0 / reference_hz;
+    const double dt = 1.0 / hz;
+    const auto convert = [dt_ref, dt](double alpha) {
+        if (!(alpha > 0.0) || alpha >= 1.0) {
+            return 1.0;
+        }
+        const double tau_ref = -dt_ref / std::log(1.0 - alpha);
+        return std::clamp(1.0 - std::exp(-dt / tau_ref), 1e-6, 1.0);
+    };
+    filter.bearing_alpha = convert(filter.bearing_alpha);
+    filter.elevation_alpha = convert(filter.elevation_alpha);
+    filter.distance_alpha = convert(filter.distance_alpha);
+    filter.velocity_alpha = convert(filter.velocity_alpha);
     return filter;
 }
 
@@ -379,7 +402,9 @@ struct FrequencySimMetrics {
     double beta_bias_deg = 0.0;
     double beta_std_deg = 0.0;
     double beta_p95_deg = 0.0;
+    double alpha_bias_deg = 0.0;
     double alpha_std_deg = 0.0;
+    double range_bias_m = 0.0;
     double range_std_m = 0.0;
     double mean_age_ms = 0.0;
     double yaw_sat_frac = 0.0;
@@ -391,9 +416,11 @@ struct FrequencySimMetrics {
 /// 多频率外环对比（30Hz 视觉、采集→状态延迟、10–60Hz 控制外环）：
 /// 视觉测量按 30Hz 更新并携带采集时刻；控制循环以 hz 运行。用于挑一个
 /// 在延迟/抖动下误差较低、且不低于现有安全约束的调度频率。
-/// 注意：频扫只衡量“当前输入链 + 当前增益”下的总误差，不能据此断言
-/// “提频本身让控制变差”——高外环频率会更充分地采样 30Hz 视觉抖动、
-/// 10Hz 目标速度的保持台阶，并更频繁触及 30dps 偏航限幅。
+/// 频扫只改变控制外环频率：视觉固定 30Hz，输入滤波 α 按参考频率换算以保持
+/// 连续时间带宽一致，目标速度也按独立 30Hz 固定时刻发布（不受控制频率影响）。
+/// 这样跨频率差异才归因于控制调度采样/零阶保持，而不是滤波强度或速度台阶错位。
+/// 注意频扫只衡量“当前输入链 + 当前增益”下的总误差，不能据此断言
+/// “提频本身让控制变差”；高外环频率仍会更充分地采样 30Hz 视觉抖动。
 /// enable_prediction=true 时按真实控制链路喂入目标 NED 速度与本机地速，
 /// 控制律用观测年龄做延迟预测；latency_s 为采集→状态可见延迟。
 FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
@@ -406,10 +433,14 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
                                            const TrackingInputFilterConfig&
                                                filter_override =
                                                    ProductionInputFilterConfig()) {
-    TrackingControlLaw law(
-        ProductionTrackingConfig(0.0, 0.0, hz, enable_prediction,
-                                 enable_feedforward, prediction_gain,
-                                 enable_input_filter, filter_override));
+    TrackingConfig law_cfg = ProductionTrackingConfig(
+        0.0, 0.0, hz, enable_prediction, enable_feedforward, prediction_gain,
+        enable_input_filter, filter_override);
+    if (enable_input_filter) {
+        law_cfg.input_filter =
+            NormalizeFilterAlphaForFrequency(law_cfg.input_filter, hz);
+    }
+    TrackingControlLaw law(law_cfg);
     FrequencySimMetrics m;
     const double dt_s = 1.0 / hz;
     const double kLatencyS = latency_s;
@@ -491,18 +522,19 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
     double yaw_sat_ticks = 0.0, yaw_rate_sq_sum = 0.0;
     std::vector<double> beta_abs_hist, alpha_abs_hist;
     int tail_n = 0;
-    const TrackingConfig cfg = ProductionTrackingConfig(0.0, 0.0, hz);
+    const TrackingConfig& cfg = law_cfg;
     for (int k = 0; k < ticks; ++k) {
         const double t = static_cast<double>(k) * dt_s;
         hist.push_back(Hist{t, self_n, self_e, self_d, yaw});
         const std::int64_t now_ms =
             10000 + static_cast<std::int64_t>(std::llround(t * 1000.0));
 
-        // TargetEstimator 以 10Hz 发布 TargetState（相位与控制错开）：目标速度
-        // 每 100ms 更新一次并保持；仅故障注入场景叠加 ±0.08m/s 估计误差，
-        // 干净场景必须无噪声，否则不能作为“理想输入”对照。
-        if (t >= next_tvel_s) {
-            const auto tv = target_vel_at(t);
+        // TargetEstimator 以独立 30Hz 固定时刻发布 TargetState（相位与控制错开）：
+        // 用 while 消费全部到期的发布时刻，保证 10/20Hz 外环看到的是真实 33ms
+        // 零阶保持值，而不是被控制拍拖慢成 100/50ms 更新；仅故障注入场景叠加
+        // ±0.08m/s 估计误差，干净场景必须无噪声。
+        while (t >= next_tvel_s) {
+            const auto tv = target_vel_at(next_tvel_s);
             const double tvel_noise = inject ? 0.08 : 0.0;
             tvel = {tv[0] + tvel_noise * uniform(),
                     tv[1] + tvel_noise * uniform(),
@@ -656,9 +688,11 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
         m.beta_std_deg = std::sqrt(std::max(
             0.0, beta_sq_sum / tail_n - m.beta_bias_deg * m.beta_bias_deg));
         const double alpha_bias_deg = alpha_signed_sum / tail_n;
+        m.alpha_bias_deg = alpha_bias_deg;
         m.alpha_std_deg = std::sqrt(
             std::max(0.0, alpha_sq_sum / tail_n - alpha_bias_deg * alpha_bias_deg));
         const double range_bias_m = range_signed_sum / tail_n;
+        m.range_bias_m = range_bias_m;
         m.range_std_m = std::sqrt(std::max(
             0.0, range_sq_sum / tail_n - range_bias_m * range_bias_m));
         auto p95 = [](std::vector<double>& v) {
@@ -858,8 +892,11 @@ TEST(TrackingInstabilitySimTest,
                   << " pred_alpha=" << pred.tail_alpha_mae_deg
                   << " pred_beta_bias=" << pred.beta_bias_deg
                   << " pred_beta_std=" << pred.beta_std_deg
+                  << " pred_alpha_bias=" << pred.alpha_bias_deg
                   << " pred_alpha_std=" << pred.alpha_std_deg
+                  << " pred_range_bias=" << pred.range_bias_m
                   << " pred_range_std=" << pred.range_std_m
+                  << " pred_mean_age_ms=" << pred.mean_age_ms
                   << " pred_sat=" << pred.yaw_sat_frac
                   << " pred_max_yaw=" << pred.max_yaw_rate_dps
                   << " pred_max_vz=" << pred.max_abs_vz_mps

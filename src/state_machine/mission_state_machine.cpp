@@ -78,7 +78,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-/// 状态机工作周期由 visual_tracking.control.frequency_hz 驱动（默认 10Hz→100ms）。
+/// 状态机工作周期由 visual_tracking.control.frequency_hz 驱动（默认 30Hz→约33ms）。
 /// 该周期同时决定 S7 视觉伺服外环实际更新率，不再只是 TrackingControlLaw 的 dt 兜底。
 Clock::duration DecisionPeriodFor(const control::TrackingConfig& tracking) {
     const double hz = tracking.control.frequency_hz;
@@ -142,7 +142,7 @@ constexpr uint32_t kWarningPredictedFenceBreach = 1U << 8U;
 constexpr uint32_t kWarningTargetOutsideFence = 1U << 9U;
 /// 到点判据的"停稳"地速门限（m/s）：设计 §4.2 冻结值，不做配置键。
 constexpr double kHandoverArrivalSpeedMps = 0.5;
-/// 意图重发上限（10Hz）：意图是周期语义，FlightController 50ms 周期消费；
+/// 意图重发上限（生产 30Hz；FlightController 生产 33ms 周期消费，C++ 回退 50ms）；
 /// 内容无变化时按该间隔重发，内容变化立即发。
 constexpr uint64_t kIntentRepublishIntervalMs = 100;
 /// 位置引导意图低位原因码：地面站任务下发（docs/数据接口文档.md §3.5 编码 7），
@@ -1195,7 +1195,7 @@ private:
 
         // 空中任务段（S5/S6/S7/S9/S10）飞手接管/失锁监测（2026-12-03 P0-7）：
         // 飞手在空中切手动或飞控离开 Offboard/上锁时立刻停发 bit31 控制意图并退入
-        // 被动降落监控，避免 10 Hz 续发意图抢控或在 S10 切手动后仍发射捕网。
+        // 被动降落监控，避免周期续发意图抢控或在 S10 切手动后仍发射捕网。
         EvaluateAirborneTakeoverGuard();
 
         // 围栏守卫（2026-10-29）：电池之后、目标看门狗之前——越界是几何安全
@@ -1877,7 +1877,7 @@ private:
                flight.flight_sub_mode == kPx4FlightSubModeOffboard;
     }
 
-    /// S3/S4 起飞时序入口：每决策拍调用一次（10Hz）。
+    /// S3/S4 起飞时序入口：每决策拍调用一次（生产 30Hz）。
     ///
     /// 节拍顺序：连接/快照检查 → 实际离地记录（MarkAirborne，幂等）→
     /// S3 模式/解锁时序或 S4 爬升推进 → 仍在起飞段则发布 kTakeoff 意图。

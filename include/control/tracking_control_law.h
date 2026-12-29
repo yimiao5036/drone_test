@@ -92,12 +92,6 @@ private:
     double filtered_target_vn_mps_ = 0.0;
     double filtered_target_ve_mps_ = 0.0;
     double filtered_target_vd_mps_ = 0.0;
-    // 三路前馈输出低通：仅在门控有效时平滑，门控关闭立即清零并复位。
-    bool feedforward_filter_initialized_ = false;
-    double filtered_heading_ff_dps_ = 0.0;
-    double filtered_vertical_ff_mps_ = 0.0;
-    double filtered_range_ff_mps_ = 0.0;
-
     /// 清空输入滤波器状态（判丢/降级/Reset 时调用）。
     void ResetInputFilters();
 

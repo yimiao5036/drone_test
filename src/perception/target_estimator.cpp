@@ -1121,11 +1121,28 @@ struct TargetEstimator::Impl {
 
     void Run() {
         uint64_t next_publish_ms = SteadyNowMs();
+        const uint64_t publish_interval_ms = std::max<uint64_t>(
+            1, static_cast<uint64_t>(config.publish_interval.count()));
         while (running.load()) {
             DrainFlightStates();
             DrainVisualDistances();
+            // 等待上限 20ms 保持对地面站输入的响应；但若发布时刻不足 20ms，
+            // 就只等到发布时刻，且 next_publish_ms 按固定相位累加。
+            // 旧写法固定等 20ms 再按 now+33ms 重置相位，会使 33ms 发布漂到
+            // 0/40/80ms（实际约 25Hz），与 30Hz 外环声称的同频不一致。
+            const uint64_t before_wait_ms = SteadyNowMs();
+            auto wait = std::chrono::milliseconds(20);
+            if (next_publish_ms > before_wait_ms) {
+                const auto until_publish = std::chrono::milliseconds(
+                    next_publish_ms - before_wait_ms);
+                if (until_publish < wait) {
+                    wait = until_publish;
+                }
+            } else {
+                wait = std::chrono::milliseconds(0);
+            }
             const auto target = ground_sub.WaitTakeFor(
-                std::min(config.publish_interval, std::chrono::milliseconds(20)));
+                wait);
             DrainFlightStates();
             DrainVisualDistances();
             if (target.has_value()) {
@@ -1136,8 +1153,13 @@ struct TargetEstimator::Impl {
             MaybeFlushHomeWindow(now_ms, "周期");
             if (now_ms >= next_publish_ms) {
                 PublishState(now_ms);
-                next_publish_ms = SaturatingAdd(
-                    now_ms, static_cast<uint64_t>(config.publish_interval.count()));
+                next_publish_ms = SaturatingAdd(next_publish_ms,
+                                                publish_interval_ms);
+                // 严重超时后不连发补偿拍：只保留下一拍固定相位。
+                if (next_publish_ms <= now_ms) {
+                    next_publish_ms =
+                        SaturatingAdd(now_ms, publish_interval_ms);
+                }
             }
         }
     }

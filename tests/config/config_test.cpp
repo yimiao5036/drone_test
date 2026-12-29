@@ -170,7 +170,8 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.video_sender.encode.width, 1280u);
     EXPECT_EQ(config.video_sender.encode.height, 720u);
     EXPECT_EQ(config.video_sender.encode.fps, 30);
-    EXPECT_EQ(config.px4.setpoint_send_interval.count(), 40);
+    EXPECT_EQ(config.px4.setpoint_send_interval.count(), 33);
+    EXPECT_EQ(config.px4.state_publish_interval.count(), 33);
     EXPECT_EQ(config.px4.one_shot_message_requests.size(), 3u);
     EXPECT_EQ(config.px4.message_interval_requests.size(), 13u);
     EXPECT_EQ(config.ground_station.gps_send_interval.count(), 200);
@@ -194,7 +195,6 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.elevation_alpha, 0.7);
     EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.distance_alpha, 0.7);
     EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.velocity_alpha, 0.75);
-    EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.feedforward_alpha, 0.75);
     EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.bearing_max_rate_dps, 90.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.elevation_max_rate_dps, 60.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.input_filter.distance_max_rate_mps, 12.0);
@@ -252,7 +252,6 @@ TEST(ConfigTest, ParsesVisualTrackingInputFilter) {
     value["visual_tracking"]["input_filter"]["elevation_alpha"] = 0.45;
     value["visual_tracking"]["input_filter"]["distance_alpha"] = 0.5;
     value["visual_tracking"]["input_filter"]["velocity_alpha"] = 0.65;
-    value["visual_tracking"]["input_filter"]["feedforward_alpha"] = 0.7;
     value["visual_tracking"]["input_filter"]["bearing_max_rate_dps"] = 75.0;
     value["visual_tracking"]["input_filter"]["elevation_max_rate_dps"] = 50.0;
     value["visual_tracking"]["input_filter"]["distance_max_rate_mps"] = 9.0;
@@ -267,7 +266,6 @@ TEST(ConfigTest, ParsesVisualTrackingInputFilter) {
     EXPECT_DOUBLE_EQ(filter.elevation_alpha, 0.45);
     EXPECT_DOUBLE_EQ(filter.distance_alpha, 0.5);
     EXPECT_DOUBLE_EQ(filter.velocity_alpha, 0.65);
-    EXPECT_DOUBLE_EQ(filter.feedforward_alpha, 0.7);
     EXPECT_DOUBLE_EQ(filter.bearing_max_rate_dps, 75.0);
     EXPECT_DOUBLE_EQ(filter.elevation_max_rate_dps, 50.0);
     EXPECT_DOUBLE_EQ(filter.distance_max_rate_mps, 9.0);
@@ -990,7 +988,7 @@ TEST(ConfigTest, VisualTrackingStaleFieldsAreParsed) {
 TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
     // 生产配置（2026-11-02 起）已声明 controller/approach 节：逐项核对解析结果。
     const auto config = drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
-    EXPECT_EQ(config.controller.period, std::chrono::milliseconds(50));
+    EXPECT_EQ(config.controller.period, std::chrono::milliseconds(33));
     EXPECT_DOUBLE_EQ(config.controller.max_speed_mps, 10.0);
     // P0-2：位置型意图按 position_guide_* 从当前位置推进（限制跳变速度）；
     // 前馈与上限用于追运动目标。2026-11-11 起三者缺省同源于 max_speed_mps。
@@ -2364,7 +2362,7 @@ TEST(ConfigTest, ExtendsInheritsParentAndOverridesOnlyChildKeys) {
     // 父配置的其余键被继承（enable_control 来自父配置的 false）
     EXPECT_FALSE(config.runtime.enable_control);
     EXPECT_TRUE(config.runtime.enable_px4);
-    EXPECT_EQ(config.controller.period.count(), 50);
+    EXPECT_EQ(config.controller.period.count(), 33);
     std::filesystem::remove_all(dir);
 }
 
@@ -2485,7 +2483,7 @@ TEST(ConfigTest, ProductionSitlConfigsResolveThroughExtends) {
     const auto sitl_px4 =
         drone::config::LoadPx4LinkConfig(config_dir + "/px4_sitl.json");
     EXPECT_EQ(sitl_px4.transport, "udp");
-    EXPECT_EQ(sitl_px4.setpoint_send_interval.count(), 40);
+    EXPECT_EQ(sitl_px4.setpoint_send_interval.count(), 33);
     EXPECT_EQ(sitl_px4.message_interval_requests.size(), 13u);
 
     const auto sitl_return =
