@@ -33,6 +33,35 @@ void TrackingConfig::Validate() const {
         throw std::invalid_argument(
             "visual_tracking.control.visual_fps_hz 必须为正");
     }
+    if (prediction.max_observation_age_ms <= 0 ||
+        prediction.attenuation_start_ms < 0 ||
+        prediction.attenuation_start_ms > prediction.max_observation_age_ms) {
+        throw std::invalid_argument(
+            "visual_tracking.prediction.attenuation_start_ms 必须在 "
+            "[0, max_observation_age_ms] 内且 max_observation_age_ms > 0");
+    }
+    if (prediction.gain < 0.0 || prediction.gain > 1.0) {
+        throw std::invalid_argument(
+            "visual_tracking.prediction.gain 必须在 [0, 1] 内");
+    }
+    if (!(prediction.max_displacement_m > 0.0)) {
+        throw std::invalid_argument(
+            "visual_tracking.prediction.max_displacement_m 必须为正");
+    }
+    if (prediction.min_stable_frames < 0) {
+        throw std::invalid_argument(
+            "visual_tracking.prediction.min_stable_frames 不得为负");
+    }
+    const auto check_ff_gain = [](double value, const char* name) {
+        if (value < 0.0 || value > 1.0) {
+            throw std::invalid_argument(
+                std::string("visual_tracking.feedforward.") + name +
+                " 必须在 [0, 1] 内");
+        }
+    };
+    check_ff_gain(feedforward.heading_gain, "heading_gain");
+    check_ff_gain(feedforward.vertical_gain, "vertical_gain");
+    check_ff_gain(feedforward.range_gain, "range_gain");
     if (camera.image_width <= 0 || camera.image_height <= 0) {
         throw std::invalid_argument("visual_tracking.camera.image_width/height 必须为正");
     }

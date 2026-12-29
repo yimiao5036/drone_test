@@ -2293,6 +2293,58 @@ AppConfig LoadAppConfig(const std::string& path,
         config.visual_tracking.control.visual_fps_hz = ReadOptionalPositiveDouble(
             control, "visual_fps_hz",
             config.visual_tracking.control.visual_fps_hz);
+        const json prediction =
+            visual_tracking.value("prediction", json::object());
+        if (prediction.contains("enabled")) {
+            if (!prediction.at("enabled").is_boolean()) {
+                throw std::invalid_argument(
+                    "visual_tracking.prediction.enabled 必须为布尔值");
+            }
+            config.visual_tracking.prediction.enabled =
+                prediction.at("enabled").get<bool>();
+        }
+        config.visual_tracking.prediction.max_observation_age_ms =
+            ReadOptionalPositiveInt(
+                prediction, "max_observation_age_ms",
+                static_cast<int>(
+                    config.visual_tracking.prediction.max_observation_age_ms));
+        config.visual_tracking.prediction.attenuation_start_ms =
+            ReadOptionalNonNegativeInt(
+                prediction, "attenuation_start_ms",
+                static_cast<int>(
+                    config.visual_tracking.prediction.attenuation_start_ms));
+        config.visual_tracking.prediction.gain = ReadOptionalNonNegativeDouble(
+            prediction, "gain", config.visual_tracking.prediction.gain);
+        config.visual_tracking.prediction.max_displacement_m =
+            ReadOptionalPositiveDouble(
+                prediction, "max_displacement_m",
+                config.visual_tracking.prediction.max_displacement_m);
+        config.visual_tracking.prediction.min_stable_frames =
+            ReadOptionalNonNegativeInt(
+                prediction, "min_stable_frames",
+                config.visual_tracking.prediction.min_stable_frames);
+        const json feedforward =
+            visual_tracking.value("feedforward", json::object());
+        if (feedforward.contains("enabled")) {
+            if (!feedforward.at("enabled").is_boolean()) {
+                throw std::invalid_argument(
+                    "visual_tracking.feedforward.enabled 必须为布尔值");
+            }
+            config.visual_tracking.feedforward.enabled =
+                feedforward.at("enabled").get<bool>();
+        }
+        config.visual_tracking.feedforward.heading_gain =
+            ReadOptionalNonNegativeDouble(
+                feedforward, "heading_gain",
+                config.visual_tracking.feedforward.heading_gain);
+        config.visual_tracking.feedforward.vertical_gain =
+            ReadOptionalNonNegativeDouble(
+                feedforward, "vertical_gain",
+                config.visual_tracking.feedforward.vertical_gain);
+        config.visual_tracking.feedforward.range_gain =
+            ReadOptionalNonNegativeDouble(
+                feedforward, "range_gain",
+                config.visual_tracking.feedforward.range_gain);
         const json camera = visual_tracking.value("camera", json::object());
         config.visual_tracking.camera.image_width = ReadOptionalPositiveInt(
             camera, "image_width", config.visual_tracking.camera.image_width);

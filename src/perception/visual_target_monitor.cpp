@@ -182,7 +182,7 @@ struct VisualTargetMonitor::Impl {
             (last_seen_ms > 0 && now_ms >= last_seen_ms) ? (now_ms - last_seen_ms) : 0;
         csv_logger->info(
             "{},monitor,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},{:.1f},"
-            "{},{},{},,,,,,,,,{},{:.1f},{:.1f},{:.1f},,,,,,,,",
+            "{},{},{},,,,,,,,,{},{:.1f},{:.1f},{:.1f},,,,,,,,,,,,,,,",
             now_ms, obs.frame_sequence, StateName(state), track_id,
             is_predicted ? 1 : 0, smoothed_confidence, smoothed_cx, smoothed_cy,
             velocity_x, velocity_y, last_bbox_w, last_bbox_h,

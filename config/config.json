@@ -153,7 +153,24 @@
         "default_alt_max_m": 30.0
     },
     "visual_tracking": {
-        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。",
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：prediction（时间戳延迟预测，gain=0.8 欠补偿）与 feedforward（TargetEstimator NED 目标速度三路前馈）按不稳定注入仿真启用；control.frequency_hz 保持 10Hz（10–60Hz 频扫在 80/150ms 采集延迟与快速横移目标下 10Hz 误差最低，提频需重新整定增益后再评估）。",
+        "control": {
+            "frequency_hz": 10.0
+        },
+        "prediction": {
+            "enabled": true,
+            "max_observation_age_ms": 200,
+            "attenuation_start_ms": 120,
+            "gain": 0.8,
+            "max_displacement_m": 0.75,
+            "min_stable_frames": 2
+        },
+        "feedforward": {
+            "enabled": true,
+            "heading_gain": 1.0,
+            "vertical_gain": 1.0,
+            "range_gain": 1.0
+        },
         "heading": {
             "gain": 0.9,
             "integral_gain": 0.0,

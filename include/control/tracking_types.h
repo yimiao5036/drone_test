@@ -30,6 +30,10 @@ struct VisualTrackSample {
     double center_y = 0.0;       ///< 目标中心像素 y
     double velocity_x_px_per_frame = 0.0;  ///< 卡尔曼估计的像素速度 vx（像素/帧）
     double velocity_y_px_per_frame = 0.0;  ///< 卡尔曼估计的像素速度 vy（像素/帧）
+    /// 主目标连续实测帧数（monitor 的 consecutive_detected_frames）。
+    /// 用于延迟预测的重捕获门控：刚重建锁定/刚从 Coast 恢复时先按原反馈运行，
+    /// 避免用未稳定的新观测直接外推。
+    int consecutive_detected_frames = 0;
 };
 
 /// 控制输出模式（对应物理追踪思路 §2.2 的控制意图语义）
@@ -68,6 +72,14 @@ struct ControlSnapshot {
     /// 与 track_time_ms/observation_time_ms（到达/处理时刻）分开，供时延补偿与诊断使用。
     std::int64_t capture_time_ms = 0;
     double e2e_latency_ms = 0.0;        ///< 最近一次实测观测 ingress→推理完成延迟（ms）
+    /// 目标 NED 速度（来自 TargetEstimator 的新鲜 TargetState，逐轴有效标志）。
+    /// 供时间戳延迟预测计算相对速度：v_rel = v_target − v_self；不是控制输出。
+    bool target_velocity_valid_n = false;
+    bool target_velocity_valid_e = false;
+    bool target_velocity_valid_d = false;
+    double target_velocity_n_mps = 0.0;
+    double target_velocity_e_mps = 0.0;
+    double target_velocity_d_mps = 0.0;
 
     // ---- 目标距离（双目立体测距，§6.3：distance_valid == false 时不得
     //      当作目标距离） ----
@@ -83,7 +95,12 @@ struct ControlSnapshot {
     double roll_rad = 0.0;              // 横滚（弧度，FRD）
     double pitch_rad = 0.0;             // 俯仰（弧度，FRD）
     double yaw_rad = 0.0;               // 航向（弧度，NED）
-    double yaw_rate_radps = 0.0;        // 偏航角速度（弧度/秒，机体补偿预留，§4.1）
+    /// 机体角速度（弧度/秒，机体系 FRD；ATTITUDE.rollspeed/pitchspeed/yawspeed）。
+    /// 只用于延迟预测的自运动补偿；valid=false 时只用相对速度预测。
+    bool attitude_rates_valid = false;
+    double roll_rate_radps = 0.0;
+    double pitch_rate_radps = 0.0;
+    double yaw_rate_radps = 0.0;
     double velocity_x_mps = 0.0;        // 自机速度分量（预留）
     double velocity_y_mps = 0.0;
     double velocity_z_mps = 0.0;
@@ -121,6 +138,17 @@ struct ControlOutput {
     /// 调参必须看这组数：`error` 是"实际距离 − 期望距离"，`p/i/d_term` 是三项各自
     /// 贡献的 m/s，`raw` 是三项合成、`output` 是限幅后真正下发的速度。
     PidTerms distance_pid_terms;
+
+    // ---- 时间戳延迟预测诊断（2026-12-29） ----
+    bool latency_compensated = false;   // 本拍是否实际使用预测后的视线/距离
+    double observation_age_ms = 0.0;    // 本拍观测年龄（采集/源时间 → now）
+    double latency_lead_ms = 0.0;       // 实际预测提前量（含增益/衰减/年龄限幅）
+    double predicted_distance_m = 0.0;  // 预测后的前向距离（未启用时=实测距离）
+
+    // ---- 目标 NED 速度前馈诊断（2026-12-29） ----
+    double heading_feedforward_dps = 0.0;  // 视线方位角速度前馈（度/秒）
+    double vertical_feedforward_mps = 0.0; // 目标垂直速度前馈（NED 下正，m/s）
+    double range_feedforward_mps = 0.0;    // 目标前向速度前馈（m/s）
 };
 
 }  // namespace drone::control

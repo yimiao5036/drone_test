@@ -317,6 +317,12 @@ struct FlightStateSnapshot {
     float roll_rad = 0.f;         ///< 姿态（机体欧拉角）
     float pitch_rad = 0.f;
     float yaw_rad = 0.f;
+    /// 机体角速度（ATTITUDE.rollspeed/pitchspeed/yawspeed，rad/s，机体系 FRD）；
+    /// 与姿态同帧到达，用于视觉延迟期间的自运动补偿；任一轴非有限时整帧丢弃。
+    bool attitude_rates_valid = false;
+    float roll_rate_radps = 0.f;
+    float pitch_rate_radps = 0.f;
+    float yaw_rate_radps = 0.f;
     float baro_alt_m = 0.f;       ///< 气压高度及其参考
     bool home_valid = false;
     int32_t home_lat_1e7 = 0;

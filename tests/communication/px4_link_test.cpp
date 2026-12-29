@@ -623,6 +623,9 @@ TEST(Px4LinkTest, TelemetryMessagesPopulateFlightStateSnapshot) {
     attitude.roll = 0.1f;
     attitude.pitch = -0.2f;
     attitude.yaw = 1.3f;
+    attitude.rollspeed = 0.11f;
+    attitude.pitchspeed = -0.22f;
+    attitude.yawspeed = 0.33f;
     AppendEncoded(encoder, &bytes, [&](mavlink_status_t* status, mavlink_message_t* message) {
         return mavlink_msg_attitude_encode_status(
             1, MAV_COMP_ID_AUTOPILOT1, status, message, &attitude);
@@ -724,6 +727,10 @@ TEST(Px4LinkTest, TelemetryMessagesPopulateFlightStateSnapshot) {
     EXPECT_FLOAT_EQ(snapshot.roll_rad, attitude.roll);
     EXPECT_FLOAT_EQ(snapshot.pitch_rad, attitude.pitch);
     EXPECT_FLOAT_EQ(snapshot.yaw_rad, attitude.yaw);
+    EXPECT_TRUE(snapshot.attitude_rates_valid);
+    EXPECT_FLOAT_EQ(snapshot.roll_rate_radps, attitude.rollspeed);
+    EXPECT_FLOAT_EQ(snapshot.pitch_rate_radps, attitude.pitchspeed);
+    EXPECT_FLOAT_EQ(snapshot.yaw_rate_radps, attitude.yawspeed);
     EXPECT_FLOAT_EQ(snapshot.battery_voltage_v, 16.f);
     EXPECT_TRUE(snapshot.battery_current_valid);
     EXPECT_FLOAT_EQ(snapshot.battery_current_a, 2.5f);

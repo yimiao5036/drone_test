@@ -68,6 +68,47 @@ struct TrackingControlGroupConfig {
     double visual_fps_hz = 30.0;
 };
 
+/// prediction 组：时间戳延迟预测（2026-12-29）。
+///
+/// 用“采集/源时间 → 当前控制时刻”的真实观测年龄，把目标视线与距离预测到
+/// 控制执行时刻，补偿 YOLO/双目处理与状态发布延迟：
+///   - 目标相对运动：TargetEstimator 的 NED 目标速度 − 本机 NED 速度；
+///   - 自机转动补偿：ATTITUDE 携带的机体三轴角速率，把采集时刻的视线反向
+///     旋回当前姿态；
+///   - 预测只改变本拍控制输入，不刷新 monitor/TargetEstimator 的新鲜度；
+///   - Coast（is_predicted）、重捕获未稳定、测距无效/超龄、目标速度无效、
+///     观测年龄超过 max_observation_age_ms 时禁用；
+///   - 预测位移按 max_displacement_m 限幅；年龄超过 attenuation_start_ms
+///     后线性衰减，到 max_observation_age_ms 衰减为 0。
+/// 与旧 control.prediction_lead_frames（未补偿表观光流像素外推）相互独立，
+/// 生产/SITL 只应使用本组。
+struct TrackingPredictionGroupConfig {
+    bool enabled = false;  ///< 总开关；关闭时与引入前逐位等价
+    std::int64_t max_observation_age_ms = 200;  ///< 观测年龄上限（毫秒）
+    std::int64_t attenuation_start_ms = 120;    ///< 开始线性衰减的年龄（毫秒）
+    double gain = 1.0;          ///< 预测强度 [0,1]；<1 表示有意欠补偿
+    double max_displacement_m = 0.75;  ///< 相对位移预测限幅（米）
+    int min_stable_frames = 2;  ///< 重捕获后至少连续实测帧数才启用
+};
+
+/// feedforward 组：目标 NED 速度前馈（2026-12-29）。
+///
+/// 与 prediction 组配合：prediction 把旧测量时间对齐到执行时刻，本组把
+/// 目标 NED 速度（TargetEstimator，已含视觉融合）转成三路速度/角速度前馈，
+/// 消除纯 P 跟随匀速目标时的稳态偏差：
+///   - heading：视线方位角速度 ω_az = (r_N·vrel_E − r_E·vrel_N)/(r_N²+r_E²)，
+///     其中 vrel = v_target − v_self；作为偏航角速度前馈加到航向 PI 后；
+///   - vertical：目标 NED 垂直速度 v_target_D 作为 vz 前馈（只在测距有效时）；
+///   - range：目标速度在机体前向的投影作为 vx 前馈；距离 PID 仍只负责
+///     相对误差/制动包络，前馈叠加后再经绝对速度限幅与加速度限幅。
+/// 所有前馈在 Coast、重捕获未稳定、测距无效/超龄或对应速度轴无效时禁用。
+struct TrackingFeedforwardGroupConfig {
+    bool enabled = false;  ///< 总开关
+    double heading_gain = 1.0;   ///< 航向 LOS 角速度前馈增益 [0,1]
+    double vertical_gain = 1.0;  ///< 垂直目标速度前馈增益 [0,1]
+    double range_gain = 1.0;     ///< 前向目标速度前馈增益 [0,1]
+};
+
 /// camera 组：标定内参（2026-09-23 物理左目实测 @1280×720，对应 SBS 右半幅 =
 /// `stereo_rectify_uvc_1280x720.json` 的 `K_ref` = 主工程左目 Topic `LeftOutput()`；
 /// 主点 cy 偏离画面中心约 167px，不得假设居中）。
@@ -161,6 +202,8 @@ struct TrackingAccelLimitConfig {
 /// 视觉跟踪控制律全量配置（§8：所有阈值集中于此）
 struct TrackingConfig {
     TrackingControlGroupConfig control;
+    TrackingPredictionGroupConfig prediction;
+    TrackingFeedforwardGroupConfig feedforward;
     TrackingCameraGroupConfig camera;
     TrackingHeadingGroupConfig heading;
     TrackingVerticalGroupConfig vertical;

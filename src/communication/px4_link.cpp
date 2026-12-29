@@ -1239,13 +1239,21 @@ private:
         mavlink_msg_attitude_decode(&message, &attitude);
         // 2026-12-03 P2-3：同 HandleLocalPosition，非法姿态帧按"未收到"处理，
         // 否则 NaN 会被当成有效姿态驱动视觉伺服的机体系旋转与视场判定。
-        if (!AllFinite({attitude.roll, attitude.pitch, attitude.yaw})) {
+        // 2026-12-29：角速率与欧拉角一起校验；非有限时整帧丢弃，避免把 NaN
+        // 传入延迟预测的自运动补偿。
+        if (!AllFinite({attitude.roll, attitude.pitch, attitude.yaw,
+                        attitude.rollspeed, attitude.pitchspeed,
+                        attitude.yawspeed})) {
             LogNonFiniteFrame("ATTITUDE");
             return;
         }
         state_.roll_rad = attitude.roll;
         state_.pitch_rad = attitude.pitch;
         state_.yaw_rad = attitude.yaw;
+        state_.roll_rate_radps = attitude.rollspeed;
+        state_.pitch_rate_radps = attitude.pitchspeed;
+        state_.yaw_rate_radps = attitude.yawspeed;
+        state_.attitude_rates_valid = true;
         state_.attitude_valid = true;
         state_.attitude_time_valid = true;
         state_.attitude_time_ms = now_ms;
@@ -1937,6 +1945,7 @@ private:
         state_.local_position_time_ms = 0;
         state_.attitude_time_valid = false;
         state_.attitude_time_ms = 0;
+        state_.attitude_rates_valid = false;
         state_.estimator_status_valid = false;
         state_.sensors_status_valid = false;
         state_.baro_altitude_valid = false;

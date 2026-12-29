@@ -261,11 +261,196 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     const double sp = std::sin(snapshot.pitch_rad);
     const double cyw = std::cos(snapshot.yaw_rad);
     const double syw = std::sin(snapshot.yaw_rad);
-    const double ned_n = cyw * cp + (cyw * sp * sr - syw * cr) * tan_beta +
-                         (cyw * sp * cr + syw * sr) * tan_alpha;
-    const double ned_e = syw * cp + (syw * sp * sr + cyw * cr) * tan_beta +
-                         (syw * sp * cr - cyw * sr) * tan_alpha;
-    const double ned_d = -sp + cp * sr * tan_beta + cp * cr * tan_alpha;
+    double ned_n = cyw * cp + (cyw * sp * sr - syw * cr) * tan_beta +
+                   (cyw * sp * cr + syw * sr) * tan_alpha;
+    double ned_e = syw * cp + (syw * sp * sr + cyw * cr) * tan_beta +
+                   (syw * sp * cr - cyw * sr) * tan_alpha;
+    double ned_d = -sp + cp * sr * tan_beta + cp * cr * tan_alpha;
+
+    // 目标距离可用性（提前判定，供延迟预测、垂直通道与距离通道共用）
+    const bool distance_available =
+        snapshot.distance_valid && snapshot.target_distance_m > 0.0 &&
+        StalenessChecker::IsStale(snapshot.distance_time_ms, now_ms,
+                                  cfg_.control.distance_stale_ms) == false;
+    double predicted_distance_m =
+        distance_available ? snapshot.target_distance_m : 0.0;
+    out.predicted_distance_m = predicted_distance_m;
+
+    // ---- ④b 时间戳延迟预测（2026-12-29） ----
+    // 观测年龄 = 控制执行时刻 − 采集/源时间。capture_time_ms 为帧进入
+    // 视觉链路后的源时间戳（当前为解码/拆分完成时刻），e2e_latency_ms 为
+    // ingress→推理完成时延：
+    //   - 有 capture_time 且不晚于 now：age = now − capture_time，并取
+    //     max(age, e2e_latency_ms) 防上游时间戳晚于 ingress 造成低估；
+    //   - capture_time 缺失/为 0：用 e2e_latency_ms + (now − track_time_ms)
+    //     兜底（缺状态发布后的排队时间近似）；
+    //   - capture_time 在未来（钟域错乱）：禁用预测。
+    // 该年龄只用于本拍预测，不参与超龄判定、不刷新任何新鲜度。
+    double observation_age_ms = 0.0;
+    bool observation_age_valid = false;
+    if (snapshot.capture_time_ms > 0) {
+        if (now_ms >= snapshot.capture_time_ms) {
+            observation_age_ms =
+                static_cast<double>(now_ms - snapshot.capture_time_ms);
+            observation_age_valid = true;
+            if (std::isfinite(snapshot.e2e_latency_ms) &&
+                snapshot.e2e_latency_ms > 0.0) {
+                observation_age_ms =
+                    std::max(observation_age_ms, snapshot.e2e_latency_ms);
+            }
+        }
+    } else if (std::isfinite(snapshot.e2e_latency_ms) &&
+               snapshot.e2e_latency_ms > 0.0) {
+        observation_age_ms = snapshot.e2e_latency_ms;
+        if (snapshot.track_time_ms > 0 && now_ms >= snapshot.track_time_ms) {
+            observation_age_ms +=
+                static_cast<double>(now_ms - snapshot.track_time_ms);
+        }
+        observation_age_valid = true;
+    }
+    out.observation_age_ms =
+        observation_age_valid ? observation_age_ms : 0.0;
+
+    const auto& pred_cfg = cfg_.prediction;
+    const bool prediction_gate =
+        pred_cfg.enabled && observation_age_valid &&
+        observation_age_ms <=
+            static_cast<double>(pred_cfg.max_observation_age_ms) &&
+        !snapshot.track.is_predicted && distance_available &&
+        snapshot.track.consecutive_detected_frames >= pred_cfg.min_stable_frames;
+    if (prediction_gate && observation_age_ms > 0.0) {
+        // 预测强度：正常段 = gain；超过 attenuation_start_ms 后线性衰减，
+        // 到 max_observation_age_ms 降为 0，大延迟时自动退出预测。
+        const double age_cap =
+            static_cast<double>(pred_cfg.max_observation_age_ms);
+        const double fade_start =
+            static_cast<double>(pred_cfg.attenuation_start_ms);
+        const double fade =
+            observation_age_ms <= fade_start || age_cap <= fade_start
+                ? 1.0
+                : std::clamp((age_cap - observation_age_ms) /
+                                 (age_cap - fade_start),
+                             0.0, 1.0);
+        const double prediction_gain =
+            std::clamp(pred_cfg.gain, 0.0, 1.0);
+        const double lead_ms =
+            observation_age_ms * prediction_gain * fade;
+        const double age_s = observation_age_ms / 1000.0;
+        const double lead_s = lead_ms / 1000.0;
+
+        const bool own_velocity_finite =
+            std::isfinite(snapshot.velocity_x_mps) &&
+            std::isfinite(snapshot.velocity_y_mps) &&
+            std::isfinite(snapshot.velocity_z_mps);
+        const bool target_horizontal_valid =
+            snapshot.target_velocity_valid_n &&
+            snapshot.target_velocity_valid_e &&
+            std::isfinite(snapshot.target_velocity_n_mps) &&
+            std::isfinite(snapshot.target_velocity_e_mps);
+        const bool target_down_valid =
+            snapshot.target_velocity_valid_d &&
+            std::isfinite(snapshot.target_velocity_d_mps);
+        const bool rates_valid =
+            snapshot.attitude_rates_valid &&
+            std::isfinite(snapshot.roll_rate_radps) &&
+            std::isfinite(snapshot.pitch_rate_radps) &&
+            std::isfinite(snapshot.yaw_rate_radps);
+        // 角速率字段存在但非有限：按不安全输入处理，本拍禁用预测；
+        // 字段本就不可用（旧快照/无 ATTITUDE 速率）时只跳过自转动补偿。
+        const bool rates_safe =
+            !snapshot.attitude_rates_valid || rates_valid;
+
+        if (lead_s > 0.0 && own_velocity_finite &&
+            target_horizontal_valid && rates_safe) {
+            // 采集时刻机体坐标下的视线向量（相机 Z 前向→机体 X 前向）：
+            // b_body = (1, tanβ, tanα)。用 ATTITUDE 三轴角速率把视线按
+            // 右乘逆旋转回采集时刻：b_capture ≈ b_body − (ω × b_body)·age。
+            // 一阶近似在 200ms × 典型机体角速率下误差可忽略；角速率无效
+            // 时跳过该补偿，只用相对速度外推。
+            double body_x = 1.0;
+            double body_y = tan_beta;
+            double body_z = tan_alpha;
+            if (rates_valid) {
+                const double wx = snapshot.roll_rate_radps;
+                const double wy = snapshot.pitch_rate_radps;
+                const double wz = snapshot.yaw_rate_radps;
+                const double cross_x = wy * body_z - wz * body_y;
+                const double cross_y = wz * body_x - wx * body_z;
+                const double cross_z = wx * body_y - wy * body_x;
+                body_x -= cross_x * age_s;
+                body_y -= cross_y * age_s;
+                body_z -= cross_z * age_s;
+            }
+            if (body_x > 0.2) {
+                // 采集时刻相对本机的 NED 向量：r0 = d_capture · R(t_now)·b_capture。
+                // 目标距离为相机前向分量（Z），沿射线 b_body 的比例因此为 d/1。
+                const double distance_base = snapshot.target_distance_m;
+                const double r0_n =
+                    distance_base *
+                    (cyw * cp * body_x +
+                     (cyw * sp * sr - syw * cr) * body_y +
+                     (cyw * sp * cr + syw * sr) * body_z);
+                const double r0_e =
+                    distance_base *
+                    (syw * cp * body_x +
+                     (syw * sp * sr + cyw * cr) * body_y +
+                     (syw * sp * cr - cyw * sr) * body_z);
+                const double r0_d =
+                    distance_base *
+                    (-sp * body_x + cp * sr * body_y + cp * cr * body_z);
+
+                // 相对 NED 速度：TargetEstimator 目标速度 − 本机 PX4 地速。
+                // 垂直目标速度无效时按 0 处理，但仍扣减本机垂直速度。
+                const double vrel_n =
+                    snapshot.target_velocity_n_mps - snapshot.velocity_x_mps;
+                const double vrel_e =
+                    snapshot.target_velocity_e_mps - snapshot.velocity_y_mps;
+                const double vrel_d =
+                    (target_down_valid ? snapshot.target_velocity_d_mps
+                                       : 0.0) -
+                    snapshot.velocity_z_mps;
+                double delta_n = vrel_n * lead_s;
+                double delta_e = vrel_e * lead_s;
+                double delta_d = vrel_d * lead_s;
+                const double delta_norm =
+                    std::sqrt(delta_n * delta_n + delta_e * delta_e +
+                              delta_d * delta_d);
+                if (std::isfinite(delta_norm) && std::isfinite(r0_n) &&
+                    std::isfinite(r0_e) && std::isfinite(r0_d)) {
+                    if (delta_norm > pred_cfg.max_displacement_m &&
+                        delta_norm > 0.0) {
+                        const double scale =
+                            pred_cfg.max_displacement_m / delta_norm;
+                        delta_n *= scale;
+                        delta_e *= scale;
+                        delta_d *= scale;
+                    }
+                    const double rp_n = r0_n + delta_n;
+                    const double rp_e = r0_e + delta_e;
+                    const double rp_d = r0_d + delta_d;
+                    // 预测后的相机前向距离（机体 X 轴在 NED 的投影）。
+                    const double forward_ned_n = cyw * cp;
+                    const double forward_ned_e = syw * cp;
+                    const double forward_ned_d = -sp;
+                    const double predicted_forward =
+                        rp_n * forward_ned_n + rp_e * forward_ned_e +
+                        rp_d * forward_ned_d;
+                    // 预测落点必须在相机前方；否则说明速度/姿态异常，
+                    // 整拍回退实测值，绝不把目标预测到机后。
+                    if (std::isfinite(predicted_forward) &&
+                        predicted_forward > 0.2) {
+                        ned_n = rp_n;
+                        ned_e = rp_e;
+                        ned_d = rp_d;
+                        predicted_distance_m = predicted_forward;
+                        out.latency_compensated = true;
+                        out.latency_lead_ms = lead_ms;
+                        out.predicted_distance_m = predicted_forward;
+                    }
+                }
+            }
+        }
+    }
     const double alpha_deg =
         std::atan2(ned_d, std::hypot(ned_n, ned_e)) * kRadToDeg;
     // 水平相对方位角同样取 NED 量（2026-12-04）：视线方位角减去当前航向。
@@ -277,6 +462,81 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                                            snapshot.yaw_rad * kRadToDeg);
     out.beta_rel_deg = beta_rel_deg;
     out.alpha_deg = alpha_deg;
+
+    // ---- ④c 目标 NED 速度前馈（2026-12-29） ----
+    // 前馈只在“稳定实测锁定 + 测距新鲜有效”时启用，与预测共用重捕获
+    // 稳定帧数门控；Coast、失锁、测距无效时保持 0，不凭估计速度继续推进。
+    out.heading_feedforward_dps = 0.0;
+    out.vertical_feedforward_mps = 0.0;
+    out.range_feedforward_mps = 0.0;
+    const auto& ff_cfg = cfg_.feedforward;
+    const bool ff_gate =
+        ff_cfg.enabled && !snapshot.track.is_predicted && distance_available &&
+        snapshot.track.consecutive_detected_frames >= pred_cfg.min_stable_frames;
+    if (ff_gate) {
+        const bool target_h_valid =
+            snapshot.target_velocity_valid_n &&
+            snapshot.target_velocity_valid_e &&
+            std::isfinite(snapshot.target_velocity_n_mps) &&
+            std::isfinite(snapshot.target_velocity_e_mps);
+        const bool target_d_valid =
+            snapshot.target_velocity_valid_d &&
+            std::isfinite(snapshot.target_velocity_d_mps);
+        const bool own_v_finite =
+            std::isfinite(snapshot.velocity_x_mps) &&
+            std::isfinite(snapshot.velocity_y_mps) &&
+            std::isfinite(snapshot.velocity_z_mps);
+        if (target_h_valid || target_d_valid) {
+            // 用与角度通道同一份视线方向（预测启用时为预测后向量），换回米制。
+            const double metric_scale =
+                out.latency_compensated ? 1.0 : predicted_distance_m;
+            const double rel_n = ned_n * metric_scale;
+            const double rel_e = ned_e * metric_scale;
+            const double rho = std::hypot(rel_n, rel_e);
+            if (std::isfinite(rho) && rho > 1e-3) {
+                // 航向：视线方位角速度前馈（相对 NED 运动，含自机平移）。
+                if (target_h_valid && own_v_finite) {
+                    const double vrel_n =
+                        snapshot.target_velocity_n_mps -
+                        snapshot.velocity_x_mps;
+                    const double vrel_e =
+                        snapshot.target_velocity_e_mps -
+                        snapshot.velocity_y_mps;
+                    const double omega_az_radps =
+                        (rel_n * vrel_e - rel_e * vrel_n) / (rho * rho);
+                    if (std::isfinite(omega_az_radps)) {
+                        out.heading_feedforward_dps = Clamp(
+                            ff_cfg.heading_gain * omega_az_radps * kRadToDeg,
+                            -cfg_.heading.yaw_rate_limit_dps,
+                            cfg_.heading.yaw_rate_limit_dps);
+                    }
+                }
+                // 垂直：目标 NED 垂直速度（下正）作为本机 vz 前馈。
+                if (target_d_valid) {
+                    out.vertical_feedforward_mps = Clamp(
+                        ff_cfg.vertical_gain *
+                            snapshot.target_velocity_d_mps,
+                        -cfg_.vertical.vz_limit_mps,
+                        cfg_.vertical.vz_limit_mps);
+                }
+                // 距离：目标速度在机体前向（相机 Z）的投影作为 vx 前馈。
+                if (target_h_valid) {
+                    const double target_d =
+                        target_d_valid ? snapshot.target_velocity_d_mps : 0.0;
+                    const double forward_speed =
+                        snapshot.target_velocity_n_mps * (cyw * cp) +
+                        snapshot.target_velocity_e_mps * (syw * cp) +
+                        target_d * (-sp);
+                    if (std::isfinite(forward_speed)) {
+                        out.range_feedforward_mps = Clamp(
+                            ff_cfg.range_gain * forward_speed,
+                            -cfg_.distance.retreat_velocity_limit_mps,
+                            cfg_.distance.approach_velocity_limit_mps);
+                    }
+                }
+            }
+        }
+    }
 
     // 视觉目标像素速度前馈（2026-12-04，默认 0.0 关闭）：
     // 警示（2026-12-07 审查）：此处为未补偿自机角速率的图像表观光流，在接入 IMU
@@ -300,12 +560,6 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
             cfg_.control.velocity_feedforward_gain * beta_rate_radps * kRadToDeg;
     }
 
-    // 目标距离可用性（提前判定，供垂直前馈与距离通道共用）
-    const bool distance_available =
-        snapshot.distance_valid && snapshot.target_distance_m > 0.0 &&
-        !StalenessChecker::IsStale(snapshot.distance_time_ms, now_ms,
-                                   cfg_.control.distance_stale_ms);
-
     // ---- ⑤ 水平航向通道（§4.2：PI + 速度前馈 → slew → 角速度限幅） ----
     if (cfg_.heading.mode == HeadingMode::kRate) {
         // 速率式：NED 相对方位角 → 偏航角速度指令，先变化率限幅再角速度限幅
@@ -313,7 +567,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // 积分项在匀速横移下累积到 ω 所需的角速率，使 β_rel 归零；否则纯 P
         // 稳态偏差 β_ss = ω/gain（10 dps → 11.1°，4 m 处瞄准偏 0.78 m）。
         const double target_rate =
-            yaw_pid_.Update(beta_rel_deg, dt_s) + heading_ff_dps;
+            yaw_pid_.Update(beta_rel_deg, dt_s) + heading_ff_dps +
+            out.heading_feedforward_dps;
         const double slewed = yaw_rate_limiter_.Limit(target_rate, dt_s);
         out.yaw_rate_dps = Clamp(slewed, -cfg_.heading.yaw_rate_limit_dps,
                                  cfg_.heading.yaw_rate_limit_dps);
@@ -353,7 +608,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                                   cfg_.vertical.vz_limit_mps);
             }
             const double vz_target =
-                vz_pid_.Update(alpha_deg, dt_s) + vz_ff_mps;
+                vz_pid_.Update(alpha_deg, dt_s) + vz_ff_mps +
+                out.vertical_feedforward_mps;
             const double slewed = vz_limiter_.Limit(vz_target, dt_s);  // 加速度限幅（§8）
             out.vz_mps = Clamp(slewed, -cfg_.vertical.vz_limit_mps,
                                cfg_.vertical.vz_limit_mps);
@@ -368,7 +624,7 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // Δd = d − d_exp：d > d_exp 前向接近，d < d_exp 减速/后退（§6.2）
         // 先按非对称速度边界钳位再送入加速度限幅器，防止 vx_limiter_ 内部状态卷绕超过
         // retreat_velocity_limit_mps 导致切入无距离分支时泄漏超限退速。
-        const double delta_d = snapshot.target_distance_m - cfg_.distance.d_exp_m;
+        const double delta_d = predicted_distance_m - cfg_.distance.d_exp_m;
         // 制动包络（2026-12-04 数据驱动）：可用制动距离就是剩余误差 |Δd|，
         // 因此本拍允许的合速度不得超过 √(2·ax·|Δd|)。这与 P 增益是**两条独立防线**：
         // P 靠增益线性收缩，包络给的是物理可达上界；远距放行、近端强制收敛，
@@ -390,8 +646,15 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
             std::min(cfg_.distance.approach_velocity_limit_mps, envelope_mps);
         const double retreat_cap =
             std::min(cfg_.distance.retreat_velocity_limit_mps, envelope_mps);
-        const double vx_raw = Clamp(distance_pid_.Update(delta_d, dt_s),
+        // 距离 PID 只负责相对误差（含制动包络）；目标前向速度前馈在包络
+        // 外单独叠加，再经绝对速度限幅与加速度限幅，避免匀速远离目标时
+        // 被固定目标制动包络强行压到 0。
+        const double vx_pid = Clamp(distance_pid_.Update(delta_d, dt_s),
                                     -retreat_cap, forward_cap);
+        const double vx_raw = Clamp(
+            vx_pid + out.range_feedforward_mps,
+            -cfg_.distance.retreat_velocity_limit_mps,
+            cfg_.distance.approach_velocity_limit_mps);
         // 2026-12-04：把本拍误差与三项分解带出去（整定 CSV 用）。放在 Clamp 之后：
         // PID 内部的 raw/output 是未再钳位的值，最外层这个 Clamp 是控制律自己的
         // 非对称速度边界，两者口径要分开记录。

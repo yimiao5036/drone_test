@@ -44,7 +44,8 @@ inline constexpr char kVisualTelemetryCsvHeader[] =
     "bbox_w,bbox_h,consec_det,consec_miss,age_ms,dist_valid,dist_m,ctrl_mode,"
     "degraded_reason,vx_mps,vy_mps,vz_mps,yaw_rate_dps,candidate_count,luma_mean,"
     "overexposed_pct,e2e_latency_ms,beta_rel_deg,alpha_deg,roll_deg,pitch_deg,"
-    "yaw_deg,self_vx,self_vy,self_vz";
+    "yaw_deg,self_vx,self_vy,self_vz,comp_active,obs_age_ms,lead_ms,pred_dist_m,"
+    "heading_ff_dps,vz_ff_mps,vx_ff_mps";
 
 /// 视觉-测距关联诊断 CSV logger 名称。与主视觉遥测同编号/同时间戳，
 /// 文件后缀 `_vision_debug.csv`；记录全部原始候选测距、主目标状态与绑定结果。

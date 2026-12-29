@@ -557,7 +557,7 @@ TEST_F(VisualTrackingShadowTest, TelemetryCsvMatchesHeaderColumnsAndRecordsVy) {
     };
 
     const auto header_cols = split(drone::common::kVisualTelemetryCsvHeader);
-    ASSERT_EQ(header_cols.size(), 36u);
+    ASSERT_EQ(header_cols.size(), 43u);
 
     std::istringstream lines(csv_stream.str());
     std::string line;
@@ -577,6 +577,8 @@ TEST_F(VisualTrackingShadowTest, TelemetryCsvMatchesHeaderColumnsAndRecordsVy) {
     EXPECT_EQ(header_cols[20], "vx_mps");
     EXPECT_EQ(header_cols[21], "vy_mps");
     EXPECT_EQ(header_cols[35], "self_vz");
+    EXPECT_EQ(header_cols[36], "comp_active");
+    EXPECT_EQ(header_cols[42], "vx_ff_mps");
     EXPECT_GT(std::stod(last_cols[21]), 1.0) << "正东飞行时 vy_mps 应记录东向速度";
     EXPECT_NEAR(std::stod(last_cols[35]), -0.35, 1e-2)
         << "最后一列 self_vz 必须对齐且不溢出";

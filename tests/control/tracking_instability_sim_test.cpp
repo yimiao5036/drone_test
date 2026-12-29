@@ -31,6 +31,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
+constexpr double kRadToDeg = 180.0 / kPi;
 
 struct ScopedLogMute {
     spdlog::level::level_enum prev = spdlog::get_level();
@@ -42,9 +43,15 @@ struct ScopedLogMute {
 /// heading/vertical 积分可单独覆盖以便后续整定对照。
 TrackingConfig ProductionTrackingConfig(double heading_integral_gain,
                                         double vertical_integral_gain,
-                                        double frequency_hz = 10.0) {
+                                        double frequency_hz = 10.0,
+                                        bool enable_prediction = false,
+                                        bool enable_feedforward = false,
+                                        double prediction_gain = 0.8) {
     TrackingConfig cfg;
     cfg.control.frequency_hz = frequency_hz;
+    cfg.prediction.enabled = enable_prediction;
+    cfg.prediction.gain = prediction_gain;
+    cfg.feedforward.enabled = enable_feedforward;
     cfg.control.visual_stale_ms = 200;
     cfg.control.distance_stale_ms = 500;
     cfg.control.attitude_stale_ms = 300;
@@ -348,14 +355,22 @@ struct FrequencySimMetrics {
     double max_abs_vz_mps = 0.0;
 };
 
-/// 多频率外环对比（30Hz 视觉、80ms 采集→状态延迟、10–60Hz 控制外环）：
+/// 多频率外环对比（30Hz 视觉、采集→状态延迟、10–60Hz 控制外环）：
 /// 视觉测量按 30Hz 更新并携带采集时刻；控制循环以 hz 运行。用于挑一个
 /// 在延迟/抖动下误差较低、且不低于现有安全约束的调度频率。
-FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
-    TrackingControlLaw law(ProductionTrackingConfig(0.0, 0.0, hz));
+/// enable_prediction=true 时按真实控制链路喂入目标 NED 速度与本机地速，
+/// 控制律用观测年龄做延迟预测；latency_s 为采集→状态可见延迟。
+FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
+                                           bool enable_prediction = false,
+                                           bool enable_feedforward = false,
+                                           double latency_s = 0.08,
+                                           double prediction_gain = 0.8) {
+    TrackingControlLaw law(
+        ProductionTrackingConfig(0.0, 0.0, hz, enable_prediction,
+                                 enable_feedforward, prediction_gain));
     FrequencySimMetrics m;
     const double dt_s = 1.0 / hz;
-    const double kLatencyS = 0.08;
+    const double kLatencyS = latency_s;
     const double kVisionPeriodS = 1.0 / 30.0;
     const double kDurationS = 20.0;
     const int ticks = static_cast<int>(std::lround(kDurationS / dt_s));
@@ -375,10 +390,15 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
     double yaw = 0.0, yaw_rate_dps = 0.0;
     double meas_px = 0.0, meas_py = 0.0;
     double meas_dist = 0.0;
+    std::array<double, 3> tvel{0.0, 0.0, 0.0};
+    double next_tvel_s = 0.0;
     bool stereo_ok = true;
     bool has_meas = false;
     std::int64_t last_meas_ms = 0;
-    double next_vis_s = 0.2;
+    std::int64_t last_capture_ms = 0;
+    // 视觉帧按固定 30Hz 采集，与控制外环频率解耦；帧在采集 + 延迟后
+    // 才进入控制快照（最新可用帧零阶保持）。
+    double next_vis_capture_s = 0.2;
     std::uint64_t vis_index = 0;
     std::uint32_t rng = 0x9E3779B9u;
     auto uniform = [&rng]() {
@@ -387,9 +407,15 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
     };
     auto target_at = [](double t) {
         return std::array<double, 3>{
-            2.7 + 0.25 * std::sin(0.5 * t),
-            0.8 * std::sin(0.65 * t),
-            0.25 * std::sin(0.9 * t)};
+            2.7 + 0.25 * std::sin(0.8 * t),
+            0.9 * std::sin(1.5 * t),
+            0.25 * std::sin(1.2 * t)};
+    };
+    auto target_vel_at = [](double t) {
+        return std::array<double, 3>{
+            0.2 * std::cos(0.8 * t),
+            1.35 * std::cos(1.5 * t),
+            0.3 * std::cos(1.2 * t)};
     };
     auto interp_hist = [&hist](double t) {
         if (hist.empty()) {
@@ -421,8 +447,17 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
         const std::int64_t now_ms =
             10000 + static_cast<std::int64_t>(std::llround(t * 1000.0));
 
-        if (t >= next_vis_s) {
-            const double t_cap = std::max(0.0, t - kLatencyS);
+        // TargetEstimator 以 10Hz 发布 TargetState：目标速度每 100ms 更新
+        // 一次并保持，叠加 ±0.08m/s 估计误差；控制外环提频不会重新采样噪声。
+        if (t >= next_tvel_s) {
+            const auto tv = target_vel_at(t);
+            tvel = {tv[0] + 0.08 * uniform(), tv[1] + 0.08 * uniform(),
+                    tv[2] + 0.08 * uniform()};
+            next_tvel_s += 0.1;
+        }
+
+        while (t >= next_vis_capture_s + kLatencyS) {
+            const double t_cap = next_vis_capture_s;
             const Hist h = interp_hist(t_cap);
             const auto tgt = target_at(t_cap);
             const double rn = tgt[0] - h.self_n;
@@ -459,30 +494,46 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
             meas_py = v;
             meas_dist = dist;
             last_meas_ms = now_ms;
+            last_capture_ms = 10000 +
+                static_cast<std::int64_t>(std::llround(t_cap * 1000.0));
             has_meas = true;
             ++vis_index;
-            next_vis_s += kVisionPeriodS;
+            next_vis_capture_s += kVisionPeriodS;
         }
 
         ControlSnapshot snap;
         snap.attitude_present = true;
         snap.attitude_time_ms = now_ms;
         snap.yaw_rad = yaw;
+        // 机体水平（roll=pitch=0）时偏航角速度即机体 z 轴角速度；
+        // 预测的自转动补偿需要 true 的速率有效位。
+        snap.attitude_rates_valid = true;
+        snap.roll_rate_radps = 0.0;
+        snap.pitch_rate_radps = 0.0;
         snap.yaw_rate_radps = yaw_rate_dps * kDegToRad;
         snap.track.tracked = has_meas;
         snap.track.is_predicted = false;
         snap.track.center_x = meas_px;
         snap.track.center_y = meas_py;
+        snap.track.consecutive_detected_frames = has_meas ? 10 : 0;
         snap.track_time_ms = last_meas_ms;
         snap.observation_time_ms = now_ms;
-        snap.capture_time_ms =
-            last_meas_ms > 0
-                ? last_meas_ms - static_cast<std::int64_t>(kLatencyS * 1000.0)
-                : 0;
+        snap.capture_time_ms = last_capture_ms;
         snap.e2e_latency_ms = kLatencyS * 1000.0;
         snap.distance_valid = stereo_ok && has_meas;
         snap.target_distance_m = snap.distance_valid ? meas_dist : 0.0;
-        snap.distance_time_ms = now_ms;
+        snap.distance_time_ms = last_meas_ms;
+        // 自机 NED 速度（PX4 LOCAL_POSITION_NED 同源）与 TargetEstimator
+        // 目标 NED 速度（10Hz 发布并保持）。
+        snap.velocity_x_mps = self_vn;
+        snap.velocity_y_mps = self_ve;
+        snap.velocity_z_mps = self_vd;
+        snap.target_velocity_valid_n = true;
+        snap.target_velocity_valid_e = true;
+        snap.target_velocity_valid_d = true;
+        snap.target_velocity_n_mps = tvel[0];
+        snap.target_velocity_e_mps = tvel[1];
+        snap.target_velocity_d_mps = tvel[2];
 
         const ControlOutput out = law.Update(snap, now_ms);
         if (!std::isfinite(out.vx_mps) || !std::isfinite(out.vy_mps) ||
@@ -494,13 +545,21 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject) {
             std::max(m.max_yaw_rate_dps, std::fabs(out.yaw_rate_dps));
         m.max_abs_vz_mps = std::max(m.max_abs_vz_mps, std::fabs(out.vz_mps));
         if (t >= 8.0) {
-            const double rn = target_at(t)[0] - self_n;
-            const double re = target_at(t)[1] - self_e;
-            const double rd = target_at(t)[2] - self_d;
+            const auto tgt = target_at(t);
+            const double rn = tgt[0] - self_n;
+            const double re = tgt[1] - self_e;
+            const double rd = tgt[2] - self_d;
             const double fwd = rn * std::cos(yaw) + re * std::sin(yaw);
             range_sum += std::fabs(fwd - 2.0);
-            beta_sum += std::fabs(out.beta_rel_deg);
-            alpha_sum += std::fabs(out.alpha_deg);
+            // 跟踪性能用真值误差评价（控制律内部 beta/alpha 在延迟下是
+            // 旧观测或预测值，不能作为跨频率/跨预测开关的统一口径）。
+            double true_beta = std::atan2(re, rn) - yaw;
+            while (true_beta > kPi) true_beta -= 2.0 * kPi;
+            while (true_beta < -kPi) true_beta += 2.0 * kPi;
+            const double true_alpha =
+                std::atan2(rd, std::hypot(rn, re));
+            beta_sum += std::fabs(true_beta) * kRadToDeg;
+            alpha_sum += std::fabs(true_alpha) * kRadToDeg;
             ++tail_n;
         }
         const double cmd_vn = out.valid ? out.vx_mps : 0.0;
@@ -622,6 +681,89 @@ TEST(TrackingInstabilitySimTest, FrequencySweep10To60HzKeepsStableBounds) {
         EXPECT_LT(noisy.tail_range_mae_m, 0.8) << "hz=" << hz;
         EXPECT_LT(noisy.tail_beta_mae_deg, 20.0) << "hz=" << hz;
         EXPECT_LT(noisy.tail_alpha_mae_deg, 6.0) << "hz=" << hz;
+    }
+}
+
+TEST(TrackingInstabilitySimTest,
+     TimestampPredictionReducesLatencyError10Hz) {
+    ScopedLogMute mute;
+    for (double latency_s : {0.08, 0.15}) {
+        const FrequencySimMetrics base =
+            RunFrequencySimulation(10.0, true, false, false, latency_s);
+        const FrequencySimMetrics pred_only =
+            RunFrequencySimulation(10.0, true, true, false, latency_s);
+        const FrequencySimMetrics ff_only =
+            RunFrequencySimulation(10.0, true, false, true, latency_s);
+        const FrequencySimMetrics both =
+            RunFrequencySimulation(10.0, true, true, true, latency_s);
+        std::cout << "[simdelay] latency=" << latency_s
+                  << " base_range=" << base.tail_range_mae_m
+                  << " base_beta=" << base.tail_beta_mae_deg
+                  << " base_alpha=" << base.tail_alpha_mae_deg
+                  << " pred_only_range=" << pred_only.tail_range_mae_m
+                  << " pred_only_beta=" << pred_only.tail_beta_mae_deg
+                  << " pred_only_alpha=" << pred_only.tail_alpha_mae_deg
+                  << " ff_only_range=" << ff_only.tail_range_mae_m
+                  << " ff_only_beta=" << ff_only.tail_beta_mae_deg
+                  << " ff_only_alpha=" << ff_only.tail_alpha_mae_deg
+                  << " both_range=" << both.tail_range_mae_m
+                  << " both_beta=" << both.tail_beta_mae_deg
+                  << " both_alpha=" << both.tail_alpha_mae_deg
+                  << " both_max_yaw=" << both.max_yaw_rate_dps
+                  << " both_max_vz=" << both.max_abs_vz_mps
+                  << " nonfinite=" << both.nonfinite_ticks << "\n";
+        EXPECT_EQ(base.nonfinite_ticks, 0);
+        EXPECT_EQ(pred_only.nonfinite_ticks, 0);
+        EXPECT_EQ(ff_only.nonfinite_ticks, 0);
+        EXPECT_EQ(both.nonfinite_ticks, 0);
+        for (const FrequencySimMetrics* m :
+             {&pred_only, &ff_only, &both}) {
+            EXPECT_LE(m->max_yaw_rate_dps, 30.0 + 1e-6);
+            EXPECT_LE(m->max_abs_vz_mps, 2.0 + 1e-6);
+        }
+        EXPECT_LT(both.tail_beta_mae_deg, base.tail_beta_mae_deg)
+            << "80/150ms 延迟下前馈+预测应降低方位误差";
+        EXPECT_LT(both.tail_alpha_mae_deg, base.tail_alpha_mae_deg)
+            << "80/150ms 延迟下前馈+预测应降低俯仰误差";
+        EXPECT_LT(both.tail_range_mae_m, base.tail_range_mae_m)
+            << "80/150ms 延迟下前馈+预测应降低距离误差";
+        EXPECT_LT(ff_only.tail_beta_mae_deg, base.tail_beta_mae_deg);
+        EXPECT_LT(ff_only.tail_alpha_mae_deg, base.tail_alpha_mae_deg);
+        EXPECT_LT(ff_only.tail_range_mae_m, base.tail_range_mae_m);
+        // 预测+前馈优于仅前馈：80/150ms 下三路误差均应继续下降。
+        EXPECT_LT(both.tail_beta_mae_deg, ff_only.tail_beta_mae_deg);
+        EXPECT_LT(both.tail_alpha_mae_deg, ff_only.tail_alpha_mae_deg);
+        EXPECT_LT(both.tail_range_mae_m, ff_only.tail_range_mae_m);
+    }
+}
+
+TEST(TrackingInstabilitySimTest,
+     FrequencySweepWithTimestampPredictionKeepsStableBounds) {
+    ScopedLogMute mute;
+    for (double hz : {10.0, 20.0, 30.0, 40.0, 50.0, 60.0}) {
+        const FrequencySimMetrics base =
+            RunFrequencySimulation(hz, true, false, false, 0.08);
+        const FrequencySimMetrics pred =
+            RunFrequencySimulation(hz, true, true, true, 0.08, 0.8);
+        std::cout << "[simpredfreq] hz=" << hz
+                  << " base_range=" << base.tail_range_mae_m
+                  << " base_beta=" << base.tail_beta_mae_deg
+                  << " base_alpha=" << base.tail_alpha_mae_deg
+                  << " pred_range=" << pred.tail_range_mae_m
+                  << " pred_beta=" << pred.tail_beta_mae_deg
+                  << " pred_alpha=" << pred.tail_alpha_mae_deg
+                  << " pred_max_yaw=" << pred.max_yaw_rate_dps
+                  << " pred_max_vz=" << pred.max_abs_vz_mps
+                  << " nonfinite=" << pred.nonfinite_ticks << "\n";
+        EXPECT_EQ(pred.nonfinite_ticks, 0);
+        EXPECT_LE(pred.max_yaw_rate_dps, 30.0 + 1e-6);
+        EXPECT_LE(pred.max_abs_vz_mps, 2.0 + 1e-6);
+        EXPECT_LT(pred.tail_range_mae_m, 0.8) << "hz=" << hz;
+        EXPECT_LT(pred.tail_beta_mae_deg, 20.0) << "hz=" << hz;
+        EXPECT_LT(pred.tail_alpha_mae_deg, 6.0) << "hz=" << hz;
+        EXPECT_LT(pred.tail_range_mae_m, base.tail_range_mae_m) << "hz=" << hz;
+        EXPECT_LT(pred.tail_beta_mae_deg, base.tail_beta_mae_deg) << "hz=" << hz;
+        EXPECT_LT(pred.tail_alpha_mae_deg, base.tail_alpha_mae_deg) << "hz=" << hz;
     }
 }
 

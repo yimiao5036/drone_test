@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -931,6 +932,391 @@ TEST(TrackingControlLawTest, CoastUsesObservationLivenessAndStillDegradesOnHang)
     EXPECT_EQ(out.mode, ControlMode::kDegradedHold)
         << "纯预测超过 800ms 兜底上限必须强制降级";
     EXPECT_EQ(out.degraded_reason, DegradedReason::kVisionStale);
+}
+
+// ---- 时间戳延迟预测（2026-12-29） ----
+
+/// 预测测试基准快照：1000ms 时刻、观测年龄 100ms、目标位于正北 4m 画面中心。
+ControlSnapshot MakePredictionSnapshot(std::int64_t now_ms) {
+    ControlSnapshot snap = MakeSnapshot(now_ms);
+    snap.track.consecutive_detected_frames = 3;
+    snap.track_time_ms = now_ms;
+    snap.capture_time_ms = now_ms - 100;
+    snap.e2e_latency_ms = 80.0;
+    snap.distance_valid = true;
+    snap.target_distance_m = 4.0;
+    snap.distance_time_ms = now_ms;
+    return snap;
+}
+
+TEST(TrackingControlLawTest, PredictionCompensatesTargetRelativeVelocity) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    TrackingControlLaw law(cfg);
+
+    auto snap = MakePredictionSnapshot(1000);
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_e_mps = 2.0;  // 目标向东 2m/s，本机悬停
+    const auto out = law.Update(snap, 1000);
+
+    ASSERT_TRUE(out.latency_compensated);
+    EXPECT_NEAR(out.observation_age_ms, 100.0, 1e-6);
+    EXPECT_NEAR(out.latency_lead_ms, 100.0, 1e-6);
+    // 预测位移 2m/s × 0.1s = 0.2m，正北 4m 处方位角 = atan(0.2/4)。
+    const double expected_beta = std::atan2(0.2, 4.0) * kRadToDeg;
+    EXPECT_NEAR(out.beta_rel_deg, expected_beta, 1e-3);
+    EXPECT_NEAR(out.yaw_rate_dps, expected_beta, 1e-3);
+    EXPECT_NEAR(out.predicted_distance_m, 4.0, 1e-3)
+        << "纯横向运动不应改变相机前向距离";
+
+    // 同一时刻关闭预测：必须回退到实测零偏差。
+    TrackingConfig disabled = MakeConfig();
+    disabled.prediction.enabled = false;
+    TrackingControlLaw baseline(disabled);
+    const auto raw = baseline.Update(snap, 1000);
+    EXPECT_FALSE(raw.latency_compensated);
+    EXPECT_NEAR(raw.beta_rel_deg, 0.0, 1e-6);
+    EXPECT_NEAR(raw.yaw_rate_dps, 0.0, 1e-6);
+}
+
+TEST(TrackingControlLawTest, PredictionUsesRelativeVelocityAndPredictsRange) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    TrackingControlLaw law(cfg);
+
+    auto snap = MakePredictionSnapshot(1000);
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_n_mps = 1.0;  // 目标北向 1m/s
+    snap.velocity_x_mps = 0.4;         // 本机北向 0.4m/s → 相对 0.6m/s
+    const auto out = law.Update(snap, 1000);
+
+    ASSERT_TRUE(out.latency_compensated);
+    // 前向距离预测：4.0 + (1.0 − 0.4) × 0.1 = 4.06m。
+    EXPECT_NEAR(out.predicted_distance_m, 4.06, 1e-5);
+    ASSERT_TRUE(out.distance_pid_terms.valid);
+    EXPECT_NEAR(out.distance_pid_terms.error, 4.06 - 10.0, 1e-5)
+        << "距离 PID 必须吃预测后的距离而不是实测旧值";
+    EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+}
+
+TEST(TrackingControlLawTest, PredictionCompensatesOwnRotationWithBodyRates) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    TrackingControlLaw law(cfg);
+
+    auto snap = MakePredictionSnapshot(1000);
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;  // 目标 NED 静止
+    snap.attitude_rates_valid = true;
+    snap.yaw_rate_radps = 30.0 * kDegToRad;  // 本机以 +30dps 转向
+    const auto out = law.Update(snap, 1000);
+
+    ASSERT_TRUE(out.latency_compensated);
+    // 采集时目标在画面中心；100ms 内本机右转约 3°（0.05236rad），
+    // 采集时刻的目标视线在当前机体系下应为约 −3°。
+    const double expected_beta =
+        -std::atan((30.0 * kDegToRad) * 0.1) * kRadToDeg;
+    EXPECT_NEAR(out.beta_rel_deg, expected_beta, 1e-2);
+    EXPECT_NEAR(out.yaw_rate_dps, expected_beta, 1e-2);
+    EXPECT_NEAR(out.alpha_deg, 0.0, 1e-6);
+
+    // 角速率不可用（旧快照）时跳过自转动补偿，不得放大误差。
+    TrackingControlLaw no_rates_law(cfg);
+    auto no_rates = snap;
+    no_rates.attitude_rates_valid = false;
+    const auto out_no_rates = no_rates_law.Update(no_rates, 1000);
+    EXPECT_TRUE(out_no_rates.latency_compensated);
+    EXPECT_NEAR(out_no_rates.beta_rel_deg, 0.0, 1e-6);
+}
+
+TEST(TrackingControlLawTest, PredictionAttenuatesAndCapsDisplacement) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    cfg.prediction.attenuation_start_ms = 120;
+    cfg.prediction.max_observation_age_ms = 200;
+    TrackingControlLaw law(cfg);
+
+    // 年龄 160ms：衰减系数 (200−160)/(200−120)=0.5 → 有效提前量 80ms。
+    auto snap = MakePredictionSnapshot(1000);
+    snap.capture_time_ms = 840;
+    snap.e2e_latency_ms = 60.0;
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_e_mps = 2.0;
+    const auto out = law.Update(snap, 1000);
+    ASSERT_TRUE(out.latency_compensated);
+    EXPECT_NEAR(out.latency_lead_ms, 80.0, 1e-6);
+    EXPECT_NEAR(out.beta_rel_deg, std::atan2(2.0 * 0.08, 4.0) * kRadToDeg,
+                1e-3);
+
+    // 位移限幅：50m/s × 0.1s = 5m，超过 max_displacement_m=0.4 → 截到 0.4m。
+    TrackingConfig capped_cfg = cfg;
+    capped_cfg.prediction.max_displacement_m = 0.4;
+    TrackingControlLaw capped_law(capped_cfg);
+    auto fast = MakePredictionSnapshot(1000);
+    fast.target_velocity_valid_n = true;
+    fast.target_velocity_valid_e = true;
+    fast.target_velocity_e_mps = 50.0;
+    const auto capped = capped_law.Update(fast, 1000);
+    ASSERT_TRUE(capped.latency_compensated);
+    EXPECT_NEAR(capped.beta_rel_deg, std::atan2(0.4, 4.0) * kRadToDeg, 1e-3);
+}
+
+TEST(TrackingControlLawTest, PredictionFallsBackWhenGatesReject) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    cfg.prediction.min_stable_frames = 2;
+    auto make = [&]() {
+        auto snap = MakePredictionSnapshot(1000);
+        snap.target_velocity_valid_n = true;
+        snap.target_velocity_valid_e = true;
+        snap.target_velocity_e_mps = 2.0;
+        return snap;
+    };
+
+    // Coast 预测态：不做时间戳外推叠加。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.track.is_predicted = true;
+        snap.observation_time_ms = 1000;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+    }
+    // 重捕获未稳定（连续实测帧数不足）。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.track.consecutive_detected_frames = 1;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+    }
+    // 测距无效：失去距离尺度基准，不做视线平移预测。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.distance_valid = false;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+    }
+    // 目标速度缺失或非有限：回退实测反馈。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.target_velocity_valid_e = false;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+    }
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.target_velocity_e_mps = std::numeric_limits<double>::quiet_NaN();
+        const auto out = law.Update(snap, 1000);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_TRUE(std::isfinite(out.yaw_rate_dps));
+        EXPECT_TRUE(std::isfinite(out.vx_mps));
+    }
+    // 观测年龄超限：禁用预测，但视觉仍按到达时间新鲜（不触发降级）。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.capture_time_ms = 700;  // 年龄 300ms > max 200ms
+        const auto out = law.Update(snap, 1000);
+        EXPECT_EQ(out.mode, ControlMode::kVelocityHeading);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+        EXPECT_NEAR(out.observation_age_ms, 300.0, 1e-6);
+    }
+    // 采集时间戳在未来（钟域错乱）：禁用预测而非产生负年龄。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.capture_time_ms = 1100;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_EQ(out.mode, ControlMode::kVelocityHeading);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.observation_age_ms, 0.0, 1e-6);
+    }
+    // 预测落到机后（前向距离 ≤ 0）：整拍回退实测，不翻转目标。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.target_distance_m = 0.5;
+        snap.target_velocity_n_mps = -10.0;
+        snap.target_velocity_e_mps = 0.0;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_FALSE(out.latency_compensated);
+        EXPECT_NEAR(out.beta_rel_deg, 0.0, 1e-6);
+        EXPECT_TRUE(std::isfinite(out.vx_mps));
+        EXPECT_TRUE(std::isfinite(out.vz_mps));
+    }
+}
+
+TEST(TrackingControlLawTest, PredictionFallsBackToE2eWhenCaptureMissing) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    TrackingControlLaw law(cfg);
+
+    auto snap = MakeSnapshot(1000);
+    snap.track.consecutive_detected_frames = 3;
+    snap.track_time_ms = 950;    // 状态到达后已过 50ms
+    snap.capture_time_ms = 0;    // 无采集时间戳
+    snap.e2e_latency_ms = 50.0;  // 视觉链路时延 50ms → 总年龄 100ms
+    snap.distance_valid = true;
+    snap.target_distance_m = 4.0;
+    snap.distance_time_ms = 1000;
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_e_mps = 2.0;
+    const auto out = law.Update(snap, 1000);
+
+    ASSERT_TRUE(out.latency_compensated);
+    EXPECT_NEAR(out.observation_age_ms, 100.0, 1e-6);
+    EXPECT_NEAR(out.latency_lead_ms, 100.0, 1e-6);
+    EXPECT_NEAR(out.beta_rel_deg, std::atan2(0.2, 4.0) * kRadToDeg, 1e-3);
+}
+
+// ---- 目标 NED 速度前馈（2026-12-29） ----
+
+TEST(TrackingControlLawTest, TargetVelocityFeedforwardDrivesThreeChannels) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.feedforward.enabled = true;
+    TrackingControlLaw law(cfg);
+
+    auto snap = MakeSnapshot(1000);
+    snap.track.consecutive_detected_frames = 3;
+    snap.capture_time_ms = 1000;
+    snap.distance_valid = true;
+    snap.target_distance_m = 10.0;  // 等于 d_exp，距离 PID 误差 0
+    snap.distance_time_ms = 1000;
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_valid_d = true;
+    snap.target_velocity_n_mps = 1.5;
+    snap.target_velocity_e_mps = 2.0;
+    snap.target_velocity_d_mps = 0.5;
+    const auto out = law.Update(snap, 1000);
+
+    // 方位角速度 ω = (r_N·v_E − r_E·v_N)/r_h² = 10×2/100 = 0.2 rad/s。
+    const double expected_yaw_ff =
+        0.2 * kRadToDeg;  // 11.4592 dps
+    EXPECT_NEAR(out.heading_feedforward_dps, expected_yaw_ff, 1e-3);
+    EXPECT_NEAR(out.yaw_rate_dps, expected_yaw_ff, 1e-3);
+    // 目标前向（北向）速度 1.5m/s 作为 vx 前馈；距离误差为 0，PID 不贡献。
+    EXPECT_NEAR(out.range_feedforward_mps, 1.5, 1e-6);
+    EXPECT_NEAR(out.vx_mps, 1.5, 1e-6);
+    // 目标向下 0.5m/s → vz 前馈 0.5m/s。
+    EXPECT_NEAR(out.vertical_feedforward_mps, 0.5, 1e-6);
+    EXPECT_NEAR(out.vz_mps, 0.5, 1e-6);
+    EXPECT_FALSE(out.latency_compensated);
+}
+
+TEST(TrackingControlLawTest, TargetVelocityFeedforwardRespectsLimitsAndGates) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.feedforward.enabled = true;
+    cfg.heading.yaw_rate_limit_dps = 30.0;
+    cfg.vertical.vz_limit_mps = 2.0;
+    cfg.distance.approach_velocity_limit_mps = 3.0;
+    auto make = [&]() {
+        auto snap = MakeSnapshot(1000);
+        snap.track.consecutive_detected_frames = 3;
+        snap.capture_time_ms = 1000;
+        snap.distance_valid = true;
+        snap.target_distance_m = 10.0;
+        snap.distance_time_ms = 1000;
+        snap.target_velocity_valid_n = true;
+        snap.target_velocity_valid_e = true;
+        snap.target_velocity_valid_d = true;
+        return snap;
+    };
+
+    // 极大目标速度：三路前馈必须被各自限幅钳住。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.target_velocity_e_mps = 50.0;   // 横向 50m/s
+        snap.target_velocity_n_mps = 50.0;   // 远离 50m/s
+        snap.target_velocity_d_mps = 50.0;   // 下降 50m/s
+        const auto out = law.Update(snap, 1000);
+        EXPECT_NEAR(out.heading_feedforward_dps, 30.0, 1e-6);
+        EXPECT_NEAR(out.vertical_feedforward_mps, 2.0, 1e-6);
+        EXPECT_NEAR(out.range_feedforward_mps, 3.0, 1e-6);
+        EXPECT_LE(out.yaw_rate_dps, 30.0 + 1e-6);
+        EXPECT_LE(std::fabs(out.vz_mps), 2.0 + 1e-6);
+        EXPECT_LE(out.vx_mps, 3.0 + 1e-6);
+    }
+    // Coast：前馈关闭，只保留预测路径的原反馈。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.track.is_predicted = true;
+        snap.observation_time_ms = 1000;
+        snap.target_velocity_e_mps = 2.0;
+        snap.target_velocity_n_mps = 1.0;
+        snap.target_velocity_d_mps = 0.5;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_DOUBLE_EQ(out.heading_feedforward_dps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vertical_feedforward_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.range_feedforward_mps, 0.0);
+        EXPECT_NEAR(out.yaw_rate_dps, 0.0, 1e-6);
+        EXPECT_NEAR(out.vx_mps, 0.0, 1e-6);
+    }
+    // 测距无效：垂直/距离通道冻结，前馈也不得偷偷输出速度。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.distance_valid = false;
+        snap.target_velocity_n_mps = 1.0;
+        snap.target_velocity_e_mps = 2.0;
+        snap.target_velocity_d_mps = 0.5;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_DOUBLE_EQ(out.heading_feedforward_dps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vertical_feedforward_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.range_feedforward_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vz_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vx_mps, 0.0);
+    }
+    // 仅水平速度有效：航向/距离前馈可用，垂直前馈必须为 0。
+    {
+        TrackingControlLaw law(cfg);
+        auto snap = make();
+        snap.target_velocity_valid_d = false;
+        snap.target_velocity_n_mps = 1.0;
+        snap.target_velocity_e_mps = 2.0;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_GT(out.heading_feedforward_dps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vertical_feedforward_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vz_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.range_feedforward_mps, 1.0);
+    }
+    // 前馈关闭（默认）：三路必须全 0，保持既有行为。
+    {
+        TrackingConfig off = cfg;
+        off.feedforward.enabled = false;
+        TrackingControlLaw law(off);
+        auto snap = make();
+        snap.target_velocity_n_mps = 1.5;
+        snap.target_velocity_e_mps = 2.0;
+        snap.target_velocity_d_mps = 0.5;
+        const auto out = law.Update(snap, 1000);
+        EXPECT_DOUBLE_EQ(out.heading_feedforward_dps, 0.0);
+        EXPECT_DOUBLE_EQ(out.vertical_feedforward_mps, 0.0);
+        EXPECT_DOUBLE_EQ(out.range_feedforward_mps, 0.0);
+        EXPECT_NEAR(out.vx_mps, 0.0, 1e-6);
+        EXPECT_NEAR(out.vz_mps, 0.0, 1e-6);
+    }
 }
 
 }  // namespace

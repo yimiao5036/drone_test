@@ -619,7 +619,7 @@ TEST(VisualTargetMonitorImmediatePublishTest,
         return count;
     };
     const std::size_t expected_cols = count_cols(common::kVisualTelemetryCsvHeader);
-    ASSERT_EQ(expected_cols, 36u);
+    ASSERT_EQ(expected_cols, 43u);
     std::istringstream lines(csv_stream.str());
     std::string line;
     int rows = 0;

@@ -176,6 +176,17 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.ground_station.home_send_interval.count(), 1000);
     // 2026-11-11：S7 跟随状态机 10Hz；影子独立 20Hz。
     EXPECT_DOUBLE_EQ(config.visual_tracking.control.frequency_hz, 10.0);
+    // 2026-12-29：时间戳延迟预测与目标 NED 速度前馈按不稳定注入仿真启用。
+    EXPECT_TRUE(config.visual_tracking.prediction.enabled);
+    EXPECT_EQ(config.visual_tracking.prediction.max_observation_age_ms, 200);
+    EXPECT_EQ(config.visual_tracking.prediction.attenuation_start_ms, 120);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.prediction.gain, 0.8);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.prediction.max_displacement_m, 0.75);
+    EXPECT_EQ(config.visual_tracking.prediction.min_stable_frames, 2);
+    EXPECT_TRUE(config.visual_tracking.feedforward.enabled);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.heading_gain, 1.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.vertical_gain, 1.0);
+    EXPECT_DOUBLE_EQ(config.visual_tracking.feedforward.range_gain, 1.0);
     // 2026-12-04：角度通道积分项待 SITL 斜坡段复核，生产配置暂保持 0（纯 P）
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_gain, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 120.0);
@@ -202,6 +213,9 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_gain, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_limit, 0.0);
+    // 段缺席回退保守默认：预测与前馈均关闭，保持旧反馈行为。
+    EXPECT_FALSE(config.visual_tracking.prediction.enabled);
+    EXPECT_FALSE(config.visual_tracking.feedforward.enabled);
     EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
     std::filesystem::remove(path);
 }

@@ -918,5 +918,76 @@ TEST(VisualHandoverCoordinatorTest, StatefulPbtSafetyInvariants) {
         gen, run, fmt);
 }
 
+TEST(VisualHandoverCoordinatorTest,
+     S7UsesFreshTargetNedVelocityForFeedforward) {
+    ScopedLogMute mute;
+    auto cfg = MakeConfig();
+    cfg.tracking.feedforward.enabled = true;
+    cfg.tracking.distance.d_exp_m = 10.0;
+    cfg.tracking.distance.kp = 0.0;  // 隔离 PID，只看前馈贡献
+    // 放宽首拍 slew，便于直接断言前馈稳态值（限幅本身在控制律单测覆盖）。
+    cfg.tracking.heading.yaw_slew_limit_dps2 = 100000.0;
+    cfg.tracking.accel_limit.ax_mps2 = 1000.0;
+    cfg.tracking.accel_limit.az_mps2 = 1000.0;
+    VisualHandoverCoordinator coord(cfg);
+
+    // 进入 S7（主目标在标定主点正中，避免姿态/角度耦合）。
+    uint64_t t = 1000;
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        t += 30;
+        auto v = MakeVisual(common::VisualTargetState::kLocked, seq, t, 1,
+                            640.f, 520.f);
+        v.consecutive_detected_frames = 3;
+        coord.OnVisualStatus(v);
+        coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
+    }
+    ASSERT_EQ(coord.StepHandover(
+                      {common::MissionState::kGpsApproach, true, 1.0, 1110})
+                  .action,
+              HandoverStepAction::kEnterVisualHandover);
+    t = 1140;
+    auto visual = MakeVisual(common::VisualTargetState::kLocked, 4, t, 1,
+                             640.f, 520.f);
+    visual.consecutive_detected_frames = 3;
+    coord.OnVisualStatus(visual);
+    coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
+    ASSERT_EQ(coord.StepHandover(
+                      {common::MissionState::kVisualHandover, true, 1.0, 1150})
+                  .action,
+              HandoverStepAction::kEnterVisualTracking);
+
+    common::TargetState target;
+    target.valid = true;
+    target.header.frame_id = 3;  // 局部 NED
+    target.header.receive_time_ms = 1160;
+    target.header.valid_for_ms = 500;
+    target.velocity_valid_mask =
+        common::kVelocityValidNorth | common::kVelocityValidEast |
+        common::kVelocityValidDown;
+    target.vel_x_mps = 1.0f;   // 北向远离 1m/s
+    target.vel_y_mps = 1.0f;   // 东向横移 1m/s
+    target.vel_z_mps = 0.25f;  // 下向 0.25m/s
+    auto flight = MakeFlightWithAttitude(1160);
+    auto sv = coord.StepVisualServo(
+        {&flight, std::nullopt, 0.15, 1160, &target});
+    ASSERT_TRUE(sv.intent.has_value());
+    // 目标位于正北 6m 画面中心：ω_az = 6×1/36 = 1/6 rad/s ≈ 9.5493°/s。
+    EXPECT_NEAR(sv.intent->yaw_rate_dps, 9.5493f, 0.05f);
+    // 前向目标速度（yaw/pitch=0）= 北向 1m/s → vx 前馈 1m/s。
+    EXPECT_NEAR(sv.intent->target_x, 1.0f, 1e-3f);
+    EXPECT_NEAR(sv.intent->target_y, 0.0f, 1e-3f);
+    // 垂直前馈 0.25m/s（α=0，PID 无贡献）。
+    EXPECT_NEAR(sv.intent->target_z, 0.25f, 1e-3f);
+
+    // 不传目标状态（旧调用）：三路前馈均为 0，行为保持。
+    auto flight0 = MakeFlightWithAttitude(1160);
+    auto without = coord.StepVisualServo(
+        {&flight0, std::nullopt, 0.15, 1160});
+    ASSERT_TRUE(without.intent.has_value());
+    EXPECT_NEAR(without.intent->yaw_rate_dps, 0.0f, 1e-4f);
+    EXPECT_NEAR(without.intent->target_x, 0.0f, 1e-4f);
+    EXPECT_NEAR(without.intent->target_z, 0.0f, 1e-4f);
+}
+
 }  // namespace
 }  // namespace drone::state_machine

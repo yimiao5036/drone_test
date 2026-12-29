@@ -94,6 +94,10 @@ struct VisualServoStepInput {
     std::optional<double> fence_speed_cap_mps;
     double fence_hold_speed_mps = 0.15;
     uint64_t now_ms = 0;
+    /// 当前新鲜的 TargetEstimator 目标状态（可空）。只用于延迟预测的
+    /// 目标 NED 速度前馈；不参与 S7 轨迹判定、不刷新视觉/测距新鲜度。
+    /// 放在结构体末尾，保持既有位置初始化调用兼容。
+    const common::TargetState* target = nullptr;
 };
 
 /// S7/S9/S10 视觉伺服单拍输出。
@@ -181,7 +185,8 @@ private:
                                        uint64_t now_ms) const;
     void MaybeLogHandoverDiag(const HandoverStepInput& input);
     std::optional<common::ControlIntent> BuildVisualIntent(
-        const common::FlightStateSnapshot* flight, uint64_t now_ms);
+        const common::FlightStateSnapshot* flight,
+        const common::TargetState* target, uint64_t now_ms);
 
     const config::HandoverConfig handover_;
     const uint64_t handover_timeout_ms_;

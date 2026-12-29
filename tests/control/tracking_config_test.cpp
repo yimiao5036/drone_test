@@ -81,4 +81,46 @@ TEST(TrackingConfigTest, RejectsBadChannelParams) {
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
 }
 
+TEST(TrackingConfigTest, RejectsBadPredictionGroup) {
+    TrackingConfig cfg;
+    cfg.prediction.max_observation_age_ms = 0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.attenuation_start_ms = -1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.attenuation_start_ms = 201;  // 大于 max_observation_age_ms=200
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.gain = 1.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.gain = -0.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.max_displacement_m = 0.0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.min_stable_frames = -1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.prediction.enabled = true;
+    EXPECT_NO_THROW(cfg.Validate());
+}
+
+TEST(TrackingConfigTest, RejectsBadFeedforwardGroup) {
+    TrackingConfig cfg;
+    cfg.feedforward.heading_gain = 1.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.feedforward.vertical_gain = -0.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.feedforward.range_gain = 2.0;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    cfg = TrackingConfig{};
+    cfg.feedforward.enabled = true;
+    EXPECT_NO_THROW(cfg.Validate());
+}
+
 }  // namespace

@@ -153,6 +153,8 @@ struct VisualTrackingShadow::Impl {
             snapshot.track.center_y = last_status.center_pixel_y;
             snapshot.track.velocity_x_px_per_frame = last_status.velocity_pixel_x;
             snapshot.track.velocity_y_px_per_frame = last_status.velocity_pixel_y;
+            snapshot.track.consecutive_detected_frames =
+                last_status.consecutive_detected_frames;
             snapshot.track_time_ms =
                 static_cast<std::int64_t>(last_status.header.receive_time_ms);
             snapshot.observation_time_ms =
@@ -187,6 +189,10 @@ struct VisualTrackingShadow::Impl {
             snapshot.roll_rad = last_flight.roll_rad;
             snapshot.pitch_rad = last_flight.pitch_rad;
             snapshot.yaw_rad = last_flight.yaw_rad;
+            snapshot.attitude_rates_valid = last_flight.attitude_rates_valid;
+            snapshot.roll_rate_radps = last_flight.roll_rate_radps;
+            snapshot.pitch_rate_radps = last_flight.pitch_rate_radps;
+            snapshot.yaw_rate_radps = last_flight.yaw_rate_radps;
         } else if (shadow_config.virtual_attitude_when_absent) {
             snapshot.attitude_present = true;
             snapshot.attitude_time_ms = now_ms;
@@ -352,7 +358,8 @@ struct VisualTrackingShadow::Impl {
                 csv_logger->info(
                     "{},shadow,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},"
                     "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f}"
-                    ",,,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
+                    ",,,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}"
+                    ",{},{:.1f},{:.1f},{:.3f},{:.2f},{:.2f},{:.2f}",
                     now_ms, last_status.frame_sequence,
                     VisualStateCode(last_status.state), last_status.track_id,
                     last_out.coast_active ? 1 : 0, last_status.confidence,
@@ -374,7 +381,13 @@ struct VisualTrackingShadow::Impl {
                     snapshot.yaw_rad * kRadToDeg,
                     has_flight ? static_cast<double>(last_flight.vx_mps) : 0.0,
                     has_flight ? static_cast<double>(last_flight.vy_mps) : 0.0,
-                    has_flight ? static_cast<double>(last_flight.vz_mps) : 0.0);
+                    has_flight ? static_cast<double>(last_flight.vz_mps) : 0.0,
+                    last_out.latency_compensated ? 1 : 0,
+                    last_out.observation_age_ms, last_out.latency_lead_ms,
+                    last_out.predicted_distance_m,
+                    last_out.heading_feedforward_dps,
+                    last_out.vertical_feedforward_mps,
+                    last_out.range_feedforward_mps);
             }
             SummaryFingerprint summary_now;
             summary_now.mode = last_out.mode;

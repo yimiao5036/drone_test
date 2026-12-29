@@ -741,7 +741,8 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
 
 std::optional<common::ControlIntent>
 VisualHandoverCoordinator::BuildVisualIntent(
-    const common::FlightStateSnapshot* flight, uint64_t now_ms) {
+    const common::FlightStateSnapshot* flight,
+    const common::TargetState* target, uint64_t now_ms) {
     control::ControlSnapshot snapshot;
     if (latest_visual_status_.has_value() &&
         latest_visual_status_->header.receive_time_ms > 0) {
@@ -756,6 +757,8 @@ VisualHandoverCoordinator::BuildVisualIntent(
             static_cast<double>(latest_visual_status_->velocity_pixel_x);
         snapshot.track.velocity_y_px_per_frame =
             static_cast<double>(latest_visual_status_->velocity_pixel_y);
+        snapshot.track.consecutive_detected_frames =
+            latest_visual_status_->consecutive_detected_frames;
         snapshot.track_time_ms = static_cast<int64_t>(
             latest_visual_status_->header.receive_time_ms);
         snapshot.observation_time_ms = static_cast<int64_t>(
@@ -764,6 +767,27 @@ VisualHandoverCoordinator::BuildVisualIntent(
             latest_visual_status_->capture_time_ms);
         snapshot.e2e_latency_ms =
             static_cast<double>(latest_visual_status_->e2e_latency_ms);
+    }
+    // 目标 NED 速度：只接受本地 NED 坐标系且逐轴有限的新鲜 TargetState。
+    // 新鲜度/分配匹配由调用方（HasFreshEstimate）保证；这里再做有限值与
+    // 坐标系检查，避免把异常状态带入预测。
+    if (target != nullptr && target->valid &&
+        target->header.frame_id == kFrameLocalNed) {
+        if ((target->velocity_valid_mask & common::kVelocityValidNorth) != 0 &&
+            std::isfinite(target->vel_x_mps)) {
+            snapshot.target_velocity_valid_n = true;
+            snapshot.target_velocity_n_mps = static_cast<double>(target->vel_x_mps);
+        }
+        if ((target->velocity_valid_mask & common::kVelocityValidEast) != 0 &&
+            std::isfinite(target->vel_y_mps)) {
+            snapshot.target_velocity_valid_e = true;
+            snapshot.target_velocity_e_mps = static_cast<double>(target->vel_y_mps);
+        }
+        if ((target->velocity_valid_mask & common::kVelocityValidDown) != 0 &&
+            std::isfinite(target->vel_z_mps)) {
+            snapshot.target_velocity_valid_d = true;
+            snapshot.target_velocity_d_mps = static_cast<double>(target->vel_z_mps);
+        }
     }
     // S7 距离授权分层：
     // 1) 当前帧实测锁定 + 当前测距新鲜有效 + 测距窗口新鲜一致满足 → 直接使用当前测距
@@ -819,6 +843,10 @@ VisualHandoverCoordinator::BuildVisualIntent(
         snapshot.roll_rad = static_cast<double>(flight->roll_rad);
         snapshot.pitch_rad = static_cast<double>(flight->pitch_rad);
         snapshot.yaw_rad = static_cast<double>(flight->yaw_rad);
+        snapshot.attitude_rates_valid = flight->attitude_rates_valid;
+        snapshot.roll_rate_radps = static_cast<double>(flight->roll_rate_radps);
+        snapshot.pitch_rate_radps = static_cast<double>(flight->pitch_rate_radps);
+        snapshot.yaw_rate_radps = static_cast<double>(flight->yaw_rate_radps);
         snapshot.velocity_x_mps = static_cast<double>(flight->vx_mps);
         snapshot.velocity_y_mps = static_cast<double>(flight->vy_mps);
         snapshot.velocity_z_mps = static_cast<double>(flight->vz_mps);
@@ -861,7 +889,8 @@ VisualHandoverCoordinator::BuildVisualIntent(
         csv->info(
             "{},s7,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},"
             "{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f},,,,,"
-            "{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}",
+            "{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}"
+            ",{},{:.1f},{:.1f},{:.3f},{:.2f},{:.2f},{:.2f}",
             now_ms, vs.frame_sequence, VisualTargetStateName(vs.state),
             vs.track_id, output.coast_active ? 1 : 0, vs.confidence,
             vs.center_pixel_x, vs.center_pixel_y, vs.velocity_pixel_x,
@@ -873,7 +902,11 @@ VisualHandoverCoordinator::BuildVisualIntent(
             output.yaw_rate_dps, output.beta_rel_deg, output.alpha_deg,
             snapshot.roll_rad * kRadToDeg, snapshot.pitch_rad * kRadToDeg,
             snapshot.yaw_rad * kRadToDeg, snapshot.velocity_x_mps,
-            snapshot.velocity_y_mps, snapshot.velocity_z_mps);
+            snapshot.velocity_y_mps, snapshot.velocity_z_mps,
+            output.latency_compensated ? 1 : 0, output.observation_age_ms,
+            output.latency_lead_ms, output.predicted_distance_m,
+            output.heading_feedforward_dps, output.vertical_feedforward_mps,
+            output.range_feedforward_mps);
     }
 
     if (!output.valid) {
@@ -915,7 +948,7 @@ VisualServoStepDecision VisualHandoverCoordinator::StepVisualServo(
     const VisualServoStepInput& input) {
     VisualServoStepDecision decision;
     servo_intent_active_ = false;
-    auto intent = BuildVisualIntent(input.flight, input.now_ms);
+    auto intent = BuildVisualIntent(input.flight, input.target, input.now_ms);
     if (!intent.has_value()) {
         const uint64_t count = ++servo_degraded_count_;
         if (ShouldLogThrottled(count)) {
