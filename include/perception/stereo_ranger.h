@@ -7,12 +7,15 @@
 //
 // 职责：订阅左目检测框与左右目原始帧（基准图=SBS右半=左目Topic，辅助图=
 //   SBS左半），按 frame_sequence 把检测成批、按时间窗把左右帧配对，交
-//   StereoRangerCore 测距，每个左目检测框发布一条 StereoTargetDistance。
+//   StereoRangerCore 测距。生产主程序同时接线 VisualTargetStatus：只对当前
+//   LOCKED 且非预测主目标的同帧未平滑原始框测距并发布；未接线该输入时保留
+//   旧 Top-K 兼容模式（独立探针/旧单测）。
 //
 // 数据流：
 //   Topic<DetectionResult>(左,kDetection)        ─┐
 //   Topic<FrameHandle>(基准,kDecodedFrameLeft)   ─┼─► StereoRanger
-//   Topic<FrameHandle>(辅助,kDecodedFrameRight)  ─┘        │
+//   Topic<FrameHandle>(辅助,kDecodedFrameRight)  ─┤
+//   Topic<VisualTargetStatus>(可选主目标过滤)     ─┘
 //                                            Topic<StereoTargetDistance>
 //                                                        ▼
 //                              VisualTrackingShadow::SetDistanceInput（可选，语义不变）
@@ -22,8 +25,10 @@
 //     按 |Δt|≤pair_window 时间邻接配对（拆分器左右帧时间差实测 0~1ms）；
 //   - 检测按 frame_sequence 成批：新序号的首条检测到达、或 settle 超时后批次
 //     闭合；闭合批次按序处理；
-//   - 帧缺失/被挤出/预热期：该批次每个框仍发布一条消息（valid=false），保证
-//     下游每个目标都有节拍。
+//   - 主目标过滤模式：仅保留与同帧锁定主目标原始框一致的那一只检测参与测距；
+//     未锁定/预测/无匹配批次直接跳过，不发布；闭合批次最多等待主目标状态 30ms。
+//   - 未接线主目标状态（兼容模式）：按置信度取 Top-K 后每框发布一条。
+//   - 帧缺失/被挤出/预热期：已保留的框仍发布 valid=false 占位，保持测距失效节拍。
 //
 // 边界（影子链路）：只发布 kStereoTargetDistance；唯一消费者是
 //   VisualTrackingShadow 的距离通道；不产生控制输出；不注册健康源。
@@ -75,6 +80,11 @@ public:
     void SetLeftFrameInput(common::Topic<video::FrameHandle>& input);
     /// 辅助帧（SBS 左半=物理右目），接 StereoFrameSplitter::RightOutput()。
     void SetRightFrameInput(common::Topic<video::FrameHandle>& input);
+    /// 可选：OC-SORT 主目标状态输入（Start 前接线）。
+    /// 接线后仅对当前 LOCKED、非预测主目标的同帧未平滑原始框测距（不按 raw 分数
+    /// 选 Top-K）；未接线时保持旧 Top-K 兼容行为（独立探针/旧单测）。
+    void SetPrimaryTargetInput(
+        common::Topic<common::VisualTargetStatus>& input);
 
     // ---- 输出 ----
     common::Topic<common::StereoTargetDistance>& DistanceOutput();
@@ -87,6 +97,7 @@ public:
     std::uint64_t SkippedFrameCount() const;    ///< core：黑帧/预热跳过
     std::uint64_t BatchCount() const;           ///< 已发布结果的检测批次数
     std::uint64_t FrameMissCount() const;       ///< 批次未能配对到帧的次数
+    std::uint64_t PrimarySkippedBatchCount() const;  ///< 主目标过滤跳过（非锁定/无匹配）
     std::uint64_t ErrorCount() const;           ///< 未接线启停等错误
     double LastMatchMs() const;                 ///< core：最近匹配耗时（ms）
 

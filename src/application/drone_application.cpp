@@ -334,6 +334,11 @@ void DroneApplication::BindTopics() {
     if (visual_monitor_ != nullptr && compositor_ != nullptr) {
         compositor_->SetVisualStatusInput(visual_monitor_->StatusOutput());
     }
+    if (stereo_ranger_ != nullptr && visual_monitor_ != nullptr) {
+        // 2026-12-29 新设计：双目只服务 OC-SORT 当前锁定主目标，按同帧原始检测框
+        // 过滤后再测距；不得再按 YOLO raw confidence 选 Top-K 让高分背景挤掉主目标。
+        stereo_ranger_->SetPrimaryTargetInput(visual_monitor_->StatusOutput());
+    }
     if (range_binder_ != nullptr) {
         range_binder_->SetVisualInput(visual_monitor_->StatusOutput());
         range_binder_->SetDistanceInput(stereo_ranger_->DistanceOutput());

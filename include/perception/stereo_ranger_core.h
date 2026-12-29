@@ -87,8 +87,8 @@ struct StereoRangerConfig {
     int max_roi_height = 0;  ///< 测距 ROI 最大高（px，原始左图坐标，超出居中裁剪）；0=不限
     int min_roi_size = 0;    ///< 测距最小原框边长（px，宽或高小于该值直接判 kBoxTooSmall）；0=不限
     /// 每帧最多测距的检测框数（按置信度降序取 Top-K；0=不限）。
-    /// 配合 yolo.conf_threshold=0.10 的 OC-SORT BYTE 续命：允许低分框参与测距，
-    /// 同时用 Top-2 上限防止低分背景误检拖垮双目算力。
+    /// 仅作为 StereoRanger 未接线主目标状态时的兼容上限；主程序生产模式由
+    /// VisualTargetStatus 驱动只测同帧锁定主目标原始框，不再按 raw confidence 选 Top-K。
     std::size_t max_boxes_per_frame = 2;
 
     // ---- 聚合（bbox 近端簇）----

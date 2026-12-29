@@ -100,6 +100,28 @@ common::DetectionResult MakeBox(double x0, double y0, double x1, double y1,
     return box;
 }
 
+common::VisualTargetStatus MakePrimaryStatus(
+    const common::DetectionResult& box, std::uint64_t frame_sequence,
+    common::VisualTargetState state = common::VisualTargetState::kLocked,
+    bool predicted = false) {
+    common::VisualTargetStatus status;
+    status.state = state;
+    status.frame_sequence = frame_sequence;
+    status.observation_frame_sequence = frame_sequence;
+    status.is_predicted = predicted;
+    status.valid = state == common::VisualTargetState::kLocked;
+    status.track_id = 1;
+    status.class_id = box.class_id;
+    status.raw_match_valid = true;
+    status.raw_bbox_x = box.bbox_x;
+    status.raw_bbox_y = box.bbox_y;
+    status.raw_bbox_w = box.bbox_w;
+    status.raw_bbox_h = box.bbox_h;
+    status.frame_width = kViewWidth;
+    status.frame_height = kViewHeight;
+    return status;
+}
+
 struct Fixture {
     StereoRangerConfig cfg = TestConfig();
     common::Topic<common::DetectionResult> detection_topic;
@@ -469,7 +491,8 @@ TEST(StereoRangerTest, GeometryConsistencyRejectsImplausibleNearSmallBox) {
 }
 
 // 2026-12-24：配合 yolo.conf_threshold=0.10 的 OC-SORT BYTE 续命：
-// 允许低分框测距，但单帧按置信度降序截断为 Top-K（默认 Top-2），防止低分背景误检拖垮双目。
+// 兼容路径（未接线 VisualTargetStatus）：单帧按置信度降序截断为 Top-K（默认
+// Top-2），保留旧探针/旧单测语义；生产主目标过滤模式见下方新增用例。
 TEST(StereoRangerTest, LimitsBatchToTopKBoxesByConfidence) {
     StereoRangerConfig cfg = TestConfig();
     cfg.max_boxes_per_frame = 2;
@@ -512,6 +535,134 @@ TEST(StereoRangerTest, LimitsBatchToTopKBoxesByConfidence) {
     EXPECT_FALSE(out_sub.WaitTakeFor(100ms).has_value())
         << "超过 max_boxes_per_frame=2 的低分框不应被测距发布";
 
+    f.ranger.Stop();
+}
+
+// ---------------------------------------------------------------------------
+// 新设计（2026-12-29）：接线主目标状态后，双目只测当前 LOCKED 非预测主目标的
+// 同帧原始框，不再按 YOLO raw confidence 选 Top-K；低分 BYTE 主目标不得被高分背景挤掉。
+// ---------------------------------------------------------------------------
+TEST(StereoRangerTest, RangesOnlyLockedPrimaryBoxEvenWhenLowScoreAndOthersHigher) {
+    Fixture f;
+    common::Topic<common::VisualTargetStatus> primary_topic;
+    f.ranger.SetPrimaryTargetInput(primary_topic);
+    auto out_sub = f.ranger.DistanceOutput().Subscribe(4);
+    ASSERT_TRUE(f.ranger.Start());
+
+    const auto ref = LoadBin("stereo_ref.bin");
+    const auto aux = LoadBin("stereo_aux.bin");
+    const std::int64_t ts = 5000;
+    // 测试帧池首帧序号为 0；绑定器与主目标过滤均要求非零 frame_sequence。
+    // 先发一对无检测的占位帧，让真实测试帧使用序号 1。
+    (void)f.PublishFrame(f.left_pool, f.left_topic, ref, ts - 500);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts - 499);
+    const std::uint64_t left_seq =
+        f.PublishFrame(f.left_pool, f.left_topic, ref, ts);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts + 1);
+
+    // 低分主目标（BYTE 续命带内）恰好是有效测距框；另有两个高分背景/伪候选。
+    auto primary_low = MakeBox(20, 20, kViewWidth - 15, kViewHeight - 5);
+    primary_low.frame_sequence = left_seq;
+    primary_low.confidence = 0.12f;
+    auto background_high = MakeBox(30, 30, 160, 200);
+    background_high.frame_sequence = left_seq;
+    background_high.confidence = 0.90f;
+    auto background_mid = MakeBox(170, 30, kViewWidth - 20, 220);
+    background_mid.frame_sequence = left_seq;
+    background_mid.confidence = 0.80f;
+
+    ASSERT_TRUE(primary_topic
+                    .Emplace(MakePrimaryStatus(primary_low, left_seq))
+                    .accepted);
+    (void)f.detection_topic.Emplace(background_high);
+    (void)f.detection_topic.Emplace(background_mid);
+    (void)f.detection_topic.Emplace(primary_low);
+
+    const auto msg = out_sub.WaitTakeFor(2s);
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_TRUE((*msg)->valid);
+    EXPECT_FLOAT_EQ((*msg)->confidence, 0.12f)
+        << "必须输出低分锁定主目标，而不是高分背景框";
+    EXPECT_FLOAT_EQ((*msg)->bbox_x, primary_low.bbox_x);
+    EXPECT_FLOAT_EQ((*msg)->bbox_w, primary_low.bbox_w);
+    EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
+    EXPECT_FALSE(out_sub.WaitTakeFor(150ms).has_value())
+        << "同帧背景候选不得再触发额外测距发布";
+
+    f.ranger.Stop();
+    EXPECT_EQ(f.ranger.BatchCount(), 1u);
+}
+
+TEST(StereoRangerTest, SkipsNonLockedAndPredictedPrimaryBatches) {
+    Fixture f;
+    common::Topic<common::VisualTargetStatus> primary_topic;
+    f.ranger.SetPrimaryTargetInput(primary_topic);
+    auto out_sub = f.ranger.DistanceOutput().Subscribe(4);
+    ASSERT_TRUE(f.ranger.Start());
+
+    const auto ref = LoadBin("stereo_ref.bin");
+    const auto aux = LoadBin("stereo_aux.bin");
+    auto box = MakeBox(20, 20, kViewWidth - 15, kViewHeight - 5);
+
+    const std::int64_t ts1 = 6000;
+    const std::uint64_t seq1 =
+        f.PublishFrame(f.left_pool, f.left_topic, ref, ts1);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts1 + 1);
+    box.frame_sequence = seq1;
+    (void)f.detection_topic.Emplace(box);
+    ASSERT_TRUE(primary_topic
+                    .Emplace(MakePrimaryStatus(
+                        box, seq1, common::VisualTargetState::kSearching))
+                    .accepted);
+    EXPECT_FALSE(out_sub.WaitTakeFor(250ms).has_value())
+        << "未锁定帧不应做测距发布";
+    EXPECT_GE(f.ranger.PrimarySkippedBatchCount(), 1u);
+
+    // 预测帧即使带 raw_match_valid 也不得测距（无新测量）。
+    const std::int64_t ts2 = 7000;
+    const std::uint64_t seq2 =
+        f.PublishFrame(f.left_pool, f.left_topic, ref, ts2);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts2 + 1);
+    box.frame_sequence = seq2;
+    (void)f.detection_topic.Emplace(box);
+    ASSERT_TRUE(primary_topic
+                    .Emplace(MakePrimaryStatus(
+                        box, seq2, common::VisualTargetState::kLocked, true))
+                    .accepted);
+    EXPECT_FALSE(out_sub.WaitTakeFor(250ms).has_value())
+        << "预测帧不得作为测距来源";
+    EXPECT_GE(f.ranger.PrimarySkippedBatchCount(), 2u);
+
+    f.ranger.Stop();
+    EXPECT_EQ(f.ranger.BatchCount(), 0u);
+}
+
+TEST(StereoRangerTest, WaitsBrieflyForLateLockedPrimaryStatus) {
+    Fixture f;
+    common::Topic<common::VisualTargetStatus> primary_topic;
+    f.ranger.SetPrimaryTargetInput(primary_topic);
+    auto out_sub = f.ranger.DistanceOutput().Subscribe(4);
+    ASSERT_TRUE(f.ranger.Start());
+
+    const auto ref = LoadBin("stereo_ref.bin");
+    const auto aux = LoadBin("stereo_aux.bin");
+    const std::int64_t ts = 8000;
+    (void)f.PublishFrame(f.left_pool, f.left_topic, ref, ts - 500);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts - 499);
+    const std::uint64_t seq =
+        f.PublishFrame(f.left_pool, f.left_topic, ref, ts);
+    (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts + 1);
+    auto box = MakeBox(20, 20, kViewWidth - 15, kViewHeight - 5);
+    box.frame_sequence = seq;
+    (void)f.detection_topic.Emplace(box);
+
+    // 检测批次 settle(30ms) 后状态才到：应短暂等待并正常完成主目标测距。
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    ASSERT_TRUE(primary_topic.Emplace(MakePrimaryStatus(box, seq)).accepted);
+    const auto msg = out_sub.WaitTakeFor(2s);
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_TRUE((*msg)->valid);
+    EXPECT_EQ((*msg)->frame_sequence, seq);
     f.ranger.Stop();
 }
 

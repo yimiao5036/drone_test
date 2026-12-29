@@ -4,7 +4,8 @@
 // primary_target_range_binder.h —— 主目标视觉轨迹与双目测距的同帧同框绑定
 //
 // 背景（0035 复盘）：
-//   StereoRanger 对每个原始检测框各发布一条 StereoTargetDistance，track_id 恒 0；
+//   StereoRanger 原始输出 track_id 恒 0（兼容模式可多框；生产模式已先按锁定
+//   主目标原始框过滤，只测主目标一框）；
 //   而状态机/S7 只需要“当前 LOCKED 主目标”的距离。多候选帧中若直接取最近有效
 //   距离，可能把别的框的距离当成主目标距离。
 //

@@ -45,6 +45,15 @@ std::int64_t SteadyNowMs() {
 /// 批次等待配对帧的放弃时限：超过即按无效发布，避免队首长期阻塞。
 constexpr std::int64_t kBatchGiveUpMs = 200;
 
+/// 主目标过滤模式：闭合批次等待同帧 VisualTargetStatus 的最长时间（ms）。
+/// Monitor 状态按 publish_interval（20ms）发布，批次 settle 后通常已到达；
+/// 额外等待只覆盖线程调度抖动，且必须明显小于绑定器 distance_wait(100ms)。
+constexpr std::int64_t kPrimaryStatusWaitMs = 30;
+/// 主目标原始框缓存保留时长（ms，与绑定器 retention=1000ms 对齐）。
+constexpr std::int64_t kPrimaryStatusRetentionMs = 1000;
+/// 与 PrimaryTargetRangeBinder::kPrimaryRangeBoxTolerancePx 一致的像素匹配容差。
+constexpr double kPrimaryBoxTolerancePx = 2.0;
+
 /// 事件日志节流：第 1 次与每满 100 次。
 bool ShouldLogThrottled(std::uint64_t count) {
     return count == 1 || count % 100 == 0;
@@ -71,9 +80,11 @@ struct StereoRanger::Impl {
     StereoRangerCore core;
 
     common::Topic<common::DetectionResult>* detection_topic = nullptr;
+    common::Topic<common::VisualTargetStatus>* primary_status_topic = nullptr;
     common::Topic<video::FrameHandle>* left_topic = nullptr;
     common::Topic<video::FrameHandle>* right_topic = nullptr;
     common::Topic<common::DetectionResult>::Subscription detection_sub;
+    common::Topic<common::VisualTargetStatus>::Subscription primary_status_sub;
     common::Topic<video::FrameHandle>::Subscription left_sub;
     common::Topic<video::FrameHandle>::Subscription right_sub;
     common::Topic<common::StereoTargetDistance> distance_output;
@@ -95,7 +106,21 @@ struct StereoRanger::Impl {
     struct Batch {
         std::uint64_t sequence = 0;
         std::int64_t deadline_ms = 0;  ///< 超时闭合时刻（steady ms）
+        /// 主目标过滤模式：等待同帧锁定主目标状态的截止时刻。
+        std::int64_t primary_wait_deadline_ms = 0;
+        /// 是否已完成主目标过滤（过滤后 boxes 至多 1 个；空表示不存在锁定主目标框）。
+        bool primary_filtered = false;
         std::vector<common::DetectionResult> boxes;
+    };
+    /// 同帧锁定主目标的原始 YOLO 框（来自 VisualTargetStatus，像素坐标与检测框一致）。
+    struct PrimaryBox {
+        std::uint64_t frame_sequence = 0;
+        std::uint32_t class_id = 0;
+        float x = 0.f;
+        float y = 0.f;
+        float w = 0.f;
+        float h = 0.f;
+        std::int64_t seen_ms = 0;
     };
 
     std::atomic<bool> running{false};
@@ -105,6 +130,7 @@ struct StereoRanger::Impl {
     std::atomic<std::uint64_t> published_count{0};
     std::atomic<std::uint64_t> valid_published_count{0};
     std::atomic<std::uint64_t> frame_miss_count{0};
+    std::atomic<std::uint64_t> primary_skipped_batches{0};
     std::atomic<std::uint64_t> error_count{0};
 
     // 以下状态为消费线程独占，无需加锁。
@@ -114,6 +140,7 @@ struct StereoRanger::Impl {
     std::uint64_t warmup_skipped_batches = 0;
     std::optional<Batch> open_batch;
     std::deque<Batch> ready_batches;
+    std::deque<PrimaryBox> primary_boxes;
     std::uint64_t publish_sequence = 0;
     double match_time_total_ms = 0.0;
     double match_time_max_ms = 0.0;
@@ -126,6 +153,7 @@ struct StereoRanger::Impl {
     std::uint64_t summary_base_published = 0;
     std::uint64_t summary_base_clipped = 0;
     std::uint64_t summary_base_misses = 0;
+    std::uint64_t summary_base_primary_skipped = 0;
     bool first_summary_pending = true;  ///< 启动后首个窗口必打印一次（确认组件活着）
     // 摘要窗口内的有效距离统计（板上卷尺验收判读依据）
     double distance_sum_m = 0.0;
@@ -235,10 +263,121 @@ struct StereoRanger::Impl {
 
     // ---- 检测批次 -----------------------------------------------------------
 
+    /// 缓存同帧锁定主目标的未平滑原始框。预测帧/未锁定/无实测原始框的状态不进入缓存；
+    /// 同一 frame_sequence 的周期重发只更新不重复占位。
+    void UpdatePrimaryBox(const common::VisualTargetStatus& status) {
+        if (status.state != common::VisualTargetState::kLocked ||
+            status.is_predicted || !status.raw_match_valid ||
+            status.frame_sequence == 0) {
+            return;
+        }
+        if (!std::isfinite(status.raw_bbox_x) ||
+            !std::isfinite(status.raw_bbox_y) ||
+            !std::isfinite(status.raw_bbox_w) ||
+            !std::isfinite(status.raw_bbox_h) ||
+            status.raw_bbox_w <= 0.f || status.raw_bbox_h <= 0.f) {
+            return;
+        }
+        const std::int64_t now = SteadyNowMs();
+        for (PrimaryBox& box : primary_boxes) {
+            if (box.frame_sequence == status.frame_sequence) {
+                box.class_id = status.class_id;
+                box.x = status.raw_bbox_x;
+                box.y = status.raw_bbox_y;
+                box.w = status.raw_bbox_w;
+                box.h = status.raw_bbox_h;
+                box.seen_ms = now;
+                return;
+            }
+        }
+        PrimaryBox box;
+        box.frame_sequence = status.frame_sequence;
+        box.class_id = status.class_id;
+        box.x = status.raw_bbox_x;
+        box.y = status.raw_bbox_y;
+        box.w = status.raw_bbox_w;
+        box.h = status.raw_bbox_h;
+        box.seen_ms = now;
+        primary_boxes.push_back(box);
+        while (!primary_boxes.empty() &&
+               (primary_boxes.size() > 16 ||
+                now - primary_boxes.front().seen_ms >
+                    kPrimaryStatusRetentionMs)) {
+            primary_boxes.pop_front();
+        }
+    }
+
+    void DrainPrimaryStatuses() {
+        if (primary_status_topic == nullptr) {
+            return;
+        }
+        while (auto msg = primary_status_sub.TryTake()) {
+            if (msg.has_value()) {
+                UpdatePrimaryBox(**msg);
+            }
+        }
+    }
+
+    const PrimaryBox* FindPrimaryBox(std::uint64_t sequence) const {
+        for (const PrimaryBox& box : primary_boxes) {
+            if (box.frame_sequence == sequence) {
+                return &box;
+            }
+        }
+        return nullptr;
+    }
+
+    /// 只保留与锁定主目标原始检测框同类别、同中心、同宽高（±2px）的那一只检测。
+    /// 匹配不到时清空 boxes，由调用方跳过该批（绝不把其他候选的测距当主目标输出）。
+    void FilterBatchToPrimary(Batch& batch, const PrimaryBox& primary) const {
+        std::size_t best_index = batch.boxes.size();
+        double best_score = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < batch.boxes.size(); ++i) {
+            const common::DetectionResult& box = batch.boxes[i];
+            if (box.class_id != primary.class_id ||
+                !std::isfinite(box.bbox_x) || !std::isfinite(box.bbox_y) ||
+                !std::isfinite(box.bbox_w) || !std::isfinite(box.bbox_h) ||
+                box.bbox_w <= 0.f || box.bbox_h <= 0.f) {
+                continue;
+            }
+            const double center_error = std::hypot(
+                (box.bbox_x + box.bbox_w * 0.5f) -
+                    (primary.x + primary.w * 0.5f),
+                (box.bbox_y + box.bbox_h * 0.5f) -
+                    (primary.y + primary.h * 0.5f));
+            const double width_error =
+                std::fabs(static_cast<double>(box.bbox_w) - primary.w);
+            const double height_error =
+                std::fabs(static_cast<double>(box.bbox_h) - primary.h);
+            if (center_error > kPrimaryBoxTolerancePx ||
+                width_error > kPrimaryBoxTolerancePx ||
+                height_error > kPrimaryBoxTolerancePx) {
+                continue;
+            }
+            const double score = center_error + width_error + height_error;
+            if (score < best_score) {
+                best_score = score;
+                best_index = i;
+            }
+        }
+        if (best_index >= batch.boxes.size()) {
+            batch.boxes.clear();
+            return;
+        }
+        const common::DetectionResult chosen = batch.boxes[best_index];
+        batch.boxes.clear();
+        batch.boxes.push_back(chosen);
+    }
+
     /// 闭合批次入队前按置信度降序裁剪为 Top-K（max_boxes_per_frame > 0 时生效），
-    /// 允许低分 BYTE 续命框参与测距的同时防止大量低分误检拖垮双目算力。
+    /// 仅在未接线主目标状态（旧探针/旧单测兼容）时使用；生产主目标过滤模式改为
+    /// 等待同帧 LOCKED 非预测主目标原始框并只测该框。
     void EnqueueClosedBatch(Batch&& batch) {
-        if (config.max_boxes_per_frame > 0 &&
+        if (primary_status_topic != nullptr) {
+            batch.primary_filtered = false;
+            batch.primary_wait_deadline_ms =
+                SteadyNowMs() + kPrimaryStatusWaitMs;
+        } else if (config.max_boxes_per_frame > 0 &&
             batch.boxes.size() > config.max_boxes_per_frame) {
             std::stable_sort(
                 batch.boxes.begin(), batch.boxes.end(),
@@ -449,11 +588,36 @@ struct StereoRanger::Impl {
 
     void Pump() {
         DrainFrames();
+        DrainPrimaryStatuses();
         const std::int64_t now = SteadyNowMs();
         CloseTimedOutBatch(now);
 
         while (!ready_batches.empty()) {
             Batch& batch = ready_batches.front();
+            // 生产模式（已接线 VisualTargetStatus）：仅当本帧存在 LOCKED 且非预测的
+            // 主目标原始框时，才保留与原始框一致的唯一检测框参与测距；其余候选/
+            // 非锁定帧不浪费双目算力，也不会让高分背景框把低分锁定主目标挤掉。
+            if (primary_status_topic != nullptr && !batch.primary_filtered) {
+                if (const PrimaryBox* primary =
+                        FindPrimaryBox(batch.sequence)) {
+                    FilterBatchToPrimary(batch, *primary);
+                    batch.primary_filtered = true;
+                    if (batch.boxes.empty()) {
+                        primary_skipped_batches.fetch_add(1);
+                        ready_batches.pop_front();
+                        continue;
+                    }
+                } else if (SteadyNowMs() <
+                           batch.primary_wait_deadline_ms) {
+                    break;  // 等同帧主目标状态到达（最多 kPrimaryStatusWaitMs）
+                } else {
+                    // 本帧不是锁定主目标（SEARCHING/ACQUIRING/LOST/预测）：
+                    // 不发布任何测距，避免无锁定候选占用算力与制造无效节拍。
+                    primary_skipped_batches.fetch_add(1);
+                    ready_batches.pop_front();
+                    continue;
+                }
+            }
             const FrameIt left = FindLeftFrame(batch.sequence);
             if (left == left_frames.end()) {
                 // 左帧被挤出（缓冲最旧序号已超过）或等待超时 ⇒ 放弃该批次
@@ -497,6 +661,12 @@ struct StereoRanger::Impl {
         const std::uint64_t skipped = core.SkippedFrameCount();
         const std::uint64_t clipped = core.ClippedCount();
         const std::uint64_t misses = frame_miss_count.load();
+        const std::uint64_t primary_skipped =
+            primary_skipped_batches.load();
+        const std::uint64_t primary_skipped_window =
+            primary_skipped >= summary_base_primary_skipped
+                ? primary_skipped - summary_base_primary_skipped
+                : primary_skipped;
 
         // 静默窗口抑制（故障排查手册 §19）：窗口内无帧、无发布、无截断、无未配对
         // ⇒ 摘要内容只是上一窗口的重复（无目标时全 0），跳过不打印；一旦有帧/发布/
@@ -504,11 +674,13 @@ struct StereoRanger::Impl {
         const bool active = frames != summary_base_frames ||
                             published != summary_base_published ||
                             clipped != summary_base_clipped ||
-                            misses != summary_base_misses;
+                            misses != summary_base_misses ||
+                            primary_skipped_window > 0;
         summary_base_frames = frames;
         summary_base_published = published;
         summary_base_clipped = clipped;
         summary_base_misses = misses;
+        summary_base_primary_skipped = primary_skipped;
         if (!active && !first_summary_pending) {
             return;
         }
@@ -550,6 +722,13 @@ struct StereoRanger::Impl {
             std::snprintf(
                 buf, sizeof(buf), " 整框回退=%llu",
                 static_cast<unsigned long long>(cluster_fallback_used_window));
+            reject_note += buf;
+        }
+        if (primary_skipped_window > 0) {
+            char buf[64];
+            std::snprintf(
+                buf, sizeof(buf), " 主目标过滤跳过=%llu",
+                static_cast<unsigned long long>(primary_skipped_window));
             reject_note += buf;
         }
         if (distance_sample_count > 0) {
@@ -612,6 +791,7 @@ struct StereoRanger::Impl {
             return;
         }
         detection_sub.Reset();
+        primary_status_sub.Reset();
         left_sub.Reset();
         right_sub.Reset();
         if (thread.joinable()) {
@@ -676,6 +856,13 @@ bool StereoRanger::Start() {
     impl_->detection_sub = impl_->detection_topic->Subscribe(
         impl_->config.detection_queue_capacity,
         common::Topic<common::DetectionResult>::OverflowPolicy::kDropOldest);
+    if (impl_->primary_status_topic != nullptr) {
+        impl_->primary_status_sub =
+            impl_->primary_status_topic->Subscribe(
+                impl_->config.detection_queue_capacity,
+                common::Topic<common::VisualTargetStatus>::OverflowPolicy::
+                    kDropOldest);
+    }
     impl_->left_sub = impl_->left_topic->Subscribe(
         impl_->config.input_queue_capacity,
         common::Topic<video::FrameHandle>::OverflowPolicy::kDropOldest);
@@ -688,6 +875,8 @@ bool StereoRanger::Start() {
     impl_->warmup_skipped_batches = 0;
     impl_->open_batch.reset();
     impl_->ready_batches.clear();
+    impl_->primary_boxes.clear();
+    impl_->primary_skipped_batches.store(0);
     impl_->match_time_total_ms = 0.0;
     impl_->match_time_max_ms = 0.0;
     impl_->match_call_count = 0;
@@ -707,6 +896,8 @@ bool StereoRanger::Start() {
     impl_->summary_base_published = impl_->published_count.load();
     impl_->summary_base_clipped = impl_->core.ClippedCount();
     impl_->summary_base_misses = impl_->frame_miss_count.load();
+    impl_->summary_base_primary_skipped =
+        impl_->primary_skipped_batches.load();
     impl_->first_summary_pending = true;
     impl_->running = true;
     impl_->thread = std::thread(&Impl::Run, impl_.get());
@@ -745,6 +936,11 @@ void StereoRanger::SetRightFrameInput(common::Topic<video::FrameHandle>& input) 
     impl_->right_topic = &input;
 }
 
+void StereoRanger::SetPrimaryTargetInput(
+    common::Topic<common::VisualTargetStatus>& input) {
+    impl_->primary_status_topic = &input;
+}
+
 common::Topic<common::StereoTargetDistance>& StereoRanger::DistanceOutput() {
     return impl_->distance_output;
 }
@@ -769,6 +965,9 @@ std::uint64_t StereoRanger::BatchCount() const {
 }
 std::uint64_t StereoRanger::FrameMissCount() const {
     return impl_->frame_miss_count.load();
+}
+std::uint64_t StereoRanger::PrimarySkippedBatchCount() const {
+    return impl_->primary_skipped_batches.load();
 }
 std::uint64_t StereoRanger::ErrorCount() const {
     return impl_->error_count.load();

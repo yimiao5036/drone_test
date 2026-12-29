@@ -67,7 +67,7 @@
         }
     },
     "stereo_ranger": {
-        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。max_boxes_per_frame=2 按置信度优先限制每帧最多测 Top-2 框，兼顾 BYTE 低分续命测距与双目算力。low_texture_fallback_enabled=true 时严格匹配点不足按更宽松唯一性/LR 门限回退一次，但须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
+        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。生产主程序已接线 VisualTargetStatus：双目只对当前 LOCKED 非预测主目标的同帧原始框测距，非锁定/预测/背景候选不再参与；max_boxes_per_frame=2 仅在未接线主目标状态（探针/旧单测兼容）时作为按置信度 Top-K 上限。low_texture_fallback_enabled=true 时严格匹配点不足按更宽松唯一性/LR 门限回退一次，但须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
         "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
         "max_roi_width": 240,
         "max_roi_height": 240,
