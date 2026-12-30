@@ -25,7 +25,8 @@
 //     按 |Δt|≤pair_window 时间邻接配对（拆分器左右帧时间差实测 0~1ms）；
 //   - 检测按 frame_sequence 成批：新序号的首条检测到达、或 settle 超时后批次
 //     闭合；闭合批次按序处理；
-//   - 主目标过滤模式：仅保留与同帧锁定主目标原始框一致的那一只检测参与测距；
+//   - 主目标过滤模式：仅保留与同帧锁定主目标原始框一致的那一只检测参与测距，
+//     并把 VisualTargetStatus.track_id 写入该检测/输出（供核心按时序轨道隔离状态）；
 //     未锁定/预测/无匹配批次直接跳过，不发布；闭合批次最多等待主目标状态 30ms。
 //   - 未接线主目标状态（兼容模式）：按置信度取 Top-K 后每框发布一条。
 //   - 帧缺失/被挤出/预热期：已保留的框仍发布 valid=false 占位，保持测距失效节拍。
@@ -82,7 +83,8 @@ public:
     void SetRightFrameInput(common::Topic<video::FrameHandle>& input);
     /// 可选：OC-SORT 主目标状态输入（Start 前接线）。
     /// 接线后仅对当前 LOCKED、非预测主目标的同帧未平滑原始框测距（不按 raw 分数
-    /// 选 Top-K）；未接线时保持旧 Top-K 兼容行为（独立探针/旧单测）。
+    /// 选 Top-K），并把主目标 track_id 透传到测距输出与核心时序隔离；
+    /// 未接线时保持旧 Top-K 兼容行为（独立探针/旧单测），输出 track_id 沿用检测框字段（默认 0）。
     void SetPrimaryTargetInput(
         common::Topic<common::VisualTargetStatus>& input);
 

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -45,6 +46,15 @@ OcSortDetection MakeDetection(double x1, double y1, double x2, double y2,
     detection.conf = confidence;
     detection.cls_id = class_id;
     return detection;
+}
+
+const TrackSnapshot* FindSnapshotById(const OcSort& tracker, int id) {
+    for (const TrackSnapshot& snapshot : tracker.Snapshots()) {
+        if (snapshot.id == id) {
+            return &snapshot;
+        }
+    }
+    return nullptr;
 }
 
 common::VisualDetectionBox MakeVisualDetection(double x1, double y1, double x2,
@@ -362,6 +372,525 @@ TEST(OcSortTest, LongRunMemoryStaysBoundedAcrossTenThousandFrames) {
     EXPECT_TRUE(IsFinite(tracker.Snapshots()[0].state_box));
     EXPECT_TRUE(std::isfinite(tracker.Snapshots()[0].kf_velocity[0]));
     EXPECT_TRUE(std::isfinite(tracker.Snapshots()[0].kf_velocity[1]));
+}
+
+// ---------------------------------------------------------------------------
+// OcSort 更新前野值/误关联门控回归
+// ---------------------------------------------------------------------------
+TEST(OcSortTest, GateRejectsSingleFrameLargeMisassociationBeforeKalmanUpdate) {
+    // 160x160 框上 55px/-35px 跳变与原预测框 IoU≈0.345 > 0.2：旧逻辑会直接
+    // TrackUpdate→kf.Update，使 state_box 瞬跳约 40px、速度飙升到约 (11,-7)px/帧。
+    // 新门控必须把它等价为“本帧漏检”→ 原轨迹 Coast、状态与参考漏检轨迹逐项一致。
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 10;
+    OcSort tracker(config);
+    OcSort reference(config);
+
+    const OcSortBox target_box = MakeBox(560, 280, 720, 440);  // 中心 (640,360)
+    const OcSortBox jump_box = MakeBox(615, 245, 775, 405);    // +55,-35
+    ASSERT_GT(ComputeOcSortIou(target_box, jump_box), config.iou_threshold);
+
+    for (int frame = 1; frame <= 5; ++frame) {
+        tracker.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+        reference.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+    }
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    ASSERT_EQ(reference.Snapshots().size(), 1u);
+    const TrackSnapshot* before = FindSnapshotById(tracker, 1);
+    ASSERT_NE(before, nullptr);
+    EXPECT_NEAR(before->state_box.center_x(), 640.0, 1e-9);
+    EXPECT_NEAR(before->state_box.center_y(), 360.0, 1e-9);
+    EXPECT_NEAR(before->kf_velocity[0], 0.0, 1e-12);
+    EXPECT_NEAR(before->kf_velocity[1], 0.0, 1e-12);
+
+    // 第 6 帧单帧大误关联：参考轨迹喂空帧模拟漏检。
+    const auto outlier_output =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.9)});
+    reference.Update({});
+    EXPECT_TRUE(outlier_output.empty());
+    ASSERT_EQ(tracker.Snapshots().size(), 2u);
+    ASSERT_EQ(reference.Snapshots().size(), 1u);
+    const TrackSnapshot* gated = FindSnapshotById(tracker, 1);
+    const TrackSnapshot* coasted = FindSnapshotById(reference, 1);
+    ASSERT_NE(gated, nullptr);
+    ASSERT_NE(coasted, nullptr);
+    EXPECT_EQ(gated->time_since_update, 1);
+    EXPECT_TRUE(gated->predicted);
+    EXPECT_FALSE(gated->mature);
+    EXPECT_EQ(gated->hits, 5);
+    EXPECT_TRUE(gated->has_last_observation);
+    EXPECT_NEAR(gated->last_box.x1, 560.0, 1e-9);
+    EXPECT_NEAR(gated->last_box.y1, 280.0, 1e-9);
+    EXPECT_NEAR(gated->last_box.x2, 720.0, 1e-9);
+    EXPECT_NEAR(gated->last_box.y2, 440.0, 1e-9);
+    // 原轨迹状态必须与“漏检一帧”完全一致，而非被 55/-35 观测拉动。
+    EXPECT_NEAR(gated->state_box.x1, coasted->state_box.x1, 1e-9);
+    EXPECT_NEAR(gated->state_box.y1, coasted->state_box.y1, 1e-9);
+    EXPECT_NEAR(gated->state_box.x2, coasted->state_box.x2, 1e-9);
+    EXPECT_NEAR(gated->state_box.y2, coasted->state_box.y2, 1e-9);
+    EXPECT_NEAR(gated->kf_velocity[0], coasted->kf_velocity[0], 1e-9);
+    EXPECT_NEAR(gated->kf_velocity[1], coasted->kf_velocity[1], 1e-9);
+    EXPECT_NEAR(gated->state_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(gated->state_box.center_y(), 360.0, 1e-6);
+    EXPECT_NEAR(gated->kf_velocity[0], 0.0, 1e-9);
+    EXPECT_NEAR(gated->kf_velocity[1], 0.0, 1e-9);
+
+    // 高分未匹配检测可生成未确认新轨，但不得对外输出，也不能确认为误目标。
+    const TrackSnapshot* ghost = FindSnapshotById(tracker, 2);
+    ASSERT_NE(ghost, nullptr);
+    EXPECT_EQ(ghost->hits, 1);
+    EXPECT_FALSE(ghost->confirmed);
+    EXPECT_FALSE(ghost->mature);
+    EXPECT_NEAR(ghost->state_box.center_x(), 695.0, 1e-9);
+    EXPECT_NEAR(ghost->state_box.center_y(), 325.0, 1e-9);
+
+    // 第 7 帧真观测回到原位：同 ID 重连，状态仍与参考（漏检一帧后重连）一致。
+    const auto reacquired =
+        tracker.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+    reference.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+    ASSERT_EQ(reacquired.size(), 1u);
+    EXPECT_EQ(reacquired[0].id, 1);
+    EXPECT_NEAR(reacquired[0].box.center_x(), 640.0, 1e-9);
+    EXPECT_NEAR(reacquired[0].box.center_y(), 360.0, 1e-9);
+    const TrackSnapshot* recovered = FindSnapshotById(tracker, 1);
+    const TrackSnapshot* reference_recovered =
+        FindSnapshotById(reference, 1);
+    ASSERT_NE(recovered, nullptr);
+    ASSERT_NE(reference_recovered, nullptr);
+    EXPECT_EQ(recovered->time_since_update, 0);
+    EXPECT_EQ(recovered->hit_streak, 1);
+    EXPECT_TRUE(recovered->confirmed);
+    EXPECT_NEAR(recovered->state_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(recovered->state_box.center_y(), 360.0, 1e-6);
+    EXPECT_NEAR(recovered->state_box.x1, reference_recovered->state_box.x1,
+                1e-9);
+    EXPECT_NEAR(recovered->state_box.y1, reference_recovered->state_box.y1,
+                1e-9);
+    EXPECT_NEAR(recovered->state_box.x2, reference_recovered->state_box.x2,
+                1e-9);
+    EXPECT_NEAR(recovered->state_box.y2, reference_recovered->state_box.y2,
+                1e-9);
+    EXPECT_NEAR(recovered->kf_velocity[0],
+                reference_recovered->kf_velocity[0], 1e-9);
+    EXPECT_NEAR(recovered->kf_velocity[1],
+                reference_recovered->kf_velocity[1], 1e-9);
+}
+
+TEST(OcSortTest, GateAllowsMildJitterToKeepUpdatingSameTrack) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 10;
+    OcSort tracker(config);
+
+    const double jitter_x[] = {0.0,  2.0, -2.0, 1.0,  -1.0, 3.0,
+                               -3.0, 1.5, -1.5, 2.0,  -2.0, 0.0};
+    const double jitter_y[] = {0.0, -1.0, 2.0, 1.0, -2.0, -2.0,
+                               2.0, 1.0,  -1.0, 2.0, 1.0,  -1.0};
+    constexpr int kFrames = 12;
+    for (int frame = 1; frame <= kFrames; ++frame) {
+        const double center_x = 400.0 + jitter_x[frame - 1];
+        const double center_y = 300.0 + jitter_y[frame - 1];
+        const auto outputs = tracker.Update(
+            {MakeDetection(center_x - 50.0, center_y - 40.0,
+                           center_x + 50.0, center_y + 40.0, 0.85)});
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        if (frame >= 3) {
+            ASSERT_EQ(outputs.size(), 1u) << "frame=" << frame;
+            EXPECT_EQ(outputs[0].id, 1);
+        } else {
+            EXPECT_TRUE(outputs.empty());
+        }
+        const TrackSnapshot& snapshot = tracker.Snapshots()[0];
+        EXPECT_EQ(snapshot.id, 1);
+        EXPECT_EQ(snapshot.time_since_update, 0);
+        EXPECT_EQ(snapshot.hit_streak, frame);
+        EXPECT_NEAR(snapshot.last_box.center_x(), center_x, 1e-9);
+        EXPECT_NEAR(snapshot.last_box.center_y(), center_y, 1e-9);
+        EXPECT_NEAR(snapshot.state_box.center_x(), center_x, 6.0);
+        EXPECT_NEAR(snapshot.state_box.center_y(), center_y, 6.0);
+        EXPECT_EQ(snapshot.mature, frame >= 3);
+    }
+    ASSERT_EQ(tracker.ActiveCount(), 1);
+    EXPECT_NEAR(tracker.Snapshots()[0].kf_velocity[0], 0.0, 3.0);
+    EXPECT_NEAR(tracker.Snapshots()[0].kf_velocity[1], 0.0, 3.0);
+}
+
+TEST(OcSortTest, GateRejectsSingleFrameScaleOutlierOnActiveTrack) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 10;
+    OcSort tracker(config);
+
+    const OcSortBox target_box = MakeBox(560, 280, 720, 440);  // 160x160
+    const OcSortBox scaled_box = MakeBox(464, 184, 816, 536);  // 352x352
+    // 同心大幅放大：IoU≈0.2066 仍高于 iou_threshold，但宽高比 2.2 超出尺度门控。
+    ASSERT_GT(ComputeOcSortIou(target_box, scaled_box),
+              config.iou_threshold);
+    ASSERT_GT(scaled_box.width() / target_box.width(),
+              kOcSortGateMaxScaleRatio);
+    for (int frame = 1; frame <= 5; ++frame) {
+        tracker.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+    }
+    const auto rejected =
+        tracker.Update({MakeDetection(464, 184, 816, 536, 0.9)});
+    EXPECT_TRUE(rejected.empty());
+    const TrackSnapshot* gated = FindSnapshotById(tracker, 1);
+    ASSERT_NE(gated, nullptr);
+    EXPECT_EQ(gated->time_since_update, 1);
+    EXPECT_TRUE(gated->predicted);
+    EXPECT_NEAR(gated->state_box.width(), 160.0, 1e-6);
+    EXPECT_NEAR(gated->state_box.height(), 160.0, 1e-6);
+    EXPECT_NEAR(gated->last_box.width(), 160.0, 1e-6);
+    EXPECT_NEAR(gated->last_box.height(), 160.0, 1e-6);
+}
+
+TEST(OcSortTest, GateAcceptsRealFastManeuverOnSameTrack) {
+    // 120px 框目标从 10px/帧加速到 25px/帧：单帧最大新息 15px 仍在门控内，
+    // 应保持同一轨迹并逐步抬高 KF 速度，而不是误拒成野值或换 ID。
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 10;
+    OcSort tracker(config);
+
+    double center_x = 300.0;
+    int frame = 0;
+    for (int i = 0; i < 8; ++i) {
+        ++frame;
+        const auto outputs = tracker.Update(
+            {MakeDetection(center_x - 60.0, 240.0, center_x + 60.0, 360.0,
+                           0.9)});
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        EXPECT_EQ(tracker.Snapshots()[0].id, 1);
+        EXPECT_EQ(tracker.Snapshots()[0].time_since_update, 0);
+        if (frame >= 3) {
+            ASSERT_EQ(outputs.size(), 1u);
+            EXPECT_EQ(outputs[0].id, 1);
+        }
+        center_x += 10.0;
+    }
+    for (int i = 0; i < 8; ++i) {
+        ++frame;
+        const auto outputs = tracker.Update(
+            {MakeDetection(center_x - 60.0, 240.0, center_x + 60.0, 360.0,
+                           0.9)});
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        EXPECT_EQ(tracker.Snapshots()[0].id, 1);
+        EXPECT_EQ(tracker.Snapshots()[0].time_since_update, 0);
+        EXPECT_EQ(tracker.Snapshots()[0].hit_streak, frame);
+        ASSERT_EQ(outputs.size(), 1u);
+        EXPECT_EQ(outputs[0].id, 1);
+        center_x += 25.0;
+    }
+    EXPECT_GT(tracker.Snapshots()[0].kf_velocity[0], 15.0);
+    EXPECT_TRUE(tracker.Snapshots()[0].mature);
+}
+
+TEST(OcSortTest, GateSustainedStepConfirmsNewTrackAndLockRelocks) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 4;
+    OcSort tracker(config);
+    LockStateMachineConfig lock_config;
+    lock_config.max_lost_frames = 2;
+    LockStateMachine fsm(lock_config);
+
+    for (int frame = 1; frame <= 3; ++frame) {
+        const auto outputs =
+            tracker.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+        const LockState state =
+            fsm.Update(outputs, tracker.Snapshots(), 1280, 720);
+        if (frame == 3) {
+            ASSERT_EQ(state, LockState::kLocked);
+        }
+    }
+    ASSERT_EQ(fsm.LockedId(), 1);
+
+    // 第 4 帧起目标持续出现在 +55,-35 新位置：旧轨迹保持 Coast 不动，
+    // 新位置检测先形成未确认新轨，连续命中 3 帧后确认并接替锁定。
+    const auto frame4 =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.9)});
+    EXPECT_TRUE(frame4.empty());
+    EXPECT_EQ(fsm.Update(frame4, tracker.Snapshots(), 1280, 720),
+              LockState::kCoasting);
+    EXPECT_EQ(fsm.LostFrames(), 1);
+    const TrackSnapshot* old_track = FindSnapshotById(tracker, 1);
+    ASSERT_NE(old_track, nullptr);
+    EXPECT_EQ(old_track->time_since_update, 1);
+    EXPECT_NEAR(old_track->state_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(old_track->state_box.center_y(), 360.0, 1e-6);
+    const TrackSnapshot* new_track = FindSnapshotById(tracker, 2);
+    ASSERT_NE(new_track, nullptr);
+    EXPECT_FALSE(new_track->confirmed);
+    EXPECT_EQ(new_track->hits, 1);
+
+    const auto frame5 =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.9)});
+    EXPECT_TRUE(frame5.empty());
+    EXPECT_EQ(fsm.Update(frame5, tracker.Snapshots(), 1280, 720),
+              LockState::kCoasting);
+    EXPECT_EQ(fsm.LostFrames(), 2);
+    new_track = FindSnapshotById(tracker, 2);
+    ASSERT_NE(new_track, nullptr);
+    EXPECT_FALSE(new_track->confirmed);
+    EXPECT_EQ(new_track->hit_streak, 2);
+
+    const auto frame6 =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.9)});
+    ASSERT_EQ(frame6.size(), 1u);
+    EXPECT_EQ(frame6[0].id, 2);
+    EXPECT_EQ(fsm.Update(frame6, tracker.Snapshots(), 1280, 720),
+              LockState::kSearching);
+    EXPECT_EQ(fsm.TimeoutResetCount(), 1);
+    EXPECT_FALSE(fsm.LockedId().has_value());
+    old_track = FindSnapshotById(tracker, 1);
+    ASSERT_NE(old_track, nullptr);
+    EXPECT_EQ(old_track->time_since_update, 3);
+    EXPECT_NEAR(old_track->state_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(old_track->state_box.center_y(), 360.0, 1e-6);
+    new_track = FindSnapshotById(tracker, 2);
+    ASSERT_NE(new_track, nullptr);
+    EXPECT_TRUE(new_track->confirmed);
+    EXPECT_TRUE(new_track->mature);
+    EXPECT_EQ(new_track->hit_streak, 3);
+    EXPECT_NEAR(new_track->state_box.center_x(), 695.0, 1e-6);
+    EXPECT_NEAR(new_track->state_box.center_y(), 325.0, 1e-6);
+
+    const auto frame7 =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.9)});
+    ASSERT_EQ(frame7.size(), 1u);
+    EXPECT_EQ(frame7[0].id, 2);
+    EXPECT_EQ(fsm.Update(frame7, tracker.Snapshots(), 1280, 720),
+              LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 2);
+
+    const auto frame8 =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.9)});
+    ASSERT_EQ(frame8.size(), 1u);
+    EXPECT_EQ(frame8[0].id, 2);
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_EQ(tracker.Snapshots()[0].id, 2);
+}
+
+TEST(OcSortTest, GateAppliesToByteLowScoreReconnect) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 20;
+    config.use_byte = true;
+    OcSort tracker(config);
+
+    const OcSortBox target_box = MakeBox(560, 280, 720, 440);
+    const OcSortBox jump_box = MakeBox(615, 245, 775, 405);
+    ASSERT_GT(ComputeOcSortIou(target_box, jump_box), config.iou_threshold);
+    for (int frame = 1; frame <= 4; ++frame) {
+        tracker.Update({MakeDetection(560, 280, 720, 440, 0.9)});
+    }
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    EXPECT_TRUE(tracker.Snapshots()[0].mature);
+
+    // 漏检 1 帧后，低分 BYTE 观测单帧大跳变同样不得续命/更新 KF。
+    EXPECT_TRUE(tracker.Update({}).empty());
+    const auto rejected =
+        tracker.Update({MakeDetection(615, 245, 775, 405, 0.18)});
+    EXPECT_TRUE(rejected.empty());
+    ASSERT_EQ(tracker.Snapshots().size(), 1u);
+    const TrackSnapshot& gated = tracker.Snapshots()[0];
+    EXPECT_EQ(gated.id, 1);
+    EXPECT_EQ(gated.time_since_update, 2);
+    EXPECT_TRUE(gated.predicted);
+    EXPECT_NEAR(gated.state_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(gated.state_box.center_y(), 360.0, 1e-6);
+    EXPECT_NEAR(gated.last_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(gated.last_box.center_y(), 360.0, 1e-6);
+    EXPECT_NEAR(gated.score, 0.9, 1e-12);
+
+    // 下一帧低分观测回到原位：BYTE 正常重连同一 ID。
+    const auto reconnected =
+        tracker.Update({MakeDetection(560, 280, 720, 440, 0.18)});
+    ASSERT_EQ(reconnected.size(), 1u);
+    EXPECT_EQ(reconnected[0].id, 1);
+    const TrackSnapshot* snapshot = FindSnapshotById(tracker, 1);
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_EQ(snapshot->time_since_update, 0);
+    EXPECT_NEAR(snapshot->score, 0.18, 1e-12);
+    EXPECT_NEAR(snapshot->state_box.center_x(), 640.0, 1e-6);
+    EXPECT_NEAR(snapshot->state_box.center_y(), 360.0, 1e-6);
+}
+
+TEST(OcSortTest, GateAppliesToOcrReassociation) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 30;
+    OcSort tracker(config);
+
+    // 匀速 10px/帧的 40px 框跑 10 帧建立速度与连续观测。
+    double center_x = 100.0;
+    for (int frame = 1; frame <= 10; ++frame) {
+        const auto outputs = tracker.Update(
+            {MakeDetection(center_x - 20.0, 180.0, center_x + 20.0, 220.0,
+                           0.9)});
+        if (frame >= 3) {
+            ASSERT_EQ(outputs.size(), 1u);
+            EXPECT_EQ(outputs[0].id, 1);
+        }
+        center_x += 10.0;
+    }
+    const OcSortBox stale_detection = MakeBox(170, 180, 210, 220);  // 中心 190
+    const TrackSnapshot* moving = FindSnapshotById(tracker, 1);
+    ASSERT_NE(moving, nullptr);
+    EXPECT_NEAR(moving->last_box.center_x(), 190.0, 1e-9);
+    EXPECT_GT(moving->kf_velocity[0], 8.0);
+
+    // 连续漏检 10 帧：预测框按速度外推，last_box 仍停留在 190。
+    for (int missing = 0; missing < 10; ++missing) {
+        EXPECT_TRUE(tracker.Update({}).empty());
+    }
+    const TrackSnapshot* coasting = FindSnapshotById(tracker, 1);
+    ASSERT_NE(coasting, nullptr);
+    EXPECT_EQ(coasting->time_since_update, 10);
+    EXPECT_NEAR(coasting->last_box.center_x(), 190.0, 1e-9);
+    EXPECT_GT(coasting->state_box.center_x(), 220.0);
+    // 主关联用预测框（IoU 已低于门限），OCR 用 last_box（IoU=1）会命中——
+    // 更新前门控必须在 OCR 路径同样拦截，防止旧观测把外推轨迹拽回。
+    EXPECT_LT(ComputeOcSortIou(coasting->state_box, stale_detection),
+              config.iou_threshold);
+    EXPECT_NEAR(ComputeOcSortIou(coasting->last_box, stale_detection), 1.0,
+                1e-12);
+
+    const auto gated =
+        tracker.Update({MakeDetection(170, 180, 210, 220, 0.9)});
+    EXPECT_TRUE(gated.empty());
+    const TrackSnapshot* after = FindSnapshotById(tracker, 1);
+    ASSERT_NE(after, nullptr);
+    EXPECT_EQ(after->time_since_update, 11);
+    EXPECT_TRUE(after->predicted);
+    EXPECT_EQ(after->hit_streak, 0);
+    EXPECT_NEAR(after->last_box.center_x(), 190.0, 1e-9);
+    EXPECT_GT(after->state_box.center_x(), 220.0);
+    EXPECT_NEAR(after->state_box.center_x(), coasting->state_box.center_x(),
+                1.0);
+    const TrackSnapshot* fresh = FindSnapshotById(tracker, 2);
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_FALSE(fresh->confirmed);
+    EXPECT_NEAR(fresh->state_box.center_x(), 190.0, 1e-9);
+}
+
+TEST(OcSortTest, GateDoesNotStealDetectionAlreadyMatchedToAnotherTrack) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 2;
+    config.max_age = 10;
+    OcSort tracker(config);
+    LockStateMachine fsm(LockStateMachineConfig{});
+
+    for (int frame = 1; frame <= 2; ++frame) {
+        const auto outputs =
+            tracker.Update({MakeDetection(100, 100, 200, 200, 0.9)});
+        const LockState state =
+            fsm.Update(outputs, tracker.Snapshots(), 1280, 720);
+        if (frame == 2) {
+            ASSERT_EQ(state, LockState::kLocked);
+        }
+    }
+    ASSERT_EQ(fsm.LockedId(), 1);
+
+    // 第 3 帧远处目标 B 出现，形成未确认轨迹 2；FSM 仍锁定轨迹 1。
+    const auto frame3 = tracker.Update(
+        {MakeDetection(100, 100, 200, 200, 0.9),
+         MakeDetection(600, 100, 700, 200, 0.9)});
+    ASSERT_EQ(frame3.size(), 1u);
+    EXPECT_EQ(frame3[0].id, 1);
+    EXPECT_EQ(fsm.Update(frame3, tracker.Snapshots(), 1280, 720),
+              LockState::kLocked);
+    ASSERT_EQ(tracker.ActiveCount(), 2);
+
+    // 第 4 帧 A、B 同时可见：B 达到 min_hits=2 确认，FSM 仍锁定 A。
+    const auto frame4 = tracker.Update(
+        {MakeDetection(100, 100, 200, 200, 0.9),
+         MakeDetection(600, 100, 700, 200, 0.9)});
+    ASSERT_EQ(frame4.size(), 2u);
+    EXPECT_EQ(fsm.Update(frame4, tracker.Snapshots(), 1280, 720),
+              LockState::kLocked);
+    EXPECT_EQ(fsm.LockedId(), 1);
+
+    // 第 5 帧只有 B：检测 B 已与轨迹 2 关联，锁定轨迹 1 不得抢回，必须 Coast。
+    const auto frame5 =
+        tracker.Update({MakeDetection(600, 100, 700, 200, 0.9)});
+    ASSERT_EQ(frame5.size(), 1u);
+    EXPECT_EQ(frame5[0].id, 2);
+    EXPECT_EQ(fsm.Update(frame5, tracker.Snapshots(), 1280, 720),
+              LockState::kCoasting);
+    EXPECT_EQ(fsm.LockedId(), 1);
+    EXPECT_EQ(fsm.LostFrames(), 1);
+    const TrackSnapshot* track1 = FindSnapshotById(tracker, 1);
+    ASSERT_NE(track1, nullptr);
+    EXPECT_EQ(track1->time_since_update, 1);
+    EXPECT_TRUE(track1->predicted);
+    EXPECT_FALSE(track1->mature);
+    EXPECT_NEAR(track1->state_box.center_x(), 150.0, 1e-6);
+    EXPECT_NEAR(track1->state_box.center_y(), 150.0, 1e-6);
+    EXPECT_NEAR(track1->last_box.center_x(), 150.0, 1e-6);
+    const TrackSnapshot* track2 = FindSnapshotById(tracker, 2);
+    ASSERT_NE(track2, nullptr);
+    EXPECT_EQ(track2->time_since_update, 0);
+    EXPECT_EQ(track2->hit_streak, 3);
+    EXPECT_TRUE(track2->mature);
+    EXPECT_NEAR(track2->last_box.center_x(), 650.0, 1e-6);
+    EXPECT_NEAR(track2->last_box.center_y(), 150.0, 1e-6);
+}
+
+TEST(OcSortConfigTest, DefaultUpdateGateValuesMatchNamedConstants) {
+    const OcSortConfig defaults;
+    EXPECT_DOUBLE_EQ(defaults.gate_max_center_mahalanobis_sq,
+                     kOcSortGateMaxCenterMahalanobisSq);
+    EXPECT_DOUBLE_EQ(defaults.gate_center_noise_ratio,
+                     kOcSortGateCenterNoiseRatio);
+    EXPECT_DOUBLE_EQ(defaults.gate_min_center_noise_px,
+                     kOcSortGateMinCenterNoisePx);
+    EXPECT_DOUBLE_EQ(defaults.gate_min_scale_ratio,
+                     kOcSortGateMinScaleRatio);
+    EXPECT_DOUBLE_EQ(defaults.gate_max_scale_ratio,
+                     kOcSortGateMaxScaleRatio);
+}
+
+TEST(OcSortConfigTest, RejectsInvalidUpdateGateValues) {
+    const OcSortConfig base = BaseOcSortConfig();
+    {
+        OcSortConfig config = base;
+        config.gate_max_center_mahalanobis_sq = 0.0;
+        EXPECT_THROW(OcSort{config}, std::invalid_argument);
+    }
+    {
+        OcSortConfig config = base;
+        config.gate_max_center_mahalanobis_sq =
+            std::numeric_limits<double>::quiet_NaN();
+        EXPECT_THROW(OcSort{config}, std::invalid_argument);
+    }
+    {
+        OcSortConfig config = base;
+        config.gate_center_noise_ratio = -0.1;
+        EXPECT_THROW(OcSort{config}, std::invalid_argument);
+    }
+    {
+        OcSortConfig config = base;
+        config.gate_min_center_noise_px = -1.0;
+        EXPECT_THROW(OcSort{config}, std::invalid_argument);
+    }
+    {
+        OcSortConfig config = base;
+        config.gate_min_scale_ratio = 0.0;
+        EXPECT_THROW(OcSort{config}, std::invalid_argument);
+    }
+    {
+        OcSortConfig config = base;
+        config.gate_max_scale_ratio = 0.4;
+        EXPECT_THROW(OcSort{config}, std::invalid_argument);
+    }
+    {
+        OcSortConfig config = base;
+        config.gate_min_center_noise_px = 0.0;
+        config.gate_center_noise_ratio = 0.0;
+        EXPECT_NO_THROW(OcSort{config});
+    }
 }
 
 TEST(OcSortTest, SimilarityMetricsAndCenterDistanceMatrix) {

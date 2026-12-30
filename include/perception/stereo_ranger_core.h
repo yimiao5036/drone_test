@@ -14,7 +14,7 @@
 //
 // 职责（每帧一次）：原始框→校正域映射 → 行带 remap → Shi-Tomasi 关键点 →
 //   Census 7×7 → 粗/精搜索 + 抛物线亚像素 + 唯一性 + 左右一致性 → bbox 近端簇
-//   聚合（Z/X/Y/欧氏/IQR）→ EMA 平滑。
+//   聚合（Z/X/Y/欧氏/IQR）→ 按 track_id 隔离的时序野值门控 + 中值 + EMA 平滑。
 //
 // 边界：纯算法类，不碰 Topic/线程/日志；线程不安全由组件壳独占调用；
 //   不做多目标跟踪、不做 NED 融合、不做饱和点剔除（仅截断标志）。
@@ -99,7 +99,12 @@ struct StereoRangerConfig {
     double near_tol_px = 3.0;  ///< 近端簇容差（px）
     double smooth_alpha = 0.4; ///< EMA 系数 [0,1]；0=关闭
     int median_window = 5;     ///< 时序中值滤波窗口（奇数，[1,15]；1=关闭；默认 5 抑制单/双帧野值尖峰）
-    double temporal_assoc_radius_px = 80.0;  ///< 时序关联最大框中心像素距（px；0=退回 40px 硬网格）
+    // track_id 隔离：检测框 track_id != 0 时，时序状态严格按 (class_id, track_id)
+    // 关联，换 track_id 立即清空旧轨中值窗/EMA/时间与中心状态并重新确认；
+    // track_id == 0（旧 Top-K/未跟踪兼容）时才退回类别+像素近邻关联。
+    // 主目标单框链路的带 track_id 新轨（首次捕获/换轨）需连续 3 帧一致确认后
+    // 才输出有效距离；多框 Top-K 与 track_id==0 兼容路径保持首帧立即有效。
+    double temporal_assoc_radius_px = 80.0;  ///< track_id==0 兼容模式时序关联最大框中心像素距（px；0=退回 40px 硬网格）
     int ema_max_age_ms = 2000; ///< 时序状态过期时长（ms，0=不按时间过期；2026-12-03 P1-02）
     int ema_max_frame_gap = 60; ///< 时序状态最大跨帧间隔（0=不按帧距过期；2026-12-03 P1-02）
 
@@ -162,6 +167,9 @@ enum class StereoRejectReason {
     kInsufficientPoints,     ///< 框内有效匹配点数 < min_points（太远 >8m 或弱纹理）
     kInvalidDisparity,       ///< 中位视差非正
     kSizeDistanceInconsistent,  ///< 框像素尺寸与双目距离几何矛盾（野值门拒收）
+    /// 换轨/新轨首帧质量不足，连续同轨确认帧数未满（暂不发布有效距离；
+    /// 保持节拍发布 valid=false 诊断占位，避免把单/双帧野值当新轨输出）。
+    kTemporalUnconfirmed,
 };
 
 /// 单框测距结果（校正图＝基准图像素坐标系；米制字段不可用时为 NaN）。
@@ -189,6 +197,9 @@ struct StereoRangeResult {
     /// 仅允许在 ROI 足够大（目标近距离充满框）时启用并单独统计，避免中远距小框
     /// 把前景簇与背景/杂点混成一个"有效测距"；聚合使用框中心距离加权中位数。
     bool used_cluster_fallback = false;
+    /// 时序野值门控：本次原始测量相对同轨稳定估计跳变过大，尚在确认期，
+    /// 输出保持上一稳定估计（valid 仍为 true，但 z_m 不是本次 raw_z_m）。
+    bool temporal_outlier_held = false;
 };
 
 /// 双目测距纯算法核心。线程不安全，由组件壳独占调用。

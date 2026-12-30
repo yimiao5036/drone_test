@@ -128,27 +128,21 @@ TEST(TrackingConfigTest, RejectsBadFeedforwardGroup) {
 
 TEST(TrackingConfigTest, RejectsBadInputFilterGroup) {
     TrackingConfig cfg;
+    // input_filter 只保留安全/合理性变化率限幅（控制端 EMA 字段已移除）。
+    EXPECT_FALSE(cfg.input_filter.enabled);
+    EXPECT_DOUBLE_EQ(cfg.input_filter.bearing_max_rate_dps, 90.0);
+    EXPECT_DOUBLE_EQ(cfg.input_filter.elevation_max_rate_dps, 60.0);
+    EXPECT_DOUBLE_EQ(cfg.input_filter.distance_max_rate_mps, 12.0);
     cfg.input_filter.enabled = true;
     EXPECT_NO_THROW(cfg.Validate());
-    for (const double bad_alpha : {0.0, -0.1, 1.01}) {
-        cfg = TrackingConfig{};
-        cfg.input_filter.bearing_alpha = bad_alpha;
-        EXPECT_THROW(cfg.Validate(), std::invalid_argument);
-        cfg = TrackingConfig{};
-        cfg.input_filter.distance_alpha = bad_alpha;
-        EXPECT_THROW(cfg.Validate(), std::invalid_argument);
-    }
+    cfg = TrackingConfig{};
+    cfg.input_filter.bearing_max_rate_dps = -0.1;
+    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
     cfg = TrackingConfig{};
     cfg.input_filter.elevation_max_rate_dps = -1.0;
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
     cfg = TrackingConfig{};
     cfg.input_filter.distance_max_rate_mps = -0.1;
-    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
-    cfg = TrackingConfig{};
-    cfg.input_filter.lag_compensation = 1.2;
-    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
-    cfg = TrackingConfig{};
-    cfg.input_filter.lag_compensation = -0.1;
     EXPECT_THROW(cfg.Validate(), std::invalid_argument);
     // 0=不限输入变化率，合法
     cfg = TrackingConfig{};
@@ -172,7 +166,6 @@ TEST(TrackingConfigTest, RejectsNonFiniteNumericFields) {
     expect_bad([nan](TrackingConfig& c) { c.feedforward.heading_gain = nan; });
     expect_bad([nan](TrackingConfig& c) { c.feedforward.vertical_gain = nan; });
     expect_bad([nan](TrackingConfig& c) { c.feedforward.range_gain = nan; });
-    expect_bad([nan](TrackingConfig& c) { c.input_filter.lag_compensation = nan; });
     expect_bad([nan](TrackingConfig& c) {
         c.distance.derivative_filter_coef = nan;
     });
@@ -190,8 +183,6 @@ TEST(TrackingConfigTest, RejectsNonFiniteNumericFields) {
     expect_bad([inf](TrackingConfig& c) { c.feedforward.heading_gain = inf; });
     expect_bad([inf](TrackingConfig& c) { c.feedforward.vertical_gain = inf; });
     expect_bad([inf](TrackingConfig& c) { c.feedforward.range_gain = inf; });
-    expect_bad([inf](TrackingConfig& c) { c.input_filter.bearing_alpha = inf; });
-    expect_bad([nan](TrackingConfig& c) { c.input_filter.velocity_alpha = nan; });
     expect_bad([inf](TrackingConfig& c) {
         c.input_filter.bearing_max_rate_dps = inf;
     });
@@ -201,7 +192,6 @@ TEST(TrackingConfigTest, RejectsNonFiniteNumericFields) {
     expect_bad([inf](TrackingConfig& c) {
         c.input_filter.distance_max_rate_mps = inf;
     });
-    expect_bad([inf](TrackingConfig& c) { c.input_filter.lag_compensation = inf; });
     expect_bad([inf](TrackingConfig& c) { c.camera.fx_px = inf; });
     expect_bad([nan](TrackingConfig& c) { c.camera.cx_px = nan; });
     expect_bad([inf](TrackingConfig& c) { c.camera.cy_px = inf; });

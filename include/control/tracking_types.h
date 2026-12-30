@@ -132,8 +132,9 @@ struct ControlOutput {
     double beta_rel_deg = 0.0;  // 本周期去横滚耦合后的 NED 相对方位角（度，诊断/遥测用）
     double alpha_deg = 0.0;     // 本周期去姿态耦合后的真实俯仰角（度，诊断/遥测用）
     // 输入链诊断：raw 为像素/测距观测直接换算值（含观测噪声），filtered 为
-    // 控制端输入低通+变化率限幅后的值；二者都在延迟预测和误差计算之前。
-    // 仅用于仿真/排查核对“滤波在误差之前”，不参与任何控制决策。
+    // 控制端输入变化率限幅后的值（字段名沿用 filtered，2026-12-30 起已无 EMA
+    // 低通）；二者都在延迟预测和误差计算之前。仅用于仿真/排查核对“限幅在
+    // 误差之前”，不参与任何控制决策。
     double raw_alpha_cam_deg = 0.0;
     double filtered_alpha_cam_deg = 0.0;
     double raw_distance_m = 0.0;
@@ -149,7 +150,8 @@ struct ControlOutput {
     // ---- 时间戳延迟预测诊断（2026-12-29） ----
     bool latency_compensated = false;   // 本拍是否实际使用预测后的视线/距离
     double observation_age_ms = 0.0;    // 本拍观测年龄（采集/源时间 → now）
-    double latency_lead_ms = 0.0;       // 实际预测提前量（含增益/衰减/年龄限幅）
+    double latency_lead_ms = 0.0;       // 实际预测提前量（观测年龄×gain×fade，
+                                        // 不含控制端滤波滞后补偿）
     double predicted_distance_m = 0.0;  // 预测后的前向距离（未启用时=实测距离）
 
     // ---- 目标 NED 速度前馈诊断（2026-12-29） ----

@@ -117,6 +117,7 @@ const char* RangeReasonName(uint8_t reason) {
         case 3: return "insufficient_points";
         case 4: return "invalid_disparity";
         case 5: return "size_distance_inconsistent";
+        case 6: return "temporal_unconfirmed";
         default: return "unknown";
     }
 }

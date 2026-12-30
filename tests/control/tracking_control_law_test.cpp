@@ -1319,12 +1319,10 @@ TEST(TrackingControlLawTest, TargetVelocityFeedforwardRespectsLimitsAndGates) {
     }
 }
 
-TEST(TrackingControlLawTest, LosInputFilterSmoothsJitterAndLimitsJump) {
+TEST(TrackingControlLawTest, LosInputRateLimitPassesFirstFrameAndLimitsWithoutEma) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.bearing_alpha = 0.5;
-    cfg.input_filter.elevation_alpha = 0.5;
     cfg.input_filter.bearing_max_rate_dps = 90.0;
     cfg.input_filter.elevation_max_rate_dps = 60.0;
     cfg.heading.yaw_rate_limit_dps = 1000.0;
@@ -1337,19 +1335,28 @@ TEST(TrackingControlLawTest, LosInputFilterSmoothsJitterAndLimitsJump) {
     const auto out0 = law.Update(snap, 1000);
     ASSERT_NEAR(out0.beta_rel_deg, 0.0, 1e-9);
 
-    // 30Hz 下一帧像素抖动 30px：一阶低通后只走一半；变化率限幅未触顶。
-    snap.track.center_x = 530.0;
+    // 首帧直通后，第二帧偏移 20px（原始 2.2906°）小于 90°/s×33ms=2.97° 的
+    // 变化率上限：输出必须等于原始观测，不得再有 α=0.5 之类的 EMA 衰减。
+    snap.track.center_x = 520.0;
     const auto out1 = law.Update(snap, 1033);
-    const double raw_deg = std::atan(30.0 / 500.0) * kRadToDeg;
-    EXPECT_NEAR(out1.beta_rel_deg, 0.5 * raw_deg, 0.03);
+    const double raw1_deg = std::atan(20.0 / 500.0) * kRadToDeg;
+    EXPECT_LT(raw1_deg, 90.0 * 0.033);
+    EXPECT_NEAR(out1.beta_rel_deg, raw1_deg, 1e-9);
 
-    // 单帧误关联大跳变 200px：低通候选 11+°，输入变化率限幅到
-    // 上一拍 + 90dps×0.033s = 1.7168° + 2.97°。
-    snap.track.center_x = 700.0;
+    // 偏移跳到 50px（原始 5.7106°）：只受变化率限幅约束，
+    // 输出 = 上一拍 2.2906° + 90dps×0.033s = 5.2606°。
+    snap.track.center_x = 550.0;
     const auto out2 = law.Update(snap, 1066);
-    EXPECT_NEAR(out2.beta_rel_deg, 0.5 * raw_deg + 90.0 * 0.033, 0.06);
+    const double raw2_deg = std::atan(50.0 / 500.0) * kRadToDeg;
+    EXPECT_GT(raw2_deg, raw1_deg + 90.0 * 0.033);
+    EXPECT_NEAR(out2.beta_rel_deg, raw1_deg + 90.0 * 0.033, 1e-6);
 
-    // 关闭滤波时同一跳变直接进入控制（保留旧行为回滚路径）。
+    // 单帧误关联大跳变 200px：继续按变化率限幅，不把 21.8° 野值直接送进控制。
+    snap.track.center_x = 700.0;
+    const auto out3 = law.Update(snap, 1099);
+    EXPECT_NEAR(out3.beta_rel_deg, raw1_deg + 2.0 * 90.0 * 0.033, 1e-6);
+
+    // 关闭 input_filter 时同一跳变直接进入控制（保留旧行为回滚路径）。
     cfg.input_filter.enabled = false;
     TrackingControlLaw plain(cfg);
     auto plain_snap = MakeSnapshot(1000);
@@ -1362,12 +1369,12 @@ TEST(TrackingControlLawTest, LosInputFilterSmoothsJitterAndLimitsJump) {
                 std::atan(200.0 / 500.0) * kRadToDeg, 0.01);
 }
 
-TEST(TrackingControlLawTest, ElevationInputFilterSmoothsVerticalJitter) {
+TEST(TrackingControlLawTest, ElevationInputRateLimiterBoundsJumpsWithoutEma) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.elevation_alpha = 0.5;
     cfg.input_filter.elevation_max_rate_dps = 60.0;
+    cfg.vertical.vz_limit_mps = 1000.0;
 
     TrackingControlLaw law(cfg);
     auto snap = MakeSnapshot(1000);
@@ -1378,19 +1385,32 @@ TEST(TrackingControlLawTest, ElevationInputFilterSmoothsVerticalJitter) {
     snap.distance_time_ms = 1000;
     (void)law.Update(snap, 1000);
 
-    snap.track.center_y = 530.0;  // 垂直偏移 30px → 原始俯仰 3.4336°
+    // 垂直偏移 15px → 原始俯仰 1.7178°，小于 60°/s×33ms=1.98°：
+    // 无 EMA 衰减，输出必须等于原始俯仰角。
+    snap.track.center_y = 515.0;
     const auto out = law.Update(snap, 1033);
-    const double expected_deg = 0.5 * std::atan(30.0 / 500.0) * kRadToDeg;
-    EXPECT_NEAR(out.alpha_deg, expected_deg, 0.03);
-    // 垂直速度由滤波后的俯仰角经纯 P（0.1 m/s/deg）得到，抖动被衰减。
-    EXPECT_NEAR(out.vz_mps, 0.1 * expected_deg, 0.01);
+    const double raw15_deg = std::atan(15.0 / 500.0) * kRadToDeg;
+    EXPECT_LT(raw15_deg, 60.0 * 0.033);
+    EXPECT_NEAR(out.raw_alpha_cam_deg, raw15_deg, 1e-6);
+    EXPECT_NEAR(out.filtered_alpha_cam_deg, raw15_deg, 1e-9);
+    EXPECT_NEAR(out.alpha_deg, raw15_deg, 1e-9);
+    // 垂直速度由限幅后的俯仰角经纯 P（0.1 m/s/deg）得到。
+    EXPECT_NEAR(out.vz_mps, 0.1 * raw15_deg, 1e-6);
+
+    // 单帧跳变到 60px（原始 6.8428°）：变化率限幅到 1.7178°+1.98°=3.6978°。
+    snap.track.center_y = 560.0;
+    const auto out2 = law.Update(snap, 1066);
+    const double raw60_deg = std::atan(60.0 / 500.0) * kRadToDeg;
+    EXPECT_GT(raw60_deg, raw15_deg + 60.0 * 0.033);
+    EXPECT_NEAR(out2.raw_alpha_cam_deg, raw60_deg, 1e-6);
+    EXPECT_NEAR(out2.alpha_deg, raw15_deg + 60.0 * 0.033, 1e-6);
+    EXPECT_NEAR(out2.vz_mps, 0.1 * (raw15_deg + 60.0 * 0.033), 1e-6);
 }
 
-TEST(TrackingControlLawTest, DistanceInputFilterSmoothsAndRateLimitsOutliers) {
+TEST(TrackingControlLawTest, DistanceInputRateLimiterBoundsOutliersWithoutEma) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.distance_alpha = 0.5;
     cfg.input_filter.distance_max_rate_mps = 12.0;
     cfg.distance.d_exp_m = 10.0;
 
@@ -1402,25 +1422,31 @@ TEST(TrackingControlLawTest, DistanceInputFilterSmoothsAndRateLimitsOutliers) {
     auto out = law.Update(snap, 1000);
     ASSERT_NEAR(out.predicted_distance_m, 10.0, 1e-9);
 
-    // 正常缓变：LPF 权重 0.5 → 10.2m；输入变化率限幅 12m/s×0.033=0.396m 未触顶。
+    // 正常缓变 0.2m：小于变化率上限 12m/s×0.033=0.396m，直接采用原始观测
+    // 10.2m（无 EMA 衰减，旧 α=0.5 会得到 10.1m）。
     snap.distance_time_ms = 1033;
-    snap.target_distance_m = 10.4;
+    snap.target_distance_m = 10.2;
     out = law.Update(snap, 1033);
-    EXPECT_NEAR(out.predicted_distance_m, 10.2, 1e-6);
+    EXPECT_NEAR(out.raw_distance_m, 10.2, 1e-9);
+    EXPECT_NEAR(out.filtered_distance_m, 10.2, 1e-9);
+    EXPECT_NEAR(out.predicted_distance_m, 10.2, 1e-9);
+    EXPECT_NEAR(out.distance_pid_terms.error, 0.2, 1e-9);
+    EXPECT_NEAR(out.distance_pid_terms.p_term, 0.5 * 0.2, 1e-9);
 
-    // 单帧 20m 远距野值：LPF 候选 15.1m，被输入变化率限幅到 10.2+0.396=10.596m。
+    // 单帧 20m 远距野值：仅被输入变化率限幅到 10.2+0.396=10.596m。
     snap.distance_time_ms = 1066;
     snap.target_distance_m = 20.0;
     out = law.Update(snap, 1066);
     EXPECT_NEAR(out.predicted_distance_m, 10.596, 1e-6);
+    EXPECT_NEAR(out.distance_pid_terms.error, 10.596 - 10.0, 1e-6);
 
-    // 恢复到 10.4m：从受限后的滤波状态平滑回落到约 10.498m。
+    // 恢复到 10.4m：落在单拍变化率上限内，直接采用 10.4m（无 EMA 残留）。
     snap.distance_time_ms = 1099;
     snap.target_distance_m = 10.4;
     out = law.Update(snap, 1099);
-    EXPECT_NEAR(out.predicted_distance_m, 10.498, 1e-6);
+    EXPECT_NEAR(out.predicted_distance_m, 10.4, 1e-9);
 
-    // 距离失效一拍必须复位滤波状态，恢复首帧直接取实测值。
+    // 距离失效一拍必须复位限幅状态，恢复首帧直接取实测值。
     snap.distance_valid = false;
     snap.distance_time_ms = 1132;
     out = law.Update(snap, 1132);
@@ -1432,14 +1458,11 @@ TEST(TrackingControlLawTest, DistanceInputFilterSmoothsAndRateLimitsOutliers) {
     EXPECT_NEAR(out.predicted_distance_m, 10.4, 1e-6);
 }
 
-TEST(TrackingControlLawTest, MeasurementFilteringPrecedesErrorAndPid) {
+TEST(TrackingControlLawTest, InputRateLimitingPrecedesErrorAndPidWithoutEma) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.bearing_alpha = 0.5;
-    cfg.input_filter.elevation_alpha = 0.5;
-    cfg.input_filter.distance_alpha = 0.5;
-    // 隔离输入低通，避免变化率限幅改变本用例要验证的滤波前/后关系。
+    // 隔离变化率限幅，验证“输入直通（无 EMA）→ 误差/PID”的关系。
     cfg.input_filter.bearing_max_rate_dps = 0.0;
     cfg.input_filter.elevation_max_rate_dps = 0.0;
     cfg.input_filter.distance_max_rate_mps = 0.0;
@@ -1455,35 +1478,70 @@ TEST(TrackingControlLawTest, MeasurementFilteringPrecedesErrorAndPid) {
     auto out = law.Update(snap, 1000);
     ASSERT_NEAR(out.filtered_distance_m, 10.0, 1e-9);
 
-    // 观测距离跳 1m：低通后 10.5m；PID 的 error 必须是 10.5-10=0.5m，
-    // 而不是未滤波观测的 11-10=1.0m。
+    // 观测距离跳 1m：无 EMA 低通，filtered 必须等于原始 11m；PID 的 error
+    // 必须是 11-10=1.0m、p_term=0.5*1.0=0.5（旧 α=0.5 会是 0.5m/0.25）。
     snap.distance_time_ms = 1033;
     snap.target_distance_m = 11.0;
     out = law.Update(snap, 1033);
     EXPECT_NEAR(out.raw_distance_m, 11.0, 1e-9);
-    EXPECT_NEAR(out.filtered_distance_m, 10.5, 1e-9);
-    EXPECT_NEAR(out.predicted_distance_m, 10.5, 1e-9);
-    EXPECT_NEAR(out.distance_pid_terms.error, 0.5, 1e-9);
-    EXPECT_NEAR(out.distance_pid_terms.p_term, 0.25, 1e-9);
+    EXPECT_NEAR(out.filtered_distance_m, 11.0, 1e-9);
+    EXPECT_NEAR(out.predicted_distance_m, 11.0, 1e-9);
+    EXPECT_NEAR(out.distance_pid_terms.error, 1.0, 1e-9);
+    EXPECT_NEAR(out.distance_pid_terms.p_term, 0.5, 1e-9);
 
-    // 俯仰观测从 0° 跳到 3.4336°：控制内部 α 必须是低通后的 1.7168°，
-    // 垂直纯 P 项 0.1*α 必须用滤波值，而不是原始观测/误差后加噪。
+    // 俯仰观测从 0° 跳到 3.4336°：控制内部 α 必须等于原始观测（无低通），
+    // 垂直纯 P 项 0.1*α 直接使用该值。
     snap.track.center_y = 530.0;
     snap.distance_time_ms = 1066;
     snap.target_distance_m = 10.0;
     out = law.Update(snap, 1066);
     const double raw_alpha = std::atan(30.0 / 500.0) * kRadToDeg;
     EXPECT_NEAR(out.raw_alpha_cam_deg, raw_alpha, 1e-6);
-    EXPECT_NEAR(out.filtered_alpha_cam_deg, 0.5 * raw_alpha, 1e-6);
-    EXPECT_NEAR(out.alpha_deg, 0.5 * raw_alpha, 1e-6);
-    EXPECT_NEAR(out.vz_mps, 0.1 * 0.5 * raw_alpha, 0.01);
+    EXPECT_NEAR(out.filtered_alpha_cam_deg, raw_alpha, 1e-9);
+    EXPECT_NEAR(out.alpha_deg, raw_alpha, 1e-9);
+    EXPECT_NEAR(out.vz_mps, 0.1 * raw_alpha, 1e-6);
 }
 
-TEST(TrackingControlLawTest, CoastBypassesLosFilterAndRearms) {
+TEST(TrackingControlLawTest, InputRateLimiterBoundsMeasurementBeforeErrorAndPid) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.bearing_alpha = 0.5;
+    cfg.input_filter.bearing_max_rate_dps = 90.0;
+    cfg.input_filter.elevation_max_rate_dps = 60.0;
+    cfg.input_filter.distance_max_rate_mps = 12.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.vertical.vz_limit_mps = 1000.0;
+    cfg.distance.d_exp_m = 10.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
+    snap.target_distance_m = 10.0;
+    (void)law.Update(snap, 1000);
+
+    // 下一拍同时注入距离 +1m 与俯仰 30px 跳变：先做变化率限幅再做误差/PID。
+    // 距离：10 + 12×0.033 = 10.396m；俯仰：60×0.033 = 1.98°。
+    snap.distance_time_ms = 1033;
+    snap.target_distance_m = 11.0;
+    snap.track.center_y = 530.0;
+    const auto out = law.Update(snap, 1033);
+    EXPECT_NEAR(out.raw_distance_m, 11.0, 1e-9);
+    EXPECT_NEAR(out.filtered_distance_m, 10.396, 1e-6);
+    EXPECT_NEAR(out.predicted_distance_m, 10.396, 1e-6);
+    EXPECT_NEAR(out.distance_pid_terms.error, 10.396 - 10.0, 1e-6);
+    EXPECT_NEAR(out.distance_pid_terms.p_term, 0.5 * 0.396, 1e-6);
+    EXPECT_NEAR(out.raw_alpha_cam_deg, std::atan(30.0 / 500.0) * kRadToDeg,
+                1e-6);
+    EXPECT_NEAR(out.filtered_alpha_cam_deg, 1.98, 1e-6);
+    EXPECT_NEAR(out.alpha_deg, 1.98, 1e-6);
+    EXPECT_NEAR(out.vz_mps, 0.1 * 1.98, 1e-6);
+}
+
+TEST(TrackingControlLawTest, CoastBypassesLosRateLimiterAndRearms) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.input_filter.enabled = true;
     cfg.input_filter.bearing_max_rate_dps = 90.0;
     cfg.heading.yaw_rate_limit_dps = 1000.0;
 
@@ -1495,7 +1553,7 @@ TEST(TrackingControlLawTest, CoastBypassesLosFilterAndRearms) {
     EXPECT_NEAR(measured0.beta_rel_deg,
                 std::atan(100.0 / 500.0) * kRadToDeg, 0.01);
 
-    // Coast：使用追踪器预测框本身，不再被上一拍滤波拖慢。
+    // Coast：使用追踪器预测框本身，不受实测输入变化率限幅约束。
     snap.track.is_predicted = true;
     snap.observation_time_ms = 1033;
     snap.track_time_ms = 1000;
@@ -1505,7 +1563,7 @@ TEST(TrackingControlLawTest, CoastBypassesLosFilterAndRearms) {
                 std::atan(150.0 / 500.0) * kRadToDeg, 0.01);
     EXPECT_TRUE(coast.coast_active);
 
-    // 恢复实测首帧：滤波重新初始化，不携带 Coast 前的滤波状态。
+    // 恢复实测首帧：限幅基线重新初始化，不携带 Coast 前状态（首帧直通）。
     snap.track.is_predicted = false;
     snap.observation_time_ms = 1066;
     snap.track_time_ms = 1066;
@@ -1513,17 +1571,21 @@ TEST(TrackingControlLawTest, CoastBypassesLosFilterAndRearms) {
     const auto recovered = law.Update(snap, 1066);
     EXPECT_NEAR(recovered.beta_rel_deg,
                 std::atan(100.0 / 500.0) * kRadToDeg, 0.01);
+
+    // 恢复后下一帧再跳变 200px：变化率限幅以恢复首帧为基线重新生效。
+    snap.observation_time_ms = 1099;
+    snap.track_time_ms = 1099;
+    snap.track.center_x = 700.0;
+    const auto recovered_jump = law.Update(snap, 1099);
+    const double raw100 = std::atan(100.0 / 500.0) * kRadToDeg;
+    EXPECT_NEAR(recovered_jump.beta_rel_deg, raw100 + 90.0 * 0.033, 1e-6);
 }
 
-TEST(TrackingControlLawTest, TargetVelocityFilteringFeedsForwardWithoutSecondFilter) {
+TEST(TrackingControlLawTest, TargetVelocityFeedsForwardDirectlyWithoutEma) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.feedforward.enabled = true;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.velocity_alpha = 0.75;
-    cfg.input_filter.bearing_alpha = 1.0;
-    cfg.input_filter.elevation_alpha = 1.0;
-    cfg.input_filter.distance_alpha = 1.0;
     cfg.input_filter.bearing_max_rate_dps = 0.0;
     cfg.input_filter.elevation_max_rate_dps = 0.0;
     cfg.input_filter.distance_max_rate_mps = 0.0;
@@ -1547,32 +1609,28 @@ TEST(TrackingControlLawTest, TargetVelocityFilteringFeedsForwardWithoutSecondFil
     EXPECT_NEAR(out.range_feedforward_mps, 1.0, 1e-6);
     EXPECT_NEAR(out.vx_mps, 1.0, 1e-6);
 
-    // 目标速度阶跃到 E=1m/s：速度 LPF(0.75) 得到 vN=0.25,vE=0.75，
-    // 方位前馈 = 0.075rad/s=4.297dps，前向速度前馈 = 0.25m/s。
-    // 前馈输出不再做第二层低通（2026-12-30），直接使用单层速度滤波结果。
+    // 目标速度阶跃到 E=1m/s：控制端不做 EMA，直接使用 TargetEstimator 输出。
+    // 方位前馈 = (10×1)/10² = 0.1rad/s = 5.7296dps，前向速度前馈 = 0m/s。
+    // （旧 velocity_alpha=0.75 会得到 4.297dps / 0.25m/s 的滞后结果。）
     snap.distance_time_ms = 1033;
     snap.target_velocity_n_mps = 0.0;
     snap.target_velocity_e_mps = 1.0;
     out = law.Update(snap, 1033);
-    EXPECT_NEAR(out.heading_feedforward_dps, 4.297183, 0.02);
-    EXPECT_NEAR(out.range_feedforward_mps, 0.25, 1e-6);
-    EXPECT_NEAR(out.vx_mps, 0.25, 1e-6);
+    EXPECT_NEAR(out.heading_feedforward_dps, 0.1 * kRadToDeg, 1e-6);
+    EXPECT_NEAR(out.yaw_rate_dps, 0.1 * kRadToDeg, 1e-6);
+    EXPECT_NEAR(out.range_feedforward_mps, 0.0, 1e-9);
+    EXPECT_NEAR(out.vx_mps, 0.0, 1e-9);
 }
 
-TEST(TrackingControlLawTest, PredictionCompensatesInputFilterGroupDelay) {
+TEST(TrackingControlLawTest, PredictionLeadUsesObservationAgeGainWithoutFilterLag) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.prediction.enabled = true;
     cfg.prediction.gain = 0.8;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.bearing_alpha = 0.5;
-    cfg.input_filter.elevation_alpha = 0.5;
-    cfg.input_filter.distance_alpha = 1.0;  // 最大滞后来自 LOS 的 α=0.5
-    cfg.input_filter.velocity_alpha = 0.25;  // 速度滤波不参与位置预测滞后补偿
-    cfg.input_filter.lag_compensation = 1.0;
 
     auto snap = MakeSnapshot(1000);
-    snap.capture_time_ms = 920;
+    snap.capture_time_ms = 920;  // 观测年龄 80ms
     snap.e2e_latency_ms = 80.0;
     snap.track.consecutive_detected_frames = 10;
     snap.distance_valid = true;
@@ -1583,33 +1641,27 @@ TEST(TrackingControlLawTest, PredictionCompensatesInputFilterGroupDelay) {
     snap.target_velocity_n_mps = 0.0;
     snap.target_velocity_e_mps = 1.0;
 
-    // 离散 EMA 对匀速斜坡的稳态滞后：dt*(1-α)/α = dt（α=0.5）。
-    const double lag_ms = (1.0 / 30.0) * (1.0 - 0.5) / 0.5 * 1000.0;
     TrackingControlLaw law(cfg);
     const auto out = law.Update(snap, 1000);
     ASSERT_TRUE(out.latency_compensated);
-    // 只补偿位置观测低通滞后；速度 EMA 对匀速无位置滞后，不计入 lead。
-    EXPECT_NEAR(out.latency_lead_ms, 80.0 * 0.8 + lag_ms, 0.5);
+    // 控制端无 EMA 低通：lead 只含 observation_age × prediction_gain，
+    // 不再叠加 dt·(1-α)/α 的滤波滞后补偿。
+    EXPECT_NEAR(out.latency_lead_ms, 80.0 * 0.8, 1e-9);
 
-    // 关闭群延迟补偿后，lead 只保留观测年龄×gain。
-    cfg.input_filter.lag_compensation = 0.0;
+    // 开关 input_filter 对 lead 必须完全无影响（输入组只剩变化率限幅）。
+    cfg.input_filter.enabled = false;
     TrackingControlLaw plain(cfg);
-    const auto no_comp = plain.Update(snap, 1000);
-    ASSERT_TRUE(no_comp.latency_compensated);
-    EXPECT_NEAR(no_comp.latency_lead_ms, 80.0 * 0.8, 1e-6);
+    const auto no_filter = plain.Update(snap, 1000);
+    ASSERT_TRUE(no_filter.latency_compensated);
+    EXPECT_NEAR(no_filter.latency_lead_ms, out.latency_lead_ms, 1e-9);
 }
 
-TEST(TrackingControlLawTest, PredictionLeadUsesDiscreteLagAndIgnoresVelocityAlpha) {
+TEST(TrackingControlLawTest, PredictionLeadFadesWithoutEmaLag) {
     TrackingConfig cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.prediction.enabled = true;
     cfg.prediction.gain = 1.0;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.bearing_alpha = 0.7;
-    cfg.input_filter.elevation_alpha = 0.7;
-    cfg.input_filter.distance_alpha = 0.7;
-    cfg.input_filter.velocity_alpha = 0.2;
-    cfg.input_filter.lag_compensation = 1.0;
 
     auto snap = MakeSnapshot(1000);
     snap.capture_time_ms = 920;  // 观测年龄 80ms
@@ -1623,38 +1675,79 @@ TEST(TrackingControlLawTest, PredictionLeadUsesDiscreteLagAndIgnoresVelocityAlph
     snap.target_velocity_n_mps = 1.0;
     snap.target_velocity_e_mps = 0.0;
 
-    // 离散 EMA 对匀速斜坡的稳态滞后 = dt*(1-α)/α（α=0.7 → 14.2857ms）。
-    const double lag_ms =
-        (1.0 / 30.0) * (1.0 - 0.7) / 0.7 * 1000.0;
     TrackingControlLaw law(cfg);
     const auto out = law.Update(snap, 1000);
     ASSERT_TRUE(out.latency_compensated);
-    EXPECT_NEAR(out.latency_lead_ms, 80.0 + lag_ms, 1e-6);
+    // 旧实现会在 80ms 上再叠加 α=0.7 的 14.2857ms EMA 滞后补偿；现已移除。
+    EXPECT_NEAR(out.latency_lead_ms, 80.0, 1e-9);
 
-    // 速度 EMA 对匀速目标无位置滞后，velocity_alpha 不得改变预测 lead。
-    cfg.input_filter.velocity_alpha = 0.9;
-    TrackingControlLaw law_fast_vel(cfg);
-    const auto out_fast = law_fast_vel.Update(snap, 1000);
-    ASSERT_TRUE(out_fast.latency_compensated);
-    EXPECT_NEAR(out_fast.latency_lead_ms, out.latency_lead_ms, 1e-9);
-
-    // 年龄超过衰减起点（120ms）后，年龄项与位置滤波补偿一起按 fade 衰减；
-    // 160ms 位于 120~200ms 中段，fade=0.5，lead=(160+14.2857)*0.5。
+    // 年龄超过衰减起点（120ms）后按 fade 衰减；160ms 位于 120~200ms 中段，
+    // fade=0.5，lead=160×1.0×0.5=80ms（旧实现为 (160+14.2857)×0.5）。
     auto aged = snap;
     aged.capture_time_ms = 840;
     aged.e2e_latency_ms = 160.0;
     TrackingControlLaw law_aged(cfg);
     const auto out_aged = law_aged.Update(aged, 1000);
     ASSERT_TRUE(out_aged.latency_compensated);
-    EXPECT_NEAR(out_aged.latency_lead_ms, (160.0 + lag_ms) * 0.5, 0.1);
+    EXPECT_NEAR(out_aged.observation_age_ms, 160.0, 1e-6);
+    EXPECT_NEAR(out_aged.latency_lead_ms, 160.0 * 0.5, 1e-9);
+
+    // 关闭 input_filter 后衰减行为与 lead 完全一致。
+    cfg.input_filter.enabled = false;
+    TrackingControlLaw law_off(cfg);
+    const auto out_off = law_off.Update(aged, 1000);
+    ASSERT_TRUE(out_off.latency_compensated);
+    EXPECT_NEAR(out_off.latency_lead_ms, out_aged.latency_lead_ms, 1e-9);
 }
 
-TEST(TrackingControlLawTest, SingleLayerFeedforwardStillRespectsProductionSlewLimits) {
+TEST(TrackingControlLawTest, PredictionUsesTargetVelocityDirectlyWithoutEma) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.prediction.enabled = true;
+    cfg.prediction.gain = 1.0;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.bearing_max_rate_dps = 0.0;
+    cfg.input_filter.elevation_max_rate_dps = 0.0;
+    cfg.input_filter.distance_max_rate_mps = 0.0;
+
+    auto snap = MakeSnapshot(1000);
+    snap.track.consecutive_detected_frames = 10;
+    snap.capture_time_ms = 920;
+    snap.e2e_latency_ms = 80.0;
+    snap.distance_valid = true;
+    snap.target_distance_m = 10.0;
+    snap.distance_time_ms = 1000;
+    snap.target_velocity_valid_n = true;
+    snap.target_velocity_valid_e = true;
+    snap.target_velocity_n_mps = 1.0;
+    snap.target_velocity_e_mps = 0.0;
+
+    TrackingControlLaw law(cfg);
+    const auto out0 = law.Update(snap, 1000);
+    ASSERT_TRUE(out0.latency_compensated);
+    EXPECT_NEAR(out0.latency_lead_ms, 80.0, 1e-9);
+
+    // 第二拍目标速度阶跃为纯东向 1m/s：预测必须立即使用 TargetEstimator 的
+    // 原始新速度，不得残留 EMA 旧值（旧 α=0.75 会得到 vN=0.25,vE=0.75）。
+    snap.capture_time_ms = 953;
+    snap.track_time_ms = 1033;
+    snap.distance_time_ms = 1033;
+    snap.target_velocity_n_mps = 0.0;
+    snap.target_velocity_e_mps = 1.0;
+    const auto out1 = law.Update(snap, 1033);
+    ASSERT_TRUE(out1.latency_compensated);
+    EXPECT_NEAR(out1.observation_age_ms, 80.0, 1e-6);
+    EXPECT_NEAR(out1.latency_lead_ms, 80.0, 1e-9);
+    // r0=(10,0,0)、delta=(0,1×0.08,0) → β=atan2(0.08,10)。
+    EXPECT_NEAR(out1.beta_rel_deg, std::atan2(0.08, 10.0) * kRadToDeg, 1e-4);
+    EXPECT_NEAR(out1.predicted_distance_m, 10.0, 1e-3);
+}
+
+TEST(TrackingControlLawTest, FeedforwardStillRespectsProductionSlewLimits) {
     TrackingConfig cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;
     cfg.feedforward.enabled = true;
     cfg.input_filter.enabled = true;
-    cfg.input_filter.velocity_alpha = 1.0;  // 隔离速度滤波，验证输出端 slew
     cfg.heading.yaw_rate_limit_dps = 60.0;
     cfg.heading.yaw_slew_limit_dps2 = 180.0;
     cfg.vertical.vz_limit_mps = 2.0;
@@ -1682,7 +1775,8 @@ TEST(TrackingControlLawTest, SingleLayerFeedforwardStillRespectsProductionSlewLi
 
     const auto out = law.Update(snap, 1000);
     const double dt_s = 1.0 / 30.0;
-    // 前馈本身先被硬限幅钳住，再由首拍 slew 从 0 限速拉起。
+    // 目标速度直接来自 TargetEstimator（无控制端 EMA）：前馈本身先被硬限幅
+    // 钳住，再由首拍 slew 从 0 限速拉起，证明安全 slew/硬限幅仍然生效。
     EXPECT_NEAR(out.heading_feedforward_dps, 60.0, 1e-6);
     EXPECT_NEAR(out.vertical_feedforward_mps, 2.0, 1e-6);
     EXPECT_NEAR(out.range_feedforward_mps, 10.0, 1e-6);

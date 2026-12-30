@@ -2230,6 +2230,22 @@ AppConfig LoadAppConfig(const std::string& path,
         ocsort.value("use_byte", config.visual_monitor.ocsort.use_byte);
     config.visual_monitor.ocsort.low_det_thresh = ocsort.value(
         "low_det_thresh", config.visual_monitor.ocsort.low_det_thresh);
+    // 2026-12-30：KF 更新前野值门控（可省略，默认值见 OcSortConfig/ocsort.h）。
+    config.visual_monitor.ocsort.gate_max_center_mahalanobis_sq = ocsort.value(
+        "gate_max_center_mahalanobis_sq",
+        config.visual_monitor.ocsort.gate_max_center_mahalanobis_sq);
+    config.visual_monitor.ocsort.gate_center_noise_ratio = ocsort.value(
+        "gate_center_noise_ratio",
+        config.visual_monitor.ocsort.gate_center_noise_ratio);
+    config.visual_monitor.ocsort.gate_min_center_noise_px = ocsort.value(
+        "gate_min_center_noise_px",
+        config.visual_monitor.ocsort.gate_min_center_noise_px);
+    config.visual_monitor.ocsort.gate_min_scale_ratio = ocsort.value(
+        "gate_min_scale_ratio",
+        config.visual_monitor.ocsort.gate_min_scale_ratio);
+    config.visual_monitor.ocsort.gate_max_scale_ratio = ocsort.value(
+        "gate_max_scale_ratio",
+        config.visual_monitor.ocsort.gate_max_scale_ratio);
 
     const json lock = visual_monitor.value("lock", json::object());
     if (!lock.is_object()) {
@@ -2443,7 +2459,8 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalNonNegativeDouble(
                 feedforward, "range_gain",
                 config.visual_tracking.feedforward.range_gain);
-        // 2026-12-29：30Hz 外环输入滤波与输入变化率限幅（距离/LOS/目标速度）。
+        // 2026-12-30：控制端移除重复 EMA，仅保留输入变化率限幅（安全/合理性
+        // 限幅：方位/俯仰/距离）；目标速度直接使用 TargetEstimator 输出。
         const json input_filter =
             visual_tracking.value("input_filter", json::object());
         if (input_filter.contains("enabled")) {
@@ -2454,18 +2471,6 @@ AppConfig LoadAppConfig(const std::string& path,
             config.visual_tracking.input_filter.enabled =
                 input_filter.at("enabled").get<bool>();
         }
-        config.visual_tracking.input_filter.bearing_alpha =
-            input_filter.value("bearing_alpha",
-                               config.visual_tracking.input_filter.bearing_alpha);
-        config.visual_tracking.input_filter.elevation_alpha =
-            input_filter.value("elevation_alpha",
-                               config.visual_tracking.input_filter.elevation_alpha);
-        config.visual_tracking.input_filter.distance_alpha =
-            input_filter.value("distance_alpha",
-                               config.visual_tracking.input_filter.distance_alpha);
-        config.visual_tracking.input_filter.velocity_alpha =
-            input_filter.value("velocity_alpha",
-                               config.visual_tracking.input_filter.velocity_alpha);
         config.visual_tracking.input_filter.bearing_max_rate_dps =
             ReadOptionalNonNegativeDouble(
                 input_filter, "bearing_max_rate_dps",
@@ -2478,9 +2483,6 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalNonNegativeDouble(
                 input_filter, "distance_max_rate_mps",
                 config.visual_tracking.input_filter.distance_max_rate_mps);
-        config.visual_tracking.input_filter.lag_compensation =
-            input_filter.value("lag_compensation",
-                               config.visual_tracking.input_filter.lag_compensation);
         const json camera = visual_tracking.value("camera", json::object());
         config.visual_tracking.camera.image_width = ReadOptionalPositiveInt(
             camera, "image_width", config.visual_tracking.camera.image_width);

@@ -73,27 +73,21 @@ private:
     SlewRateLimiter vx_limiter_;         // 前向加速度限幅（米/秒^2）
     SlewRateLimiter vz_limiter_;         // 垂直加速度限幅（米/秒^2）
 
-    // ---- 输入滤波与输入变化率限幅（2026-12-29，30Hz 外环） ----
-    // 画面 LOS 输入（相机系角度，单位度）：一阶低通 + 变化率限幅；
+    // ---- 输入变化率限幅（安全/合理性限幅，2026-12-30 移除控制端 EMA） ----
+    // 画面 LOS 输入（相机系角度，单位度）：首帧直通 + 变化率限幅（无低通）；
     // 仅非预测实测帧更新，Coast 直接使用追踪器预测框并在恢复时重新初始化。
-    bool los_filter_initialized_ = false;
-    double filtered_beta_cam_deg_ = 0.0;
-    double filtered_alpha_cam_deg_ = 0.0;
+    bool los_limiter_initialized_ = false;
+    double limited_beta_cam_deg_ = 0.0;
+    double limited_alpha_cam_deg_ = 0.0;
     SlewRateLimiter bearing_input_limiter_;
     SlewRateLimiter elevation_input_limiter_;
-    // 目标前向距离输入：一阶低通 + 变化率限幅；距离无效/Coast/判丢/降级复位。
-    bool distance_filter_initialized_ = false;
-    double filtered_distance_m_ = 0.0;
+    // 目标前向距离输入：首帧直通 + 变化率限幅（无低通）；距离无效/Coast/
+    // 判丢/降级复位。
+    bool distance_limiter_initialized_ = false;
+    double limited_distance_m_ = 0.0;
     SlewRateLimiter distance_input_limiter_;
-    // 目标 NED 速度（预测与前馈共用）：水平/垂直各自一阶低通，缺轴或
-    // Coast/判丢/降级时复位，恢复时从原始值重新初始化。
-    bool target_velocity_h_filter_initialized_ = false;
-    bool target_velocity_d_filter_initialized_ = false;
-    double filtered_target_vn_mps_ = 0.0;
-    double filtered_target_ve_mps_ = 0.0;
-    double filtered_target_vd_mps_ = 0.0;
-    /// 清空输入滤波器状态（判丢/降级/Reset 时调用）。
-    void ResetInputFilters();
+    /// 清空输入变化率限幅状态（判丢/降级/Reset 时调用）。
+    void ResetInputLimiters();
 
     // ---- 节拍与状态（仅打日志用，不参与数学） ----
     std::int64_t last_now_ms_ = 0;                       // 上次计算时刻

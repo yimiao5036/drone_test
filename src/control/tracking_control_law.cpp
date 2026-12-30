@@ -151,7 +151,7 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         yaw_rate_limiter_.Reset();
         vx_limiter_.Reset();
         vz_limiter_.Reset();
-        ResetInputFilters();
+        ResetInputLimiters();
     };
 
     // 状态切换日志辅助：仅模式变化时打印（刹车进出、降级切换等）
@@ -224,14 +224,12 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         // 有效；清掉会让恢复实测瞬间丢失稳态角速率、重新引入偏差。
         // 距离积分清空是因为预测距离不可信（§6.4）。
         out.coast_active = true;
-        // 输入滤波：Coast 使用追踪器预测框，不把预测值灌入实测滤波器；
-        // 恢复实测首帧重新初始化，避免旧滤波状态在长 Coast 后残留。
-        los_filter_initialized_ = false;
-        distance_filter_initialized_ = false;
-        filtered_distance_m_ = 0.0;
+        // 输入限幅：Coast 使用追踪器预测框，不把预测值灌入实测输入限幅器；
+        // 恢复实测首帧重新初始化基线，避免旧限幅状态在长 Coast 后残留。
+        los_limiter_initialized_ = false;
+        distance_limiter_initialized_ = false;
+        limited_distance_m_ = 0.0;
         distance_input_limiter_.Reset(0.0);
-        target_velocity_h_filter_initialized_ = false;
-        target_velocity_d_filter_initialized_ = false;
     }
 
     // ---- ④ 像素坐标 → 视线角（§4.1 水平 / §5.1 垂直） ----
@@ -252,40 +250,37 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                            cfg_.control.prediction_lead_frames,
             0.0, static_cast<double>(cfg_.camera.image_height));
     }
-    // 2026-12-29 控制端 LOS 输入滤波（30Hz 外环）：
-    //   像素中心 → 相机系角度（度）→ 一阶低通 → 输入变化率限幅，
-    // 再进入姿态旋转、延迟预测与 PID。只在非预测实测帧更新；Coast 直接
-    // 使用追踪器预测框（已在 ③ 复位滤波状态），恢复实测首帧重新初始化。
+    // 2026-12-30 控制端 LOS 输入变化率限幅（安全/合理性限幅，无 EMA）：
+    //   像素中心 → 相机系角度（度）→ 首帧直通/后续帧变化率限幅，
+    // 再进入姿态旋转、延迟预测与 PID。像素位置平滑由上游 OC-SORT 卡尔曼负责，
+    // 控制端不重复低通。只在非预测实测帧更新；Coast 直接使用追踪器预测框
+    // （已在 ③ 复位限幅基线），恢复实测首帧重新初始化。
     double beta_rad = pixel_to_beta_.Convert(track_cx);
     double alpha_cam_rad = pixel_to_alpha_.Convert(track_cy);
     const double raw_beta_cam_deg = beta_rad * kRadToDeg;
     const double raw_alpha_cam_deg = alpha_cam_rad * kRadToDeg;
     if (cfg_.input_filter.enabled && !snapshot.track.is_predicted) {
         const auto& if_cfg = cfg_.input_filter;
-        if (!los_filter_initialized_) {
-            filtered_beta_cam_deg_ = raw_beta_cam_deg;
-            filtered_alpha_cam_deg_ = raw_alpha_cam_deg;
-            bearing_input_limiter_.Reset(filtered_beta_cam_deg_);
-            elevation_input_limiter_.Reset(filtered_alpha_cam_deg_);
-            los_filter_initialized_ = true;
+        if (!los_limiter_initialized_) {
+            // 首帧直通并以其为变化率限幅基线
+            limited_beta_cam_deg_ = raw_beta_cam_deg;
+            limited_alpha_cam_deg_ = raw_alpha_cam_deg;
+            bearing_input_limiter_.Reset(limited_beta_cam_deg_);
+            elevation_input_limiter_.Reset(limited_alpha_cam_deg_);
+            los_limiter_initialized_ = true;
         } else {
-            filtered_beta_cam_deg_ =
-                if_cfg.bearing_alpha * raw_beta_cam_deg +
-                (1.0 - if_cfg.bearing_alpha) * filtered_beta_cam_deg_;
-            filtered_alpha_cam_deg_ =
-                if_cfg.elevation_alpha * raw_alpha_cam_deg +
-                (1.0 - if_cfg.elevation_alpha) * filtered_alpha_cam_deg_;
-            if (if_cfg.bearing_max_rate_dps > 0.0) {
-                filtered_beta_cam_deg_ = bearing_input_limiter_.Limit(
-                    filtered_beta_cam_deg_, dt_s);
-            }
-            if (if_cfg.elevation_max_rate_dps > 0.0) {
-                filtered_alpha_cam_deg_ = elevation_input_limiter_.Limit(
-                    filtered_alpha_cam_deg_, dt_s);
-            }
+            // 仅变化率限幅（0=不限，直接采用原始观测），不做任何 EMA 低通
+            limited_beta_cam_deg_ =
+                if_cfg.bearing_max_rate_dps > 0.0
+                    ? bearing_input_limiter_.Limit(raw_beta_cam_deg, dt_s)
+                    : raw_beta_cam_deg;
+            limited_alpha_cam_deg_ =
+                if_cfg.elevation_max_rate_dps > 0.0
+                    ? elevation_input_limiter_.Limit(raw_alpha_cam_deg, dt_s)
+                    : raw_alpha_cam_deg;
         }
-        beta_rad = filtered_beta_cam_deg_ * kDegToRad;
-        alpha_cam_rad = filtered_alpha_cam_deg_ * kDegToRad;
+        beta_rad = limited_beta_cam_deg_ * kDegToRad;
+        alpha_cam_rad = limited_alpha_cam_deg_ * kDegToRad;
     }
     out.raw_alpha_cam_deg = raw_alpha_cam_deg;
     out.filtered_alpha_cam_deg = alpha_cam_rad * kRadToDeg;
@@ -320,42 +315,37 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         snapshot.distance_valid && snapshot.target_distance_m > 0.0 &&
         StalenessChecker::IsStale(snapshot.distance_time_ms, now_ms,
                                   cfg_.control.distance_stale_ms) == false;
-    // 2026-12-29 距离输入滤波：双目已做滑窗中值+EMA，这里再做一层控制端
-    // 一阶低通 + 输入变化率限幅，重点抑制未过滤的远/近野值与跨帧抖动；
-    // 无效/Coast/判丢/降级时复位，恢复首帧直接取实测值（不产生爬升延迟）。
-    double filtered_distance_m =
+    // 2026-12-30 距离输入变化率限幅（安全/合理性限幅，无 EMA）：双目已由
+    // StereoRanger 做滑窗中值+EMA，控制端不再重复低通；首帧直通、后续帧仅做
+    // 变化率限幅防单帧远/近野值直接砸进 PID；无效/Coast/判丢/降级时复位，
+    // 恢复首帧直接取实测值（不产生爬升延迟）。
+    double limited_distance_m =
         distance_available ? snapshot.target_distance_m : 0.0;
     out.raw_distance_m =
         distance_available ? snapshot.target_distance_m : 0.0;
     if (!distance_available) {
-        distance_filter_initialized_ = false;
-        filtered_distance_m_ = 0.0;
+        distance_limiter_initialized_ = false;
+        limited_distance_m_ = 0.0;
         distance_input_limiter_.Reset(0.0);
     } else if (cfg_.input_filter.enabled) {
         const auto& if_cfg = cfg_.input_filter;
-        if (!distance_filter_initialized_) {
-            filtered_distance_m_ = snapshot.target_distance_m;
-            distance_input_limiter_.Reset(filtered_distance_m_);
-            distance_filter_initialized_ = true;
+        if (!distance_limiter_initialized_) {
+            limited_distance_m_ = snapshot.target_distance_m;
+            distance_input_limiter_.Reset(limited_distance_m_);
+            distance_limiter_initialized_ = true;
+        } else if (if_cfg.distance_max_rate_mps > 0.0) {
+            limited_distance_m_ = distance_input_limiter_.Limit(
+                snapshot.target_distance_m, dt_s);
         } else {
-            filtered_distance_m_ =
-                if_cfg.distance_alpha * snapshot.target_distance_m +
-                (1.0 - if_cfg.distance_alpha) * filtered_distance_m_;
-            if (if_cfg.distance_max_rate_mps > 0.0) {
-                filtered_distance_m_ = distance_input_limiter_.Limit(
-                    filtered_distance_m_, dt_s);
-            }
+            limited_distance_m_ = snapshot.target_distance_m;
         }
-        filtered_distance_m = filtered_distance_m_;
+        limited_distance_m = limited_distance_m_;
     }
-    out.filtered_distance_m = filtered_distance_m;
+    out.filtered_distance_m = limited_distance_m;
 
-    // 目标 NED 速度（预测与前馈共用）只做这一层一阶低通：TargetEstimator 的目标
-    // 速度按固定周期发布并零阶保持，30Hz 外环会直接看到其台阶/噪声。
-    // 缺轴或 Coast/判丢/降级时复位，恢复后从原始速度重新初始化。
-    // 前馈输出不再做第二层低通（2026-12-30）：速度已被本层平滑，再滤波会额外
-    // 引入一级相位滞后（离散斜坡稳态约 11.1ms，连续等效时间常数约 24ms）；
-    // 输出变化率由下游 slew/硬限幅约束。
+    // 目标 NED 速度（预测与前馈共用）直接使用 TargetEstimator 输出：目标速度
+    // 已由上游卡尔曼估计，控制端不再做 EMA 低通（避免叠加相位滞后）；使用前
+    // 仍校验逐轴 validity/finite。三路前馈输出的变化率由下游 slew/硬限幅约束。
     const bool target_velocity_h_valid =
         snapshot.target_velocity_valid_n &&
         snapshot.target_velocity_valid_e &&
@@ -364,45 +354,11 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     const bool target_velocity_d_valid =
         snapshot.target_velocity_valid_d &&
         std::isfinite(snapshot.target_velocity_d_mps);
-    double target_vn_mps = snapshot.target_velocity_n_mps;
-    double target_ve_mps = snapshot.target_velocity_e_mps;
-    double target_vd_mps = snapshot.target_velocity_d_mps;
-    if (cfg_.input_filter.enabled && !snapshot.track.is_predicted) {
-        const double alpha = cfg_.input_filter.velocity_alpha;
-        if (target_velocity_h_valid) {
-            if (!target_velocity_h_filter_initialized_) {
-                filtered_target_vn_mps_ = target_vn_mps;
-                filtered_target_ve_mps_ = target_ve_mps;
-                target_velocity_h_filter_initialized_ = true;
-            } else {
-                filtered_target_vn_mps_ =
-                    alpha * target_vn_mps +
-                    (1.0 - alpha) * filtered_target_vn_mps_;
-                filtered_target_ve_mps_ =
-                    alpha * target_ve_mps +
-                    (1.0 - alpha) * filtered_target_ve_mps_;
-            }
-            target_vn_mps = filtered_target_vn_mps_;
-            target_ve_mps = filtered_target_ve_mps_;
-        } else {
-            target_velocity_h_filter_initialized_ = false;
-        }
-        if (target_velocity_d_valid) {
-            if (!target_velocity_d_filter_initialized_) {
-                filtered_target_vd_mps_ = target_vd_mps;
-                target_velocity_d_filter_initialized_ = true;
-            } else {
-                filtered_target_vd_mps_ =
-                    alpha * target_vd_mps +
-                    (1.0 - alpha) * filtered_target_vd_mps_;
-            }
-            target_vd_mps = filtered_target_vd_mps_;
-        } else {
-            target_velocity_d_filter_initialized_ = false;
-        }
-    }
+    const double target_vn_mps = snapshot.target_velocity_n_mps;
+    const double target_ve_mps = snapshot.target_velocity_e_mps;
+    const double target_vd_mps = snapshot.target_velocity_d_mps;
 
-    double predicted_distance_m = filtered_distance_m;
+    double predicted_distance_m = limited_distance_m;
     out.predicted_distance_m = predicted_distance_m;
 
     // ---- ④b 时间戳延迟预测（2026-12-29） ----
@@ -462,35 +418,11 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
                              0.0, 1.0);
         const double prediction_gain =
             std::clamp(pred_cfg.gain, 0.0, 1.0);
-        // 位置观测低通滞后补偿（2026-12-29，2026-12-30 修正）：
-        // 一阶低通 y[n]=αx[n]+(1-α)y[n-1] 对匀速斜坡输入的稳态滞后为
-        //   lag = dt·(1-α)/α（离散精确值，不是连续等效时间常数）
-        // 位置观测（LOS/距离）经滤波后 r0 滞后 v·lag，用 v·lag 延长 lead 可抵消。
-        // 目标速度滤波不进入本项：匀速目标的速度 EMA 稳态输出恒等于真速度，
-        // 不含位置滞后；把它当位置时延只会造成恒定过预测。速度滤波对匀速无
-        // 误差，对加速目标仅产生二阶残差（前馈单独承担其相位），不在此补偿。
-        // LOS/距离是并联观测路径，取各自离散滞后最大值；前馈输出已取消第二层
-        // 低通。仅作用于本拍预测，不改变观测年龄上限、新鲜度判定和位移限幅。
-        double filter_lead_ms = 0.0;
-        if (cfg_.input_filter.enabled &&
-            cfg_.input_filter.lag_compensation > 0.0) {
-            const auto filter_lag_s = [dt_s](double alpha) {
-                if (!(alpha > 0.0) || alpha >= 1.0) {
-                    return 0.0;
-                }
-                return dt_s * (1.0 - alpha) / alpha;
-            };
-            const double lag_s = std::max(
-                {filter_lag_s(cfg_.input_filter.bearing_alpha),
-                 filter_lag_s(cfg_.input_filter.elevation_alpha),
-                 filter_lag_s(cfg_.input_filter.distance_alpha)});
-            filter_lead_ms = lag_s * 1000.0 *
-                std::clamp(cfg_.input_filter.lag_compensation, 0.0, 1.0);
-        }
-        // 衰减系数统一作用于观测年龄项与位置滤波补偿项：到最大观测年龄时
-        // 两者一起归零，避免门限前后滤波 lead 突然跳变。
+        // 控制端已移除重复 EMA（2026-12-30），input_filter 只做输入变化率限幅，
+        // 不再贡献滤波滞后；lead 只含观测年龄×gain，并随 fade 在衰减段线性
+        // 缩小、到最大观测年龄归零，不改变观测年龄上限和位移限幅。
         const double lead_ms =
-            (observation_age_ms * prediction_gain + filter_lead_ms) * fade;
+            (observation_age_ms * prediction_gain) * fade;
         const double age_s = observation_age_ms / 1000.0;
         const double lead_s = lead_ms / 1000.0;
 
@@ -534,7 +466,7 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
             if (body_x > 0.2) {
                 // 采集时刻相对本机的 NED 向量：r0 = d_capture · R(t_now)·b_capture。
                 // 目标距离为相机前向分量（Z），沿射线 b_body 的比例因此为 d/1。
-                const double distance_base = filtered_distance_m;
+                const double distance_base = limited_distance_m;
                 const double r0_n =
                     distance_base *
                     (cyw * cp * body_x +
@@ -672,9 +604,9 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
             }
         }
     }
-    // 前馈输出不再级联第二层低通（2026-12-30）：目标 NED 速度已经过 velocity_alpha
-    // 低通，门控关闭（Coast/失锁/测距无效）时上面已清零；输出的变化率由下游
-    // yaw_rate_limiter_/vz_limiter_/vx_limiter_ 与硬限幅约束，避免双重滤波叠加相位滞后。
+    // 前馈输出不再级联低通（2026-12-30）：目标 NED 速度直接使用 TargetEstimator
+    // 输出，控制端不做 EMA；门控关闭（Coast/失锁/测距无效）时上面已清零；输出
+    // 的变化率由下游 yaw_rate_limiter_/vz_limiter_/vx_limiter_ 与硬限幅约束。
 
     // 视觉目标像素速度前馈（2026-12-04，默认 0.0 关闭）：
     // 警示（2026-12-07 审查）：此处为未补偿自机角速率的图像表观光流，在接入 IMU
@@ -856,20 +788,15 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     return FinishAndLog(out.coast_active ? "Coast 预测跟踪" : "正常跟踪");
 }
 
-void TrackingControlLaw::ResetInputFilters() {
-    los_filter_initialized_ = false;
-    filtered_beta_cam_deg_ = 0.0;
-    filtered_alpha_cam_deg_ = 0.0;
+void TrackingControlLaw::ResetInputLimiters() {
+    los_limiter_initialized_ = false;
+    limited_beta_cam_deg_ = 0.0;
+    limited_alpha_cam_deg_ = 0.0;
     bearing_input_limiter_.Reset(0.0);
     elevation_input_limiter_.Reset(0.0);
-    distance_filter_initialized_ = false;
-    filtered_distance_m_ = 0.0;
+    distance_limiter_initialized_ = false;
+    limited_distance_m_ = 0.0;
     distance_input_limiter_.Reset(0.0);
-    target_velocity_h_filter_initialized_ = false;
-    target_velocity_d_filter_initialized_ = false;
-    filtered_target_vn_mps_ = 0.0;
-    filtered_target_ve_mps_ = 0.0;
-    filtered_target_vd_mps_ = 0.0;
 }
 
 void TrackingControlLaw::Reset() {
@@ -881,7 +808,7 @@ void TrackingControlLaw::Reset() {
     yaw_rate_limiter_.Reset();
     vx_limiter_.Reset();
     vz_limiter_.Reset();
-    ResetInputFilters();
+    ResetInputLimiters();
     no_distance_active_ = false;
     last_now_ms_ = 0;
     last_mode_ = ControlMode::kDegradedHold;

@@ -165,13 +165,14 @@ struct VisualTargetStatus {
 
 /// 双目测距目标距离（StereoRanger → 视觉跟踪影子距离通道）。
 /// 对应设计 docs/superpowers/specs/2026-09-23-双目测距v1.0-design.md。
-/// v1.0 单目标约定：track_id 恒 0；valid=false 时距离字段为 NaN 不可用，
+/// 主目标模式下 track_id 由 VisualTargetStatus 透传（OC-SORT 轨道号）；Top-K 兼容
+/// 模式保留检测框自身 track_id（默认 0）。valid=false 时距离字段为 NaN 不可用，
 /// 方位字段（左目框、中心）照常有效。
 struct StereoTargetDistance {
     MessageHeader header;
     uint64_t frame_sequence = 0;    ///< 左目帧序号
     uint32_t class_id = 0;          ///< 类别：0=无人机
-    uint32_t track_id = 0;          ///< v1.0 恒 0（多目标关联留 v1.1）
+    uint32_t track_id = 0;          ///< 主目标模式为 OC-SORT track_id，Top-K 为检测框值
     float forward_distance_m = std::numeric_limits<float>::quiet_NaN();  ///< 前向距离Z（米，滤波后）
     float slant_range_m = std::numeric_limits<float>::quiet_NaN();       ///< 斜距R（米）
     float disparity_px = std::numeric_limits<float>::quiet_NaN();  ///< 归一化视差折算左目像素视差
@@ -196,7 +197,7 @@ struct StereoTargetDistance {
     /// 逐帧测距诊断（2026-12-28）：valid=false 时也填充，仅供诊断/CSV 使用，
     /// 不得作为控制或交接依据。stereo_reject_reason 取值同 StereoRejectReason：
     /// 0=kNone 1=kBoxInvalid 2=kBoxTooSmall 3=kInsufficientPoints
-    /// 4=kInvalidDisparity 5=kSizeDistanceInconsistent。
+    /// 4=kInvalidDisparity 5=kSizeDistanceInconsistent 6=kTemporalUnconfirmed。
     uint8_t stereo_reject_reason = 0;
     uint16_t roi_width_px = 0;      ///< 校正域 ROI 宽（px）
     uint16_t roi_height_px = 0;     ///< 校正域 ROI 高（px）

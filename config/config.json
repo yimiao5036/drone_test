@@ -79,14 +79,14 @@
         ]
     },
     "visual_monitor": {
-        "_comment": "OC-SORT 追踪门限：det_thresh=0.35 为高置信度建轨/主关联门限，low_det_thresh=0.10 为 BYTE 低分续命下限（[0.10, 0.35) 仅续命已有轨迹、不新建轨迹）；yolo.conf_threshold=0.10 是唯一检测输出下限；adapter 只做类别/几何/排序，不再重复筛置信度；yolo.conf_threshold 不得高于 low_det_thresh；其余 OC-SORT/Lock 超参走 C++ 默认值。",
+        "_comment": "OC-SORT 追踪门限：det_thresh=0.35 为高置信度建轨/主关联门限，low_det_thresh=0.10 为 BYTE 低分续命下限（[0.10, 0.35) 仅续命已有轨迹、不新建轨迹）；yolo.conf_threshold=0.10 是唯一检测输出下限；adapter 只做类别/几何/排序，不再重复筛置信度；yolo.conf_threshold 不得高于 low_det_thresh；其余 OC-SORT/Lock 超参走 C++ 默认值。2026-12-30 起支持可选 KF 更新前野值门控字段：gate_max_center_mahalanobis_sq（默认 18.4207）、gate_center_noise_ratio（0.05）、gate_min_center_noise_px（3.0）、gate_min_scale_ratio（0.5）、gate_max_scale_ratio（2.0）；省略回退 OcSortConfig 默认，不通过门控的观测不进入 KF、轨迹保持 Coast。",
         "ocsort": {
             "det_thresh": 0.35,
             "low_det_thresh": 0.10
         }
     },
     "stereo_ranger": {
-        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。生产主程序已接线 VisualTargetStatus：双目只对当前 LOCKED 非预测主目标的同帧原始框测距，非锁定/预测/背景候选不再参与；max_boxes_per_frame=2 仅在未接线主目标状态（探针/旧单测兼容）时作为按置信度 Top-K 上限。low_texture_fallback_enabled=true 时严格路径无法产出有效测距（点数不足或近端簇失败）均会按更宽松唯一性/LR 门限重试一次，回退结果须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；近距离大框整框回退使用中心距离加权中位数；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
+        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。生产主程序已接线 VisualTargetStatus：双目只对当前 LOCKED 非预测主目标的同帧原始框测距，非锁定/预测/背景候选不再参与；主目标 track_id 透传到 StereoTargetDistance，时序中值/EMA 按 (class_id, track_id) 隔离、换轨清窗，新轨需连续 3 帧确认（前两帧 reject_reason=6），同轨跳变超过 max(0.08m,30%) 先挂起、连续 3 帧同向确认后才接受；这些阈值当前为 StereoRangerCore 命名常量。max_boxes_per_frame=2 仅在未接线主目标状态（探针/旧单测兼容）时作为按置信度 Top-K 上限。low_texture_fallback_enabled=true 时严格路径无法产出有效测距（点数不足或近端簇失败）均会按更宽松唯一性/LR 门限重试一次，回退结果须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；近距离大框整框回退使用中心距离加权中位数；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
         "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
         "max_roi_width": 240,
         "max_roi_height": 240,
@@ -173,7 +173,7 @@
         "default_alt_max_m": 30.0
     },
     "visual_tracking": {
-        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：prediction（时间戳延迟预测，gain=0.8 欠补偿）与 feedforward（TargetEstimator NED 目标速度三路前馈）按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），同时启用 input_filter：画面方位/俯仰/距离输入一阶低通+输入变化率限幅、目标 NED 速度单层低通（预测和前馈共用；前馈输出不再二次滤波），并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；预测的滤波滞后补偿只补位置观测（离散 dt·(1-α)/α，不含速度滤波）；目标估计器发布周期同步改 33ms。",
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：prediction（时间戳延迟预测，gain=0.8 欠补偿）与 feedforward（TargetEstimator NED 目标速度三路前馈）按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；目标估计器发布周期同步改 33ms。2026-12-30：控制端不重复滤波——像素位置平滑由 OC-SORT 卡尔曼负责、目标 NED 速度估计由 TargetEstimator 卡尔曼负责、测距平滑由 StereoRanger 中值+EMA 负责；input_filter 仅保留安全/合理性输入变化率限幅（方位 90°/s、俯仰 60°/s、距离 12m/s，首帧直通、不做低通）；时间戳预测 lead 仅按观测年龄×gain×fade 计算，不再含控制端滤波滞后补偿。",
         "control": {
             "frequency_hz": 30.0
         },
@@ -193,14 +193,9 @@
         },
         "input_filter": {
             "enabled": true,
-            "bearing_alpha": 0.7,
-            "elevation_alpha": 0.7,
-            "distance_alpha": 0.7,
-            "velocity_alpha": 0.75,
             "bearing_max_rate_dps": 90.0,
             "elevation_max_rate_dps": 60.0,
-            "distance_max_rate_mps": 12.0,
-            "lag_compensation": 1.0
+            "distance_max_rate_mps": 12.0
         },
         "heading": {
             "gain": 0.9,

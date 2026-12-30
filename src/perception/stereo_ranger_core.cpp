@@ -57,6 +57,46 @@ double MedianSorted(const std::vector<double>& sorted_v) {
     return PercentileSorted(sorted_v, 50.0);
 }
 
+// ---- 时序野值门控（2026-12-30）----
+// 生产双目约 30Hz：换轨后/中值窗未满的前两帧没有中值保护，单帧或连续两帧误匹配
+// （如 6m/0.5m 尖峰）若直接透传，会经绑定链进入控制。门控策略：
+//   1) 同轨新测量相对当前中值窗参考值跳变超过 max(0.08m, 30%) 时，不立即写入
+//      中值窗/EMA，先挂入待确认队列；确认期内输出保持上一稳定估计（或新轨尚未
+//      确认时按 kTemporalUnconfirmed 发布无效占位），单/双帧尖峰无法穿透。
+//   2) 待确认样本需连续 3 帧（30Hz 约 100ms）相互邻接一致或同向演进才确认；
+//      单/双帧尖峰（≤67ms）不满足，持续真实机动（含连续快速位移）在第 3 帧被
+//      接受并重置/更新中值窗。阈值 30% 远高于 30Hz 下 10m/s 接近在 2m 处的
+//      约 17%/帧，又低于 2m→6m/0.5m 这类 75%~200% 的野值跳变。
+//   3) 换 track_id 时旧轨中值窗/EMA/时间与中心状态直接删除，新轨从零确认，
+//      不复用旧轨深度；主目标单框链路的带 track_id 新轨（含首次捕获与换轨）
+//      一律连续 3 帧同轨一致后才输出有效距离，避免前两帧单/双帧野值初始化轨迹。
+//      track_id==0 或多框 Top-K 的旧兼容模式保持“首帧立即有效”，不改旧语义。
+constexpr double kTemporalJumpRelLimit = 0.30;
+constexpr double kTemporalJumpAbsFloorM = 0.08;
+constexpr double kTemporalPendingAdjacentRelLimit = 0.40;
+constexpr double kTemporalPendingAdjacentAbsFloorM = 0.10;
+constexpr std::size_t kTemporalConfirmFrames = 3;
+
+double WindowMedian(const std::deque<double>& window) {
+    if (window.empty()) {
+        return kNaN;
+    }
+    std::vector<double> sorted(window.begin(), window.end());
+    std::sort(sorted.begin(), sorted.end());
+    return MedianSorted(sorted);
+}
+
+// 当前同轨已接受测量的参考深度：窗未满 3 帧取最近一帧已接受值，否则取中值。
+double WindowReference(const std::deque<double>& window) {
+    if (window.empty()) {
+        return kNaN;
+    }
+    if (window.size() < 3U) {
+        return window.back();
+    }
+    return WindowMedian(window);
+}
+
 inline int ClampInt(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -705,14 +745,24 @@ struct StereoRangerCore::Impl {
     std::vector<float> map_aux_x;
     std::vector<float> map_aux_y;
 
-    // 时序滤波状态：按近邻像素中心（或 40px 网格兜底）关联目标，
-    // 先做滑动窗口中值滤除单/双帧误匹配尖峰，再做 EMA 平滑；按时长/帧距过期清理。
+    // 时序滤波状态：track_id != 0 时严格按 (class_id, track_id) 关联并隔离，
+    // 换轨立即删除旧状态；track_id == 0（旧 Top-K/未跟踪兼容）才按近邻像素中心
+    // （或 40px 网格兜底）关联。先做跳变确认门控 + 滑动窗口中值滤除单/双帧误匹配
+    // 尖峰，再做 EMA 平滑；按时长/帧距过期清理。
     struct TemporalTrack {
         std::uint32_t class_id = 0;
+        std::uint32_t track_id = 0;
         double cx = 0.0;
         double cy = 0.0;
         double ema_value = 0.0;
+        /// 已接受并参与中值/EMA 的原始深度（仅通过门控的值）。
         std::deque<double> raw_window;
+        /// 待确认的跳变候选（confirmed=false 时为新轨确认队列）。
+        std::deque<double> pending_values;
+        /// 待确认序列的演进方向（+1 上升 / -1 下降 / 0 未定）。
+        int pending_direction = 0;
+        /// false = 新轨尚未完成连续确认，期间不发布有效距离。
+        bool confirmed = true;
         std::chrono::steady_clock::time_point updated_at{};
         std::uint64_t frame_index = 0;
         std::uint64_t last_claimed_frame = 0;
@@ -1762,9 +1812,10 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
         out.used_fallback = fallback_used;
         out.used_cluster_fallback = used_cluster_fallback;
 
-        // 时序滤波：近邻中心关联（避免跨 40px 网格断链）→ 滑窗中值抗野值尖峰 → EMA 平滑；
+        // 时序滤波：track_id 隔离（换轨清窗）→ 跳变确认野值门控 → 滑窗中值 → EMA；
         // 按时长/帧距过期清理，防跨架次或旧目标残影污染新目标。
         double z = z_raw;
+        bool outlier_held = false;
         if (cfg.smooth_alpha > 0.0 || cfg.median_window > 1) {
             const auto is_track_expired = [&](const Impl::TemporalTrack& entry) {
                 if (cfg.ema_max_age_ms > 0 &&
@@ -1790,12 +1841,115 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
             const double raw_cy = static_cast<double>(boxes[bi].bbox_y) +
                                   0.5 * static_cast<double>(boxes[bi].bbox_h);
             const std::uint32_t cls = boxes[bi].class_id;
+            const std::uint32_t tid = boxes[bi].track_id;
+            const bool single_box = boxes.size() == 1U;
+
+            // 单框帧（生产主目标模式恒为单框）：先删除不同 track_id 的旧轨迹状态。
+            // 这一步发生在查找之前，保证换轨后旧中值窗/EMA 不会残留或回用；
+            // 多框帧（旧 Top-K 兼容）只在同帧内各自认领，不互相清除。
+            bool switched_in = false;
+            if (single_box) {
+                for (auto it = impl_->temporal_tracks.begin();
+                     it != impl_->temporal_tracks.end();) {
+                    if (it->class_id == cls && it->track_id != tid) {
+                        switched_in = true;
+                        it = impl_->temporal_tracks.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+
+            auto append_to_window = [&](Impl::TemporalTrack& track, double value) {
+                track.raw_window.push_back(value);
+                while (static_cast<int>(track.raw_window.size()) >
+                       cfg.median_window) {
+                    track.raw_window.pop_front();
+                }
+            };
+            auto accept_value = [&](Impl::TemporalTrack& track,
+                                    double value) -> double {
+                append_to_window(track, value);
+                double z_med = value;
+                if (cfg.median_window >= 3 && track.raw_window.size() >= 3U) {
+                    z_med = WindowMedian(track.raw_window);
+                }
+                double z_out = z_med;
+                if (cfg.smooth_alpha > 0.0) {
+                    z_out = cfg.smooth_alpha * z_med +
+                            (1.0 - cfg.smooth_alpha) * track.ema_value;
+                }
+                track.ema_value = z_out;
+                return z_out;
+            };
+            // 待确认队列：相邻帧差 <= max(0.10m, 40%) 视为同一新水平；已确定方向后
+            // 同向连续演进（真实快速位移/持续机动）也允许累计，反向/跳回则重新计数。
+            // 单/双帧尖峰最多累计 1~2 帧，无法达到 kTemporalConfirmFrames=3。
+            auto append_pending = [&](std::deque<double>& pending, int& direction,
+                                      double value,
+                                      bool use_reference_direction,
+                                      double reference) {
+                if (pending.empty()) {
+                    pending.push_back(value);
+                    direction =
+                        use_reference_direction
+                            ? (value > reference ? 1
+                                                 : (value < reference ? -1 : 0))
+                            : 0;
+                    return;
+                }
+                const double prev = pending.back();
+                const double diff = value - prev;
+                const double adjacent_limit =
+                    std::max(kTemporalPendingAdjacentAbsFloorM,
+                             kTemporalPendingAdjacentRelLimit *
+                                 std::max(prev, 1e-6));
+                const bool adjacent = std::fabs(diff) <= adjacent_limit;
+                const int step_dir =
+                    diff > 0.0 ? 1 : (diff < 0.0 ? -1 : 0);
+                const bool same_direction =
+                    direction != 0 && step_dir == direction;
+                if (adjacent || same_direction) {
+                    pending.push_back(value);
+                    if (direction == 0 && step_dir != 0) {
+                        direction = step_dir;
+                    }
+                } else {
+                    pending.clear();
+                    pending.push_back(value);
+                    direction =
+                        use_reference_direction
+                            ? (value > reference ? 1
+                                                 : (value < reference ? -1 : 0))
+                            : 0;
+                }
+            };
+            auto fill_unconfirmed_diagnostics = [&]() {
+                out.disparity_px = d_med;
+                out.iqr_px = iqr;
+                out.cluster_points = cluster_points;
+                out.center_x_rect = u;
+                out.center_y_rect = v;
+                out.reject_reason = StereoRejectReason::kTemporalUnconfirmed;
+            };
 
             Impl::TemporalTrack* matched = nullptr;
             double best_dist = std::numeric_limits<double>::infinity();
             for (auto& track : impl_->temporal_tracks) {
                 if (track.class_id != cls ||
                     track.last_claimed_frame == impl_->processed_frames) {
+                    continue;
+                }
+                if (tid != 0U) {
+                    // 有 OC-SORT 编号：只认同一 track_id，绝不靠中心距离跨轨关联。
+                    if (track.track_id == tid) {
+                        matched = &track;
+                        break;
+                    }
+                    continue;
+                }
+                // track_id==0（旧 Top-K/未跟踪兼容）：只与同样未跟踪的槽按位置关联。
+                if (track.track_id != 0U) {
                     continue;
                 }
                 if (cfg.temporal_assoc_radius_px > 0.0) {
@@ -1830,43 +1984,115 @@ std::vector<StereoRangeResult> StereoRangerCore::Process(
                 }
                 Impl::TemporalTrack entry;
                 entry.class_id = cls;
+                entry.track_id = tid;
                 entry.cx = raw_cx;
                 entry.cy = raw_cy;
-                entry.ema_value = z_raw;
-                entry.raw_window.push_back(z_raw);
                 entry.updated_at = t_total0;
                 entry.frame_index = impl_->processed_frames;
                 entry.last_claimed_frame = impl_->processed_frames;
+                // 主目标单框链路的带 track_id 新轨（首次捕获或换轨）必须连续 3 帧
+                // 同轨一致才确认，不能用旧轨深度或单帧/双帧野值初始化；
+                // track_id==0 或多框 Top-K 的旧兼容模式保持首帧立即有效。
+                const bool require_confirmation =
+                    cfg.median_window > 1 &&
+                    (switched_in || (tid != 0U && single_box));
+                if (require_confirmation) {
+                    entry.confirmed = false;
+                    entry.ema_value = 0.0;
+                    entry.pending_values.push_back(z_raw);
+                    entry.pending_direction = 0;
+                    impl_->temporal_tracks.push_back(std::move(entry));
+                    fill_unconfirmed_diagnostics();
+                    continue;
+                }
+                entry.confirmed = true;
+                entry.ema_value = z_raw;
+                entry.raw_window.push_back(z_raw);
                 impl_->temporal_tracks.push_back(std::move(entry));
+                z = z_raw;
             } else {
                 matched->cx = raw_cx;
                 matched->cy = raw_cy;
                 matched->updated_at = t_total0;
                 matched->frame_index = impl_->processed_frames;
                 matched->last_claimed_frame = impl_->processed_frames;
-                matched->raw_window.push_back(z_raw);
-                while (static_cast<int>(matched->raw_window.size()) >
-                       cfg.median_window) {
-                    matched->raw_window.pop_front();
-                }
-
-                // 窗口满 3 帧起取中值，滤除单/双帧误匹配野值；前两帧直通以保持低启动延迟。
-                double z_med = z_raw;
-                if (cfg.median_window >= 3 && matched->raw_window.size() >= 3U) {
-                    std::vector<double> sorted_win(matched->raw_window.begin(),
-                                                   matched->raw_window.end());
-                    std::sort(sorted_win.begin(), sorted_win.end());
-                    z_med = MedianSorted(sorted_win);
-                }
-                if (cfg.smooth_alpha > 0.0) {
-                    z = cfg.smooth_alpha * z_med +
-                        (1.0 - cfg.smooth_alpha) * matched->ema_value;
-                } else {
+                if (!matched->confirmed) {
+                    // 新轨确认期：连续同轨样本相互一致/同向演进满 3 帧才初始化中值窗。
+                    append_pending(matched->pending_values,
+                                   matched->pending_direction, z_raw, false, 0.0);
+                    if (matched->pending_values.size() <
+                        kTemporalConfirmFrames) {
+                        fill_unconfirmed_diagnostics();
+                        continue;
+                    }
+                    matched->raw_window.clear();
+                    for (double value : matched->pending_values) {
+                        append_to_window(*matched, value);
+                    }
+                    matched->pending_values.clear();
+                    matched->pending_direction = 0;
+                    matched->confirmed = true;
+                    const double z_med = WindowMedian(matched->raw_window);
+                    matched->ema_value = z_med;
                     z = z_med;
+                } else {
+                    if (cfg.median_window <= 1) {
+                        // 仅 EMA 模式（中值窗关闭，旧单测/兼容配置）：不做跳变挂起，
+                        // 保持既有“逐帧 EMA”语义；野值门控只在开启中值窗时生效。
+                        matched->pending_values.clear();
+                        matched->pending_direction = 0;
+                        z = accept_value(*matched, z_raw);
+                    } else {
+                        // 已确认轨道：以当前中值窗参考值判断是否离谱跳变（不用
+                        // 滞后于原始测量的 EMA 输出作参考，避免真实机动收敛时被
+                        // 反复挂起）。
+                        const double reference =
+                            WindowReference(matched->raw_window);
+                        const double allowed_step =
+                            std::max(kTemporalJumpAbsFloorM,
+                                     kTemporalJumpRelLimit * reference);
+                        if (std::fabs(z_raw - reference) <= allowed_step) {
+                            matched->pending_values.clear();
+                            matched->pending_direction = 0;
+                            z = accept_value(*matched, z_raw);
+                        } else {
+                            append_pending(matched->pending_values,
+                                           matched->pending_direction, z_raw,
+                                           true, reference);
+                            if (matched->pending_values.size() >=
+                                kTemporalConfirmFrames) {
+                                // 连续 3 帧同向/一致的跳变 = 真实机动：把确认样本
+                                // 写入中值窗并由 EMA 平滑跟上（alpha=0 直接取新中值）。
+                                for (double value : matched->pending_values) {
+                                    append_to_window(*matched, value);
+                                }
+                                matched->pending_values.clear();
+                                matched->pending_direction = 0;
+                                double z_med = z_raw;
+                                if (cfg.median_window >= 3 &&
+                                    matched->raw_window.size() >= 3U) {
+                                    z_med = WindowMedian(matched->raw_window);
+                                }
+                                if (cfg.smooth_alpha > 0.0) {
+                                    z = cfg.smooth_alpha * z_med +
+                                        (1.0 - cfg.smooth_alpha) *
+                                            matched->ema_value;
+                                } else {
+                                    z = z_med;
+                                }
+                                matched->ema_value = z;
+                            } else {
+                                // 确认期内保持上一稳定估计，本次原始值仅进
+                                // raw_z_m/视差诊断。
+                                z = matched->ema_value;
+                                outlier_held = true;
+                            }
+                        }
+                    }
                 }
-                matched->ema_value = z;
             }
         }
+        out.temporal_outlier_held = outlier_held;
         const double scale = z_raw > 0.0 ? z / z_raw : 1.0;
         const double x = x_raw * scale;
         const double y = y_raw * scale;

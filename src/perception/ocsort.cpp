@@ -14,6 +14,8 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kHalfPi = 1.57079632679489661923;
 
 const OcSortBox kPlaceholderBox{-1.0, -1.0, -1.0, -1.0};
+/// 被更新前门控拒绝的 (det, track) 对：相似度置负值，使其无法通过关联阈值。
+constexpr double kGatedPairSimilarity = -1.0;
 
 std::vector<OcSortBox> DetectionBoxes(
     const std::vector<OcSortDetection>& detections) {
@@ -52,6 +54,29 @@ void OcSortConfig::Validate() const {
          !(low_det_thresh < det_thresh))) {
         throw std::invalid_argument(
             "ocsort.use_byte=true 时要求 0 <= low_det_thresh < det_thresh");
+    }
+    if (!std::isfinite(gate_max_center_mahalanobis_sq) ||
+        gate_max_center_mahalanobis_sq <= 0.0) {
+        throw std::invalid_argument(
+            "ocsort.gate_max_center_mahalanobis_sq 必须为正有限值");
+    }
+    if (!std::isfinite(gate_center_noise_ratio) ||
+        gate_center_noise_ratio < 0.0) {
+        throw std::invalid_argument(
+            "ocsort.gate_center_noise_ratio 必须为非负有限值");
+    }
+    if (!std::isfinite(gate_min_center_noise_px) ||
+        gate_min_center_noise_px < 0.0) {
+        throw std::invalid_argument(
+            "ocsort.gate_min_center_noise_px 必须为非负有限值");
+    }
+    if (!std::isfinite(gate_min_scale_ratio) ||
+        gate_min_scale_ratio <= 0.0 ||
+        !std::isfinite(gate_max_scale_ratio) ||
+        gate_max_scale_ratio < gate_min_scale_ratio) {
+        throw std::invalid_argument(
+            "ocsort.gate_min_scale_ratio/gate_max_scale_ratio 必须满足 "
+            "0 < min <= max 且有限");
     }
 }
 
@@ -127,6 +152,42 @@ std::optional<OcSortBox> OcSort::PreviousObservation(
         }
     }
     return track.observations.rbegin()->second;
+}
+
+bool OcSort::PassesUpdateGate(const Track& track,
+                              const OcSortBox& predicted_box,
+                              const OcSortBox& detection_box) const {
+    if (!predicted_box.valid() || !detection_box.valid()) {
+        return false;
+    }
+    const double predicted_w = predicted_box.width();
+    const double predicted_h = predicted_box.height();
+    // PredictAll 已令 time_since_update 自增：1 表示上一帧仍实测命中（活跃轨迹），
+    // 大于 1 表示已连续漏检 missed_frames 帧。Coasting 期间框尺寸本身冻结且可能
+    // 因遮挡恢复/快速接近出现真实尺度变化，故尺度门控只约束活跃轨迹。
+    const int missed_frames = std::max(0, track.time_since_update - 1);
+    if (missed_frames == 0) {
+        const double width_ratio = detection_box.width() / predicted_w;
+        const double height_ratio = detection_box.height() / predicted_h;
+        if (width_ratio < config_.gate_min_scale_ratio ||
+            width_ratio > config_.gate_max_scale_ratio ||
+            height_ratio < config_.gate_min_scale_ratio ||
+            height_ratio > config_.gate_max_scale_ratio) {
+            return false;
+        }
+    }
+    // 以预测框面积几何均值作为目标尺度，叠加最小中心观测噪声底后再计算马氏距离：
+    // 轨迹越成熟/协方差越小，门控越紧；新建轨迹或 Coasting 协方差增大时自然放宽，
+    // 真实快速机动/遮挡恢复仍可通过或转为新轨确认。
+    const double predicted_scale = std::sqrt(predicted_w * predicted_h);
+    const double center_noise =
+        std::max(config_.gate_center_noise_ratio * predicted_scale,
+                 config_.gate_min_center_noise_px);
+    const double extra_center_variance = center_noise * center_noise;
+    const double mahalanobis_sq = track.kf.CenterInnovationMahalanobisSquared(
+        detection_box, extra_center_variance);
+    return std::isfinite(mahalanobis_sq) &&
+           mahalanobis_sq <= config_.gate_max_center_mahalanobis_sq;
 }
 
 void OcSort::TrackUpdate(Track& track, const OcSortDetection& detection) {
@@ -209,7 +270,7 @@ OcSort::AssociationResult OcSort::Associate(
     }
 
     const std::vector<OcSortBox> det_boxes = DetectionBoxes(dets);
-    const std::vector<std::vector<double>> similarity =
+    std::vector<std::vector<double>> similarity =
         ComputeOcSortSimilarityMatrix(config_.asso_metric, det_boxes,
                                       track_boxes);
 
@@ -241,6 +302,22 @@ OcSort::AssociationResult OcSort::Associate(
                       [static_cast<std::size_t>(j)] =
                 diff_angle * config_.inertia *
                 dets[static_cast<std::size_t>(i)].conf;
+        }
+    }
+
+    // 更新前门控：预测框与检测框中心/尺度不一致的 (det, track) 对不参与关联，
+    // 防止单帧野值或误关联进入 KF 更新；该轨迹随后按未匹配进入 Coast。
+    for (int i = 0; i < num_dets; ++i) {
+        for (int j = 0; j < num_trks; ++j) {
+            if (!PassesUpdateGate(
+                    tracks_[static_cast<std::size_t>(j)],
+                    track_boxes[static_cast<std::size_t>(j)],
+                    dets[static_cast<std::size_t>(i)].box())) {
+                similarity[static_cast<std::size_t>(i)]
+                          [static_cast<std::size_t>(j)] = kGatedPairSimilarity;
+                angle_cost[static_cast<std::size_t>(i)]
+                          [static_cast<std::size_t>(j)] = 0.0;
+            }
         }
     }
 
@@ -470,10 +547,20 @@ std::vector<TrackOutput> OcSort::Update(
                 predicted_boxes[static_cast<std::size_t>(track_index)]);
         }
         if (!byte_track_indices.empty()) {
-            const std::vector<std::vector<double>> similarity =
+            std::vector<std::vector<double>> similarity =
                 ComputeOcSortSimilarityMatrix(config_.asso_metric,
                                               DetectionBoxes(low),
                                               unmatched_track_boxes);
+            for (std::size_t i = 0; i < similarity.size(); ++i) {
+                for (std::size_t j = 0; j < similarity[i].size(); ++j) {
+                    const int track_index = byte_track_indices[j];
+                    if (!PassesUpdateGate(
+                            tracks_[static_cast<std::size_t>(track_index)],
+                            unmatched_track_boxes[j], low[i].box())) {
+                        similarity[i][j] = kGatedPairSimilarity;
+                    }
+                }
+            }
             double max_similarity = 0.0;
             for (const auto& row : similarity) {
                 for (const double value : row) {
@@ -526,9 +613,21 @@ std::vector<TrackOutput> OcSort::Update(
             left_trk_boxes.push_back(
                 last_boxes[static_cast<std::size_t>(track_index)]);
         }
-        const std::vector<std::vector<double>> similarity =
+        std::vector<std::vector<double>> similarity =
             ComputeOcSortSimilarityMatrix(config_.asso_metric, left_det_boxes,
                                           left_trk_boxes);
+        for (std::size_t i = 0; i < similarity.size(); ++i) {
+            const int det_index = association.unmatched_dets[i];
+            for (std::size_t j = 0; j < similarity[i].size(); ++j) {
+                const int track_index = association.unmatched_trks[j];
+                if (!PassesUpdateGate(
+                        tracks_[static_cast<std::size_t>(track_index)],
+                        predicted_boxes[static_cast<std::size_t>(track_index)],
+                        high[static_cast<std::size_t>(det_index)].box())) {
+                    similarity[i][j] = kGatedPairSimilarity;
+                }
+            }
+        }
         double max_similarity = 0.0;
         for (const auto& row : similarity) {
             for (const double value : row) {

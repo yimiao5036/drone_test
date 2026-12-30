@@ -76,6 +76,18 @@ common::VisualTargetObservation MakeObservation(uint64_t sequence, bool detected
     return observation;
 }
 
+common::VisualTargetObservation MakeSizedObservation(
+    uint64_t sequence, bool detected, float center_x, float center_y,
+    float box_w, float box_h, float confidence = 0.9f) {
+    common::VisualTargetObservation observation =
+        MakeObservation(sequence, detected, center_x, center_y, confidence);
+    observation.bbox_x = center_x - 0.5f * box_w;
+    observation.bbox_y = center_y - 0.5f * box_h;
+    observation.bbox_w = box_w;
+    observation.bbox_h = box_h;
+    return observation;
+}
+
 /// 测试用配置：min_hits=3（连续 3 帧高分即锁定）、max_lost_frames=2（第 3 帧丢失进入 LOST）。
 VisualTargetMonitorConfig MakeConfig() {
     VisualTargetMonitorConfig config;
@@ -132,6 +144,10 @@ TEST(VisualTargetMonitorConfigTest, RejectsInvalidValues) {
     VisualTargetMonitorConfig zero_queue;
     zero_queue.input_queue_capacity = 0;
     EXPECT_THROW(VisualTargetMonitor monitor(zero_queue), std::invalid_argument);
+
+    VisualTargetMonitorConfig bad_gate;
+    bad_gate.ocsort.gate_max_center_mahalanobis_sq = 0.0;
+    EXPECT_THROW(VisualTargetMonitor monitor(bad_gate), std::invalid_argument);
 }
 
 TEST(VisualTargetMonitorLifecycleTest, StartWithoutInputFails) {
@@ -533,6 +549,109 @@ TEST_F(VisualTargetMonitorTest,
     EXPECT_FLOAT_EQ(status.raw_bbox_h, 40.f);
     EXPECT_NEAR(status.center_pixel_x, 110.f, 5.f);
     EXPECT_NEAR(status.center_pixel_y, 110.f, 5.f);
+}
+
+TEST_F(VisualTargetMonitorTest,
+       SingleFrameLargeMisassociationCoastsLockedTargetWithoutKfJump) {
+    ASSERT_TRUE(monitor_->Start());
+
+    // 160x160 框：+55/-35 跳变与原预测框 IoU≈0.345 > 0.2，旧逻辑会直接更新 KF。
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        Publish(MakeSizedObservation(seq, true, 640.f, 360.f, 160.f, 160.f,
+                                     0.9f));
+    }
+    ASSERT_TRUE(WaitFor([this] {
+        const auto status = monitor_->LastStatus();
+        return status.state == common::VisualTargetState::kLocked &&
+               status.frame_sequence == 3u;
+    }));
+    const auto before = monitor_->LastStatus();
+    const int32_t original_id = before.track_id;
+    ASSERT_EQ(original_id, 1);
+    const uint64_t transitions_after_lock = monitor_->StateTransitionCount();
+
+    // 第 4 帧单帧大误关联：锁定轨迹必须保持 Coast 预测（is_predicted=true,
+    // raw_match_valid=false），state_box 中心不得被拉到 (695,325)。
+    Publish(MakeSizedObservation(4, true, 695.f, 325.f, 160.f, 160.f, 0.9f));
+    ASSERT_TRUE(WaitFor([this] { return monitor_->ObservationCount() == 4; }));
+    ASSERT_TRUE(WaitFor([this] { return monitor_->LastStatus().is_predicted; }));
+    auto status = monitor_->LastStatus();
+    EXPECT_EQ(status.state, common::VisualTargetState::kLocked);
+    EXPECT_TRUE(status.is_predicted);
+    EXPECT_FALSE(status.raw_match_valid);
+    EXPECT_EQ(status.track_id, original_id);
+    EXPECT_EQ(status.frame_sequence, 3u);
+    EXPECT_NEAR(status.center_pixel_x, before.center_pixel_x, 1.f);
+    EXPECT_NEAR(status.center_pixel_y, before.center_pixel_y, 1.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_x, 0.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_y, 0.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_w, 0.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_h, 0.f);
+
+    // 第 5 帧真观测回到原位：同 ID 恢复实测 LOCKED，raw_match_valid 与原始框
+    // 重新对应当前帧真实检测框，供双目同框绑定。
+    Publish(MakeSizedObservation(5, true, 640.f, 360.f, 160.f, 160.f, 0.9f));
+    ASSERT_TRUE(WaitFor([this] {
+        const auto latest = monitor_->LastStatus();
+        return latest.frame_sequence == 5u && latest.raw_match_valid;
+    }));
+    status = monitor_->LastStatus();
+    EXPECT_EQ(status.state, common::VisualTargetState::kLocked);
+    EXPECT_FALSE(status.is_predicted);
+    EXPECT_TRUE(status.raw_match_valid);
+    EXPECT_EQ(status.track_id, original_id);
+    EXPECT_FLOAT_EQ(status.raw_bbox_x, 560.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_y, 280.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_w, 160.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_h, 160.f);
+    EXPECT_NEAR(status.center_pixel_x, 640.f, 1.f);
+    EXPECT_NEAR(status.center_pixel_y, 360.f, 1.f);
+    EXPECT_NEAR(status.velocity_pixel_x, 0.f, 1.f);
+    EXPECT_NEAR(status.velocity_pixel_y, 0.f, 1.f);
+    EXPECT_EQ(monitor_->StateTransitionCount(), transitions_after_lock);
+}
+
+TEST_F(VisualTargetMonitorTest,
+       SustainedFastManeuverFormsNewTrackAndRelocksAtNewPosition) {
+    ASSERT_TRUE(monitor_->Start());
+
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        Publish(MakeSizedObservation(seq, true, 640.f, 360.f, 160.f, 160.f,
+                                     0.9f));
+    }
+    ASSERT_TRUE(WaitFor([this] {
+        const auto status = monitor_->LastStatus();
+        return status.state == common::VisualTargetState::kLocked &&
+               status.frame_sequence == 3u;
+    }));
+    const int32_t original_id = monitor_->LastStatus().track_id;
+
+    // 第 4~7 帧目标持续出现在 +55/-35 新位置：单帧门控先让它形成新轨迹，
+    // 连续命中 min_hits=3 帧确认后，锁定状态机在宽限期超时后重新锁定新位置。
+    for (uint64_t seq = 4; seq <= 7; ++seq) {
+        Publish(MakeSizedObservation(seq, true, 695.f, 325.f, 160.f, 160.f,
+                                     0.9f));
+    }
+    ASSERT_TRUE(WaitFor(
+        [this] {
+            const auto status = monitor_->LastStatus();
+            return status.frame_sequence == 7u &&
+                   status.state == common::VisualTargetState::kLocked &&
+                   status.raw_match_valid;
+        },
+        3000));
+    const auto status = monitor_->LastStatus();
+    EXPECT_EQ(status.state, common::VisualTargetState::kLocked);
+    EXPECT_FALSE(status.is_predicted);
+    EXPECT_TRUE(status.raw_match_valid);
+    EXPECT_NE(status.track_id, original_id);
+    EXPECT_GE(status.track_id, 2);
+    EXPECT_FLOAT_EQ(status.raw_bbox_x, 615.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_y, 245.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_w, 160.f);
+    EXPECT_FLOAT_EQ(status.raw_bbox_h, 160.f);
+    EXPECT_NEAR(status.center_pixel_x, 695.f, 3.f);
+    EXPECT_NEAR(status.center_pixel_y, 325.f, 3.f);
 }
 
 TEST_F(VisualTargetMonitorTest,

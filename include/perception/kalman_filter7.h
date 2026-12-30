@@ -38,6 +38,17 @@ public:
     /// 本帧无观测：推进缺失步数，首次缺失时 Freeze 保存状态。
     void UpdateMissing();
 
+    /// 预测中心位置新息的 2 维马氏距离平方：
+    ///   y = [z_cx - x_cx, z_cy - x_cy]（z 由 measurement_box 计算），
+    ///   S = P[0:2,0:2] + R[0:2,0:2] + extra_center_variance * I，
+    ///   d² = y^T S^-1 y。
+    /// 约定调用前先 Predict() 得到先验状态与协方差；extra_center_variance 用于叠加
+    /// 与目标尺度相关的最小中心观测噪声底，避免稳态 R/Q 过小误拒正常检测抖动。
+    /// 本方法只读，不修改状态；框非法、输入非有限或协方差奇异时返回 +inf。
+    double CenterInnovationMahalanobisSquared(
+        const OcSortBox& measurement_box,
+        double extra_center_variance = 0.0) const;
+
     const KfState& State() const { return x_; }
     KfState& MutableState() { return x_; }
     bool Observed() const { return observed_; }

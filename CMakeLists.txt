@@ -506,6 +506,7 @@ if(BUILD_TESTING)
                 tracking_config_test
                 tracking_control_law_test
                 tracking_instability_sim_test
+                tracking_upstream_integration_test
                 approach_speed_law_test
                 return_speed_law_test
                 visual_control_law_test
@@ -531,6 +532,10 @@ if(BUILD_TESTING)
         # 跨模块契约用例需要真实 Px4Link（PTY 伪终端对端），额外链接通信模块。
         target_link_libraries(flight_controller_link_contract_test PRIVATE
             drone_communication)
+        # 上游集成仿真（真实 OC-SORT → TrackingControlLaw）额外链接感知模块；
+        # 仅该目标需要，避免给其余控制测试引入 perception 依赖。
+        target_link_libraries(tracking_upstream_integration_test PRIVATE
+            drone_perception)
 
         # 控制律与围栏几何安全不变量随机测试（PBT）
         add_executable(control_safety_pbt_test
@@ -1009,6 +1014,18 @@ if(BUILD_TESTING)
             target_compile_options(ocsort_test PRIVATE -Wall -Wextra -Wpedantic)
         endif()
         drone_discover_gtest(ocsort_test perception fast)
+
+        # 7 维卡尔曼位置新息门控单测（OC-SORT 更新前野值/误关联门控基础）
+        add_executable(kalman_filter7_test
+            tests/perception/kalman_filter7_test.cpp)
+        target_link_libraries(kalman_filter7_test PRIVATE
+            drone_common drone_perception GTest::gtest_main)
+        if(MSVC)
+            target_compile_options(kalman_filter7_test PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(kalman_filter7_test PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        drone_discover_gtest(kalman_filter7_test perception fast)
 
         # 单目标视觉稳定性判定：帧级观测驱动的锁定/丢失影子状态机
         add_executable(visual_target_monitor_test

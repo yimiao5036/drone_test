@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace drone::perception {
 namespace {
+
+/// 位置新息协方差行列式下限，低于该值视为不可逆（保守返回 +inf 拒收）。
+constexpr double kMinInnovationCovarianceDet = 1e-12;
 
 bool Invert4(const std::array<std::array<double, 4>, 4>& s,
              std::array<std::array<double, 4>, 4>& out) {
@@ -327,6 +331,38 @@ void KalmanFilter7::UpdateMissing() {
         Freeze();
     }
     observed_ = false;
+}
+
+double KalmanFilter7::CenterInnovationMahalanobisSquared(
+    const OcSortBox& measurement_box, double extra_center_variance) const {
+    if (!IsFinite(measurement_box) || !measurement_box.valid() ||
+        !std::isfinite(extra_center_variance) ||
+        extra_center_variance < 0.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const KfMeasurement z = BoxToZ(measurement_box);
+    const double innovation_x = z[0] - x_[0];
+    const double innovation_y = z[1] - x_[1];
+
+    // 位置新息协方差 S_pos = H P H^T + R 的前 2×2 子块，再叠加额外中心噪声方差。
+    const double s_xx = p_[0][0] + r_[0][0] + extra_center_variance;
+    const double s_xy = p_[0][1] + r_[0][1];
+    const double s_yy = p_[1][1] + r_[1][1] + extra_center_variance;
+    const double determinant = s_xx * s_yy - s_xy * s_xy;
+    if (!std::isfinite(determinant) ||
+        determinant <= kMinInnovationCovarianceDet) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const double mahalanobis_sq =
+        (s_yy * innovation_x * innovation_x -
+         2.0 * s_xy * innovation_x * innovation_y +
+         s_xx * innovation_y * innovation_y) /
+        determinant;
+    if (!std::isfinite(mahalanobis_sq)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    // 数值误差可能产生极小负值，按 0 处理；其余保持解析结果。
+    return std::max(0.0, mahalanobis_sq);
 }
 
 KfMeasurement BoxToZ(const OcSortBox& box) {

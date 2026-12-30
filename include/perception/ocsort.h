@@ -8,6 +8,9 @@
 //   - 主关联：相似度 + OCM 方向一致性，匈牙利分配；
 //   - BYTE 低分框二次关联（低分框仅续命已有轨迹，不新建轨迹）；
 //   - OCR：未匹配高分检测与未匹配轨迹最近观测框二次关联；
+//   - 更新前野值/误关联门控：预测框中心新息的马氏距离（含尺度相关噪声底）与
+//     活跃轨迹尺度一致性检查；不通过观测不进入 KF 更新，原轨迹按未匹配进入 Coast，
+//     高分未匹配检测可新建轨迹并在连续命中后确认（真实快速机动可切换为新轨）；
 //   - Track::observations 按 delta_t 窗口即时裁剪，长时飞行内存 O(1)；
 //   - TrackSnapshot 额外暴露卡尔曼中心像素速度 kf_velocity [vx, vy]（px/帧）
 //     及创建/匹配置信度 raw_confidence，供主工程 VisualTargetStatus 与图传稳框使用。
@@ -24,6 +27,22 @@
 #include "perception/ocsort_geometry.h"
 
 namespace drone::perception {
+
+/// OC-SORT 更新前野值/误关联门控默认参数（单一事实来源，后续可接入配置）。
+/// 位置门控：预测中心 2 维新息马氏距离平方上限，χ²(2, 0.9999) = 18.420680743952367。
+inline constexpr double kOcSortGateMaxCenterMahalanobisSq =
+    18.420680743952367;
+/// 中心观测噪声底比例：sigma_floor = ratio * sqrt(pred_w * pred_h)（默认 5%）。
+/// 官方 KF 的 R=1/px²、Q=1 使稳态位置方差仅约 0.65px²，若不叠加尺度相关噪声底，
+/// 5~10px 的正常检测抖动也会被当成野值；5% + 3px 下限下 40px 框允许约 14px
+/// 中心新息，同时 55px/-35px 跳变对不超过约 300px 的预测框仍会被拒收。
+inline constexpr double kOcSortGateCenterNoiseRatio = 0.05;
+/// 中心观测噪声底的最小像素标准差（默认 3px）：小目标框（如 40px）按 5% 仅 2px，
+/// 需保留对正常检测抖动/轻微机动的容忍（叠加后 40px 框约允许 14px 中心新息）。
+inline constexpr double kOcSortGateMinCenterNoisePx = 3.0;
+/// 活跃轨迹（上一帧仍实测命中）单帧尺度一致性门控：检测/预测宽、高比上下限。
+inline constexpr double kOcSortGateMinScaleRatio = 0.5;
+inline constexpr double kOcSortGateMaxScaleRatio = 2.0;
 
 struct OcSortConfig {
     /// 高分检测门限；>= det_thresh 进入主关联并可新建轨迹（默认 0.35）。
@@ -44,6 +63,18 @@ struct OcSortConfig {
     bool use_byte = true;
     /// BYTE 低分框下限（闭区间）；use_byte=true 时要求 0 <= low_det_thresh < det_thresh。
     double low_det_thresh = 0.10;
+    /// 测量更新前位置门控：预测中心马氏距离平方上限（2 自由度卡方分布；默认
+    /// χ²(2, 0.9999)=18.4207，必须为正有限值）。
+    double gate_max_center_mahalanobis_sq =
+        kOcSortGateMaxCenterMahalanobisSq;
+    /// 位置门控最小中心观测噪声比例（相对预测框 sqrt(w*h)；>=0，最终噪声底与
+    /// gate_min_center_noise_px 取较大者）。
+    double gate_center_noise_ratio = kOcSortGateCenterNoiseRatio;
+    /// 中心观测噪声底的最小像素标准差（>=0，需与比例噪声底取较大者）。
+    double gate_min_center_noise_px = kOcSortGateMinCenterNoisePx;
+    /// 活跃轨迹尺度一致性门控（检测/预测宽、高比各自须在 [min,max]；Coasting 跳过）。
+    double gate_min_scale_ratio = kOcSortGateMinScaleRatio;
+    double gate_max_scale_ratio = kOcSortGateMaxScaleRatio;
 
     void Validate() const;
 };
@@ -132,6 +163,9 @@ private:
         const std::vector<std::optional<OcSortBox>>& previous_observations) const;
 
     std::optional<OcSortBox> PreviousObservation(const Track& track) const;
+    /// 更新前门控：预测框中心新息马氏门控 + 活跃轨迹尺度一致性。
+    bool PassesUpdateGate(const Track& track, const OcSortBox& predicted_box,
+                          const OcSortBox& detection_box) const;
     static std::array<double, 2> SpeedDirection(const OcSortBox& previous,
                                                 const OcSortBox& current);
     static void RemoveAndSort(std::vector<int>& values,

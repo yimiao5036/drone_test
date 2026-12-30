@@ -450,10 +450,21 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
                   source, {"visual_tracking", "input_filter", "enabled"},
                   defaults.visual_tracking.input_filter.enabled));
     EXPECT_DOUBLE_EQ(
-        config.visual_tracking.input_filter.bearing_alpha,
-        ConfigValueOr<double>(source, {"visual_tracking", "input_filter",
-                                       "bearing_alpha"},
-                              defaults.visual_tracking.input_filter.bearing_alpha));
+        config.visual_tracking.input_filter.bearing_max_rate_dps,
+        ConfigValueOr<double>(
+            source, {"visual_tracking", "input_filter", "bearing_max_rate_dps"},
+            defaults.visual_tracking.input_filter.bearing_max_rate_dps));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.input_filter.elevation_max_rate_dps,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "input_filter", "elevation_max_rate_dps"},
+            defaults.visual_tracking.input_filter.elevation_max_rate_dps));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.input_filter.distance_max_rate_mps,
+        ConfigValueOr<double>(
+            source, {"visual_tracking", "input_filter", "distance_max_rate_mps"},
+            defaults.visual_tracking.input_filter.distance_max_rate_mps));
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.gain,
                      ConfigValueOr<double>(
                          source, {"visual_tracking", "heading", "gain"},
@@ -637,51 +648,58 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingHeadingMode) {
 TEST(ConfigTest, ParsesVisualTrackingInputFilter) {
     json value = ReadSourceConfig();
     value["visual_tracking"]["input_filter"]["enabled"] = true;
-    value["visual_tracking"]["input_filter"]["bearing_alpha"] = 0.4;
-    value["visual_tracking"]["input_filter"]["elevation_alpha"] = 0.45;
-    value["visual_tracking"]["input_filter"]["distance_alpha"] = 0.5;
-    value["visual_tracking"]["input_filter"]["velocity_alpha"] = 0.65;
     value["visual_tracking"]["input_filter"]["bearing_max_rate_dps"] = 75.0;
     value["visual_tracking"]["input_filter"]["elevation_max_rate_dps"] = 50.0;
     value["visual_tracking"]["input_filter"]["distance_max_rate_mps"] = 9.0;
-    value["visual_tracking"]["input_filter"]["lag_compensation"] = 0.5;
     const auto path =
         WriteTemporaryConfig(value, "drone_config_vt_input_filter.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
     const auto& filter = config.visual_tracking.input_filter;
     EXPECT_TRUE(filter.enabled);
-    EXPECT_DOUBLE_EQ(filter.bearing_alpha, 0.4);
-    EXPECT_DOUBLE_EQ(filter.elevation_alpha, 0.45);
-    EXPECT_DOUBLE_EQ(filter.distance_alpha, 0.5);
-    EXPECT_DOUBLE_EQ(filter.velocity_alpha, 0.65);
     EXPECT_DOUBLE_EQ(filter.bearing_max_rate_dps, 75.0);
     EXPECT_DOUBLE_EQ(filter.elevation_max_rate_dps, 50.0);
     EXPECT_DOUBLE_EQ(filter.distance_max_rate_mps, 9.0);
-    EXPECT_DOUBLE_EQ(filter.lag_compensation, 0.5);
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, IgnoresRemovedVisualTrackingInputFilterEmaKeys) {
+    // 旧配置仍携带已移除的 4 个 α 与 lag_compensation 时不得报错，值应被忽略；
+    // 即便旧值原本非法（0/2/-1）也不再校验，input_filter 只剩三个变化率限幅。
+    json value = ReadSourceConfig();
+    auto& filter = value["visual_tracking"]["input_filter"];
+    filter["bearing_alpha"] = 0.0;
+    filter["elevation_alpha"] = 2.0;
+    filter["distance_alpha"] = -1.0;
+    filter["velocity_alpha"] = 0.0;
+    filter["lag_compensation"] = 2.0;
+    filter["enabled"] = true;
+    filter["bearing_max_rate_dps"] = 81.0;
+    filter["elevation_max_rate_dps"] = 51.0;
+    filter["distance_max_rate_mps"] = 11.0;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_vt_input_filter_legacy.json");
+
+    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const auto& parsed = config.visual_tracking.input_filter;
+    EXPECT_TRUE(parsed.enabled);
+    EXPECT_DOUBLE_EQ(parsed.bearing_max_rate_dps, 81.0);
+    EXPECT_DOUBLE_EQ(parsed.elevation_max_rate_dps, 51.0);
+    EXPECT_DOUBLE_EQ(parsed.distance_max_rate_mps, 11.0);
     std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, RejectsInvalidVisualTrackingInputFilter) {
-    for (const double bad_alpha : {0.0, -0.1, 1.1}) {
+    for (const char* key : {"bearing_max_rate_dps", "elevation_max_rate_dps",
+                            "distance_max_rate_mps"}) {
         json value = ReadSourceConfig();
-        value["visual_tracking"]["input_filter"]["bearing_alpha"] = bad_alpha;
-        const auto path = WriteTemporaryConfig(
-            value, "drone_config_vt_input_filter_bad_alpha.json");
-        EXPECT_THROW(
-            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-            std::invalid_argument);
-        std::filesystem::remove(path);
-    }
-    for (const double bad_rate : {-1.0, -0.01}) {
-        json value = ReadSourceConfig();
-        value["visual_tracking"]["input_filter"]["distance_max_rate_mps"] =
-            bad_rate;
+        value["visual_tracking"]["input_filter"][key] = -0.01;
         const auto path = WriteTemporaryConfig(
             value, "drone_config_vt_input_filter_bad_rate.json");
         EXPECT_THROW(
             (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-            std::invalid_argument);
+            std::invalid_argument)
+            << key;
         std::filesystem::remove(path);
     }
 }
@@ -905,6 +923,11 @@ TEST(ConfigTest, ParsesVisualMonitorOcSortLockAdapterOverrides) {
         {"inertia", 0.20},
         {"use_byte", true},
         {"low_det_thresh", 0.12},
+        {"gate_max_center_mahalanobis_sq", 16.0},
+        {"gate_center_noise_ratio", 0.06},
+        {"gate_min_center_noise_px", 4.0},
+        {"gate_min_scale_ratio", 0.6},
+        {"gate_max_scale_ratio", 1.8},
     };
     value["visual_monitor"]["lock"] = {
         {"max_lost_frames", 20},
@@ -928,6 +951,12 @@ TEST(ConfigTest, ParsesVisualMonitorOcSortLockAdapterOverrides) {
     EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.inertia, 0.20);
     EXPECT_TRUE(config.visual_monitor.ocsort.use_byte);
     EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.low_det_thresh, 0.12);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.gate_max_center_mahalanobis_sq,
+                     16.0);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.gate_center_noise_ratio, 0.06);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.gate_min_center_noise_px, 4.0);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.gate_min_scale_ratio, 0.6);
+    EXPECT_DOUBLE_EQ(config.visual_monitor.ocsort.gate_max_scale_ratio, 1.8);
     EXPECT_EQ(config.visual_monitor.lock.max_lost_frames, 20);
     EXPECT_EQ(config.visual_monitor.lock.trail_length, 40);
     EXPECT_EQ(config.visual_monitor.lock.selection,
