@@ -34,6 +34,11 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
     const std::string& log_dir = "logs/",
     spdlog::level::level_enum level = spdlog::level::debug);
 
+/// 当前运行会话的四位日志编号（如 "0077"）；日志初始化前返回 "0000"。
+/// 与系统墙钟无关：离线或 RTC 未校时时，用运行编号与首/尾“运行会话开始/结束”
+/// 标记区分每次进程运行，避免把日志时间戳的跳变误认为两次运行合并到同一文件。
+std::string CurrentRunIdentifier();
+
 /// 视觉遥测异步 CSV logger 名称（由 InitializeVisualTelemetryCsv 注册；
 /// 业务模块可直接通过 spdlog::get(kVisualTelemetryCsvLoggerName) 按需写入，未初始化时返回空）。
 inline constexpr char kVisualTelemetryCsvLoggerName[] = "drone_visual_csv";

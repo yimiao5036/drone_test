@@ -1,9 +1,11 @@
 #include "common/logger.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <optional>
 #include <random>
@@ -35,6 +37,9 @@ constexpr char kLoggerName[] = "drone_async_logger";
 
 // 记录本次主日志的文件名前缀（如 "0013_20261204_114248"），供同名配对 CSV 使用
 std::string g_current_run_stem;
+
+// 本次运行的日志编号（如 13），供运行会话首/尾标记与时钟跳变提示使用
+int g_current_run_number = 0;
 
 // 系统时间早于 2020-01-01 UTC 视为不可信（RTC 未初始化或时间明显错误），
 // 此时日志文件名不写时间，改用随机字符
@@ -115,6 +120,7 @@ std::filesystem::path BuildLogFilePath(const std::string& log_dir) {
     }
 
     const int run_number = FindNextRunNumber(dir);
+    g_current_run_number = run_number;
     const auto time_text = FormatNowIfTrusted();
     const std::string suffix =
         time_text.value_or(GenerateRandomHex(kRandomSuffixLength));
@@ -125,7 +131,40 @@ std::filesystem::path BuildLogFilePath(const std::string& log_dir) {
     return dir / file_name.str();
 }
 
+std::string FormatRunNumber(int run_number) {
+    std::ostringstream stream;
+    stream << std::setw(4) << std::setfill('0') << run_number;
+    return stream.str();
+}
+
+/// 读取内核 boot_id 的前 8 位（去掉连字符），失败返回 "unknown"。
+/// 仅用于日志首行标识本次开机，与墙钟可信度无关。
+std::string ReadBootIdShort() {
+    std::ifstream stream("/proc/sys/kernel/random/boot_id");
+    std::string boot_id;
+    if (!(stream >> boot_id)) {
+        return "unknown";
+    }
+    boot_id.erase(std::remove(boot_id.begin(), boot_id.end(), '-'), boot_id.end());
+    boot_id.resize(std::min<std::size_t>(8, boot_id.size()));
+    return boot_id.empty() ? std::string("unknown") : boot_id;
+}
+
+/// 读取 /proc/uptime 的整数秒（开机后经过的单调时间），失败返回 -1。
+long long ReadSystemUptimeSeconds() {
+    std::ifstream stream("/proc/uptime");
+    double uptime_seconds = 0.0;
+    if (!(stream >> uptime_seconds)) {
+        return -1;
+    }
+    return static_cast<long long>(uptime_seconds);
+}
+
 }  // namespace
+
+std::string CurrentRunIdentifier() {
+    return FormatRunNumber(g_current_run_number);
+}
 
 // 初始化全局异步文件日志。函数幂等，重复调用返回首次创建的 logger。
 std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
@@ -157,6 +196,12 @@ std::shared_ptr<spdlog::logger> InitializeAsyncLogger(
 
     SPDLOG_INFO("异步文件日志已初始化: {} (等级={})", file_path.string(),
                 spdlog::level::to_string_view(level));
+    // 运行会话首标记：即使系统墙钟未校时/无网络，也能按编号与开机标识确认本次运行。
+    const long long uptime_seconds = ReadSystemUptimeSeconds();
+    const std::string uptime_text =
+        uptime_seconds >= 0 ? std::to_string(uptime_seconds) + "s" : std::string("unknown");
+    SPDLOG_INFO("========== 运行会话开始: run={} boot_id={} 开机后={} ==========",
+                CurrentRunIdentifier(), ReadBootIdShort(), uptime_text);
     return logger;
 }
 

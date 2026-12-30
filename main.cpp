@@ -31,6 +31,13 @@ std::atomic<int> g_stop_signal{0};
 /// 收到地面站 65020 type=3/4 后，在停止模块前留给地面站链路刷出 65021 kAccepted 的宽限时间。
 constexpr auto kLifecycleAckFlushDelay = std::chrono::milliseconds(300);
 
+/// 关机前 sync() 后的落盘缓冲等待：给内核/存储留出把已关闭日志文件写完的时间。
+constexpr auto kPoweroffSyncSettleDelay = std::chrono::seconds(1);
+
+/// 墙钟与单调时钟的差值一次跳变达到该阈值，视为系统时钟被 step 校时（如 NTP）；
+/// 仅记录一条 WARN 解释日志时间不连续，不参与任何控制或业务决策。
+constexpr long long kClockJumpWarnThresholdMs = 2000;
+
 void OnSignal(int signal_number) {
     g_stop_signal.store(signal_number, std::memory_order_release);
     g_stop.store(true, std::memory_order_release);
@@ -92,7 +99,10 @@ bool RunExecCommand(const char* executable, char* const argv[]) {
 /// 优先通过 sudo -n 调用 deploy/install_drone_control.sh 配置的最小权限白名单命令，
 /// 若当前进程本身为 root 则直接调用 systemctl/poweroff。
 bool ExecuteHostPoweroff() {
+    // 日志已由 spdlog::shutdown() 同步写完关闭；sync() 触发回写后再等 1 秒，
+    // 给内核/存储留出落盘时间，随后才发起 systemctl poweroff。
     ::sync();
+    std::this_thread::sleep_for(kPoweroffSyncSettleDelay);
     const bool is_root = (::geteuid() == 0);
 
     auto try_systemctl = [is_root](const char* systemctl_path) {
@@ -176,17 +186,44 @@ int main(int argc, char** argv) {
         drone::application::DroneApplication application(std::move(config));
         if (!application.Start()) {
             SPDLOG_ERROR("正式主程序启动失败：没有可运行模块");
+            SPDLOG_INFO("========== 运行会话结束: run={} ==========",
+                        drone::common::CurrentRunIdentifier());
             spdlog::shutdown();
             return 2;
         }
 
         SPDLOG_INFO("正式主程序运行中，按Ctrl+C停止");
         auto lifecycle_action = drone::common::HostLifecycleAction::kNone;
+        // 日志时间戳取自系统墙钟，NTP step 校时或手动改时会整步跳变（单调时钟不受影响）。
+        // 主循环只观测这一差值并记录一条 WARN 解释同一日志文件内的日期跳变。
+        auto wall_minus_steady_ms = []() -> long long {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count() -
+                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+        };
+        long long last_wall_minus_steady_ms = wall_minus_steady_ms();
         while (!g_stop.load(std::memory_order_acquire)) {
             lifecycle_action = application.PendingHostLifecycleAction();
             if (lifecycle_action != drone::common::HostLifecycleAction::kNone) {
                 break;
             }
+            const long long current_wall_minus_steady_ms = wall_minus_steady_ms();
+            long long clock_offset_delta_ms =
+                current_wall_minus_steady_ms - last_wall_minus_steady_ms;
+            if (clock_offset_delta_ms < 0) {
+                clock_offset_delta_ms = -clock_offset_delta_ms;
+            }
+            if (clock_offset_delta_ms >= kClockJumpWarnThresholdMs) {
+                SPDLOG_WARN(
+                    "检测到系统时钟跳变: 墙钟-单调时钟偏移 {}ms -> {}ms（本次运行 "
+                    "run={}；日志时间戳随系统墙钟变化，请以运行编号区分会话）",
+                    last_wall_minus_steady_ms, current_wall_minus_steady_ms,
+                    drone::common::CurrentRunIdentifier());
+            }
+            last_wall_minus_steady_ms = current_wall_minus_steady_ms;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
@@ -200,6 +237,8 @@ int main(int argc, char** argv) {
             application.Stop();
             if (is_shutdown) {
                 SPDLOG_WARN("正式主程序已停止，刷新日志后执行系统整机关机（poweroff）");
+                SPDLOG_INFO("========== 运行会话结束: run={} ==========",
+                            drone::common::CurrentRunIdentifier());
                 spdlog::shutdown();
                 if (!ExecuteHostPoweroff()) {
                     std::cerr
@@ -212,6 +251,8 @@ int main(int argc, char** argv) {
             }
             SPDLOG_WARN("正式主程序已停止，刷新日志并以退出码 {} 退出以触发服务重启",
                         drone::common::kAppRestartExitCode);
+            SPDLOG_INFO("========== 运行会话结束: run={} ==========",
+                        drone::common::CurrentRunIdentifier());
             spdlog::shutdown();
             return drone::common::kAppRestartExitCode;
         }
@@ -220,6 +261,8 @@ int main(int argc, char** argv) {
                     g_stop_signal.load(std::memory_order_acquire));
         application.Stop();
         SPDLOG_INFO("正式主程序已停止，刷新日志后退出");
+        SPDLOG_INFO("========== 运行会话结束: run={} ==========",
+                    drone::common::CurrentRunIdentifier());
         spdlog::shutdown();
         return 0;
     } catch (const std::exception& error) {
