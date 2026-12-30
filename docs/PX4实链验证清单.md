@@ -350,7 +350,12 @@ G5 原定是**第一次真机室外飞行**，已于 2026-10-28（遥控）/ 10-
 
 **G5-2（另立，不在本次复飞范围）**：视觉跟踪与拦截——双目锁定、S7 伺服到 `d_exp=2.0m`、S9 射程窗口 `[2.0, 8.0]m`、187 发射。
 需 `interception.enabled=true` + `interception_device` 真机装配；`d_exp_m=2.0`（与 S5 standoff 2.0m 对齐）与
-`interception.max_range_m=8.0` 同窗口，另立清单。
+`interception.max_range_m=8.0` 同窗口，另立清单。S7 目标状态由 `RelativeTargetEstimator` 提供（S5/S6 预跑、
+S7 每拍更新；旧控制端 EMA/预测、`handover.s7_range_dropout_bridge_ms` 微桥接与双目时序滤波已删除）；
+`range_valid=false` 时控制律冻结 `vx/vz` 保留航向；判定顺序为姿态/视觉流超龄 → 未锁定零速刹车 →
+已锁定且视觉流新鲜时 `position_valid=false` 降级保持，`visual_stream_stale` 视觉降级；退出口径不变
+（视觉 stale、测距失效 1000ms、连续 LOST、伺服未启动）。现场核对
+`_visual.csv` 的 `estimate_position_valid/measurement_age_ms/range_age_ms/forward_range_m` 与 `dist_valid/dist_m`。
 
 **安全红线**（与 §7.3 一致，复飞同样适用）：无桨不测；地面站看不到信号不起飞；RC 不在手不起飞；围栏未生效不起飞；
 第一场次必须低空（≤5m）且有人在旁可随时接管。

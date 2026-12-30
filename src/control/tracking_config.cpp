@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace drone::control {
 
@@ -21,43 +22,6 @@ void TrackingConfig::Validate() const {
         control.attitude_stale_ms <= 0) {
         throw std::invalid_argument("visual_tracking.control.*_stale_ms 必须为正");
     }
-    if (!finite(control.prediction_lead_frames) ||
-        control.prediction_lead_frames < 0.0 ||
-        control.prediction_lead_frames > 5.0) {
-        throw std::invalid_argument(
-            "visual_tracking.control.prediction_lead_frames 必须在 [0, 5] 内");
-    }
-    if (!finite(control.velocity_feedforward_gain) ||
-        control.velocity_feedforward_gain < 0.0 ||
-        control.velocity_feedforward_gain > 2.0) {
-        throw std::invalid_argument(
-            "visual_tracking.control.velocity_feedforward_gain 必须在 [0, 2] 内");
-    }
-    if (!finite(control.visual_fps_hz) || control.visual_fps_hz <= 0.0) {
-        throw std::invalid_argument(
-            "visual_tracking.control.visual_fps_hz 必须为正");
-    }
-    if (prediction.max_observation_age_ms <= 0 ||
-        prediction.attenuation_start_ms < 0 ||
-        prediction.attenuation_start_ms > prediction.max_observation_age_ms) {
-        throw std::invalid_argument(
-            "visual_tracking.prediction.attenuation_start_ms 必须在 "
-            "[0, max_observation_age_ms] 内且 max_observation_age_ms > 0");
-    }
-    if (!finite(prediction.gain) || prediction.gain < 0.0 ||
-        prediction.gain > 1.0) {
-        throw std::invalid_argument(
-            "visual_tracking.prediction.gain 必须在 [0, 1] 内");
-    }
-    if (!finite(prediction.max_displacement_m) ||
-        prediction.max_displacement_m <= 0.0) {
-        throw std::invalid_argument(
-            "visual_tracking.prediction.max_displacement_m 必须为正");
-    }
-    if (prediction.min_stable_frames < 0) {
-        throw std::invalid_argument(
-            "visual_tracking.prediction.min_stable_frames 不得为负");
-    }
     const auto check_ff_gain = [](double value, const char* name) {
         if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
             throw std::invalid_argument(
@@ -68,15 +32,6 @@ void TrackingConfig::Validate() const {
     check_ff_gain(feedforward.heading_gain, "heading_gain");
     check_ff_gain(feedforward.vertical_gain, "vertical_gain");
     check_ff_gain(feedforward.range_gain, "range_gain");
-    if (!finite(input_filter.bearing_max_rate_dps) ||
-        input_filter.bearing_max_rate_dps < 0.0 ||
-        !finite(input_filter.elevation_max_rate_dps) ||
-        input_filter.elevation_max_rate_dps < 0.0 ||
-        !finite(input_filter.distance_max_rate_mps) ||
-        input_filter.distance_max_rate_mps < 0.0) {
-        throw std::invalid_argument(
-            "visual_tracking.input_filter.*_max_rate_* 不得为负（0=不限）");
-    }
     if (camera.image_width <= 0 || camera.image_height <= 0) {
         throw std::invalid_argument("visual_tracking.camera.image_width/height 必须为正");
     }
@@ -165,17 +120,62 @@ void TrackingConfig::Validate() const {
         throw std::invalid_argument(
             "visual_tracking.distance.approach/retreat_velocity_limit_mps 必须为正");
     }
-    if (!finite(distance.no_distance_approach_limit_mps) ||
-        distance.no_distance_approach_limit_mps < 0.0 ||
-        distance.no_distance_exit_grace_ms < 0) {
-        throw std::invalid_argument(
-            "visual_tracking.distance.no_distance_approach_limit_mps/exit_grace_ms 不得为负");
-    }
     if (!finite(accel_limit.ax_mps2) || accel_limit.ax_mps2 <= 0.0 ||
         !finite(accel_limit.ay_mps2) || accel_limit.ay_mps2 <= 0.0 ||
         !finite(accel_limit.az_mps2) || accel_limit.az_mps2 <= 0.0) {
         throw std::invalid_argument("visual_tracking.accel_limit.* 必须为正");
     }
+
+    // relative_estimator：唯一视觉相对状态估计器的超时/噪声/门控/合法域校验。
+    const auto& relative = relative_estimator;
+    if (relative.max_coast_ms < 0) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.max_coast_ms 不得为负");
+    }
+    if (relative.max_range_coast_ms < 0) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.max_range_coast_ms 不得为负");
+    }
+    if (relative.max_range_coast_ms > relative.max_coast_ms) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.max_range_coast_ms 不得大于 "
+            "max_coast_ms（距离有效期不能超过位置有效期）");
+    }
+    const auto check_positive_finite = [](double value, const char* name) {
+        if (!std::isfinite(value) || value <= 0.0) {
+            throw std::invalid_argument(
+                std::string("visual_tracking.relative_estimator.") + name +
+                " 必须为有限正数");
+        }
+    };
+    check_positive_finite(relative.max_position_std_m, "max_position_std_m");
+    check_positive_finite(relative.max_forward_std_m, "max_forward_std_m");
+    check_positive_finite(relative.process_accel_std_mps2,
+                          "process_accel_std_mps2");
+    check_positive_finite(relative.los_angle_std_rad, "los_angle_std_rad");
+    check_positive_finite(relative.range_sigma_floor_m, "range_sigma_floor_m");
+    check_positive_finite(relative.range_sigma_ratio, "range_sigma_ratio");
+    check_positive_finite(relative.measurement_gate_chi2,
+                          "measurement_gate_chi2");
+    if (relative.init_confirm_frames < 1) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.init_confirm_frames 必须 >= 1");
+    }
+    check_positive_finite(relative.init_max_step_m, "init_max_step_m");
+    if (relative.reset_confirm_frames < 2) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.reset_confirm_frames 必须 >= 2");
+    }
+    check_positive_finite(relative.reset_max_step_m, "reset_max_step_m");
+    check_positive_finite(relative.min_range_m, "min_range_m");
+    check_positive_finite(relative.max_range_m, "max_range_m");
+    if (!(relative.min_range_m < relative.max_range_m)) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.min_range_m 必须小于 max_range_m");
+    }
+    check_positive_finite(relative.min_forward_m, "min_forward_m");
+    check_positive_finite(relative.max_target_speed_mps,
+                          "max_target_speed_mps");
 }
 
 }  // namespace drone::control

@@ -53,6 +53,12 @@ VisualHandoverConfig MakeConfig() {
     cfg.tracking.camera.fy_px = 1000.0;
     cfg.tracking.camera.cx_px = 640.0;
     cfg.tracking.camera.cy_px = 520.0;  // 模拟主点偏下（非对称垂直视场）
+    // 交接单测聚焦 S5~S7 编排与输出，用单帧初始化；生产默认 3 帧由估计器单测覆盖。
+    cfg.tracking.relative_estimator.init_confirm_frames = 1;
+    // 单帧初始化时速度方差放大，避免把时序门限测试误判为 range 不确定；
+    // 生产默认 max_forward_std_m=0.5 由估计器/集成测试覆盖。
+    cfg.tracking.relative_estimator.max_forward_std_m = 30.0;
+    cfg.tracking.relative_estimator.max_position_std_m = 30.0;
     return cfg;
 }
 
@@ -633,43 +639,37 @@ TEST(VisualHandoverCoordinatorTest, S7WithoutTrustedRangeHoldsAltitudeAndRequire
         return coord.StepVisualServo({&flight, std::nullopt, 0.15, t + 10});
     };
 
-    // 单帧偶发无效（距上次可信 39ms <= 150ms 且窗口仍 4/5 >= 3）：平滑微桥接
+    // 单帧偶发无效（距上次完整测距 40ms <= max_range_coast_ms=250）：
+    // 新估计器进入短时 Coast/LOS-only，range_valid 仍为 true，高度继续控制。
     auto one_drop = feed(false);
     ASSERT_TRUE(one_drop.intent.has_value());
     EXPECT_LT(one_drop.intent->target_z, 0.f);
     EXPECT_NE(one_drop.intent->yaw_rate_dps, 0.f);
+    EXPECT_TRUE(coord.LatestRelativeEstimate().range_valid);
 
-    // 连续无效到第 3 帧（窗口跌破 2/5 < 3）：立即冻结高度与前向，仅保留航向
-    (void)feed(false);
-    auto window_broken = feed(false);
-    ASSERT_TRUE(window_broken.intent.has_value());
-    EXPECT_FALSE(coord.RangeWindowSatisfied(t + 10));
-    EXPECT_FLOAT_EQ(window_broken.intent->target_z, 0.f);
-    EXPECT_FLOAT_EQ(window_broken.intent->target_x, 0.f);
-    EXPECT_FLOAT_EQ(window_broken.intent->target_y, 0.f);
-    EXPECT_NE(window_broken.intent->yaw_rate_dps, 0.f);
-
-    // 再继续无效 2 帧把有效窗口全部冲空
-    for (int i = 0; i < 2; ++i) {
+    // 持续无测距超过 max_range_coast_ms 后 range_valid=false：冻结高度/前向，保留航向。
+    bool frozen = false;
+    for (int i = 0; i < 12; ++i) {
         auto held = feed(false);
-        ASSERT_TRUE(held.intent.has_value());
-        EXPECT_FLOAT_EQ(held.intent->target_z, 0.f);
+        if (held.intent.has_value() &&
+            !coord.LatestRelativeEstimate().range_valid) {
+            EXPECT_FLOAT_EQ(held.intent->target_z, 0.f);
+            EXPECT_FLOAT_EQ(held.intent->target_x, 0.f);
+            EXPECT_FLOAT_EQ(held.intent->target_y, 0.f);
+            EXPECT_NE(held.intent->yaw_rate_dps, 0.f);
+            frozen = true;
+            break;
+        }
     }
-    EXPECT_FALSE(coord.RangeWindowSatisfied(t + 10));
-    // 单帧有效值不足以恢复控高
-    auto one_valid = feed(true);
-    ASSERT_TRUE(one_valid.intent.has_value());
-    EXPECT_FLOAT_EQ(one_valid.intent->target_z, 0.f);
-    EXPECT_FALSE(coord.RangeWindowSatisfied(t + 10));
-    // 第 2 帧仍不足 3 帧；第 3 帧后窗口恢复 → 高度控制恢复
-    auto second_valid = feed(true);
-    ASSERT_TRUE(second_valid.intent.has_value());
-    EXPECT_FLOAT_EQ(second_valid.intent->target_z, 0.f);
-    EXPECT_FALSE(coord.RangeWindowSatisfied(t + 10));
-    auto third_valid = feed(true);
-    ASSERT_TRUE(third_valid.intent.has_value());
-    EXPECT_LT(third_valid.intent->target_z, 0.f);
-    EXPECT_TRUE(coord.RangeWindowSatisfied(t + 10));
+    ASSERT_TRUE(frozen) << "距上次完整测距超过 max_range_coast_ms 必须冻结高度与前向";
+    EXPECT_TRUE(coord.LatestRelativeEstimate().position_valid)
+        << "LOS-only 仍可维持方位，position_valid 不应因测距超时直接清零";
+
+    // 估计器仍保留相对状态；恢复一帧新鲜有效测距通过新息门控后即可恢复距离/高度控制。
+    auto recovered = feed(true);
+    ASSERT_TRUE(recovered.intent.has_value());
+    EXPECT_TRUE(coord.LatestRelativeEstimate().range_valid);
+    EXPECT_LT(recovered.intent->target_z, 0.f);
 }
 
 // 回归（2026-12-28）：S7 姿态超龄必须使用 ATTITUDE 真实到达时刻
@@ -917,77 +917,5 @@ TEST(VisualHandoverCoordinatorTest, StatefulPbtSafetyInvariants) {
         "VisualHandoverCoordinator 换轨隔离/测距窗一致性/无距禁爬升不变量", pbt,
         gen, run, fmt);
 }
-
-TEST(VisualHandoverCoordinatorTest,
-     S7UsesFreshTargetNedVelocityForFeedforward) {
-    ScopedLogMute mute;
-    auto cfg = MakeConfig();
-    cfg.tracking.feedforward.enabled = true;
-    cfg.tracking.distance.d_exp_m = 10.0;
-    cfg.tracking.distance.kp = 0.0;  // 隔离 PID，只看前馈贡献
-    // 放宽首拍 slew，便于直接断言前馈稳态值（限幅本身在控制律单测覆盖）。
-    cfg.tracking.heading.yaw_slew_limit_dps2 = 100000.0;
-    cfg.tracking.accel_limit.ax_mps2 = 1000.0;
-    cfg.tracking.accel_limit.az_mps2 = 1000.0;
-    VisualHandoverCoordinator coord(cfg);
-
-    // 进入 S7（主目标在标定主点正中，避免姿态/角度耦合）。
-    uint64_t t = 1000;
-    for (uint64_t seq = 1; seq <= 3; ++seq) {
-        t += 30;
-        auto v = MakeVisual(common::VisualTargetState::kLocked, seq, t, 1,
-                            640.f, 520.f);
-        v.consecutive_detected_frames = 3;
-        coord.OnVisualStatus(v);
-        coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
-    }
-    ASSERT_EQ(coord.StepHandover(
-                      {common::MissionState::kGpsApproach, true, 1.0, 1110})
-                  .action,
-              HandoverStepAction::kEnterVisualHandover);
-    t = 1140;
-    auto visual = MakeVisual(common::VisualTargetState::kLocked, 4, t, 1,
-                             640.f, 520.f);
-    visual.consecutive_detected_frames = 3;
-    coord.OnVisualStatus(visual);
-    coord.OnStereoDistance(MakeDist(6.0f, true, t + 1, 1));
-    ASSERT_EQ(coord.StepHandover(
-                      {common::MissionState::kVisualHandover, true, 1.0, 1150})
-                  .action,
-              HandoverStepAction::kEnterVisualTracking);
-
-    common::TargetState target;
-    target.valid = true;
-    target.header.frame_id = 3;  // 局部 NED
-    target.header.receive_time_ms = 1160;
-    target.header.valid_for_ms = 500;
-    target.velocity_valid_mask =
-        common::kVelocityValidNorth | common::kVelocityValidEast |
-        common::kVelocityValidDown;
-    target.vel_x_mps = 1.0f;   // 北向远离 1m/s
-    target.vel_y_mps = 1.0f;   // 东向横移 1m/s
-    target.vel_z_mps = 0.25f;  // 下向 0.25m/s
-    auto flight = MakeFlightWithAttitude(1160);
-    auto sv = coord.StepVisualServo(
-        {&flight, std::nullopt, 0.15, 1160, &target});
-    ASSERT_TRUE(sv.intent.has_value());
-    // 目标位于正北 6m 画面中心：ω_az = 6×1/36 = 1/6 rad/s ≈ 9.5493°/s。
-    EXPECT_NEAR(sv.intent->yaw_rate_dps, 9.5493f, 0.05f);
-    // 前向目标速度（yaw/pitch=0）= 北向 1m/s → vx 前馈 1m/s。
-    EXPECT_NEAR(sv.intent->target_x, 1.0f, 1e-3f);
-    EXPECT_NEAR(sv.intent->target_y, 0.0f, 1e-3f);
-    // 垂直前馈 0.25m/s（α=0，PID 无贡献）。
-    EXPECT_NEAR(sv.intent->target_z, 0.25f, 1e-3f);
-
-    // 不传目标状态（旧调用）：三路前馈均为 0，行为保持。
-    auto flight0 = MakeFlightWithAttitude(1160);
-    auto without = coord.StepVisualServo(
-        {&flight0, std::nullopt, 0.15, 1160});
-    ASSERT_TRUE(without.intent.has_value());
-    EXPECT_NEAR(without.intent->yaw_rate_dps, 0.0f, 1e-4f);
-    EXPECT_NEAR(without.intent->target_x, 0.0f, 1e-4f);
-    EXPECT_NEAR(without.intent->target_z, 0.0f, 1e-4f);
-}
-
 }  // namespace
 }  // namespace drone::state_machine

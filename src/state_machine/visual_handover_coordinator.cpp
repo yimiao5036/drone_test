@@ -89,8 +89,8 @@ const char* DegradedReasonName(control::DegradedReason reason) {
             return "姿态无效或超龄";
         case control::DegradedReason::kVisionStale:
             return "视觉观测超龄";
-        case control::DegradedReason::kNoDistanceExit:
-            return "无有效双目测距超龄";
+        case control::DegradedReason::kRelativeEstimateInvalid:
+            return "相对目标估计无效";
     }
     return "unknown";
 }
@@ -138,6 +138,8 @@ VisualHandoverCoordinator::VisualHandoverCoordinator(
       intent_valid_for_ms_(config.intent_valid_for_ms),
       visual_law_(control::CreateVisualControlLaw(config.visual_profile,
                                                   config.tracking)),
+      relative_estimator_(std::make_unique<control::RelativeTargetEstimator>(
+          config.tracking.camera, config.tracking.relative_estimator)),
       azimuth_converter_(config.tracking.camera.fx_px,
                          config.tracking.camera.cx_px),
       elevation_converter_(config.tracking.camera.fy_px,
@@ -179,13 +181,10 @@ void VisualHandoverCoordinator::OnVisualStatus(
             (last_valid_distance_.has_value() &&
              last_valid_distance_->track_id != new_tid) ||
             (latest_distance_.has_value() &&
-             latest_distance_->track_id != new_tid) ||
-            (last_trusted_distance_.has_value() &&
-             last_trusted_distance_->track_id != new_tid)) {
+             latest_distance_->track_id != new_tid)) {
             track_changed = true;
             latest_distance_.reset();
             last_valid_distance_.reset();
-            last_trusted_distance_.reset();
         }
     }
     if (track_changed) {
@@ -199,7 +198,12 @@ void VisualHandoverCoordinator::OnVisualStatus(
     // 延续给新目标或无锁状态。
     if (status.state != common::VisualTargetState::kLocked) {
         range_history_.clear();
-        last_trusted_distance_.reset();
+        relative_estimator_->Reset();
+        latest_relative_estimate_ = control::RelativeTargetEstimate{};
+    }
+    if (track_changed) {
+        relative_estimator_->Reset();
+        latest_relative_estimate_ = control::RelativeTargetEstimate{};
     }
     latest_visual_status_ = status;
     UpdateVisualHysteresis(status);
@@ -210,6 +214,7 @@ void VisualHandoverCoordinator::RecordRangeObservation(
     // 只用当前主目标锁定后收到的观测；预测帧复用旧距离不增加窗口内有效帧。
     const bool visual_locked =
         latest_visual_status_.has_value() &&
+        latest_visual_status_->header.receive_time_ms > 0 &&
         latest_visual_status_->state == common::VisualTargetState::kLocked;
     const bool predicted = latest_visual_status_.has_value() &&
                            latest_visual_status_->is_predicted;
@@ -247,11 +252,8 @@ void VisualHandoverCoordinator::RecordRangeObservation(
     while (range_history_.size() > window) {
         range_history_.pop_front();
     }
-    // 只有当窗口满足（多帧新鲜一致有效）且本帧有效时，才刷新 S7 微桥接缓存；
-    // 单帧假近距永远无法写入 last_trusted_distance_。
-    if (usable && RangeWindowSatisfied(distance.header.receive_time_ms)) {
-        last_trusted_distance_ = distance;
-    }
+    // 测距窗口仍用于 S6 交接进入判据；S7 控制距离改由 RelativeTargetEstimator
+    // 统一完成时序门控/预测，不再在本函数维护控制用 last_trusted 缓存。
 }
 
 void VisualHandoverCoordinator::OnStereoDistance(
@@ -333,7 +335,8 @@ void VisualHandoverCoordinator::ResetHandoverSegment() {
     s6_invalid_since_ms_.reset();
     distance_lost_since_ms_.reset();
     last_valid_distance_.reset();
-    last_trusted_distance_.reset();
+    relative_estimator_->Reset();
+    latest_relative_estimate_ = control::RelativeTargetEstimate{};
     range_history_.clear();
     s7_servo_started_ = false;
     servo_intent_active_ = false;
@@ -635,6 +638,17 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
     const HandoverStepInput& input) {
     HandoverStepDecision decision;
     const uint64_t now_ms = input.now_ms;
+    // 在 S5/S6 也持续运行相对估计器（未锁定/测距无效时自然保持初始化或
+    // Invalid），S7 入口即可直接使用；同帧在 BuildVisualIntent 重复调用会被
+    // Estimator 的 frame_sequence 去重，不会二次更新。
+    if (input.flight != nullptr) {
+        const common::VisualTargetStatus* visual_ptr =
+            latest_visual_status_.has_value() ? &(*latest_visual_status_) : nullptr;
+        const common::StereoTargetDistance* distance_ptr =
+            latest_distance_.has_value() ? &(*latest_distance_) : nullptr;
+        latest_relative_estimate_ = relative_estimator_->Update(
+            input.flight, visual_ptr, distance_ptr, now_ms);
+    }
 
     if (input.state == common::MissionState::kGpsApproach) {
         if (consecutive_lock_frames_ < handover_.enter_s6_lock_frames ||
@@ -741,94 +755,22 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
 
 std::optional<common::ControlIntent>
 VisualHandoverCoordinator::BuildVisualIntent(
-    const common::FlightStateSnapshot* flight,
-    const common::TargetState* target, uint64_t now_ms) {
+    const common::FlightStateSnapshot* flight, uint64_t now_ms) {
     control::ControlSnapshot snapshot;
-    if (latest_visual_status_.has_value() &&
-        latest_visual_status_->header.receive_time_ms > 0) {
-        snapshot.track.tracked =
-            latest_visual_status_->state == common::VisualTargetState::kLocked;
-        snapshot.track.is_predicted = latest_visual_status_->is_predicted;
-        snapshot.track.center_x =
-            static_cast<double>(latest_visual_status_->center_pixel_x);
-        snapshot.track.center_y =
-            static_cast<double>(latest_visual_status_->center_pixel_y);
-        snapshot.track.velocity_x_px_per_frame =
-            static_cast<double>(latest_visual_status_->velocity_pixel_x);
-        snapshot.track.velocity_y_px_per_frame =
-            static_cast<double>(latest_visual_status_->velocity_pixel_y);
-        snapshot.track.consecutive_detected_frames =
-            latest_visual_status_->consecutive_detected_frames;
-        snapshot.track_time_ms = static_cast<int64_t>(
-            latest_visual_status_->header.receive_time_ms);
-        snapshot.observation_time_ms = static_cast<int64_t>(
-            latest_visual_status_->last_observation_ms);
-        snapshot.capture_time_ms = static_cast<int64_t>(
-            latest_visual_status_->capture_time_ms);
-        snapshot.e2e_latency_ms =
-            static_cast<double>(latest_visual_status_->e2e_latency_ms);
-    }
-    // 目标 NED 速度：只接受本地 NED 坐标系且逐轴有限的新鲜 TargetState。
-    // 新鲜度/分配匹配由调用方（HasFreshEstimate）保证；这里再做有限值与
-    // 坐标系检查，避免把异常状态带入预测。
-    if (target != nullptr && target->valid &&
-        target->header.frame_id == kFrameLocalNed) {
-        if ((target->velocity_valid_mask & common::kVelocityValidNorth) != 0 &&
-            std::isfinite(target->vel_x_mps)) {
-            snapshot.target_velocity_valid_n = true;
-            snapshot.target_velocity_n_mps = static_cast<double>(target->vel_x_mps);
-        }
-        if ((target->velocity_valid_mask & common::kVelocityValidEast) != 0 &&
-            std::isfinite(target->vel_y_mps)) {
-            snapshot.target_velocity_valid_e = true;
-            snapshot.target_velocity_e_mps = static_cast<double>(target->vel_y_mps);
-        }
-        if ((target->velocity_valid_mask & common::kVelocityValidDown) != 0 &&
-            std::isfinite(target->vel_z_mps)) {
-            snapshot.target_velocity_valid_d = true;
-            snapshot.target_velocity_d_mps = static_cast<double>(target->vel_z_mps);
-        }
-    }
-    // S7 距离授权分层：
-    // 1) 当前帧实测锁定 + 当前测距新鲜有效 + 测距窗口新鲜一致满足 → 直接使用当前测距
-    //    并刷新 last_trusted_distance_；
-    // 2) 偶发 1~3 帧丢测距或 1 帧 Coast，但测距窗口依然满足（≥min_valid 新鲜一致帧）
-    //    且 last_trusted_distance_ 同轨且年龄 ≤ s7_range_dropout_bridge → 短时微桥接，
-    //    避免 60~70% 有效率双目下每丢 1 帧就砸零清 PID 导致锯齿顿挫；
-    // 3) 窗口跌破或超时 → 立即清空微桥接缓存并置 distance_valid=false，控制律立刻冻结
-    //    高度（vz=0）与前向（vx=0），仅保留航向跟踪；恢复控高必须重新攒满一致窗口。
     const bool visual_locked =
         latest_visual_status_.has_value() &&
         latest_visual_status_->state == common::VisualTargetState::kLocked;
-    const bool window_ok = visual_locked && RangeWindowSatisfied(now_ms);
-    if (!window_ok) {
-        last_trusted_distance_.reset();
-    } else if (latest_distance_.has_value() && latest_distance_->valid &&
-               latest_distance_->header.receive_time_ms > 0 &&
-               !latest_visual_status_->is_predicted && DistanceFresh(now_ms)) {
-        last_trusted_distance_ = *latest_distance_;
-        snapshot.target_distance_m =
-            static_cast<double>(latest_distance_->forward_distance_m);
-        snapshot.distance_valid = true;
-        snapshot.distance_time_ms =
-            static_cast<int64_t>(latest_distance_->header.receive_time_ms);
-    } else if (handover_.s7_range_dropout_bridge.count() > 0 &&
-               last_trusted_distance_.has_value() &&
-               last_trusted_distance_->valid &&
-               last_trusted_distance_->header.receive_time_ms > 0 &&
-               (latest_visual_status_->track_id < 0 ||
-                last_trusted_distance_->track_id ==
-                    static_cast<uint32_t>(latest_visual_status_->track_id)) &&
-               now_ms >= last_trusted_distance_->header.receive_time_ms &&
-               now_ms - last_trusted_distance_->header.receive_time_ms <=
-                   static_cast<uint64_t>(
-                       handover_.s7_range_dropout_bridge.count())) {
-        snapshot.target_distance_m =
-            static_cast<double>(last_trusted_distance_->forward_distance_m);
-        snapshot.distance_valid = true;
-        snapshot.distance_time_ms = static_cast<int64_t>(
-            last_trusted_distance_->header.receive_time_ms);
-    }
+    const common::VisualTargetStatus* visual_ptr =
+        latest_visual_status_.has_value() ? &(*latest_visual_status_) : nullptr;
+    const common::StereoTargetDistance* distance_ptr =
+        latest_distance_.has_value() ? &(*latest_distance_) : nullptr;
+    latest_relative_estimate_ =
+        relative_estimator_->Update(flight, visual_ptr, distance_ptr, now_ms);
+    snapshot.target = latest_relative_estimate_;
+    snapshot.visual_locked = visual_locked;
+    snapshot.visual_predicted =
+        latest_visual_status_.has_value() && latest_visual_status_->is_predicted;
+    snapshot.visual_stream_stale = VisualStreamStaleInTracking(now_ms);
     if (flight != nullptr) {
         // 姿态新鲜度必须使用 ATTITUDE 真实到达时刻（attitude_time_ms），
         // 不得回退到每 100ms 刷新的快照 header.receive_time_ms，否则姿态流
@@ -843,13 +785,11 @@ VisualHandoverCoordinator::BuildVisualIntent(
         snapshot.roll_rad = static_cast<double>(flight->roll_rad);
         snapshot.pitch_rad = static_cast<double>(flight->pitch_rad);
         snapshot.yaw_rad = static_cast<double>(flight->yaw_rad);
-        snapshot.attitude_rates_valid = flight->attitude_rates_valid;
-        snapshot.roll_rate_radps = static_cast<double>(flight->roll_rate_radps);
-        snapshot.pitch_rate_radps = static_cast<double>(flight->pitch_rate_radps);
-        snapshot.yaw_rate_radps = static_cast<double>(flight->yaw_rate_radps);
-        snapshot.velocity_x_mps = static_cast<double>(flight->vx_mps);
-        snapshot.velocity_y_mps = static_cast<double>(flight->vy_mps);
-        snapshot.velocity_z_mps = static_cast<double>(flight->vz_mps);
+        if (flight->local_position_valid) {
+            snapshot.velocity_x_mps = static_cast<double>(flight->vx_mps);
+            snapshot.velocity_y_mps = static_cast<double>(flight->vy_mps);
+            snapshot.velocity_z_mps = static_cast<double>(flight->vz_mps);
+        }
     }
 
     const auto output =
@@ -872,8 +812,8 @@ VisualHandoverCoordinator::BuildVisualIntent(
             case control::DegradedReason::kVisionStale:
                 deg_code = "vision_stale";
                 break;
-            case control::DegradedReason::kNoDistanceExit:
-                deg_code = "no_distance_exit";
+            case control::DegradedReason::kRelativeEstimateInvalid:
+                deg_code = "relative_estimate_invalid";
                 break;
             case control::DegradedReason::kNone:
                 break;
@@ -882,29 +822,28 @@ VisualHandoverCoordinator::BuildVisualIntent(
                              ? *latest_visual_status_
                              : common::VisualTargetStatus{};
         const int64_t age_ms =
-            (snapshot.track_time_ms > 0 &&
-             static_cast<int64_t>(now_ms) >= snapshot.track_time_ms)
-                ? (static_cast<int64_t>(now_ms) - snapshot.track_time_ms)
+            snapshot.target.measurement_age_ms >= 0
+                ? snapshot.target.measurement_age_ms
                 : 0;
         csv->info(
             "{},s7,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.1f},"
             "{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f},,,,,"
             "{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}"
-            ",{},{:.1f},{:.1f},{:.3f},{:.2f},{:.2f},{:.2f}",
+            ",{},{},{},{:.3f},{:.2f},{:.2f},{:.2f}",
             now_ms, vs.frame_sequence, VisualTargetStateName(vs.state),
             vs.track_id, output.coast_active ? 1 : 0, vs.confidence,
             vs.center_pixel_x, vs.center_pixel_y, vs.velocity_pixel_x,
             vs.velocity_pixel_y, vs.bbox_w, vs.bbox_h,
             vs.consecutive_detected_frames, vs.consecutive_missed_frames,
-            age_ms, snapshot.distance_valid ? 1 : 0,
-            snapshot.distance_valid ? snapshot.target_distance_m : 0.0,
+            age_ms, snapshot.target.range_valid ? 1 : 0,
+            snapshot.target.range_valid ? snapshot.target.forward_range_m : 0.0,
             mode_code, deg_code, output.vx_mps, output.vy_mps, output.vz_mps,
             output.yaw_rate_dps, output.beta_rel_deg, output.alpha_deg,
             snapshot.roll_rad * kRadToDeg, snapshot.pitch_rad * kRadToDeg,
             snapshot.yaw_rad * kRadToDeg, snapshot.velocity_x_mps,
             snapshot.velocity_y_mps, snapshot.velocity_z_mps,
-            output.latency_compensated ? 1 : 0, output.observation_age_ms,
-            output.latency_lead_ms, output.predicted_distance_m,
+            output.estimate_position_valid ? 1 : 0, output.measurement_age_ms,
+            output.range_age_ms, output.forward_range_m,
             output.heading_feedforward_dps, output.vertical_feedforward_mps,
             output.range_feedforward_mps);
     }
@@ -948,7 +887,7 @@ VisualServoStepDecision VisualHandoverCoordinator::StepVisualServo(
     const VisualServoStepInput& input) {
     VisualServoStepDecision decision;
     servo_intent_active_ = false;
-    auto intent = BuildVisualIntent(input.flight, input.target, input.now_ms);
+    auto intent = BuildVisualIntent(input.flight, input.now_ms);
     if (!intent.has_value()) {
         const uint64_t count = ++servo_degraded_count_;
         if (ShouldLogThrottled(count)) {

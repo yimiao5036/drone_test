@@ -164,10 +164,6 @@ struct HandoverConfig {
     /// 测距时间窗内相邻有效样本允许的基准跳变上限（m，叠加 12m/s·dt 运动裕量）：
     /// 拦截 0.8m↔7.5m 类背景杂波跳变，同时放行正常 10m/s 平滑逼近。
     double enter_s6_range_max_jump_m = 1.5;
-    /// S7 短时偶发丢测距微桥接窗（ms，0=关闭）：仅在当前测距窗口仍满足
-    /// (≥min_valid 新鲜一致帧) 且上一次可信测距年龄 ≤ 本阈值时，扛过 1~3 帧
-    /// 偶发无效/Coast 避免 PID 锯齿顿挫；超窗或窗口跌破立即冻结高度与前向。
-    std::chrono::milliseconds s7_range_dropout_bridge{150};
     /// S6 交接验证期允许连续不满足进入判据的宽限：单帧测距/视觉抖动不立刻
     /// 撤销交接；持续超过该宽限才回退 S5（S6 超时仍为最终上限）。
     std::chrono::milliseconds s6_revoke_grace{300};
@@ -178,7 +174,7 @@ struct HandoverConfig {
     std::chrono::milliseconds timeout{3000};  // S6 驻留超时
     uint32_t exit_lost_frames = 30;     // S7 退出：LOST 连续帧数（必须 > enter_s6_lock_frames）
     /// S7 退出：双目测距失效（invalid 或超龄）连续达该时长即回退——覆盖
-    /// "测距丢失但视觉仍锁定"的收口（no_distance_action 不触发 kExit 的档位）
+    /// "测距丢失但视觉仍锁定"的收口（控制律在 range_valid=false 时冻结高度/前向）。
     std::chrono::milliseconds distance_lost_ms{1000};
     // ---- 到点判定与"到点后视觉未识别"等待（2026-11-05，S5 到点不告警）----
     // 目标看门狗只在目标失效时计时；目标以 5Hz 持续送达时它永不启动，

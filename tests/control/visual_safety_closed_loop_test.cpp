@@ -108,7 +108,6 @@ public:
         cfg.handover.enter_s6_range_min_valid_frames = 5;
         cfg.handover.enter_s6_range_window_max_age = 1000ms;
         cfg.handover.enter_s6_range_max_jump_m = 1.5;
-        cfg.handover.s7_range_dropout_bridge = 150ms;
         cfg.handover.s6_revoke_grace = 300ms;
         cfg.handover.exit_lost_frames = 15;
         cfg.handover.timeout = 2000ms;
@@ -125,7 +124,6 @@ public:
         cfg.tracking.camera.cx_px = 640.0;
         cfg.tracking.camera.cy_px = 526.7;
         cfg.tracking.distance.d_exp_m = 2.0;
-        cfg.tracking.distance.no_distance_action = NoDistanceAction::kHold;
         return cfg;
     }
 
@@ -205,8 +203,8 @@ public:
         }
         handover_.OnStereoDistance(dist);
 
-        const auto dec =
-            handover_.StepHandover({mission_state_, true, innov_m, now_ms_});
+        const auto dec = handover_.StepHandover(
+            {mission_state_, true, innov_m, now_ms_, &flight_});
         if (dec.action == state_machine::HandoverStepAction::kEnterVisualHandover) {
             mission_state_ = common::MissionState::kVisualHandover;
         } else if (dec.action ==
@@ -329,25 +327,26 @@ TEST(VisualSafetyClosedLoopTest,
     }
     EXPECT_EQ(zero_slams, 0) << "健康窗口内 67% 间歇测距不得频繁砸零顿挫";
 
-    // 3) 彻底断距：先持续 6 帧（198ms > 150ms 桥接窗且窗口跌破），高度指令必归零
-    bool froze_within_200ms = false;
-    for (int i = 0; i < 6; ++i) {
+    // 3) 彻底断距：新估计器允许 ≤250ms 运动预测，超过后才冻结高度/前向。
+    bool froze_after_coast = false;
+    for (int i = 0; i < 14; ++i) {
         const auto r = h.StepWithPhysics(common::VisualTargetState::kLocked, 1,
                                          280.f, 100.f, 50.f, std::nullopt);
         if (r.intent.has_value() && std::fabs(r.intent->target_z) < 1e-6f &&
             std::fabs(r.intent->target_x) < 1e-6f &&
             std::fabs(r.intent->yaw_rate_dps) > 1.0f) {
-            froze_within_200ms = true;
+            froze_after_coast = true;
+            break;
         }
     }
-    EXPECT_TRUE(froze_within_200ms)
-        << "彻底断距超 150ms 后必须冻结高度与前向，仅保留航向跟踪";
+    EXPECT_TRUE(froze_after_coast)
+        << "彻底断距超过 max_range_coast_ms 后必须冻结高度与前向，仅保留航向跟踪";
 
-    // 4) 冻结后突来 1 帧有效测距：窗口未攒满 5 帧，绝不能恢复爬升
+    // 4) 冻结后恢复 1 帧一致的有效测距：估计器状态仍在，通过新息门控后恢复控高。
     const auto stray = h.StepWithPhysics(common::VisualTargetState::kLocked, 1,
                                          280.f, 100.f, 50.f, 5.0f);
     ASSERT_TRUE(stray.intent.has_value());
-    EXPECT_FLOAT_EQ(stray.intent->target_z, 0.f);
+    EXPECT_LT(stray.intent->target_z, 0.f);
 
     // 5) 继续断距至超过 1000ms → 干净回退 S5
     bool fell_back = false;

@@ -7,34 +7,18 @@
 //   §2   输入输出与数据流（控制意图枚举语义）
 //   §6.4 与追踪链路的行为衔接（tracked / is_predicted 语义）
 //
-// 移植说明（2026-09-23，自 visual_track_control/vtc_types.h）：
-//   - 原库 ControlSnapshot.track 内嵌 target_tracker::TrackResult；主工程
-//     视觉链路走 VisualTargetObservation/VisualTargetStatus（不接入
-//     target_tracker），故换成自有精简结构 VisualTrackSample；
-//   - 全部为纯值类型（POD 风格），控制律热路径零堆分配；
-//   - 目标距离必须带 distance_valid 有效标志：无效值不得当作目标距离
-//     （§6.3、需求分析.md FR-041）。
+// 2026-12-30 完整重构：控制律唯一输入改为 RelativeTargetEstimate（由
+// RelativeTargetEstimator 统一融合 OC-SORT LOS 与双目测距，并完成时间对齐、
+// 新息门控、reset、Coast/Invalid 状态机）。删除旧的像素/距离/TargetState 速度
+// 输入结构与控制端重复滤波；控制律只根据估计结果与自身姿态做制导/PID/限幅。
 // =============================================================================
 
 #include <cstdint>
 
 #include "control/pid_controller.h"
+#include "control/relative_target_estimator.h"
 
 namespace drone::control {
-
-/// 视觉追踪样本：主工程视觉链路（VisualTargetStatus）到控制律的适配类型。
-struct VisualTrackSample {
-    bool tracked = false;        ///< 当前帧是否有稳定跟踪目标（kLocked）
-    bool is_predicted = false;   ///< 是否为预测（Coast）结果
-    double center_x = 0.0;       ///< 目标中心像素 x（tracked=true 时有效）
-    double center_y = 0.0;       ///< 目标中心像素 y
-    double velocity_x_px_per_frame = 0.0;  ///< 卡尔曼估计的像素速度 vx（像素/帧）
-    double velocity_y_px_per_frame = 0.0;  ///< 卡尔曼估计的像素速度 vy（像素/帧）
-    /// 主目标连续实测帧数（monitor 的 consecutive_detected_frames）。
-    /// 用于延迟预测的重捕获门控：刚重建锁定/刚从 Coast 恢复时先按原反馈运行，
-    /// 避免用未稳定的新观测直接外推。
-    int consecutive_detected_frames = 0;
-};
 
 /// 控制输出模式（对应物理追踪思路 §2.2 的控制意图语义）
 ///
@@ -54,54 +38,28 @@ enum class DegradedReason : std::uint8_t {
     kNone,             // 未降级
     kAttitudeStale,    // PX4 姿态过期：禁止空间转换和控制（§9.2）
     kVisionStale,      // 视觉追踪结果超龄：不得继续生成正常指令（§7.1）
-    kNoDistanceExit,   // 无距离关联且配置为退出近距操作（§6.3）
+    kRelativeEstimateInvalid,  // 相对估计器 Invalid（初始化失败/Coast 超时/不确定性超限）
 };
 
 /// 控制律输入快照：调用方在同一控制周期内采集并打戳
 ///
 /// 超龄判定一律使用"取样时间 + 配置有效期阈值"（§7.1）。
 struct ControlSnapshot {
-    // ---- 视觉追踪结果（控制律主输入） ----
-    VisualTrackSample track;
-    std::int64_t track_time_ms = 0;     // 最近一次实测时间（单调时钟毫秒），<=0 视为从未取样
-    // 最近一次视觉推理观测到达时间（链路存活时间，毫秒；0=未单独提供，退回 track_time_ms）。
-    // Coast 期间 track_time_ms 保持最后实测时刻（P1-01），observation_time_ms 继续随空帧推进，
-    // 用于区分"YOLO 仍在推理的合法 Coast"与"视觉线程卡死/断流"。
-    std::int64_t observation_time_ms = 0;
-    /// 最近一次实测观测的图像采集/源时间（单调时钟毫秒）；0=未提供。
-    /// 与 track_time_ms/observation_time_ms（到达/处理时刻）分开，供时延补偿与诊断使用。
-    std::int64_t capture_time_ms = 0;
-    double e2e_latency_ms = 0.0;        ///< 最近一次实测观测 ingress→推理完成延迟（ms）
-    /// 目标 NED 速度（来自 TargetEstimator 的新鲜 TargetState，逐轴有效标志）。
-    /// 供时间戳延迟预测计算相对速度：v_rel = v_target − v_self；不是控制输出。
-    bool target_velocity_valid_n = false;
-    bool target_velocity_valid_e = false;
-    bool target_velocity_valid_d = false;
-    double target_velocity_n_mps = 0.0;
-    double target_velocity_e_mps = 0.0;
-    double target_velocity_d_mps = 0.0;
+    // ---- 唯一目标状态：相对3D估计（已预测到当前控制时刻） ----
+    RelativeTargetEstimate target;
 
-    // ---- 目标距离（双目立体测距，§6.3：distance_valid == false 时不得
-    //      当作目标距离） ----
-    double target_distance_m = 0.0;     // 目标距离（米，双目前向分量 Z）
-    bool distance_valid = false;        // 距离有效标志（测距来自检测框自身，无跨模态关联）
-    std::int64_t distance_time_ms = 0;  // 取样单调时钟（毫秒）
+    // ---- 视觉锁定状态（仅用于控制模式选择；测量融合在估计器内） ----
+    bool visual_locked = false;     ///< monitor 输出 LOCKED（含 Coast 预测帧）
+    bool visual_predicted = false;  ///< 当前为 OC-SORT Coast（无新实测）
+    bool visual_stream_stale = false;  ///< 观测流超龄/线程断流，禁止正常控制
 
-    // ---- 自机姿态/速度 ----
-    // 姿态过期 → 禁止控制（§9.2）。`yaw_rad` 参与输出端机体系→NED 旋转
-    // （§2.3）与位置式绝对航向合成；其余字段预留，由 FlightStateSnapshot 填充。
+    // ---- 自机姿态/速度（当前控制时刻；用于制导坐标与自身速度前馈扣除） ----
     bool attitude_present = false;      // 姿态源当前是否可用
     std::int64_t attitude_time_ms = 0;  // 姿态取样单调时钟（毫秒）
     double roll_rad = 0.0;              // 横滚（弧度，FRD）
     double pitch_rad = 0.0;             // 俯仰（弧度，FRD）
     double yaw_rad = 0.0;               // 航向（弧度，NED）
-    /// 机体角速度（弧度/秒，机体系 FRD；ATTITUDE.rollspeed/pitchspeed/yawspeed）。
-    /// 只用于延迟预测的自运动补偿；valid=false 时只用相对速度预测。
-    bool attitude_rates_valid = false;
-    double roll_rate_radps = 0.0;
-    double pitch_rate_radps = 0.0;
-    double yaw_rate_radps = 0.0;
-    double velocity_x_mps = 0.0;        // 自机速度分量（预留）
+    double velocity_x_mps = 0.0;        // 自机 NED 速度（北/东/地，m/s）
     double velocity_y_mps = 0.0;
     double velocity_z_mps = 0.0;
 };
@@ -131,14 +89,16 @@ struct ControlOutput {
     bool coast_active = false;  // 本周期处于 Coast（is_predicted==true，§6.4）
     double beta_rel_deg = 0.0;  // 本周期去横滚耦合后的 NED 相对方位角（度，诊断/遥测用）
     double alpha_deg = 0.0;     // 本周期去姿态耦合后的真实俯仰角（度，诊断/遥测用）
-    // 输入链诊断：raw 为像素/测距观测直接换算值（含观测噪声），filtered 为
-    // 控制端输入变化率限幅后的值（字段名沿用 filtered，2026-12-30 起已无 EMA
-    // 低通）；二者都在延迟预测和误差计算之前。仅用于仿真/排查核对“限幅在
-    // 误差之前”，不参与任何控制决策。
-    double raw_alpha_cam_deg = 0.0;
-    double filtered_alpha_cam_deg = 0.0;
-    double raw_distance_m = 0.0;
-    double filtered_distance_m = 0.0;
+    // 相对估计器输入诊断（来自 ControlSnapshot.target，只读回显，不参与控制决策）。
+    bool estimate_position_valid = false;
+    bool estimate_range_valid = false;
+    bool estimate_coasting = false;
+    std::int64_t measurement_age_ms = -1;
+    std::int64_t range_age_ms = -1;
+    double position_std_m = 0.0;
+    double velocity_std_mps = 0.0;
+    double forward_range_m = 0.0;
+    double forward_range_std_m = 0.0;
 
     // ---- 距离通道 PID 分解（2026-12-04，整定/排查用） ----
     /// 只有本拍距离可用且真正进了 PID 才 valid=true；无距离/降级/刹车路径下
@@ -147,14 +107,7 @@ struct ControlOutput {
     /// 贡献的 m/s，`raw` 是三项合成、`output` 是限幅后真正下发的速度。
     PidTerms distance_pid_terms;
 
-    // ---- 时间戳延迟预测诊断（2026-12-29） ----
-    bool latency_compensated = false;   // 本拍是否实际使用预测后的视线/距离
-    double observation_age_ms = 0.0;    // 本拍观测年龄（采集/源时间 → now）
-    double latency_lead_ms = 0.0;       // 实际预测提前量（观测年龄×gain×fade，
-                                        // 不含控制端滤波滞后补偿）
-    double predicted_distance_m = 0.0;  // 预测后的前向距离（未启用时=实测距离）
-
-    // ---- 目标 NED 速度前馈诊断（2026-12-29） ----
+    // ---- 目标 NED 速度前馈诊断（来自估计器目标速度） ----
     double heading_feedforward_dps = 0.0;  // 视线方位角速度前馈（度/秒）
     double vertical_feedforward_mps = 0.0; // 目标垂直速度前馈（NED 下正，m/s）
     double range_feedforward_mps = 0.0;    // 目标前向速度前馈（m/s）

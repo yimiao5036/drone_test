@@ -6,7 +6,9 @@
 //   - 源图→校正图映射与映射表互逆（往返一致性）
 //   - 黄金场景端到端：合成标定渲染图 + 注入关键点 → 聚合距离/视差/点数/IQR
 //     对拍 Python 参考实现（tests/perception/data/stereo_golden.h）
-//   - 合成视差场：整数视差复原、近端簇选择、截断标志、EMA 平滑
+//   - 合成视差场：整数视差复原、近端簇选择、截断标志
+//   - 单帧原始测量：无时序滤波/确认，单帧野值原样输出，track_id 换轨无旧状态，
+//     多框 Top-K 兼容（时序门控/平滑由下游 RelativeTargetEstimator 负责）
 //   - 预热/黑帧跳过、输入尺寸非法、配置与矩阵校验拒绝
 // =============================================================================
 
@@ -44,8 +46,6 @@ StereoRangerConfig TestConfig() {
     cfg.coarse_stride = 2;
     cfg.fine_halfwidth = 6;
     cfg.warmup_frames = 0;
-    cfg.smooth_alpha = 0.0;  // 默认关闭 EMA，EMA/中值用例单独开
-    cfg.median_window = 1;
     return cfg;
 }
 
@@ -538,36 +538,6 @@ TEST(StereoRangerCoreTest, ClippedFlagAtSearchLimit) {
 }
 
 // ---------------------------------------------------------------------------
-// EMA 平滑：第二帧距离减半 → 平滑值介于两帧之间；Reset 后回到裸值
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, EmaSmoothingBetweenFrames) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    const auto ref = MakeRefImage();
-    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 8));
-    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 16));
-    StereoRangerCore core(cfg, IdentityMatrices());
-    core.SetKeypointsOverride(GridKeypoints());
-    const auto box = MakeBox(20, 20, kSynthW - 15, 230);
-
-    const auto first = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-    ASSERT_TRUE(first[0].available);
-    const double z_far = first[0].z_m;
-    const double z_near = IdentityMatrices().fxb_m_px / 16.0;
-    ASSERT_GT(z_far, z_near);
-
-    const auto second = core.Process(ViewSynth(ref), ViewSynth(aux_near), {box});
-    ASSERT_TRUE(second[0].available);
-    EXPECT_NEAR(second[0].z_m, 0.4 * z_near + 0.6 * z_far, 0.02)
-        << "EMA 应介于两帧原始距离之间";
-
-    core.Reset();  // 清空 EMA：重新起步应回到裸值
-    const auto third = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-    ASSERT_TRUE(third[0].available);
-    EXPECT_NEAR(third[0].z_m, z_far, 0.02);
-}
-
-// ---------------------------------------------------------------------------
 // 预热与黑帧：跳过匹配但仍返回等长结果（全部不可用）
 // ---------------------------------------------------------------------------
 TEST(StereoRangerCoreTest, WarmupAndBlackFrameSkipped) {
@@ -619,9 +589,6 @@ TEST(StereoRangerCoreTest, ConfigValidationRejectsInvalidValues) {
     expect_throw(cfg);
     cfg = TestConfig();
     cfg.near_pct = 0.0;
-    expect_throw(cfg);
-    cfg = TestConfig();
-    cfg.smooth_alpha = 1.5;
     expect_throw(cfg);
     cfg = TestConfig();
     cfg.frame_buffer_depth = 1;
@@ -736,32 +703,6 @@ TEST(StereoRangerCoreTest, RoiClampCropsLargeBoxToCenterAndSkipsSmallBox) {
 }
 
 // ---------------------------------------------------------------------------
-// EMA 中心分桶：同一目标框尺寸抖动（左上角大幅移动、中心不变）仍复用同一 EMA 桶
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, EmaBucketUsesBoxCenterWhenSizeJitters) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    const auto ref = MakeRefImage();
-    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 8));
-    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 16));
-    StereoRangerCore core(cfg, IdentityMatrices());
-
-    // 帧 1：中心 (500, 120)，尺寸 120×100（左上 440,70）
-    const auto first =
-        core.Process(ViewSynth(ref), ViewSynth(aux_far), {MakeBox(440, 70, 560, 170)});
-    ASSERT_TRUE(first[0].available);
-    const double z_far = first[0].z_m;
-    const double z_near = IdentityMatrices().fxb_m_px / 16.0;
-
-    // 帧 2：中心仍为 (500, 120)，尺寸抖动为 240×180（左上 380,30，跨过 40px 网格）
-    const auto second =
-        core.Process(ViewSynth(ref), ViewSynth(aux_near), {MakeBox(380, 30, 620, 210)});
-    ASSERT_TRUE(second[0].available);
-    EXPECT_NEAR(second[0].z_m, 0.4 * z_near + 0.6 * z_far, 0.05)
-        << "按中心分桶后，框尺寸抖动不应重置 EMA";
-}
-
-// ---------------------------------------------------------------------------
 // 中远距小目标框适配（2026-12-02 实飞日志 0006）：
 // 52×30px 框走真实 Shi-Tomasi 提点与自适应腐蚀/最少点数后应稳定出距，
 // 同时有效点低于下限（< 8 点）的纯低纹理框仍拒绝为 kInsufficientPoints。
@@ -815,518 +756,220 @@ TEST(StereoRangerCoreTest, SmallBoxAdaptsCornerDensityAndMinPoints) {
     EXPECT_EQ(tiny_res[0].reject_reason, StereoRejectReason::kBoxTooSmall);
 }
 
-// 回归（P1-02）：EMA 粗格字典必须按跨帧/时长过期清理，
-// 防止旧目标（近距 2m）在几秒后新目标（远距 5m）落回同一 40px 粗格时拉偏距离。
-TEST(StereoRangerCoreTest, EmaExpiresAfterConfiguredFrameGapAndDoesNotPolluteNewTarget) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.2;
-    cfg.ema_max_frame_gap = 2;
-    cfg.ema_max_age_ms = 0;  // 仅用帧距确定性验证，无需 sleep
+// ---------------------------------------------------------------------------
+// 单帧原始测量（2026-12-30 重构）：首帧（含带 track_id 的新轨/换轨）即输出本次
+// 原始测量；无 3 帧确认、无中值/EMA。单帧或连续帧野值原样作为有效原始测量
+// （valid=true）输出，时序野值门控与平滑统一由下游 RelativeTargetEstimator 负责。
+// ---------------------------------------------------------------------------
+TEST(StereoRangerCoreTest, SingleFrameMeasurementIsImmediateRawOutput) {
     const auto ref = MakeRefImage();
-    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 30));  // z = fxb / 30 = 2.0m
-    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 12));   // z = fxb / 12 = 5.0m
-    StereoRangerCore core(cfg, IdentityMatrices());
-    const auto box = MakeBox(460, 100, 540, 160);
+    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 30));
+    const StereoRectifyMatrices matrices = IdentityMatrices();
+    const double fxb = matrices.fxb_m_px;
+    StereoRangerCore core(TestConfig(), matrices);
+    core.SetKeypointsOverride(GridKeypoints());
+    const auto box = MakeTrackedBox(20, 20, kSynthW - 15, 230, 7);
 
-    // 1. 首帧在近距（d=30 → z≈2m）写入 EMA 粗格。
-    const auto first = core.Process(ViewSynth(ref), ViewSynth(aux_near), {box});
+    // 首帧：无确认期，立即输出 fxb/12 的原始测量。
+    const auto first = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
     ASSERT_EQ(first.size(), 1u);
     ASSERT_TRUE(first[0].available);
-    const double z_near = first[0].z_m;
+    EXPECT_EQ(first[0].reject_reason, StereoRejectReason::kNone);
+    EXPECT_DOUBLE_EQ(first[0].z_m, first[0].raw_z_m);
+    const double z_first = fxb / 12.0;
+    EXPECT_NEAR(first[0].raw_z_m, z_first, 0.05);
+    EXPECT_NEAR(first[0].z_m, z_first, 0.05);
+    EXPECT_NEAR(first[0].disparity_px, 12.0, 0.3);
+    EXPECT_GE(first[0].cluster_points, 30);
+    EXPECT_TRUE(std::isfinite(first[0].iqr_px));
+    EXPECT_LT(first[0].iqr_px, 1.0);
+    // x_m/y_m 按本次原始 Z 重算（腐蚀 5px 后框中心 642.5,125；主点 639.5,119.5）。
+    const double x_first = (642.5 - 639.5) * z_first / 200.0;
+    const double y_first = (125.0 - 119.5) * z_first / 200.0;
+    EXPECT_NEAR(first[0].x_m, x_first, 0.002);
+    EXPECT_NEAR(first[0].y_m, y_first, 0.002);
+    EXPECT_NEAR(first[0].euclid_m,
+                std::sqrt(x_first * x_first + y_first * y_first +
+                          z_first * z_first),
+                0.002);
+    EXPECT_EQ(core.AvailableCount(), 1u);
 
-    // 2. 经过 3 帧空检测（超过 ema_max_frame_gap=2），旧粗格必须过期。
-    for (int i = 0; i < 3; ++i) {
-        (void)core.Process(ViewSynth(ref), ViewSynth(aux_far), {});
-    }
-
-    // 3. 新目标落回同一粗格（d=12）：应直接取新距离 fxb/12，而非 0.2*(fxb/12) + 0.8*(fxb/30)。
-    const auto fresh = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-    ASSERT_EQ(fresh.size(), 1u);
-    ASSERT_TRUE(fresh[0].available);
-    const double expected_far = IdentityMatrices().fxb_m_px / 12.0;
-    const double blended_if_not_expired = 0.2 * expected_far + 0.8 * z_near;
-    EXPECT_GT(fresh[0].z_m, blended_if_not_expired + 0.2)
-        << "过期 EMA 格点不得污染新目标测距结果";
-    EXPECT_NEAR(fresh[0].z_m, expected_far, 0.05);
+    // 第二帧骤变：原样输出本次原始测量，不被历史帧拉偏或挂起。
+    const auto second = core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box});
+    ASSERT_TRUE(second[0].available);
+    EXPECT_EQ(second[0].reject_reason, StereoRejectReason::kNone);
+    EXPECT_DOUBLE_EQ(second[0].z_m, second[0].raw_z_m);
+    const double z_second = fxb / 30.0;
+    EXPECT_NEAR(second[0].raw_z_m, z_second, 0.03);
+    EXPECT_NEAR(second[0].z_m, z_second, 0.03);
+    const double x_second = (642.5 - 639.5) * z_second / 200.0;
+    const double y_second = (125.0 - 119.5) * z_second / 200.0;
+    EXPECT_NEAR(second[0].x_m, x_second, 0.002);
+    EXPECT_NEAR(second[0].y_m, y_second, 0.002);
+    EXPECT_EQ(core.AvailableCount(), 2u);
 }
 
-// ---------------------------------------------------------------------------
-// 时序中值滤波：5 帧滑窗 + EMA 彻底抑制单帧/连续双帧野值尖峰，且跟踪真实变化
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, MedianWindowRejectsSingleAndDoubleFrameSpikes) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    const auto ref = MakeRefImage();
-    const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 12));  // z = fxb / 12 = 5.0m
-    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 30));   // z = fxb / 30 = 2.0m（误匹配野值）
-    StereoRangerCore core(cfg, IdentityMatrices());
-    core.SetKeypointsOverride(GridKeypoints());
-    const auto box = MakeBox(20, 20, kSynthW - 15, 230);
-    const double z_normal = IdentityMatrices().fxb_m_px / 12.0;
-    const double z_spike = IdentityMatrices().fxb_m_px / 30.0;
-
-    // 1. 先稳定 3 帧正常距离 5.0m
-    for (int i = 0; i < 3; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-        ASSERT_TRUE(res[0].available);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.05);
-    }
-
-    // 2. 插入连续 2 帧野值尖峰（2.0m）：5 帧窗口内仍以 3 个 5.0m 占优，输出应纹丝不动
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box});
-        ASSERT_TRUE(res[0].available);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.05)
-            << "5 帧中值滤波应完全滤除单帧与连续双帧野值尖峰";
-    }
-
-    // 3. 若连续第 3 帧仍是近距（代表目标真实逼近而非孤立野值），中值切到近距后由 EMA 平滑收敛
-    const auto real_move = core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box});
-    ASSERT_TRUE(real_move[0].available);
-    EXPECT_NEAR(real_move[0].z_m, 0.4 * z_spike + 0.6 * z_normal, 0.03);
-    EXPECT_LT(real_move[0].z_m, z_normal);
-    EXPECT_GT(real_move[0].z_m, z_spike);
-}
-
-// ---------------------------------------------------------------------------
-// 时序近邻关联：目标框平移跨过 40px 网格边界仍持续命中同一滤波槽，不断链
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, TemporalAssociationTracksMovingBoxAcrossGridBoundary) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    cfg.temporal_assoc_radius_px = 80.0;
+// 单帧/连续双帧尖峰与真实跳变均原样以有效原始测量输出（valid=true），
+// 不做挂起/中值/EMA；何时接受/平滑由下游 KF 决定。
+TEST(StereoRangerCoreTest, SingleFrameOutliersPassThroughAsRawMeasurements) {
     const auto ref = MakeRefImage();
     const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 12));
-    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 30));
-    StereoRangerCore core(cfg, IdentityMatrices());
-    const double z_normal = IdentityMatrices().fxb_m_px / 12.0;
-
-    // 每帧向右平移 30px（3 帧跨过多个 40px 粗格），第 4 帧插入野值仍应被同一轨迹槽滤除
-    for (int i = 0; i < 3; ++i) {
-        const double x0 = 300.0 + i * 30.0;
-        const auto res = core.Process(
-            ViewSynth(ref), ViewSynth(aux_normal), {MakeBox(x0, 80, x0 + 80, 160)});
-        ASSERT_TRUE(res[0].available);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.08);
-    }
-    const auto spike_res = core.Process(
-        ViewSynth(ref), ViewSynth(aux_spike), {MakeBox(390.0, 80, 470.0, 160)});
-    ASSERT_TRUE(spike_res[0].available);
-    EXPECT_NEAR(spike_res[0].z_m, z_normal, 0.08)
-        << "跨 40px 网格平移后应由近邻关联保持滤波连续，单帧野值不得穿透";
-}
-
-// ---------------------------------------------------------------------------
-// track_id 隔离（2026-12-30）：换 track_id 立即清空中值窗/EMA/中心关联状态；
-// 新轨前两帧不发布有效距离，单/双帧 0.5m 野值不能初始化新轨，也不得混入旧轨深度；
-// 回到旧 track_id 同样重新确认，不复用切换前历史。
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, TrackIdSwitchResetsTemporalStateAndRejectsSpikeStart) {
+    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 30));
+    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 120));
     StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    const auto ref = MakeRefImage();
-    const auto aux_a = MakeAuxImage(std::vector<int>(kSynthW, 12));  // 0.833m
-    const auto aux_b = MakeAuxImage(std::vector<int>(kSynthW, 8));   // 1.250m
-    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 20));  // 0.5m 野值
-    StereoRangerCore core(cfg, IdentityMatrices());
-    core.SetKeypointsOverride(GridKeypoints());
-    const auto box_a = MakeTrackedBox(20, 20, kSynthW - 15, 230, 1);
-    const auto box_b = MakeTrackedBox(20, 20, kSynthW - 15, 230, 2);
-    const double z_a = IdentityMatrices().fxb_m_px / 12.0;
-    const double z_b = IdentityMatrices().fxb_m_px / 8.0;
-    const double z_spike = IdentityMatrices().fxb_m_px / 20.0;
-
-    // 轨道 1：带 track_id 新轨前两帧确认期不发布有效距离，第 3 帧起有效。
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_a), {box_a});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-    }
-    // 第 3/4 帧：确认后中值窗/EMA 建立。
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_a), {box_a});
-        ASSERT_EQ(res.size(), 1u);
-        ASSERT_TRUE(res[0].available);
-        EXPECT_NEAR(res[0].z_m, z_a, 0.05);
-        EXPECT_FALSE(res[0].temporal_outlier_held);
-    }
-
-    // 换到轨道 2：前两帧是 0.5m 尖峰，必须不发布有效距离（而不是旧轨 0.833m
-    // 或新尖峰 0.5m）；随后三帧真实 1.25m 确认后直接输出 1.25m，不混旧轨/尖峰。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box_b});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-    }
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_b), {box_b});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available)
-            << "新轨/换轨后需连续 3 帧同轨确认";
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-    }
-    const auto confirmed_b =
-        core.Process(ViewSynth(ref), ViewSynth(aux_b), {box_b});
-    ASSERT_EQ(confirmed_b.size(), 1u);
-    ASSERT_TRUE(confirmed_b[0].available);
-    EXPECT_NEAR(confirmed_b[0].z_m, z_b, 0.05);
-    EXPECT_GT(std::fabs(confirmed_b[0].z_m - z_spike), 0.3)
-        << "确认后的真实距离不应仍被 0.5m 尖峰或旧轨 0.833m 拉偏: got "
-        << confirmed_b[0].z_m;
-
-    // 换回轨道 1：旧状态已在换轨时删除，必须重新确认，不能沿用 4 帧前的窗口。
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_a), {box_a});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-    }
-    const auto back_a = core.Process(ViewSynth(ref), ViewSynth(aux_a), {box_a});
-    ASSERT_EQ(back_a.size(), 1u);
-    ASSERT_TRUE(back_a[0].available);
-    EXPECT_NEAR(back_a[0].z_m, z_a, 0.05);
-}
-
-// 有 track_id 时只按 track_id 关联：框中心跳变超过 80px 近邻半径也不断链，
-// 仍按同轨 EMA/中值继续；验证不会因中心距离另起新轨直接透传原始深度。
-TEST(StereoRangerCoreTest, TrackIdAssociationIgnoresCenterDistance) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    cfg.temporal_assoc_radius_px = 80.0;
-    const auto ref = MakeRefImage();
-    const auto aux_first = MakeAuxImage(std::vector<int>(kSynthW, 12));
-    const auto aux_second = MakeAuxImage(std::vector<int>(kSynthW, 16));
-    StereoRangerCore core(cfg, IdentityMatrices());
-    // 宽幅 6×10 关键点阵列：两个相隔 >80px 的框内各有 ≥36 个有效点。
-    std::vector<std::pair<float, float>> wide_keypoints;
-    for (int gy = 0; gy < 6; ++gy) {
-        for (int gx = 0; gx < 10; ++gx) {
-            wide_keypoints.emplace_back(60.0f + gx * 100.0f,
-                                        34.0f + gy * 34.0f);
-        }
-    }
-    core.SetKeypointsOverride(wide_keypoints);
-    const double z_first = IdentityMatrices().fxb_m_px / 12.0;
-    const double z_second = IdentityMatrices().fxb_m_px / 16.0;
-
-    const auto box_first = MakeTrackedBox(20, 20, 600, 220, 5);
-    const auto box_second = MakeTrackedBox(120, 20, 700, 220, 5);
-    // 先用前框稳定确认 track_id=5（前两帧确认期，第 3 帧起有效）。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_first), {box_first});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-    }
-    const auto confirmed =
-        core.Process(ViewSynth(ref), ViewSynth(aux_first), {box_first});
-    ASSERT_TRUE(confirmed[0].available);
-    EXPECT_NEAR(confirmed[0].z_m, z_first, 0.05);
-
-    // 首帧框中心 x≈310；第二帧框中心 x≈410（距离 100px > 80px），同 track_id=5。
-    // 若按中心距离断链，新槽（同 tid 但新建）会因未确认返回 unavailable；
-    // 正确按 track_id 关联时第 4 帧直接接受、第 5 帧中值+EMA 输出 ≈0.75m。
-    const auto moved =
-        core.Process(ViewSynth(ref), ViewSynth(aux_second), {box_second});
-    ASSERT_TRUE(moved[0].available)
-        << "reject=" << static_cast<int>(moved[0].reject_reason)
-        << " kp=" << moved[0].keypoints_in_roi
-        << " valid=" << moved[0].valid_points_in_roi
-        << " cluster=" << moved[0].cluster_points
-        << " raw_z=" << moved[0].raw_z_m
-        << " held=" << moved[0].temporal_outlier_held;
-    EXPECT_FALSE(moved[0].temporal_outlier_held);
-    EXPECT_NEAR(moved[0].z_m, z_first, 0.03)
-        << "3 帧窗中值仍为旧两帧+新一帧的中值，应确认状态连续而非新建槽";
-    const auto moved_again =
-        core.Process(ViewSynth(ref), ViewSynth(aux_second), {box_second});
-    ASSERT_TRUE(moved_again[0].available);
-    EXPECT_NEAR(moved_again[0].z_m, z_first, 0.03);
-    const auto moved_settled =
-        core.Process(ViewSynth(ref), ViewSynth(aux_second), {box_second});
-    ASSERT_TRUE(moved_settled[0].available);
-    EXPECT_NEAR(moved_settled[0].z_m, 0.4 * z_second + 0.6 * z_first, 0.03)
-        << "同 track_id 跨大位移仍应复用同轨 EMA 状态，而不是按中心距离新建槽";
-}
-
-// ---------------------------------------------------------------------------
-// 中值窗未满（已确认后仅 3/4 帧）野值门控：稳定 2m 目标遇到单帧 6m 尖峰、连续
-// 两帧 0.5m 尖峰，输出均保持 2m（不直接透传），原始值仅进 raw_z_m 诊断。
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, OutlierGateHoldsSpikesBeforeMedianWindowFull) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
     cfg.disp_max_px = 160.0;
-    const auto ref = MakeRefImage();
-    const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 30));  // 2.0m
-    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 10));     // 6.0m
-    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 120));   // 0.5m
-    const StereoRectifyMatrices matrices = IdentityMatrices(1200.0, 0.05);
-    const double z_normal = matrices.fxb_m_px / 30.0;
-    const double z_far = matrices.fxb_m_px / 10.0;
+    const auto matrices = IdentityMatrices(1200.0, 0.05);
+    const double z_normal = matrices.fxb_m_px / 12.0;
+    const double z_far = matrices.fxb_m_px / 30.0;
     const double z_near = matrices.fxb_m_px / 120.0;
     StereoRangerCore core(cfg, matrices);
     core.SetKeypointsOverride(GridKeypoints());
     const auto box = MakeTrackedBox(20, 20, 340, 230, 1);
 
-    // 第 1/2 帧：带 track_id 新轨确认期，不发布有效距离（前 2 帧不能直接接受）。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
+    auto expect_raw = [&](const std::vector<StereoRangeResult>& res,
+                          double expected_z, double tol) {
         ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-    }
-    // 第 3 帧：确认并输出 2m；中值窗仅 3 帧，尚未满 5 帧。
-    const auto f3 = core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(f3[0].available);
-    EXPECT_NEAR(f3[0].z_m, z_normal, 0.08);
-    EXPECT_FALSE(f3[0].temporal_outlier_held);
-
-    // 第 4 帧单帧 6m 尖峰：中值窗未满（仅 3 帧），不能直接接受。
-    const auto f4 = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-    ASSERT_TRUE(f4[0].available);
-    EXPECT_TRUE(f4[0].temporal_outlier_held);
-    EXPECT_NEAR(f4[0].z_m, z_normal, 0.08);
-    EXPECT_NEAR(f4[0].raw_z_m, z_far, 0.25);
-
-    // 第 5 帧回到正常：解除待确认（窗内 4 帧）。
-    const auto f5 = core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(f5[0].available);
-    EXPECT_FALSE(f5[0].temporal_outlier_held);
-    EXPECT_NEAR(f5[0].z_m, z_normal, 0.08);
-
-    // 第 6/7 帧连续两帧 0.5m 尖峰：中值窗仍未满（4 帧），两帧都被限制。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_near), {box});
         ASSERT_TRUE(res[0].available);
-        EXPECT_TRUE(res[0].temporal_outlier_held);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.08);
-        EXPECT_NEAR(res[0].raw_z_m, z_near, 0.03);
+        EXPECT_EQ(res[0].reject_reason, StereoRejectReason::kNone);
+        EXPECT_DOUBLE_EQ(res[0].z_m, res[0].raw_z_m);
+        EXPECT_NEAR(res[0].raw_z_m, expected_z, tol);
+        EXPECT_NEAR(res[0].z_m, expected_z, tol);
+    };
+
+    // 稳定 3 帧 2m。
+    for (int i = 0; i < 3; ++i) {
+        expect_raw(core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box}),
+                   z_normal, 0.05);
     }
-    const auto f8 = core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(f8[0].available);
-    EXPECT_FALSE(f8[0].temporal_outlier_held);
-    EXPECT_NEAR(f8[0].z_m, z_normal, 0.08);
+    // 单帧 6m 尖峰：有效原始测量直接输出（下游 KF 负责野值门控）。
+    expect_raw(core.Process(ViewSynth(ref), ViewSynth(aux_far), {box}),
+               z_far, 0.15);
+    // 连续两帧 0.5m 尖峰：同样逐帧原样输出，不做连续帧确认/挂起。
+    for (int i = 0; i < 2; ++i) {
+        expect_raw(core.Process(ViewSynth(ref), ViewSynth(aux_near), {box}),
+                   z_near, 0.03);
+    }
+    // 回到 2m：立即输出 2m，无陈旧滤波状态。
+    expect_raw(core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box}),
+               z_normal, 0.05);
 }
 
-// ---------------------------------------------------------------------------
-// 首次捕获（无旧轨）：带 track_id 的新轨前两帧即使一致是 6m 尖峰也不得发布有效
-// 距离/初始化中值窗；随后连续 3 帧真实 2m 确认后输出 2m，不被 6m 拉偏。
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, NewTrackAtFirstAcquisitionRejectsTwoFrameSpike) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    cfg.disp_max_px = 160.0;
+// 连续帧原始输出：每帧 z_m == raw_z_m == fxb/d_this_frame，无跨帧平滑/确认。
+TEST(StereoRangerCoreTest, ConsecutiveFramesOutputRawDepthEachFrame) {
     const auto ref = MakeRefImage();
-    const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 30));  // 2.0m
-    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 10));     // 6.0m
-    const StereoRectifyMatrices matrices = IdentityMatrices(1200.0, 0.05);
-    const double z_normal = matrices.fxb_m_px / 30.0;
-    StereoRangerCore core(cfg, matrices);
-    core.SetKeypointsOverride(GridKeypoints());
-    const auto box = MakeTrackedBox(20, 20, 340, 230, 1);
-
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available)
-            << "首次捕获前两帧 6m 尖峰不得直接作为有效测距";
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-        EXPECT_NEAR(res[0].raw_z_m, matrices.fxb_m_px / 10.0, 0.25);
-        EXPECT_EQ(core.AvailableCount(), 0u);
-    }
-    // 尖峰后回到真实 2m：需连续 3 帧重新确认。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-        EXPECT_EQ(core.AvailableCount(), 0u);
-    }
-    const auto confirmed =
-        core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_EQ(confirmed.size(), 1u);
-    ASSERT_TRUE(confirmed[0].available);
-    EXPECT_NEAR(confirmed[0].z_m, z_normal, 0.08)
-        << "确认后的 2m 不应被前两帧 6m 尖峰污染: got " << confirmed[0].z_m;
-    EXPECT_EQ(core.AvailableCount(), 1u);
-}
-
-// ---------------------------------------------------------------------------
-// 中值窗已满后的单/双帧 6m、0.5m 尖峰同样被限制；连续 3 帧同向跳变视为真实
-// 机动，确认后写入中值窗并由 EMA 平滑跟上（不是永久拒绝真实位移）。
-// ---------------------------------------------------------------------------
-TEST(StereoRangerCoreTest, OutlierGateHoldsSpikesThenConfirmsSustainedManeuver) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    cfg.disp_max_px = 160.0;
-    const auto ref = MakeRefImage();
-    const auto aux_normal = MakeAuxImage(std::vector<int>(kSynthW, 30));  // 2.0m
-    const auto aux_far = MakeAuxImage(std::vector<int>(kSynthW, 10));     // 6.0m
-    const auto aux_near = MakeAuxImage(std::vector<int>(kSynthW, 120));   // 0.5m
-    const auto aux_maneuver = MakeAuxImage(std::vector<int>(kSynthW, 120));  // 0.5m（与尖峰同水平）
-    const StereoRectifyMatrices matrices = IdentityMatrices(1200.0, 0.05);
-    const double z_normal = matrices.fxb_m_px / 30.0;
-    const double z_maneuver = matrices.fxb_m_px / 120.0;
-    StereoRangerCore core(cfg, matrices);
-    core.SetKeypointsOverride(GridKeypoints());
-    const auto box = MakeTrackedBox(20, 20, 340, 230, 1);
-
-    // 填满 5 帧中值窗（2m）：前两帧为新轨确认期，第 3 帧起输出有效，至第 7 帧窗满。
-    for (int i = 0; i < 7; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-        if (i < 2) {
-            ASSERT_FALSE(res[0].available);
-            EXPECT_EQ(res[0].reject_reason,
-                      StereoRejectReason::kTemporalUnconfirmed);
-            continue;
-        }
-        ASSERT_TRUE(res[0].available);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.08);
-        EXPECT_FALSE(res[0].temporal_outlier_held);
-    }
-
-    // 单帧 6m 尖峰 → 限制；随后恢复。
-    const auto far = core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-    ASSERT_TRUE(far[0].available);
-    EXPECT_TRUE(far[0].temporal_outlier_held);
-    EXPECT_NEAR(far[0].z_m, z_normal, 0.08);
-    const auto after_far =
-        core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(after_far[0].available);
-    EXPECT_FALSE(after_far[0].temporal_outlier_held);
-    EXPECT_NEAR(after_far[0].z_m, z_normal, 0.08);
-
-    // 连续两帧 0.5m 尖峰 → 两帧都限制；第 3 帧回到正常后解除。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_near), {box});
-        ASSERT_TRUE(res[0].available);
-        EXPECT_TRUE(res[0].temporal_outlier_held);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.08);
-    }
-    const auto after_near =
-        core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(after_near[0].available);
-    EXPECT_FALSE(after_near[0].temporal_outlier_held);
-    EXPECT_NEAR(after_near[0].z_m, z_normal, 0.08);
-
-    // 单帧 0.5m 尖峰 → 限制；随后恢复。
-    const auto near_single =
-        core.Process(ViewSynth(ref), ViewSynth(aux_near), {box});
-    ASSERT_TRUE(near_single[0].available);
-    EXPECT_TRUE(near_single[0].temporal_outlier_held);
-    EXPECT_NEAR(near_single[0].z_m, z_normal, 0.08);
-    const auto after_near_single =
-        core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(after_near_single[0].available);
-    EXPECT_FALSE(after_near_single[0].temporal_outlier_held);
-    EXPECT_NEAR(after_near_single[0].z_m, z_normal, 0.08);
-
-    // 连续两帧 6m 尖峰 → 两帧都限制；第 3 帧回到正常后解除。
-    for (int i = 0; i < 2; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_far), {box});
-        ASSERT_TRUE(res[0].available);
-        EXPECT_TRUE(res[0].temporal_outlier_held);
-        EXPECT_NEAR(res[0].z_m, z_normal, 0.08);
-    }
-    const auto after_far_double =
-        core.Process(ViewSynth(ref), ViewSynth(aux_normal), {box});
-    ASSERT_TRUE(after_far_double[0].available);
-    EXPECT_FALSE(after_far_double[0].temporal_outlier_held);
-    EXPECT_NEAR(after_far_double[0].z_m, z_normal, 0.08);
-
-    // 持续 3 帧 0.5m 真实机动（每帧都偏离旧 2m 水平）：前两帧挂起保持 2m，
-    // 第 3 帧确认并写入窗，EMA 从 2m 向 0.5m 收敛。
-    const auto m1 = core.Process(ViewSynth(ref), ViewSynth(aux_maneuver), {box});
-    ASSERT_TRUE(m1[0].available);
-    EXPECT_NEAR(m1[0].raw_z_m, z_maneuver, 0.05)
-        << "raw_z=" << m1[0].raw_z_m << " d=" << m1[0].disparity_px;
-    EXPECT_TRUE(m1[0].temporal_outlier_held);
-    EXPECT_NEAR(m1[0].z_m, z_normal, 0.08);
-    const auto m2 = core.Process(ViewSynth(ref), ViewSynth(aux_maneuver), {box});
-    ASSERT_TRUE(m2[0].available);
-    EXPECT_TRUE(m2[0].temporal_outlier_held);
-    EXPECT_NEAR(m2[0].z_m, z_normal, 0.08);
-    const auto m3 = core.Process(ViewSynth(ref), ViewSynth(aux_maneuver), {box});
-    ASSERT_TRUE(m3[0].available);
-    EXPECT_FALSE(m3[0].temporal_outlier_held);
-    EXPECT_NEAR(m3[0].z_m, 0.4 * z_maneuver + 0.6 * z_normal, 0.05)
-        << "连续 3 帧同向/一致跳变应确认真实机动并按 EMA 收敛";
-    EXPECT_LT(m3[0].z_m, z_normal);
-    EXPECT_GT(m3[0].z_m, z_maneuver);
-
-    // 确认后再持续同水平测量应继续正常收敛，不应被门控反复挂起。
-    double last_z = m3[0].z_m;
-    for (int i = 0; i < 6; ++i) {
-        const auto res =
-            core.Process(ViewSynth(ref), ViewSynth(aux_maneuver), {box});
-        ASSERT_TRUE(res[0].available);
-        EXPECT_FALSE(res[0].temporal_outlier_held);
-        EXPECT_LE(res[0].z_m, last_z + 1e-6);
-        last_z = res[0].z_m;
-    }
-    EXPECT_NEAR(last_z, z_maneuver, 0.08);
-}
-
-// 连续平滑位移（每帧 ~8%）每帧都在跳变门限内：不触发挂起，中值/EMA 单调跟随。
-TEST(StereoRangerCoreTest, ContinuousApproachTracksWithoutOutlierHolding) {
-    StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
-    const auto ref = MakeRefImage();
-    StereoRangerCore core(cfg, IdentityMatrices());
+    StereoRangerCore core(TestConfig(), IdentityMatrices());
     core.SetKeypointsOverride(GridKeypoints());
     const auto box = MakeTrackedBox(20, 20, kSynthW - 15, 230, 1);
-    double last_z = std::numeric_limits<double>::infinity();
+    const double fxb = IdentityMatrices().fxb_m_px;
     const std::vector<int> disparities = {20, 22, 24, 26, 28, 30, 32, 34};
-    for (std::size_t i = 0; i < disparities.size(); ++i) {
-        const int d = disparities[i];
+    double last_z = std::numeric_limits<double>::infinity();
+    for (int d : disparities) {
         const auto aux = MakeAuxImage(std::vector<int>(kSynthW, d));
         const auto res = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
-        if (i < 2U) {
-            ASSERT_FALSE(res[0].available);
-            EXPECT_EQ(res[0].reject_reason,
-                      StereoRejectReason::kTemporalUnconfirmed);
-            continue;
-        }
-        ASSERT_TRUE(res[0].available);
-        EXPECT_FALSE(res[0].temporal_outlier_held);
-        EXPECT_LE(res[0].z_m, last_z + 1e-6);
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_TRUE(res[0].available) << "d=" << d;
+        EXPECT_EQ(res[0].reject_reason, StereoRejectReason::kNone);
+        EXPECT_DOUBLE_EQ(res[0].z_m, res[0].raw_z_m);
+        EXPECT_NEAR(res[0].raw_z_m, fxb / d, 0.03);
+        EXPECT_LE(res[0].z_m, last_z + 1e-9);
         last_z = res[0].z_m;
     }
-    // 末帧原始深度 fxb/34≈0.294m；经 5 帧中值+EMA 后应明显收敛且单调下降。
-    EXPECT_LT(last_z, IdentityMatrices().fxb_m_px / 20.0 - 0.05);
-    EXPECT_GT(last_z, IdentityMatrices().fxb_m_px / 34.0);
+    // Reset 只清耗时统计，不改变单帧无状态语义：首帧依旧直接输出原始测量。
+    core.Reset();
+    const auto aux = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    const auto res = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
+    ASSERT_TRUE(res[0].available);
+    EXPECT_DOUBLE_EQ(res[0].z_m, res[0].raw_z_m);
+    EXPECT_NEAR(res[0].z_m, fxb / 12.0, 0.05);
 }
 
-// 新轨首帧即使来自 IQR>2px 的整框回退，track_id!=0 时同样先确认 3 帧，
-// 不拿低质量首帧直接作为有效距离初始化时序轨。
-TEST(StereoRangerCoreTest, WeakFirstMeasurementRequiresTrackConfirmation) {
+// track_id 透传与换轨无旧状态：核心不保存任何跨帧轨道状态，换 track_id 后
+// 首帧立即输出本次测量；同 track_id 的大位移/新测量也不借用旧深度。
+TEST(StereoRangerCoreTest, TrackIdSwitchIsStatelessAndNeverBorrowsOldState) {
+    const auto ref = MakeRefImage();
+    const auto aux_a = MakeAuxImage(std::vector<int>(kSynthW, 12));
+    const auto aux_b = MakeAuxImage(std::vector<int>(kSynthW, 8));
+    const auto aux_spike = MakeAuxImage(std::vector<int>(kSynthW, 20));
+    const double fxb = IdentityMatrices().fxb_m_px;
+    const double z_a = fxb / 12.0;
+    const double z_b = fxb / 8.0;
+    const double z_spike = fxb / 20.0;
+    StereoRangerCore core(TestConfig(), IdentityMatrices());
+    core.SetKeypointsOverride(GridKeypoints());
+    const auto box_a = MakeTrackedBox(20, 20, kSynthW - 15, 230, 1);
+    const auto box_b = MakeTrackedBox(20, 20, kSynthW - 15, 230, 2);
+    const auto box_zero = MakeTrackedBox(20, 20, kSynthW - 15, 230, 0);
+
+    auto expect_track = [&](const std::vector<StereoRangeResult>& res,
+                            double expected_z) {
+        ASSERT_EQ(res.size(), 1u);
+        ASSERT_TRUE(res[0].available);
+        EXPECT_EQ(res[0].reject_reason, StereoRejectReason::kNone);
+        EXPECT_DOUBLE_EQ(res[0].z_m, res[0].raw_z_m);
+        EXPECT_NEAR(res[0].z_m, expected_z, 0.05);
+    };
+
+    // 轨道 1 首帧即有效原始测量。
+    expect_track(core.Process(ViewSynth(ref), ViewSynth(aux_a), {box_a}), z_a);
+    // 立即换到轨道 2 → 首帧直接输出轨道 2 本次原始测量，不借用旧轨 1 深度。
+    expect_track(core.Process(ViewSynth(ref), ViewSynth(aux_b), {box_b}), z_b);
+    // 切回轨道 1 且本次是野值帧 → 仍直接输出本次原始测量，不沿用切换前 1.25m。
+    expect_track(core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box_a}),
+                 z_spike);
+    // track_id==0 兼容路径与带 track_id 路径完全一致（无状态、无门控差异）。
+    expect_track(core.Process(ViewSynth(ref), ViewSynth(aux_b), {box_zero}), z_b);
+    // 同 track_id 大位移（框中心从 642.5 移到 410，>80px）后换视差：
+    // 仍输出本次原始测量（GridKeypoints 全部落在新框 ROI 内）。
+    const auto box_moved = MakeTrackedBox(20, 20, 800, 230, 2);
+    expect_track(core.Process(ViewSynth(ref), ViewSynth(aux_spike), {box_moved}),
+                 z_spike);
+}
+
+// Top-K 兼容：同帧多框（含 track_id==0 与带编号检测框）各自独立返回本次原始测距，
+// 互不串扰；空间近端簇/IQR 行为保持原样。
+TEST(StereoRangerCoreTest, TopKMultiBoxFrameReturnsIndependentRawMeasurements) {
+    const auto ref = MakeRefImage();
+    std::vector<int> disp_for_col(kSynthW, 8);
+    for (int x = 0; x < 140; ++x) {
+        disp_for_col[x] = 16;  // 左半前景 d=16，右侧背景 d=8
+    }
+    const auto aux = MakeAuxImage(disp_for_col);
+    std::vector<std::pair<float, float>> keypoints;
+    for (int gy = 0; gy < 8; ++gy) {
+        for (int gx = 0; gx < 40; ++gx) {
+            keypoints.emplace_back(35.0f + gx * 30.0f, 36.0f + gy * 24.0f);
+        }
+    }
+    StereoRangerCore core(TestConfig(), IdentityMatrices());
+    core.SetKeypointsOverride(keypoints);
+    const double fxb = IdentityMatrices().fxb_m_px;
+
+    const auto box_left_zero = MakeTrackedBox(20, 20, 150, 225, 0);
+    const auto box_right_tracked = MakeTrackedBox(160, 20, kSynthW - 15, 230, 5);
+    const auto box_left_tracked = MakeTrackedBox(20, 20, 150, 225, 9);
+    const auto res = core.Process(ViewSynth(ref), ViewSynth(aux),
+                                  {box_left_zero, box_right_tracked,
+                                   box_left_tracked});
+    ASSERT_EQ(res.size(), 3u);
+    for (const auto& r : res) {
+        ASSERT_TRUE(r.available);
+        EXPECT_EQ(r.reject_reason, StereoRejectReason::kNone);
+        EXPECT_DOUBLE_EQ(r.z_m, r.raw_z_m);
+        EXPECT_GE(r.cluster_points, 30);
+        EXPECT_TRUE(std::isfinite(r.iqr_px));
+        EXPECT_GE(r.iqr_px, 0.0);
+    }
+    // 左框取近端簇 d=16，右框取背景 d=8；两个左框（不同 track_id）结果一致。
+    EXPECT_NEAR(res[0].disparity_px, 16.0, 0.4);
+    EXPECT_NEAR(res[0].z_m, fxb / 16.0, 0.03);
+    EXPECT_NEAR(res[1].disparity_px, 8.0, 0.4);
+    EXPECT_NEAR(res[1].z_m, fxb / 8.0, 0.08);
+    EXPECT_NEAR(res[2].z_m, res[0].z_m, 1e-9);
+}
+
+// 整框回退（IQR>2px）的首帧同样直接作为有效原始测量输出，不再要求 3 帧确认。
+TEST(StereoRangerCoreTest, WeakFirstMeasurementIsImmediateRawOutput) {
     const auto ref = MakeRefImage();
     std::vector<int> disp_for_col(kSynthW, 8);
     for (int x = 0; x < 150; ++x) {
@@ -1346,41 +989,21 @@ TEST(StereoRangerCoreTest, WeakFirstMeasurementRequiresTrackConfirmation) {
         }
     }
     StereoRangerConfig cfg = TestConfig();
-    cfg.smooth_alpha = 0.4;
-    cfg.median_window = 5;
     cfg.min_points = 50;
     StereoRangerCore core(cfg, IdentityMatrices());
     core.SetKeypointsOverride(keypoints);
     const auto box = MakeTrackedBox(20, 20, kSynthW - 15, 225, 9);
 
-    for (int i = 0; i < 2; ++i) {
-        const auto res = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
-        ASSERT_EQ(res.size(), 1u);
-        EXPECT_FALSE(res[0].available);
-        EXPECT_EQ(res[0].reject_reason,
-                  StereoRejectReason::kTemporalUnconfirmed);
-        EXPECT_EQ(core.AvailableCount(), 0u);
-    }
-    const auto third = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
-    ASSERT_EQ(third.size(), 1u);
-    ASSERT_TRUE(third[0].available)
-        << "连续 3 帧一致的整框回退测量确认后应恢复有效距离";
-    EXPECT_GT(third[0].iqr_px, 2.0);
-    EXPECT_NEAR(third[0].raw_z_m, IdentityMatrices().fxb_m_px / 16.0, 0.02);
-}
-
-TEST(StereoRangerCoreTest, RejectsInvalidMedianWindowOrAssocRadius) {
-    StereoRangerConfig bad_even = TestConfig();
-    bad_even.median_window = 4;
-    EXPECT_THROW(bad_even.Validate(), std::invalid_argument);
-
-    StereoRangerConfig bad_zero = TestConfig();
-    bad_zero.median_window = 0;
-    EXPECT_THROW(bad_zero.Validate(), std::invalid_argument);
-
-    StereoRangerConfig bad_radius = TestConfig();
-    bad_radius.temporal_assoc_radius_px = -1.0;
-    EXPECT_THROW(bad_radius.Validate(), std::invalid_argument);
+    const auto first = core.Process(ViewSynth(ref), ViewSynth(aux), {box});
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_TRUE(first[0].available)
+        << "空间/质量门控通过的首帧应立即输出原始测量";
+    EXPECT_EQ(first[0].reject_reason, StereoRejectReason::kNone);
+    EXPECT_DOUBLE_EQ(first[0].z_m, first[0].raw_z_m);
+    EXPECT_GT(first[0].iqr_px, 2.0);
+    EXPECT_TRUE(first[0].used_cluster_fallback);
+    EXPECT_NEAR(first[0].raw_z_m, IdentityMatrices().fxb_m_px / 16.0, 0.02);
+    EXPECT_EQ(core.AvailableCount(), 1u);
 }
 
 TEST(StereoRangerCoreTest, SuccessfulRangeFillsPerFrameDiagnostics) {

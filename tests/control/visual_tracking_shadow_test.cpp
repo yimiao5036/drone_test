@@ -42,6 +42,9 @@ std::int64_t NowMs() {
         .count();
 }
 
+std::uint64_t g_shadow_frame = 0;
+constexpr std::uint32_t kShadowTrackId = 1;
+
 /// 测试配置：50Hz 节拍缩短测试时长；内参 fx=fy=500、主点居中便于口算。
 TrackingConfig MakeTrackingConfig() {
     TrackingConfig cfg;
@@ -53,6 +56,10 @@ TrackingConfig MakeTrackingConfig() {
     cfg.heading.yaw_slew_limit_dps2 = 100000.0;  // 限幅透明化
     cfg.accel_limit.ax_mps2 = 1000.0;
     cfg.accel_limit.az_mps2 = 1000.0;
+    // 影子单测用单帧初始化并放宽不确定性门限；生产默认 3 帧/0.5m 由估计器单测覆盖。
+    cfg.relative_estimator.init_confirm_frames = 1;
+    cfg.relative_estimator.max_forward_std_m = 30.0;
+    cfg.relative_estimator.max_position_std_m = 30.0;
     return cfg;
 }
 
@@ -66,19 +73,31 @@ VisualTrackingShadowConfig MakeShadowConfig() {
 void PublishStatus(Topic<VisualTargetStatus>& topic, VisualTargetState state,
                    float cx = 640.f, float cy = 360.f) {
     auto status = std::make_shared<VisualTargetStatus>();
+    const uint64_t stamp = static_cast<std::uint64_t>(NowMs());
+    ++g_shadow_frame;
     status->state = state;
+    status->track_id = static_cast<int32_t>(kShadowTrackId);
+    status->frame_sequence = g_shadow_frame;
     status->center_pixel_x = cx;
     status->center_pixel_y = cy;
-    status->header.receive_time_ms = static_cast<std::uint64_t>(NowMs());
+    status->header.receive_time_ms = stamp;
+    status->header.source_time_ms = stamp;
+    status->last_observation_ms = stamp;
+    status->last_seen_ms = stamp;
+    status->capture_time_ms = stamp;
     (void)topic.Publish(std::move(status));
 }
 
 void PublishDistance(Topic<StereoTargetDistance>& topic, bool valid,
                      float forward_m) {
     auto distance = std::make_shared<StereoTargetDistance>();
+    const uint64_t stamp = static_cast<std::uint64_t>(NowMs());
     distance->valid = valid;
     distance->forward_distance_m = forward_m;
-    distance->header.receive_time_ms = static_cast<std::uint64_t>(NowMs());
+    distance->track_id = kShadowTrackId;
+    distance->frame_sequence = g_shadow_frame;
+    distance->header.receive_time_ms = stamp;
+    distance->header.source_time_ms = stamp;
     (void)topic.Publish(std::move(distance));
 }
 
@@ -107,6 +126,7 @@ protected:
         shadow_ = std::make_unique<VisualTrackingShadow>(MakeTrackingConfig(),
                                                          shadow_cfg);
         shadow_->SetVisualInput(status_topic_);
+        shadow_->SetDistanceInput(distance_topic_);
         auto sub = shadow_->IntentOutput().Subscribe(64);
         intent_sub_ = std::move(sub);
     }
@@ -150,6 +170,7 @@ TEST_F(VisualTrackingShadowTest, LockedStateProducesVelocityHeadingIntent) {
     std::optional<ControlIntent> found;
     ASSERT_TRUE(WaitFor([this, &found] {
         PublishStatus(status_topic_, VisualTargetState::kLocked, 740.f, 360.f);
+        PublishDistance(distance_topic_, true, 10.f);
         auto intent = TakeLatestIntent();
         if (intent.has_value() &&
             intent->type == ControlIntentType::kVelocityHeading) {
@@ -196,6 +217,7 @@ TEST_F(VisualTrackingShadowTest, VirtualAttitudeEnabledByDefault) {
     // 虚拟姿态兜底：能出正常控制意图而不是姿态降级
     ASSERT_TRUE(WaitFor([this] {
         PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 10.f);
         auto intent = TakeLatestIntent();
         return intent.has_value() &&
                intent->type == ControlIntentType::kVelocityHeading;
@@ -239,6 +261,7 @@ TEST_F(VisualTrackingShadowTest,
     ASSERT_TRUE(WaitFor([this, &fresh_found] {
         const std::int64_t now = NowMs();
         PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 10.f);
         auto flight = std::make_shared<FlightStateSnapshot>();
         flight->header.receive_time_ms = static_cast<std::uint64_t>(now);
         flight->attitude_valid = true;
@@ -262,6 +285,7 @@ TEST_F(VisualTrackingShadowTest,
     ASSERT_TRUE(WaitFor([this, &stale_found] {
         const std::int64_t now = NowMs();
         PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 10.f);
         auto flight = std::make_shared<FlightStateSnapshot>();
         flight->header.receive_time_ms = static_cast<std::uint64_t>(now);
         flight->attitude_valid = true;
@@ -283,6 +307,7 @@ TEST_F(VisualTrackingShadowTest,
     ASSERT_TRUE(WaitFor([this, &untimed_found] {
         const std::int64_t now = NowMs();
         PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 10.f);
         auto flight = std::make_shared<FlightStateSnapshot>();
         flight->header.receive_time_ms = static_cast<std::uint64_t>(now);
         flight->attitude_valid = true;
@@ -305,6 +330,7 @@ TEST_F(VisualTrackingShadowTest,
     ASSERT_TRUE(WaitFor([this, &recovered_found] {
         const std::int64_t now = NowMs();
         PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 10.f);
         auto flight = std::make_shared<FlightStateSnapshot>();
         flight->header.receive_time_ms = 1;  // 刻意陈旧：不得作为姿态新鲜度依据
         flight->attitude_valid = true;
@@ -402,10 +428,15 @@ TEST_F(VisualTrackingShadowTest, InvalidDistanceHoldsForwardAndVertical) {
     intent_sub_ = std::move(sub);
     ASSERT_TRUE(shadow_->Start());
 
-    // 距离 valid=false → distance_valid 不透传 → 默认 no_distance_action=kHold：
-    // 前向与垂直速度均为 0，不允许按角度爬升。
+    // 先用有效距离完成估计器初始化（10m = d_exp，前向速度为 0）；
+    // 之后测距持续失效超过 max_range_coast_ms，前向/垂直应冻结为零。
+    for (int i = 0; i < 3; ++i) {
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 10.f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
     while (std::chrono::steady_clock::now() < deadline) {
         PublishStatus(status_topic_, VisualTargetState::kLocked);
         PublishDistance(distance_topic_, false, 15.f);
@@ -414,7 +445,8 @@ TEST_F(VisualTrackingShadowTest, InvalidDistanceHoldsForwardAndVertical) {
     const auto found = TakeLatestIntent();
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(found->type, ControlIntentType::kVelocityHeading);
-    EXPECT_EQ(found->reason_code, 100u);
+    // 测距持续缺失进入 Coast，影子原因码为 101（Coast），而非正常跟踪 100。
+    EXPECT_EQ(found->reason_code, 101u);
     EXPECT_NEAR(found->target_x, 0.0, 0.1);
     EXPECT_NEAR(found->target_z, 0.0, 0.1);
 }
@@ -440,6 +472,7 @@ TEST_F(VisualTrackingShadowTest, SummarySuppressedWhenContentUnchanged) {
 
     // 目标出现（kLocked）→ 离散状态变化（模式/有效），立即打印一次
     PublishStatus(status_topic_, VisualTargetState::kLocked);
+    PublishDistance(distance_topic_, true, 10.f);
     EXPECT_TRUE(
         WaitFor([&capture] { return capture.Count("视觉跟踪影子摘要") >= 1; }))
         << "kLocked 后摘要未立即打印";
@@ -475,9 +508,13 @@ TEST_F(VisualTrackingShadowTest, TransientInvalidDistanceKeepsFreshValidDistance
     intent_sub_ = std::move(sub);
     ASSERT_TRUE(shadow_->Start());
 
-    // 先喂一条有效距离 1.0m（< d_exp=4.0 → 后退 vx=-1.0），紧接着穿插 valid=false，
-    // 在 200ms (< 500ms) 内应继续使用有效距离输出后退，而不是跳回 kSlowApproach(+0.5)。
-    PublishDistance(distance_topic_, true, 1.0f);
+    // 先喂有效距离 1.0m（< d_exp=4.0 → 后退 vx<0）完成初始化，随后 150ms 测距缺失；
+    // 在 max_range_coast_ms=250ms 内估计器继续预测，后退指令不应清零。
+    for (int i = 0; i < 3; ++i) {
+        PublishStatus(status_topic_, VisualTargetState::kLocked);
+        PublishDistance(distance_topic_, true, 1.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
     for (int i = 0; i < 6; ++i) {
         PublishStatus(status_topic_, VisualTargetState::kLocked);
         PublishDistance(distance_topic_, false, 0.f);
@@ -535,8 +572,8 @@ TEST_F(VisualTrackingShadowTest, TelemetryCsvMatchesHeaderColumnsAndRecordsVy) {
         flight->vy_mps = 0.2f;
         flight->vz_mps = -0.35f;
         (void)flight_topic_.Publish(flight);
-        PublishDistance(distance_topic_, true, 6.0f);
         PublishStatus(status_topic_, VisualTargetState::kLocked, 640.f, 360.f);
+        PublishDistance(distance_topic_, true, 6.0f);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
     shadow_->Stop();
@@ -577,7 +614,10 @@ TEST_F(VisualTrackingShadowTest, TelemetryCsvMatchesHeaderColumnsAndRecordsVy) {
     EXPECT_EQ(header_cols[20], "vx_mps");
     EXPECT_EQ(header_cols[21], "vy_mps");
     EXPECT_EQ(header_cols[35], "self_vz");
-    EXPECT_EQ(header_cols[36], "comp_active");
+    EXPECT_EQ(header_cols[36], "estimate_position_valid");
+    EXPECT_EQ(header_cols[37], "measurement_age_ms");
+    EXPECT_EQ(header_cols[38], "range_age_ms");
+    EXPECT_EQ(header_cols[39], "forward_range_m");
     EXPECT_EQ(header_cols[42], "vx_ff_mps");
     EXPECT_GT(std::stod(last_cols[21]), 1.0) << "正东飞行时 vy_mps 应记录东向速度";
     EXPECT_NEAR(std::stod(last_cols[35]), -0.35, 1e-2)

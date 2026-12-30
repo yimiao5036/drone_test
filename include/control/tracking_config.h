@@ -8,7 +8,7 @@
 //       需求分析.md NFR-007）
 //   §4  水平航向控制（模式、增益、限幅）
 //   §5  垂直/高度控制（垂直速度增益与限幅；统一速度支路）
-//   §6  距离控制（射程、PID、限幅、无距离降级动作）
+//   §6  距离控制（射程、PID、限幅）
 //   §7  控制周期与时序（频率、各输入超龄阈值）
 //
 // 移植说明（2026-09-23，自 visual_track_control/vtc_config.h）：
@@ -38,99 +38,30 @@ enum class HeadingMode : std::uint8_t {
     kPosition,  // 位置式：β → 修正量，与当前航向合成绝对航向输出 yaw_deg
 };
 
-/// 目标距离不可用（无效/超龄）时的距离通道降级动作（§6.3）
-enum class NoDistanceAction : std::uint8_t {
-    kHold,         // 保持：前向速度指令清零（安全占位语义）
-    kSlowApproach, // 限速接近：按 no_distance_approach_limit_mps 缓速接近
-    kExit,         // 退出近距操作：持续无距离达 no_distance_exit_grace_ms 才
-                   // 降级保持（kDegradedHold）；grace 期间按 kSlowApproach 行为
-};
-
 /// control 组：控制周期与各输入超龄阈值（§7）
 struct TrackingControlGroupConfig {
     double frequency_hz = 30.0;             // 控制频率（Hz）：S7/状态机真实调度频率（生产 30Hz）
     std::int64_t visual_stale_ms = 200;     // 视觉追踪结果超龄阈值（毫秒）
     std::int64_t distance_stale_ms = 500;   // 目标距离超龄阈值（毫秒）
     std::int64_t attitude_stale_ms = 300;   // 自机姿态超龄阈值（毫秒）
-    /// 视觉链路延迟预测外推步长（帧，0=关闭，上限 5.0 帧）：
-    /// 用追踪器卡尔曼像素速度将目标中心前推若干帧再换算视线角，补偿推理+传输滞后。
-    /// 注意（2026-12-07 审查）：相机固连机体，像素速度反映的是相对表观光流
-    /// (ω_target - ω_self) 而非惯性目标速度，且当前未融合自机角速率与真实帧间隔 dt；
-    /// 生产/SITL 必须保持 0.0 关闭，待接入 IMU 角速率补偿后再评估启用。
-    double prediction_lead_frames = 0.0;
-    /// 视觉目标像素速度前馈增益（0=关闭，上限 2.0）：
-    /// 将卡尔曼像素速度经内参折算为目标表观角速率（度/秒）前馈到航向（速率式）与
-    /// 垂直通道（距离可用时折算为 m/s）。
-    /// 警示（2026-12-07 审查）：未叠加自机角速率 (p,q,r) 补偿前，直接用表观像素速度
-    /// 前馈会在转向阶跃时对抗 P 项、在俯仰变化时重新引入垂直耦合；当前必须保持 0.0 关闭。
-    double velocity_feedforward_gain = 0.0;
-    /// 像素速度换算到每秒的标称视觉帧率（Hz，>0）；仅 velocity_feedforward_gain > 0 时使用。
-    double visual_fps_hz = 30.0;
-};
-
-/// prediction 组：时间戳延迟预测（2026-12-29）。
-///
-/// 用“采集/源时间 → 当前控制时刻”的真实观测年龄，把目标视线与距离预测到
-/// 控制执行时刻，补偿 YOLO/双目处理与状态发布延迟：
-///   - 目标相对运动：TargetEstimator 的 NED 目标速度 − 本机 NED 速度；
-///   - 自机转动补偿：ATTITUDE 携带的机体三轴角速率，把采集时刻的视线反向
-///     旋回当前姿态；
-///   - 预测只改变本拍控制输入，不刷新 monitor/TargetEstimator 的新鲜度；
-///   - Coast（is_predicted）、重捕获未稳定、测距无效/超龄、目标速度无效、
-///     观测年龄超过 max_observation_age_ms 时禁用；
-///   - 预测位移按 max_displacement_m 限幅；年龄超过 attenuation_start_ms
-///     后线性衰减，到 max_observation_age_ms 衰减为 0。
-/// 与旧 control.prediction_lead_frames（未补偿表观光流像素外推）相互独立，
-/// 生产/SITL 只应使用本组。
-struct TrackingPredictionGroupConfig {
-    bool enabled = false;  ///< 总开关；关闭时与引入前逐位等价
-    std::int64_t max_observation_age_ms = 200;  ///< 观测年龄上限（毫秒）
-    std::int64_t attenuation_start_ms = 120;    ///< 开始线性衰减的年龄（毫秒）
-    double gain = 1.0;          ///< 预测强度 [0,1]；<1 表示有意欠补偿
-    double max_displacement_m = 0.75;  ///< 相对位移预测限幅（米）
-    int min_stable_frames = 2;  ///< 重捕获后至少连续实测帧数才启用
 };
 
 /// feedforward 组：目标 NED 速度前馈（2026-12-29）。
 ///
-/// 与 prediction 组配合：prediction 把旧测量时间对齐到执行时刻，本组把
-/// 目标 NED 速度（TargetEstimator，已含视觉融合）转成三路速度/角速度前馈，
+/// 唯一的相对估计器（relative_estimator）负责把测量时间对齐到执行时刻，
+/// 本组把相对估计器输出的目标 NED 速度转成三路速度/角速度前馈，
 /// 消除纯 P 跟随匀速目标时的稳态偏差：
 ///   - heading：视线方位角速度 ω_az = (r_N·vrel_E − r_E·vrel_N)/(r_N²+r_E²)，
 ///     其中 vrel = v_target − v_self；作为偏航角速度前馈加到航向 PI 后；
 ///   - vertical：目标 NED 垂直速度 v_target_D 作为 vz 前馈（只在测距有效时）；
 ///   - range：目标速度在机体前向的投影作为 vx 前馈；距离 PID 仍只负责
 ///     相对误差/制动包络，前馈叠加后再经绝对速度限幅与加速度限幅。
-/// 所有前馈在 Coast、重捕获未稳定、测距无效/超龄或对应速度轴无效时禁用。
+/// 所有前馈在相对估计输出无效、测距无效/超龄或对应速度轴无效时禁用。
 struct TrackingFeedforwardGroupConfig {
     bool enabled = false;  ///< 总开关
     double heading_gain = 1.0;   ///< 航向 LOS 角速度前馈增益 [0,1]
     double vertical_gain = 1.0;  ///< 垂直目标速度前馈增益 [0,1]
     double range_gain = 1.0;     ///< 前向目标速度前馈增益 [0,1]
-};
-
-/// input_filter 组：控制外环输入变化率限幅（安全/合理性限幅；2026-12-30 起
-/// 不再做控制端 EMA 低通）。
-///
-/// 背景：像素位置平滑由 OC-SORT 的卡尔曼负责，目标 NED 速度估计由
-/// TargetEstimator 的卡尔曼负责，测距平滑由 StereoRanger 的滑窗中值+EMA 负责。
-/// 控制端若再串一层一阶低通属于重复滤波，只会叠加相位滞后/超调，因此移除
-/// 控制端 LOS/距离/目标速度 EMA 与相应预测滞后补偿；本组只保留安全限幅：
-///   - 画面方位/俯仰：首帧直通，后续帧做输入变化率限幅（防单帧误关联大跳变）；
-///     只在非预测实测帧更新，Coast 直接使用追踪器预测框，测距/视觉失效与
-///     判丢时复位。
-///   - 距离：首帧直通，后续帧做输入变化率限幅，防单帧远/近野值直接砸进 PID；
-///     距离无效、Coast、判丢或降级时复位，恢复首帧直接取实测值。
-///   - 目标 NED 速度：直接使用 TargetEstimator 输出（预测与前馈共用，仍校验
-///     逐轴 validity/finite），不再做控制端 EMA；三路前馈输出的变化率由下游
-///     slew/硬限幅约束。
-/// 三个 rate limit 字段 0=不限；enabled=false 时不做输入变化率限幅，与引入前
-/// 逐位等价，供回滚与旧单测使用。
-struct TrackingInputFilterConfig {
-    bool enabled = false;                  ///< 总开关；生产配置显式开启
-    double bearing_max_rate_dps = 90.0;    ///< 方位输入变化率限幅（°/s，0=不限）
-    double elevation_max_rate_dps = 60.0;  ///< 俯仰输入变化率限幅（°/s，0=不限）
-    double distance_max_rate_mps = 12.0;   ///< 距离输入变化率限幅（m/s，0=不限）
 };
 
 /// camera 组：标定内参（2026-09-23 物理左目实测 @1280×720，对应 SBS 右半幅 =
@@ -214,12 +145,8 @@ struct TrackingDistanceGroupConfig {
     double velocity_lag_s = 0.0;
     double approach_velocity_limit_mps = 3.0;  // 接近速度限幅（米/秒，§8）
     double retreat_velocity_limit_mps = 1.0;   // 后退速度限幅（米/秒，§8）
-    // 无有效测距默认保持（不前进、不后退）；同时垂直通道无条件冻结高度，
-    // 仅保留航向对准。旧 kSlowApproach/kExit 档位保留为显式配置兼容项。
-    NoDistanceAction no_distance_action = NoDistanceAction::kHold;  // §6.3
-    double no_distance_approach_limit_mps = 0.5;  // kSlowApproach 限速值（米/秒）
-    std::int64_t no_distance_exit_grace_ms = 3000;  // kExit 门限：持续无距离达
-                                                    // 此时长才退出（毫秒）
+    // 无有效测距时不再提供无距降级档位：相对估计器输出 range_valid=false，
+    // 控制律冻结距离与垂直通道（不前进、不后退、不升降），仅保留航向对准。
 };
 
 /// accel_limit 组：各轴加速度限幅（§8，待定）
@@ -229,17 +156,54 @@ struct TrackingAccelLimitConfig {
     double az_mps2 = 1.5;  // 垂直加速度限幅（米/秒^2）
 };
 
+/// relative_estimator 组：视觉相对目标状态估计器（2026-12-30 完整重构）。
+///
+/// 唯一融合入口：OC-SORT 平滑像素 LOS + 同帧双目前向距离，状态为相对 NED
+/// 位置与目标 NED 速度（目标相对本机运动，本机速度作为已知输入）。输出经过
+/// 时间对齐并预测到当前控制时刻，供 S7 控制律直接使用，不再在控制端重复 EMA。
+struct TrackingRelativeEstimatorConfig {
+    /// 无新测量时允许用运动模型预测的最长时间；超过后 position_valid=false。
+    std::int64_t max_coast_ms = 250;
+    /// 距离测量（完整 LOS+range 更新或 confirmed reset）的最长年龄；超过后
+    /// range_valid=false，只保留航向/LOS 控制，距离与垂直通道冻结。
+    std::int64_t max_range_coast_ms = 250;
+    /// 位置/前向距离标准差门限：超过后对应 valid 置 false（不确定性太大）。
+    double max_position_std_m = 1.0;
+    double max_forward_std_m = 0.5;
+    /// 目标加速度过程噪声标准差（m/s²）。
+    double process_accel_std_mps2 = 8.0;
+    /// OC-SORT 平滑中心换算 LOS 的等效角噪声标准差（rad）。
+    double los_angle_std_rad = 0.01;
+    /// 双目距离测量噪声模型：max(floor, ratio * z)。
+    double range_sigma_floor_m = 0.05;
+    double range_sigma_ratio = 0.02;
+    /// 新息门限：χ²(3, 0.999)=16.266（3 维位置测量）。
+    double measurement_gate_chi2 = 16.266;
+    /// 新轨初始化：连续 N 帧完整测量、相邻差不超过阈值才建立状态。
+    int init_confirm_frames = 3;
+    double init_max_step_m = 0.8;
+    /// 已初始化轨道连续超门测量：连续 N 帧彼此一致才允许 reset 到新水平。
+    /// 取 4 帧以拒绝 1~3 帧的短时野值/遮挡误匹配；真实新水平约 133ms 后接受。
+    int reset_confirm_frames = 4;
+    double reset_max_step_m = 1.0;
+    /// 距离合法域；complete measurement 的 forward range 必须在其中。
+    double min_range_m = 0.3;
+    double max_range_m = 20.0;
+    double min_forward_m = 0.2;
+    /// 目标速度合理性上限；初速度估计超过该值时置 0 并放大速度方差。
+    double max_target_speed_mps = 20.0;
+};
+
 /// 视觉跟踪控制律全量配置（§8：所有阈值集中于此）
 struct TrackingConfig {
     TrackingControlGroupConfig control;
-    TrackingPredictionGroupConfig prediction;
     TrackingFeedforwardGroupConfig feedforward;
-    TrackingInputFilterConfig input_filter;
     TrackingCameraGroupConfig camera;
     TrackingHeadingGroupConfig heading;
     TrackingVerticalGroupConfig vertical;
     TrackingDistanceGroupConfig distance;
     TrackingAccelLimitConfig accel_limit;
+    TrackingRelativeEstimatorConfig relative_estimator;
 
     /// 跨字段/取值校验；非法抛 std::invalid_argument 并携带字段名
     /// （启动期由 config.cpp 解析后调用）。

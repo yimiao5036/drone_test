@@ -44,7 +44,8 @@ inline constexpr char kVisualTelemetryCsvHeader[] =
     "bbox_w,bbox_h,consec_det,consec_miss,age_ms,dist_valid,dist_m,ctrl_mode,"
     "degraded_reason,vx_mps,vy_mps,vz_mps,yaw_rate_dps,candidate_count,luma_mean,"
     "overexposed_pct,e2e_latency_ms,beta_rel_deg,alpha_deg,roll_deg,pitch_deg,"
-    "yaw_deg,self_vx,self_vy,self_vz,comp_active,obs_age_ms,lead_ms,pred_dist_m,"
+    "yaw_deg,self_vx,self_vy,self_vz,estimate_position_valid,measurement_age_ms,"
+    "range_age_ms,forward_range_m,"
     "heading_ff_dps,vz_ff_mps,vx_ff_mps";
 
 /// 视觉-测距关联诊断 CSV logger 名称。与主视觉遥测同编号/同时间戳，

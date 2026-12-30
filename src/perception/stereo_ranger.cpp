@@ -117,7 +117,7 @@ struct StereoRanger::Impl {
         std::uint64_t frame_sequence = 0;
         std::uint32_t class_id = 0;
         /// OC-SORT 主目标轨道 ID（status.track_id<0 时归 0=未跟踪）；
-        /// 主目标过滤后写入检测框，供核心按 track_id 隔离时序状态。
+        /// 主目标过滤后写入检测框并透传到测距输出，供下游相对目标估计关联。
         std::uint32_t track_id = 0;
         float x = 0.f;
         float y = 0.f;
@@ -169,7 +169,6 @@ struct StereoRanger::Impl {
         std::uint64_t reject_box_invalid_window = 0;
         std::uint64_t reject_invalid_disparity_window = 0;
         std::uint64_t reject_size_inconsistent_window = 0;
-        std::uint64_t reject_temporal_unconfirmed_window = 0;
         std::uint64_t fallback_used_window = 0;
         std::uint64_t cluster_fallback_used_window = 0;
 
@@ -541,9 +540,6 @@ struct StereoRanger::Impl {
                     case StereoRejectReason::kSizeDistanceInconsistent:
                         ++reject_size_inconsistent_window;
                         break;
-                    case StereoRejectReason::kTemporalUnconfirmed:
-                        ++reject_temporal_unconfirmed_window;
-                        break;
                     case StereoRejectReason::kNone:
                         break;
                 }
@@ -715,20 +711,18 @@ struct StereoRanger::Impl {
                                  reject_insufficient_points_window > 0 ||
                                  reject_box_invalid_window > 0 ||
                                  reject_invalid_disparity_window > 0 ||
-                                 reject_size_inconsistent_window > 0 ||
-                                 reject_temporal_unconfirmed_window > 0;
+                                 reject_size_inconsistent_window > 0;
         std::string reject_note;
         if (has_rejects) {
             char buf[128];
             std::snprintf(
                 buf, sizeof(buf),
-                " 无效原因(框过小=%llu 点不足=%llu 框越界=%llu 视差非法=%llu 几何矛盾=%llu 时序未确认=%llu)",
+                " 无效原因(框过小=%llu 点不足=%llu 框越界=%llu 视差非法=%llu 几何矛盾=%llu)",
                 static_cast<unsigned long long>(reject_box_too_small_window),
                 static_cast<unsigned long long>(reject_insufficient_points_window),
                 static_cast<unsigned long long>(reject_box_invalid_window),
                 static_cast<unsigned long long>(reject_invalid_disparity_window),
-                static_cast<unsigned long long>(reject_size_inconsistent_window),
-                static_cast<unsigned long long>(reject_temporal_unconfirmed_window));
+                static_cast<unsigned long long>(reject_size_inconsistent_window));
             reject_note = buf;
         }
         if (fallback_used_window > 0) {
@@ -774,7 +768,6 @@ struct StereoRanger::Impl {
         reject_box_invalid_window = 0;
         reject_invalid_disparity_window = 0;
         reject_size_inconsistent_window = 0;
-        reject_temporal_unconfirmed_window = 0;
         fallback_used_window = 0;
         cluster_fallback_used_window = 0;
         // 阶段耗时细分（滚动窗口 avg/p95，开发机基准与板上定位热点用）
@@ -910,7 +903,6 @@ bool StereoRanger::Start() {
         impl_->reject_box_invalid_window = 0;
         impl_->reject_invalid_disparity_window = 0;
         impl_->reject_size_inconsistent_window = 0;
-        impl_->reject_temporal_unconfirmed_window = 0;
         impl_->fallback_used_window = 0;
         impl_->cluster_fallback_used_window = 0;
     impl_->last_summary_ms = SteadyNowMs();

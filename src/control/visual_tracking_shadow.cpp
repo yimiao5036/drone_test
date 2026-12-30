@@ -20,6 +20,7 @@
 
 #include "control/visual_tracking_shadow.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <spdlog/spdlog.h>
 
 #include "common/logger.h"
+#include "control/staleness_checker.h"
 
 namespace drone::control {
 namespace {
@@ -46,7 +48,7 @@ constexpr std::uint32_t kReasonCoast = 101;         // Coast 预测跟踪
 constexpr std::uint32_t kReasonBrakeHover = 102;    // 判丢刹车
 constexpr std::uint32_t kReasonAttitudeStale = 103; // 姿态超龄降级
 constexpr std::uint32_t kReasonVisionStale = 104;   // 视觉超龄降级
-constexpr std::uint32_t kReasonNoDistanceExit = 105;// 持续无距离退出降级
+constexpr std::uint32_t kReasonRelativeEstimateInvalid = 105;  // 相对估计器 Invalid
 
 const char* ModeName(ControlMode mode) {
     switch (mode) {
@@ -71,7 +73,8 @@ const char* DegradedCode(DegradedReason reason) {
         case DegradedReason::kNone:           return "none";
         case DegradedReason::kAttitudeStale:  return "attitude_stale";
         case DegradedReason::kVisionStale:    return "vision_stale";
-        case DegradedReason::kNoDistanceExit: return "no_distance_exit";
+        case DegradedReason::kRelativeEstimateInvalid:
+            return "relative_estimate_invalid";
     }
     return "unknown";
 }
@@ -101,11 +104,14 @@ struct VisualTrackingShadow::Impl {
     Impl(TrackingConfig tracking, VisualTrackingShadowConfig shadow)
         : tracking_config(std::move(tracking)),
           shadow_config(shadow),
-          law(tracking_config) {}
+          law(tracking_config),
+          estimator(tracking_config.camera,
+                    tracking_config.relative_estimator) {}
 
     TrackingConfig tracking_config;
     VisualTrackingShadowConfig shadow_config;
     TrackingControlLaw law;
+    RelativeTargetEstimator estimator;
 
     common::Topic<common::VisualTargetStatus>* visual_topic = nullptr;
     common::Topic<common::VisualTargetStatus>::Subscription visual_sub;
@@ -144,44 +150,17 @@ struct VisualTrackingShadow::Impl {
 
     ControlSnapshot BuildSnapshot(std::int64_t now_ms) {
         ControlSnapshot snapshot;
-        // 视觉：kLocked 才算稳定跟踪目标；时间戳取状态消息的接收时刻
-        if (has_status) {
-            snapshot.track.tracked =
-                last_status.state == common::VisualTargetState::kLocked;
-            snapshot.track.is_predicted = last_status.is_predicted;
-            snapshot.track.center_x = last_status.center_pixel_x;
-            snapshot.track.center_y = last_status.center_pixel_y;
-            snapshot.track.velocity_x_px_per_frame = last_status.velocity_pixel_x;
-            snapshot.track.velocity_y_px_per_frame = last_status.velocity_pixel_y;
-            snapshot.track.consecutive_detected_frames =
-                last_status.consecutive_detected_frames;
-            snapshot.track_time_ms =
-                static_cast<std::int64_t>(last_status.header.receive_time_ms);
-            snapshot.observation_time_ms =
-                static_cast<std::int64_t>(last_status.last_observation_ms);
-            snapshot.capture_time_ms =
-                static_cast<std::int64_t>(last_status.capture_time_ms);
-            snapshot.e2e_latency_ms =
-                static_cast<double>(last_status.e2e_latency_ms);
-        }
-        // 距离：双目测距影子输入（可选）；有效则透传，超龄判定由控制律执行
-        snapshot.distance_valid = false;
-        snapshot.distance_time_ms = 0;
-        if (has_distance && last_distance.valid &&
-            last_distance.header.receive_time_ms > 0) {
-            snapshot.target_distance_m = last_distance.forward_distance_m;
-            snapshot.distance_valid = true;
-            snapshot.distance_time_ms =
-                static_cast<std::int64_t>(last_distance.header.receive_time_ms);
-        }
-        // 姿态：真实优先；按 ATTITUDE 真实到达时刻判定新鲜度（header 时间按
-        // 配置周期刷新，不能作为姿态超龄依据）；缺失/超龄且配置允许时零姿态
-        // 兜底（仅供观察）
+        common::FlightStateSnapshot virtual_flight;
+        const common::FlightStateSnapshot* flight_ptr = nullptr;
         const bool attitude_fresh =
             has_flight && last_flight.attitude_valid &&
-            last_flight.attitude_time_valid && last_flight.attitude_time_ms > 0 &&
+            last_flight.attitude_time_valid &&
+            last_flight.attitude_time_ms > 0 &&
             (now_ms - static_cast<std::int64_t>(last_flight.attitude_time_ms)) <=
                 tracking_config.control.attitude_stale_ms;
+        if (has_flight) {
+            flight_ptr = &last_flight;
+        }
         if (attitude_fresh) {
             snapshot.attitude_present = true;
             snapshot.attitude_time_ms =
@@ -189,11 +168,26 @@ struct VisualTrackingShadow::Impl {
             snapshot.roll_rad = last_flight.roll_rad;
             snapshot.pitch_rad = last_flight.pitch_rad;
             snapshot.yaw_rad = last_flight.yaw_rad;
-            snapshot.attitude_rates_valid = last_flight.attitude_rates_valid;
-            snapshot.roll_rate_radps = last_flight.roll_rate_radps;
-            snapshot.pitch_rate_radps = last_flight.pitch_rate_radps;
-            snapshot.yaw_rate_radps = last_flight.yaw_rate_radps;
+            if (last_flight.local_position_valid) {
+                snapshot.velocity_x_mps = last_flight.vx_mps;
+                snapshot.velocity_y_mps = last_flight.vy_mps;
+                snapshot.velocity_z_mps = last_flight.vz_mps;
+            }
+            last_virtual_attitude.store(false);
         } else if (shadow_config.virtual_attitude_when_absent) {
+            // 虚拟姿态仅用于影子观察：估计器同样按零姿态/零速度的当前样本运行。
+            virtual_flight = has_flight ? last_flight : common::FlightStateSnapshot{};
+            virtual_flight.attitude_valid = true;
+            virtual_flight.attitude_time_valid = true;
+            virtual_flight.attitude_time_ms = static_cast<uint64_t>(now_ms);
+            virtual_flight.roll_rad = 0.0f;
+            virtual_flight.pitch_rad = 0.0f;
+            virtual_flight.yaw_rad = 0.0f;
+            virtual_flight.local_position_valid = true;
+            virtual_flight.vx_mps = 0.0f;
+            virtual_flight.vy_mps = 0.0f;
+            virtual_flight.vz_mps = 0.0f;
+            flight_ptr = &virtual_flight;
             snapshot.attitude_present = true;
             snapshot.attitude_time_ms = now_ms;
             snapshot.roll_rad = 0.0;
@@ -205,9 +199,45 @@ struct VisualTrackingShadow::Impl {
                 SPDLOG_INFO("视觉跟踪影子：姿态缺失/超龄，启用虚拟零姿态"
                             "（仅供观察控制律行为，不产生真实控制输出）");
             }
-            return snapshot;
+        } else {
+            last_virtual_attitude.store(false);
         }
-        last_virtual_attitude.store(false);
+        // 视觉锁定状态：kLocked 才有效；预测与观测流超龄口径与影子旧实现一致。
+        if (has_status) {
+            snapshot.visual_locked =
+                last_status.state == common::VisualTargetState::kLocked;
+            snapshot.visual_predicted = last_status.is_predicted;
+            const bool predicted_coast =
+                snapshot.visual_locked && last_status.is_predicted &&
+                last_status.last_observation_ms > 0;
+            const int64_t visual_stale = tracking_config.control.visual_stale_ms;
+            if (predicted_coast) {
+                const int64_t coast_max = std::max<int64_t>(
+                    visual_stale, kVisualCoastMaxFloorMs);
+                snapshot.visual_stream_stale =
+                    control::StalenessChecker::IsStale(
+                        static_cast<int64_t>(last_status.last_observation_ms),
+                        now_ms, visual_stale) ||
+                    control::StalenessChecker::IsStale(
+                        static_cast<int64_t>(last_status.header.receive_time_ms),
+                        now_ms, coast_max);
+            } else {
+                snapshot.visual_stream_stale =
+                    last_status.header.receive_time_ms == 0 ||
+                    control::StalenessChecker::IsStale(
+                        static_cast<int64_t>(last_status.header.receive_time_ms),
+                        now_ms, visual_stale);
+            }
+        } else {
+            snapshot.visual_stream_stale = true;
+        }
+        const common::VisualTargetStatus* visual_ptr =
+            has_status ? &last_status : nullptr;
+        const common::StereoTargetDistance* distance_ptr =
+            has_distance ? &last_distance : nullptr;
+        snapshot.target =
+            estimator.Update(flight_ptr, visual_ptr, distance_ptr,
+                             static_cast<uint64_t>(now_ms));
         return snapshot;
     }
 
@@ -250,8 +280,8 @@ struct VisualTrackingShadow::Impl {
                     case DegradedReason::kVisionStale:
                         intent.reason_code = kReasonVisionStale;
                         break;
-                    case DegradedReason::kNoDistanceExit:
-                        intent.reason_code = kReasonNoDistanceExit;
+                    case DegradedReason::kRelativeEstimateInvalid:
+                        intent.reason_code = kReasonRelativeEstimateInvalid;
                         break;
                     default:
                         intent.reason_code = 0;
@@ -337,13 +367,7 @@ struct VisualTrackingShadow::Impl {
             (void)intent_output.Publish(std::move(intent));
             intent_count.fetch_add(1);
 
-            const bool distance_present =
-                has_distance && last_distance.valid &&
-                last_distance.header.receive_time_ms > 0 &&
-                (now_ms -
-                 static_cast<std::int64_t>(
-                     last_distance.header.receive_time_ms)) <=
-                    tracking_config.control.distance_stale_ms;
+            const bool distance_present = snapshot.target.range_valid;
             if (csv_logger && has_status &&
                 (last_status.state == common::VisualTargetState::kLocked ||
                  last_out.mode != ControlMode::kBrakeHover || distance_present)) {
@@ -359,7 +383,7 @@ struct VisualTrackingShadow::Impl {
                     "{},shadow,{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},"
                     "{:.1f},{:.1f},{},{},{},{},{:.3f},{},{},{:.3f},{:.3f},{:.3f},{:.2f}"
                     ",,,,,{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f}"
-                    ",{},{:.1f},{:.1f},{:.3f},{:.2f},{:.2f},{:.2f}",
+                    ",{},{},{},{:.3f},{:.2f},{:.2f},{:.2f}",
                     now_ms, last_status.frame_sequence,
                     VisualStateCode(last_status.state), last_status.track_id,
                     last_out.coast_active ? 1 : 0, last_status.confidence,
@@ -369,9 +393,7 @@ struct VisualTrackingShadow::Impl {
                     last_status.consecutive_detected_frames,
                     last_status.consecutive_missed_frames, age_ms,
                     distance_present ? 1 : 0,
-                    distance_present
-                        ? static_cast<double>(last_distance.forward_distance_m)
-                        : 0.0,
+                    distance_present ? snapshot.target.forward_range_m : 0.0,
                     ModeCode(last_out.mode),
                     DegradedCode(last_out.degraded_reason), last_out.vx_mps,
                     last_out.vy_mps, last_out.vz_mps, last_out.yaw_rate_dps,
@@ -382,9 +404,9 @@ struct VisualTrackingShadow::Impl {
                     has_flight ? static_cast<double>(last_flight.vx_mps) : 0.0,
                     has_flight ? static_cast<double>(last_flight.vy_mps) : 0.0,
                     has_flight ? static_cast<double>(last_flight.vz_mps) : 0.0,
-                    last_out.latency_compensated ? 1 : 0,
-                    last_out.observation_age_ms, last_out.latency_lead_ms,
-                    last_out.predicted_distance_m,
+                    last_out.estimate_position_valid ? 1 : 0,
+                    last_out.measurement_age_ms, last_out.range_age_ms,
+                    last_out.forward_range_m,
                     last_out.heading_feedforward_dps,
                     last_out.vertical_feedforward_mps,
                     last_out.range_feedforward_mps);
@@ -400,9 +422,7 @@ struct VisualTrackingShadow::Impl {
             summary_now.vz_mps = last_out.vz_mps;
             summary_now.yaw_rate_dps = last_out.yaw_rate_dps;
             summary_now.distance_m =
-                distance_present
-                    ? static_cast<double>(last_distance.forward_distance_m)
-                    : 0.0;
+                distance_present ? snapshot.target.forward_range_m : 0.0;
 
             const bool summary_due =
                 now_ms - last_summary_ms >=
@@ -417,8 +437,7 @@ struct VisualTrackingShadow::Impl {
                     if (distance_present) {
                         std::snprintf(distance_buf, sizeof(distance_buf),
                                       "%.2fm(有效=1)",
-                                      static_cast<double>(
-                                          last_distance.forward_distance_m));
+                                      snapshot.target.forward_range_m);
                     } else {
                         std::snprintf(distance_buf, sizeof(distance_buf),
                                       "--(有效=0)");

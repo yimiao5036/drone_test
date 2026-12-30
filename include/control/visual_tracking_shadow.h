@@ -6,10 +6,11 @@
 // 对应设计：docs/superpowers/specs/2026-09-23-视觉跟踪控制律移植-design.md
 //
 // 职责：
-//   以固定周期（shadow.frequency_hz，默认 20Hz）组装控制快照（视觉稳定性状态 +
-//   飞行姿态 + 距离占位），驱动 TrackingControlLaw，把 ControlOutput 映射为
-//   ControlIntent 发布到 kControlIntent。纯影子运行：kControlIntent 当前无
-//   消费者，enable_control=false 基线不动，不产生任何真实控制输出。
+//   以固定周期（shadow.frequency_hz，默认 20Hz）把最新视觉状态、双目测距与
+//   飞行姿态输入独立的 RelativeTargetEstimator，再以估计结果驱动
+//   TrackingControlLaw，把 ControlOutput 映射为 ControlIntent 发布到
+//   kControlIntent。纯影子运行：kControlIntent 当前无消费者，不产生任何真实
+//   控制输出。
 //
 // 与状态机并存（2026-10-13 阶段四 Task 9 起）：
 //   控制律调用点已迁入 MissionStateMachine（S7 视觉伺服，control_source=1
@@ -19,21 +20,17 @@
 //   随视觉伺服正式化验收（阶段四 G3/G4）确定。
 //
 // 边界：
-//   - 双目测距（可选输入 kStereoTargetDistance）：最新一条 valid 且
-//     receive_time_ms>0 → distance_valid=true 并填 target_distance_m；
-//     否则维持 no_distance_action 支路（超龄判定由控制律按
-//     control.distance_stale_ms 执行，影子只透传）；
-//   - 现场无 PX4 时姿态缺失：virtual_attitude_when_absent=true（默认）用
-//     零姿态继续计算（仅供观察控制律行为，日志明确标注）；false 时保持
-//     真实语义（姿态缺失每拍降级保持）；
-//   - 不做多目标选举、不做 NED 空间转换（后者属 TargetEstimator 融合阶段）。
+//   - 视觉/测距输入与生产 S7 走同一估计器语义：同 track_id/同帧测距才融合，
+//     新息门控/Coast/reset/Invalid 全部由 RelativeTargetEstimator 负责；
+//   - 现场无 PX4 时姿态缺失：virtual_attitude_when_absent=true（默认）以当前
+//     时刻零姿态/零速度合成观察输入；false 时保持真实语义（姿态缺失降级）；
+//   - 不做多目标选举；不接 FlightController，不影响真实控制。
 //
-// 状态映射：VisualTargetStatus.state==kLocked → tracked=true，其余 false；
-// is_predicted 恒 false（主链路无预测）。
+// 状态映射：VisualTargetStatus.state==kLocked → visual_locked=true；其余 false。
 //
 // ControlIntent.reason_code（影子段，100 起，避开骨架 0-7）：
 //   100=正常跟踪 101=Coast 102=判丢刹车 103=姿态超龄降级
-//   104=视觉超龄降级 105=持续无距离退出降级
+//   104=视觉超龄降级 105=相对估计器 Invalid 降级
 // 模式映射：kVelocityHeading→kVelocityHeading（target_x/y/z=NED 速度，
 // 速率式填 yaw_rate_dps、位置式填 yaw_deg）；kBrakeHover→kBrakeHover；
 // kDegradedHold→kNone。

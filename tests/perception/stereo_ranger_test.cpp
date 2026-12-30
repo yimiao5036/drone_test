@@ -3,6 +3,7 @@
 //
 // 覆盖：三路输入接线校验、帧/检测批次配对（settle 闭合与新序号闭合）、
 //   每框一条发布、右帧缺失降级（valid=false）、字段映射（帧序号/框/置信度）、
+//   单帧原始测距输出与 track_id 透传（核心无跨帧时序状态）、
 //   Stop 幂等与可重启、摘要静默抑制（静默窗口不打印，活动恢复照常打印）。
 //
 // 帧源用真实内存池（video::VideoFramePool）；输入图用黄金场景渲染图
@@ -558,8 +559,7 @@ TEST(StereoRangerTest, RangesOnlyLockedPrimaryBoxEvenWhenLowScoreAndOthersHigher
     (void)f.PublishFrame(f.left_pool, f.left_topic, ref, ts - 500);
     (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts - 499);
     // 低分主目标（BYTE 续命带内）恰好是有效测距框；另有两个高分背景/伪候选。
-    // 带 track_id 的主目标新轨需连续 3 帧确认，前两帧按“时序未确认”(6) 占位，
-    // 第 3 帧起输出有效距离，验证背景高分框始终不参与测距/发布。
+    // 核心只输出单帧原始测距，主目标首帧即有效；验证背景高分框始终不参与测距/发布。
     for (int i = 0; i < 3; ++i) {
         const std::int64_t frame_ts = ts + i * 100;
         const std::uint64_t left_seq =
@@ -589,13 +589,9 @@ TEST(StereoRangerTest, RangesOnlyLockedPrimaryBoxEvenWhenLowScoreAndOthersHigher
             << "必须输出低分锁定主目标，而不是高分背景框";
         EXPECT_FLOAT_EQ((*msg)->bbox_x, primary_low.bbox_x);
         EXPECT_FLOAT_EQ((*msg)->bbox_w, primary_low.bbox_w);
-        if (i < 2) {
-            EXPECT_FALSE((*msg)->valid);
-            EXPECT_EQ((*msg)->stereo_reject_reason, 6);
-        } else {
-            EXPECT_TRUE((*msg)->valid);
-            EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
-        }
+        EXPECT_TRUE((*msg)->valid);
+        EXPECT_EQ((*msg)->stereo_reject_reason, 0);
+        EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
     }
     EXPECT_FALSE(out_sub.WaitTakeFor(150ms).has_value())
         << "同帧背景候选不得再触发额外测距发布";
@@ -661,7 +657,7 @@ TEST(StereoRangerTest, WaitsBrieflyForLateLockedPrimaryStatus) {
     (void)f.PublishFrame(f.left_pool, f.left_topic, ref, ts - 500);
     (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts - 499);
     // 第 1 帧：检测批次 settle(30ms) 后状态才到；组件应短暂等待并处理该帧
-    // （收到“时序未确认”占位说明晚到主目标状态已被采用，而不是整批跳过）。
+    // （收到主目标原始测距说明晚到主目标状态已被采用，而不是整批跳过）。
     const std::uint64_t first_seq =
         f.PublishFrame(f.left_pool, f.left_topic, ref, ts);
     (void)f.PublishFrame(f.right_pool, f.right_topic, aux, ts + 1);
@@ -675,10 +671,11 @@ TEST(StereoRangerTest, WaitsBrieflyForLateLockedPrimaryStatus) {
     const auto first_msg = out_sub.WaitTakeFor(2s);
     ASSERT_TRUE(first_msg.has_value());
     EXPECT_EQ((*first_msg)->frame_sequence, first_seq);
-    EXPECT_FALSE((*first_msg)->valid);
-    EXPECT_EQ((*first_msg)->stereo_reject_reason, 6);
+    EXPECT_TRUE((*first_msg)->valid);
+    EXPECT_EQ((*first_msg)->stereo_reject_reason, 0);
+    EXPECT_NEAR((*first_msg)->forward_distance_m, kExpectedZ, 0.08);
 
-    // 第 2/3 帧：同一 track_id 连续确认，第 3 帧发布有效测距。
+    // 第 2/3 帧：同样直接发布本次原始测距（无时序确认/平滑）。
     for (int i = 1; i < 3; ++i) {
         const std::int64_t frame_ts = ts + i * 100;
         const std::uint64_t seq =
@@ -693,22 +690,17 @@ TEST(StereoRangerTest, WaitsBrieflyForLateLockedPrimaryStatus) {
         const auto msg = out_sub.WaitTakeFor(2s);
         ASSERT_TRUE(msg.has_value());
         EXPECT_EQ((*msg)->frame_sequence, seq);
-        if (i == 1) {
-            EXPECT_FALSE((*msg)->valid);
-            EXPECT_EQ((*msg)->stereo_reject_reason, 6);
-        } else {
-            EXPECT_TRUE((*msg)->valid);
-            EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
-        }
+        EXPECT_TRUE((*msg)->valid);
+        EXPECT_EQ((*msg)->stereo_reject_reason, 0);
+        EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
     }
     f.ranger.Stop();
 }
 
-// 2026-12-30：主目标 track_id 必须从 VisualTargetStatus 透传到测距输出，并驱动
-// StereoRangerCore 的时序轨道隔离——带 track_id 的新轨（含首次捕获与换轨）前两帧
-// 按“时序未确认”(6) 发布无效占位，连续 3 帧确认后才发布有效距离；同帧框/帧号
-// 仍满足绑定器 RangeMatchesPrimaryRawBox。
-TEST(StereoRangerTest, PrimaryTrackIdPropagatesAndSwitchResetsTemporalState) {
+// 2026-12-30 重构：主目标 track_id 必须从 VisualTargetStatus 透传到测距输出；
+// StereoRangerCore 已无跨帧时序状态，首次捕获/换轨首帧即发布本次单帧原始测距，
+// 不等待 3 帧确认、不复用旧轨深度；同帧框/帧号仍满足绑定器 RangeMatchesPrimaryRawBox。
+TEST(StereoRangerTest, PrimaryTrackIdPropagatesAndSwitchIsStateless) {
     Fixture f;
     common::Topic<common::VisualTargetStatus> primary_topic;
     f.ranger.SetPrimaryTargetInput(primary_topic);
@@ -737,53 +729,42 @@ TEST(StereoRangerTest, PrimaryTrackIdPropagatesAndSwitchResetsTemporalState) {
         return std::make_pair(seq, status);
     };
 
-    // 帧 1~3：主目标 track_id=7 首次捕获。前两帧确认期按 kTemporalUnconfirmed(6)
-    // 发布 valid=false 占位，第 3 帧确认后有效并输出真实 track_id，且绑定匹配成立。
+    // 帧 1~3：主目标 track_id=7 首次捕获，每帧都直接有效并输出真实 track_id，
+    // 且绑定匹配成立。
     for (int i = 0; i < 3; ++i) {
         const auto [seq, status] = publish_primary_frame(7);
         const auto msg = out_sub.WaitTakeFor(2s);
         ASSERT_TRUE(msg.has_value());
         EXPECT_EQ((*msg)->frame_sequence, seq);
         EXPECT_EQ((*msg)->track_id, 7u);
-        if (i < 2) {
-            EXPECT_FALSE((*msg)->valid);
-            EXPECT_EQ((*msg)->stereo_reject_reason, 6);
-            EXPECT_TRUE(std::isnan((*msg)->forward_distance_m));
-            EXPECT_FLOAT_EQ((*msg)->bbox_x, 20.f);
-        } else {
-            EXPECT_TRUE((*msg)->valid);
-            EXPECT_EQ((*msg)->stereo_reject_reason, 0);
-            EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
-            EXPECT_TRUE(RangeMatchesPrimaryRawBox(status, **msg))
-                << "测距输出仍须与主目标实测原始框同帧同框匹配";
-        }
+        EXPECT_TRUE((*msg)->valid);
+        EXPECT_EQ((*msg)->stereo_reject_reason, 0);
+        EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
+        EXPECT_DOUBLE_EQ(static_cast<double>((*msg)->raw_z_m),
+                         static_cast<double>((*msg)->forward_distance_m));
+        EXPECT_TRUE(RangeMatchesPrimaryRawBox(status, **msg))
+            << "测距输出仍须与主目标实测原始框同帧同框匹配";
     }
 
-    // 帧 4~6：OC-SORT 换轨到 track_id=8。旧轨中值窗/EMA 必须清空，新轨前两帧
-    // 仍按 kTemporalUnconfirmed(6) 发布无效占位（不得用旧轨深度顶替），第 3 帧有效。
+    // 帧 4~6：OC-SORT 换轨到 track_id=8。核心无状态，换轨首帧即有效原始测距
+    // （不得出现确认期无效占位或旧轨状态残留），track_id 立即切换为 8。
     for (int i = 0; i < 3; ++i) {
         const auto [seq, status] = publish_primary_frame(8);
         const auto msg = out_sub.WaitTakeFor(2s);
         ASSERT_TRUE(msg.has_value());
         EXPECT_EQ((*msg)->frame_sequence, seq);
         EXPECT_EQ((*msg)->track_id, 8u);
-        if (i < 2) {
-            EXPECT_FALSE((*msg)->valid);
-            EXPECT_EQ((*msg)->stereo_reject_reason, 6);
-            EXPECT_TRUE(std::isnan((*msg)->forward_distance_m));
-        } else {
-            EXPECT_TRUE((*msg)->valid);
-            EXPECT_EQ((*msg)->stereo_reject_reason, 0);
-            EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
-            EXPECT_TRUE(RangeMatchesPrimaryRawBox(status, **msg));
-        }
+        EXPECT_TRUE((*msg)->valid);
+        EXPECT_EQ((*msg)->stereo_reject_reason, 0);
+        EXPECT_NEAR((*msg)->forward_distance_m, kExpectedZ, 0.08);
+        EXPECT_TRUE(RangeMatchesPrimaryRawBox(status, **msg));
     }
 
     f.ranger.Stop();
 }
 
 // 2026-12-30：未接线主目标状态的 Top-K 兼容模式沿用检测框自带 track_id
-// （默认 0=未跟踪），不伪造主目标身份；同时多框帧各自独立进入核心时序槽。
+// （默认 0=未跟踪），不伪造主目标身份；多框帧各自独立输出单帧原始测距。
 TEST(StereoRangerTest, TopKModeKeepsDetectionTrackIdSemantics) {
     StereoRangerConfig cfg = TestConfig();
     cfg.max_boxes_per_frame = 2;

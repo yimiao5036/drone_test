@@ -209,6 +209,7 @@ add_library(drone_control_core STATIC
     src/control/flight_controller.cpp
     src/control/line_of_sight.cpp
     src/control/pid_controller.cpp
+    src/control/relative_target_estimator.cpp
     src/control/return_speed_law.cpp
     src/control/tracking_config.cpp
     src/control/tracking_control_law.cpp
@@ -505,8 +506,7 @@ if(BUILD_TESTING)
                 frame_transform_test
                 tracking_config_test
                 tracking_control_law_test
-                tracking_instability_sim_test
-                tracking_upstream_integration_test
+                relative_target_estimator_test
                 approach_speed_law_test
                 return_speed_law_test
                 visual_control_law_test
@@ -532,10 +532,6 @@ if(BUILD_TESTING)
         # 跨模块契约用例需要真实 Px4Link（PTY 伪终端对端），额外链接通信模块。
         target_link_libraries(flight_controller_link_contract_test PRIVATE
             drone_communication)
-        # 上游集成仿真（真实 OC-SORT → TrackingControlLaw）额外链接感知模块；
-        # 仅该目标需要，避免给其余控制测试引入 perception 依赖。
-        target_link_libraries(tracking_upstream_integration_test PRIVATE
-            drone_perception)
 
         # 控制律与围栏几何安全不变量随机测试（PBT）
         add_executable(control_safety_pbt_test

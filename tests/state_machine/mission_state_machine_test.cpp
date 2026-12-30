@@ -533,14 +533,18 @@ common::VisualTargetStatus MakeVisualStatus(common::VisualTargetState state,
                                             float center_x = 640.0F,
                                             float center_y = 532.0F) {
     common::VisualTargetStatus status;
+    const uint64_t stamp = TestMonotonicMs();
     status.header.sequence = frame_sequence;
-    status.header.source_time_ms = TestMonotonicMs();
-    status.header.receive_time_ms = TestMonotonicMs();
+    status.header.source_time_ms = stamp;
+    status.header.receive_time_ms = stamp;
     status.header.source_id = 0;
     status.header.health = 1;
     status.state = state;
+    status.track_id = 1;
     status.frame_sequence = frame_sequence;
-    status.last_seen_ms = TestMonotonicMs();
+    status.last_seen_ms = stamp;
+    status.last_observation_ms = stamp;
+    status.capture_time_ms = stamp;
     status.consecutive_detected_frames = static_cast<int>(frame_sequence);
     status.confidence = 0.9F;
     status.center_pixel_x = center_x;
@@ -561,6 +565,7 @@ common::StereoTargetDistance MakeFreshDistance(uint64_t frame_sequence,
     msg.header.source_time_ms = TestMonotonicMs();
     msg.header.receive_time_ms = TestMonotonicMs();
     msg.frame_sequence = frame_sequence;
+    msg.track_id = 1;
     msg.valid = valid;
     msg.confidence = 0.9F;
     if (valid) {
@@ -692,20 +697,23 @@ struct HandoverFixture {
 
     /// 发布一条视觉状态并等待决策周期消费（决策周期 100ms，留余量）。
     void PublishVisual(const common::VisualTargetStatus& status) {
+        last_visual_frame = status.frame_sequence;
         (void)visual.Publish(
             std::make_shared<const common::VisualTargetStatus>(status));
         // 正常双目与视觉同节奏推进：每次视觉状态后补一帧当前主目标有效测距，
         // 使时间窗门禁在健康链路下可通过；测试要构造缺测时显式调用
         // PublishDistance(false) 覆盖最新距离。
         (void)distance.Publish(std::make_shared<const common::StereoTargetDistance>(
-            MakeFreshDistance(++distance_sequence)));
+            MakeFreshDistance(last_visual_frame, /*valid=*/true)));
         std::this_thread::sleep_for(120ms);
     }
 
     /// 发布一条测距快照（valid=false 为测距失效）并等待决策周期消费。
     void PublishDistance(bool valid) {
+        const uint64_t frame =
+            last_visual_frame != 0 ? last_visual_frame : ++distance_sequence;
         (void)distance.Publish(std::make_shared<const common::StereoTargetDistance>(
-            MakeFreshDistance(++distance_sequence, valid)));
+            MakeFreshDistance(frame, valid)));
         std::this_thread::sleep_for(120ms);
     }
 
@@ -738,6 +746,7 @@ struct HandoverFixture {
     std::unique_ptr<state_machine::MissionStateMachine> machine;
     bool started = false;
     uint64_t distance_sequence = 0;
+    uint64_t last_visual_frame = 0;
 };
 
 // LOCKED 断续不累计：N-1 条连续 LOCKED 被中断后不进入 S6；再补齐连续 N 条才进 S6。
@@ -947,8 +956,9 @@ TEST(MissionStateMachineTest,
     f.PublishDistance(false);
     EXPECT_EQ(f.machine->CurrentState(), common::MissionState::kVisualHandover);
 
-    // 视觉再推进一帧 LOCKED → 正常进入 S7 VISUAL_TRACKING
+    // 视觉继续推进两帧 LOCKED（同帧测距覆盖 500ms 窗口），正常进入 S7 VISUAL_TRACKING
     f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked, 4));
+    f.PublishVisual(MakeVisualStatus(common::VisualTargetState::kLocked, 5));
     EXPECT_TRUE(WaitForState(f.status_subscription,
                              common::MissionState::kVisualTracking)
                     .has_value())

@@ -433,38 +433,113 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
                      ConfigValueOr<double>(
                          source, {"visual_tracking", "control", "frequency_hz"},
                          defaults.visual_tracking.control.frequency_hz));
-    EXPECT_EQ(config.visual_tracking.prediction.enabled,
-              ConfigValueOr<bool>(
-                  source, {"visual_tracking", "prediction", "enabled"},
-                  defaults.visual_tracking.prediction.enabled));
-    EXPECT_DOUBLE_EQ(config.visual_tracking.prediction.gain,
-                     ConfigValueOr<double>(
-                         source, {"visual_tracking", "prediction", "gain"},
-                         defaults.visual_tracking.prediction.gain));
+    EXPECT_EQ(config.visual_tracking.relative_estimator.max_coast_ms,
+              ConfigMsOr(source,
+                         {"visual_tracking", "relative_estimator", "max_coast_ms"},
+                         defaults.visual_tracking.relative_estimator.max_coast_ms));
+    EXPECT_EQ(
+        config.visual_tracking.relative_estimator.max_range_coast_ms,
+        ConfigMsOr(
+            source,
+            {"visual_tracking", "relative_estimator", "max_range_coast_ms"},
+            defaults.visual_tracking.relative_estimator.max_range_coast_ms));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.max_position_std_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "max_position_std_m"},
+            defaults.visual_tracking.relative_estimator.max_position_std_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.max_forward_std_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "max_forward_std_m"},
+            defaults.visual_tracking.relative_estimator.max_forward_std_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.process_accel_std_mps2,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator",
+             "process_accel_std_mps2"},
+            defaults.visual_tracking.relative_estimator.process_accel_std_mps2));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.los_angle_std_rad,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "los_angle_std_rad"},
+            defaults.visual_tracking.relative_estimator.los_angle_std_rad));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.range_sigma_floor_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "range_sigma_floor_m"},
+            defaults.visual_tracking.relative_estimator.range_sigma_floor_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.range_sigma_ratio,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "range_sigma_ratio"},
+            defaults.visual_tracking.relative_estimator.range_sigma_ratio));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.measurement_gate_chi2,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator",
+             "measurement_gate_chi2"},
+            defaults.visual_tracking.relative_estimator.measurement_gate_chi2));
+    EXPECT_EQ(
+        config.visual_tracking.relative_estimator.init_confirm_frames,
+        ConfigValueOr<int>(
+            source,
+            {"visual_tracking", "relative_estimator", "init_confirm_frames"},
+            defaults.visual_tracking.relative_estimator.init_confirm_frames));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.init_max_step_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "init_max_step_m"},
+            defaults.visual_tracking.relative_estimator.init_max_step_m));
+    EXPECT_EQ(
+        config.visual_tracking.relative_estimator.reset_confirm_frames,
+        ConfigValueOr<int>(
+            source,
+            {"visual_tracking", "relative_estimator", "reset_confirm_frames"},
+            defaults.visual_tracking.relative_estimator.reset_confirm_frames));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.reset_max_step_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "reset_max_step_m"},
+            defaults.visual_tracking.relative_estimator.reset_max_step_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.min_range_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "min_range_m"},
+            defaults.visual_tracking.relative_estimator.min_range_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.max_range_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "max_range_m"},
+            defaults.visual_tracking.relative_estimator.max_range_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.min_forward_m,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "min_forward_m"},
+            defaults.visual_tracking.relative_estimator.min_forward_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.max_target_speed_mps,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator",
+             "max_target_speed_mps"},
+            defaults.visual_tracking.relative_estimator.max_target_speed_mps));
     EXPECT_EQ(config.visual_tracking.feedforward.enabled,
               ConfigValueOr<bool>(
                   source, {"visual_tracking", "feedforward", "enabled"},
                   defaults.visual_tracking.feedforward.enabled));
-    EXPECT_EQ(config.visual_tracking.input_filter.enabled,
-              ConfigValueOr<bool>(
-                  source, {"visual_tracking", "input_filter", "enabled"},
-                  defaults.visual_tracking.input_filter.enabled));
-    EXPECT_DOUBLE_EQ(
-        config.visual_tracking.input_filter.bearing_max_rate_dps,
-        ConfigValueOr<double>(
-            source, {"visual_tracking", "input_filter", "bearing_max_rate_dps"},
-            defaults.visual_tracking.input_filter.bearing_max_rate_dps));
-    EXPECT_DOUBLE_EQ(
-        config.visual_tracking.input_filter.elevation_max_rate_dps,
-        ConfigValueOr<double>(
-            source,
-            {"visual_tracking", "input_filter", "elevation_max_rate_dps"},
-            defaults.visual_tracking.input_filter.elevation_max_rate_dps));
-    EXPECT_DOUBLE_EQ(
-        config.visual_tracking.input_filter.distance_max_rate_mps,
-        ConfigValueOr<double>(
-            source, {"visual_tracking", "input_filter", "distance_max_rate_mps"},
-            defaults.visual_tracking.input_filter.distance_max_rate_mps));
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.gain,
                      ConfigValueOr<double>(
                          source, {"visual_tracking", "heading", "gain"},
@@ -627,10 +702,23 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
     EXPECT_DOUBLE_EQ(config.visual_tracking.heading.integral_limit, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_gain, 0.0);
     EXPECT_DOUBLE_EQ(config.visual_tracking.vertical.integral_limit, 0.0);
-    // 段缺席回退保守默认：预测与前馈均关闭，保持旧反馈行为。
-    EXPECT_FALSE(config.visual_tracking.prediction.enabled);
+    // 段缺席回退保守默认：前馈关闭，相对估计器回退结构体默认。
+    const drone::config::AppConfig defaults;
     EXPECT_FALSE(config.visual_tracking.feedforward.enabled);
-    EXPECT_FALSE(config.visual_tracking.input_filter.enabled);
+    EXPECT_EQ(config.visual_tracking.relative_estimator.max_coast_ms,
+              defaults.visual_tracking.relative_estimator.max_coast_ms);
+    EXPECT_EQ(config.visual_tracking.relative_estimator.max_range_coast_ms,
+              defaults.visual_tracking.relative_estimator.max_range_coast_ms);
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.max_position_std_m,
+        defaults.visual_tracking.relative_estimator.max_position_std_m);
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.measurement_gate_chi2,
+        defaults.visual_tracking.relative_estimator.measurement_gate_chi2);
+    EXPECT_EQ(config.visual_tracking.relative_estimator.init_confirm_frames,
+              defaults.visual_tracking.relative_estimator.init_confirm_frames);
+    EXPECT_EQ(config.visual_tracking.relative_estimator.reset_confirm_frames,
+              defaults.visual_tracking.relative_estimator.reset_confirm_frames);
     EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
     std::filesystem::remove(path);
 }
@@ -645,62 +733,228 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingHeadingMode) {
     std::filesystem::remove(path);
 }
 
-TEST(ConfigTest, ParsesVisualTrackingInputFilter) {
+TEST(ConfigTest, ParsesVisualTrackingRelativeEstimator) {
+    // 全部 17 个字段显式覆写；整数字段接受整值浮点，浮点字段接受 JSON 整数。
     json value = ReadSourceConfig();
-    value["visual_tracking"]["input_filter"]["enabled"] = true;
-    value["visual_tracking"]["input_filter"]["bearing_max_rate_dps"] = 75.0;
-    value["visual_tracking"]["input_filter"]["elevation_max_rate_dps"] = 50.0;
-    value["visual_tracking"]["input_filter"]["distance_max_rate_mps"] = 9.0;
+    auto& rel = value["visual_tracking"]["relative_estimator"];
+    rel["max_coast_ms"] = 180;
+    rel["max_range_coast_ms"] = 120.0;
+    rel["max_position_std_m"] = 1;
+    rel["max_forward_std_m"] = 0.4;
+    rel["process_accel_std_mps2"] = 6.5;
+    rel["los_angle_std_rad"] = 0.008;
+    rel["range_sigma_floor_m"] = 0.04;
+    rel["range_sigma_ratio"] = 0.015;
+    rel["measurement_gate_chi2"] = 11.345;
+    rel["init_confirm_frames"] = 2;
+    rel["init_max_step_m"] = 0.6;
+    rel["reset_confirm_frames"] = 5.0;
+    rel["reset_max_step_m"] = 0.9;
+    rel["min_range_m"] = 0.25;
+    rel["max_range_m"] = 18.0;
+    rel["min_forward_m"] = 0.15;
+    rel["max_target_speed_mps"] = 18.0;
     const auto path =
-        WriteTemporaryConfig(value, "drone_config_vt_input_filter.json");
+        WriteTemporaryConfig(value, "drone_config_vt_relative_parse.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    const auto& filter = config.visual_tracking.input_filter;
-    EXPECT_TRUE(filter.enabled);
-    EXPECT_DOUBLE_EQ(filter.bearing_max_rate_dps, 75.0);
-    EXPECT_DOUBLE_EQ(filter.elevation_max_rate_dps, 50.0);
-    EXPECT_DOUBLE_EQ(filter.distance_max_rate_mps, 9.0);
+    const auto& parsed = config.visual_tracking.relative_estimator;
+    EXPECT_EQ(parsed.max_coast_ms, 180);
+    EXPECT_EQ(parsed.max_range_coast_ms, 120);
+    EXPECT_DOUBLE_EQ(parsed.max_position_std_m, 1.0);
+    EXPECT_DOUBLE_EQ(parsed.max_forward_std_m, 0.4);
+    EXPECT_DOUBLE_EQ(parsed.process_accel_std_mps2, 6.5);
+    EXPECT_DOUBLE_EQ(parsed.los_angle_std_rad, 0.008);
+    EXPECT_DOUBLE_EQ(parsed.range_sigma_floor_m, 0.04);
+    EXPECT_DOUBLE_EQ(parsed.range_sigma_ratio, 0.015);
+    EXPECT_DOUBLE_EQ(parsed.measurement_gate_chi2, 11.345);
+    EXPECT_EQ(parsed.init_confirm_frames, 2);
+    EXPECT_DOUBLE_EQ(parsed.init_max_step_m, 0.6);
+    EXPECT_EQ(parsed.reset_confirm_frames, 5);
+    EXPECT_DOUBLE_EQ(parsed.reset_max_step_m, 0.9);
+    EXPECT_DOUBLE_EQ(parsed.min_range_m, 0.25);
+    EXPECT_DOUBLE_EQ(parsed.max_range_m, 18.0);
+    EXPECT_DOUBLE_EQ(parsed.min_forward_m, 0.15);
+    EXPECT_DOUBLE_EQ(parsed.max_target_speed_mps, 18.0);
     std::filesystem::remove(path);
 }
 
-TEST(ConfigTest, IgnoresRemovedVisualTrackingInputFilterEmaKeys) {
-    // 旧配置仍携带已移除的 4 个 α 与 lag_compensation 时不得报错，值应被忽略；
-    // 即便旧值原本非法（0/2/-1）也不再校验，input_filter 只剩三个变化率限幅。
-    json value = ReadSourceConfig();
-    auto& filter = value["visual_tracking"]["input_filter"];
-    filter["bearing_alpha"] = 0.0;
-    filter["elevation_alpha"] = 2.0;
-    filter["distance_alpha"] = -1.0;
-    filter["velocity_alpha"] = 0.0;
-    filter["lag_compensation"] = 2.0;
-    filter["enabled"] = true;
-    filter["bearing_max_rate_dps"] = 81.0;
-    filter["elevation_max_rate_dps"] = 51.0;
-    filter["distance_max_rate_mps"] = 11.0;
-    const auto path =
-        WriteTemporaryConfig(value, "drone_config_vt_input_filter_legacy.json");
+TEST(ConfigTest, VisualTrackingRelativeEstimatorFallsBackToDefaults) {
+    const drone::config::AppConfig defaults;
+    const auto& expected = defaults.visual_tracking.relative_estimator;
 
-    const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    const auto& parsed = config.visual_tracking.input_filter;
-    EXPECT_TRUE(parsed.enabled);
-    EXPECT_DOUBLE_EQ(parsed.bearing_max_rate_dps, 81.0);
-    EXPECT_DOUBLE_EQ(parsed.elevation_max_rate_dps, 51.0);
-    EXPECT_DOUBLE_EQ(parsed.distance_max_rate_mps, 11.0);
+    // 整组省略：全部字段回退结构体默认。
+    json value = ReadSourceConfig();
+    value["visual_tracking"].erase("relative_estimator");
+    auto path = WriteTemporaryConfig(
+        value, "drone_config_vt_relative_defaults.json");
+    auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const auto& parsed = config.visual_tracking.relative_estimator;
+    EXPECT_EQ(parsed.max_coast_ms, expected.max_coast_ms);
+    EXPECT_EQ(parsed.max_range_coast_ms, expected.max_range_coast_ms);
+    EXPECT_DOUBLE_EQ(parsed.max_position_std_m, expected.max_position_std_m);
+    EXPECT_DOUBLE_EQ(parsed.max_forward_std_m, expected.max_forward_std_m);
+    EXPECT_DOUBLE_EQ(parsed.process_accel_std_mps2,
+                     expected.process_accel_std_mps2);
+    EXPECT_DOUBLE_EQ(parsed.los_angle_std_rad, expected.los_angle_std_rad);
+    EXPECT_DOUBLE_EQ(parsed.range_sigma_floor_m, expected.range_sigma_floor_m);
+    EXPECT_DOUBLE_EQ(parsed.range_sigma_ratio, expected.range_sigma_ratio);
+    EXPECT_DOUBLE_EQ(parsed.measurement_gate_chi2,
+                     expected.measurement_gate_chi2);
+    EXPECT_EQ(parsed.init_confirm_frames, expected.init_confirm_frames);
+    EXPECT_DOUBLE_EQ(parsed.init_max_step_m, expected.init_max_step_m);
+    EXPECT_EQ(parsed.reset_confirm_frames, expected.reset_confirm_frames);
+    EXPECT_DOUBLE_EQ(parsed.reset_max_step_m, expected.reset_max_step_m);
+    EXPECT_DOUBLE_EQ(parsed.min_range_m, expected.min_range_m);
+    EXPECT_DOUBLE_EQ(parsed.max_range_m, expected.max_range_m);
+    EXPECT_DOUBLE_EQ(parsed.min_forward_m, expected.min_forward_m);
+    EXPECT_DOUBLE_EQ(parsed.max_target_speed_mps, expected.max_target_speed_mps);
+    std::filesystem::remove(path);
+
+    // 部分覆写：只给出的键生效，未给出的逐项回退默认。
+    json partial = ReadSourceConfig();
+    partial["visual_tracking"]["relative_estimator"] = {{"max_coast_ms", 300}};
+    path = WriteTemporaryConfig(partial,
+                                "drone_config_vt_relative_partial.json");
+    config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
+    const auto& overridden = config.visual_tracking.relative_estimator;
+    EXPECT_EQ(overridden.max_coast_ms, 300);
+    EXPECT_EQ(overridden.max_range_coast_ms, expected.max_range_coast_ms);
+    EXPECT_DOUBLE_EQ(overridden.max_position_std_m,
+                     expected.max_position_std_m);
+    EXPECT_EQ(overridden.init_confirm_frames, expected.init_confirm_frames);
+    EXPECT_DOUBLE_EQ(overridden.min_range_m, expected.min_range_m);
+    EXPECT_DOUBLE_EQ(overridden.max_target_speed_mps,
+                     expected.max_target_speed_mps);
     std::filesystem::remove(path);
 }
 
-TEST(ConfigTest, RejectsInvalidVisualTrackingInputFilter) {
-    for (const char* key : {"bearing_max_rate_dps", "elevation_max_rate_dps",
-                            "distance_max_rate_mps"}) {
-        json value = ReadSourceConfig();
-        value["visual_tracking"]["input_filter"][key] = -0.01;
-        const auto path = WriteTemporaryConfig(
-            value, "drone_config_vt_input_filter_bad_rate.json");
+TEST(ConfigTest, RejectsInvalidVisualTrackingRelativeEstimator) {
+    const auto expect_rejected = [](json value, const char* name) {
+        const auto path = WriteTemporaryConfig(std::move(value), name);
         EXPECT_THROW(
             (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-            std::invalid_argument)
-            << key;
+            std::invalid_argument);
         std::filesystem::remove(path);
+    };
+
+    // 13 个浮点字段：负数与 0 均拒绝。
+    for (const char* key : {
+             "max_position_std_m", "max_forward_std_m",
+             "process_accel_std_mps2", "los_angle_std_rad",
+             "range_sigma_floor_m", "range_sigma_ratio",
+             "measurement_gate_chi2", "init_max_step_m", "reset_max_step_m",
+             "min_range_m", "max_range_m", "min_forward_m",
+             "max_target_speed_mps"}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"][key] = -0.1;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_negative.json");
+    }
+    for (const char* key : {"max_position_std_m", "measurement_gate_chi2",
+                            "min_range_m", "max_range_m"}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"][key] = 0.0;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_zero.json");
+    }
+
+    // 4 个整数字段：负数拒绝；confirm frames 下限（init>=1、reset>=2）。
+    for (const char* key : {"max_coast_ms", "max_range_coast_ms",
+                            "init_confirm_frames", "reset_confirm_frames"}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"][key] = -1;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_int.json");
+    }
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"]["init_confirm_frames"] = 0;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_init.json");
+    }
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"]["reset_confirm_frames"] = 1;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_reset.json");
+    }
+    // 整数字段不接受非整值浮点（避免静默截断）。
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"]["max_coast_ms"] = 250.5;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_fractional.json");
+    }
+    // 距离合法域方向反转 / 上下限相等。
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"]["min_range_m"] = 20.0;
+        value["visual_tracking"]["relative_estimator"]["max_range_m"] = 0.3;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_range.json");
+    }
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"]["min_range_m"] = 5.0;
+        value["visual_tracking"]["relative_estimator"]["max_range_m"] = 5.0;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_equal_range.json");
+    }
+    // 距离 Coast 上限不得超过位置 Coast 上限。
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"]["max_coast_ms"] = 200;
+        value["visual_tracking"]["relative_estimator"]["max_range_coast_ms"] =
+            250;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_bad_coast.json");
+    }
+    // 分组必须是 JSON 对象。
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["relative_estimator"] = "legacy";
+        expect_rejected(std::move(value),
+                        "drone_config_vt_relative_not_object.json");
+    }
+}
+
+TEST(ConfigTest, RejectsRemovedVisualTrackingLegacyKeys) {
+    // 旧 prediction/input_filter 组、control 旧像素预测/前馈三键与 distance
+    // no_distance_* 全部 fail-fast，避免旧配置被静默忽略（shadow config）。
+    const auto expect_rejected = [](json value, const char* name) {
+        const auto path = WriteTemporaryConfig(std::move(value), name);
+        EXPECT_THROW(
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+            std::invalid_argument);
+        std::filesystem::remove(path);
+    };
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["prediction"] = {{"enabled", true}};
+        expect_rejected(std::move(value),
+                        "drone_config_vt_legacy_prediction.json");
+    }
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["input_filter"] = {{"enabled", true}};
+        expect_rejected(std::move(value),
+                        "drone_config_vt_legacy_input_filter.json");
+    }
+    for (const char* key : {"prediction_lead_frames",
+                            "velocity_feedforward_gain", "visual_fps_hz"}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["control"][key] = 1.0;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_legacy_control_key.json");
+    }
+    for (const char* key : {"no_distance_action",
+                            "no_distance_approach_limit_mps",
+                            "no_distance_exit_grace_ms"}) {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["distance"][key] = 1;
+        expect_rejected(std::move(value),
+                        "drone_config_vt_legacy_distance_key.json");
     }
 }
 
@@ -1222,7 +1476,6 @@ TEST(ConfigTest, StereoRangerDefaultsWhenSectionAbsent) {
     EXPECT_EQ(config.stereo_ranger.coarse_stride, 2);
     EXPECT_EQ(config.stereo_ranger.census_win, 7);
     EXPECT_DOUBLE_EQ(config.stereo_ranger.near_pct, 90.0);
-    EXPECT_DOUBLE_EQ(config.stereo_ranger.smooth_alpha, 0.4);
     EXPECT_FALSE(config.runtime.enable_stereo_ranging);
     // 未启用测距时不加载校正矩阵（禁用路径不依赖伴生文件）
     EXPECT_DOUBLE_EQ(config.stereo_rectify.fx_rect_px, 0.0);
@@ -1552,9 +1805,6 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
         config.handover.enter_s6_range_max_jump_m,
         ConfigValueOr<double>(source, {"handover", "enter_s6_range_max_jump_m"},
                               defaults.handover.enter_s6_range_max_jump_m));
-    EXPECT_EQ(config.handover.s7_range_dropout_bridge.count(),
-              ConfigMsOr(source, {"handover", "s7_range_dropout_bridge_ms"},
-                         defaults.handover.s7_range_dropout_bridge.count()));
     EXPECT_EQ(config.handover.s6_revoke_grace.count(),
               ConfigMsOr(source, {"handover", "s6_revoke_grace_ms"},
                          defaults.handover.s6_revoke_grace.count()));
@@ -1569,19 +1819,6 @@ TEST(ConfigTest, ControllerAndApproachParseFromProductionConfig) {
         ConfigValueOr<double>(source,
                               {"target_estimator", "visual", "max_innovation_m"},
                               defaults.target_estimator.visual.max_innovation_m));
-
-    const std::string no_distance_action = ConfigValueOr<std::string>(
-        source, {"visual_tracking", "distance", "no_distance_action"}, "");
-    if (no_distance_action == "hold") {
-        EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
-                  drone::control::NoDistanceAction::kHold);
-    } else if (no_distance_action == "slow_approach") {
-        EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
-                  drone::control::NoDistanceAction::kSlowApproach);
-    } else if (no_distance_action == "exit") {
-        EXPECT_EQ(config.visual_tracking.distance.no_distance_action,
-                  drone::control::NoDistanceAction::kExit);
-    }
 
     EXPECT_EQ(config.stereo_ranger.size_geometry_gate_enabled,
               ConfigValueOr<bool>(source,
@@ -1761,10 +1998,14 @@ TEST(ConfigTest, RejectsInvalidRangeWindowAndVelocityAltitudeGuard) {
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);
+}
 
-    value = ReadSourceConfig();
-    value["handover"]["s7_range_dropout_bridge_ms"] = -1;
-    path = WriteTemporaryConfig(value, "drone_config_bridge_bad.json");
+TEST(ConfigTest, RejectsRemovedHandoverS7BridgeKey) {
+    // S7 微桥接已移除；旧配置残留该键必须 fail-fast，防止静默忽略。
+    json value = ReadSourceConfig();
+    value["handover"]["s7_range_dropout_bridge_ms"] = 150;
+    const auto path =
+        WriteTemporaryConfig(value, "drone_config_removed_s7_bridge.json");
     EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                  std::invalid_argument);
     std::filesystem::remove(path);
@@ -3412,7 +3653,8 @@ TEST(ConfigTest, VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority) {
     ASSERT_GT(accel, 0.0);
 
     // 测距有效域上界：z = fxb / disp，取 fxb 与 disp_min_px 的配置值（单一真源）。
-    // 超出该距离走 no_distance_action（定速接近 0.5 m/s），不再受此 PID 控制。
+    // 超出该距离后测距无效，由相对估计器 range_valid=false 冻结距离通道，
+    // 不再受此 PID 控制。
     ASSERT_GT(config.stereo_rectify.fxb_m_px, 0.0);
     ASSERT_GT(config.stereo_ranger.disp_min_px, 0.0);
     const double range_max_m =
@@ -3451,9 +3693,9 @@ TEST(ConfigTest, VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority) {
         << " 小于 P+I 满幅 " << p_full + i_full << " m/s，接近段会被错误截顶";
 
     // ④ 两层测距时效判据不得重叠：控制律先按 distance_stale_ms 判"这一帧不新鲜"
-    //    并切到 no_distance_action（0.5 m/s 定速），状态机再按 distance_lost_ms 判
-    //    "彻底不可用、退出 S7 回 S5"。若两者相等或倒挂，刚判超龄就立刻退 S7，
-    //    层间没有缓冲，S7↔S5 会在量程边界抖动。要求至少 2 倍余量。
+    //    并冻结距离通道，状态机再按 distance_lost_ms 判"彻底不可用、退出 S7 回
+    //    S5"。若两者相等或倒挂，刚判超龄就立刻退 S7，层间没有缓冲，S7↔S5 会在
+    //    量程边界抖动。要求至少 2 倍余量。
     const double stale_ms =
         static_cast<double>(config.visual_tracking.control.distance_stale_ms);
     EXPECT_GE(static_cast<double>(config.handover.distance_lost_ms.count()),

@@ -2899,6 +2899,7 @@ private:
         input.innovation_distance_m =
             estimator_diagnostics_->FreshVisualInnovationM(now_ms);
         input.now_ms = now_ms;
+        input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
         const HandoverStepDecision decision =
             visual_handover_.StepHandover(input);
         switch (decision.action) {
@@ -3059,11 +3060,8 @@ private:
         }
         VisualServoStepInput input;
         input.flight = latest_flight_.has_value() ? &(*latest_flight_) : nullptr;
-        // TargetEstimator 目标 NED 速度只在新鲜且匹配当前分配目标时透传，
-        // 供 S7 延迟预测使用；不参与 S7 的锁定/测距/交接门禁。
-        input.target = (HasFreshEstimate(now_ms) && latest_estimated_.has_value())
-            ? &(*latest_estimated_)
-            : nullptr;
+        // S7 的预测/前馈/测距滤波已统一由 RelativeTargetEstimator 完成；
+        // TargetEstimator 只继续服务 S5 位置引导、S6 交接创新门与 1Hz 热备份。
         if (const common::FencePolygonNed polygon = LatestFencePolygon();
             polygon.valid()) {
             input.fence_speed_cap_mps =

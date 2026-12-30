@@ -29,6 +29,7 @@
 #include "common/types.h"
 #include "config/config.h"
 #include "control/line_of_sight.h"
+#include "control/relative_target_estimator.h"
 #include "control/tracking_types.h"
 #include "control/visual_control_law.h"
 
@@ -72,6 +73,9 @@ struct HandoverStepInput {
     bool has_fresh_estimate = false;
     double innovation_distance_m = std::numeric_limits<double>::quiet_NaN();
     uint64_t now_ms = 0;
+    /// 当前飞控状态（可空）。用于在 S5/S6 提前运行相对估计器，进入 S7 时
+    /// 估计器已处于 Tracking/Coasting，避免入口首帧才初始化造成空窗。
+    const common::FlightStateSnapshot* flight = nullptr;
 };
 
 /// 交接状态推进单拍动作。
@@ -94,10 +98,6 @@ struct VisualServoStepInput {
     std::optional<double> fence_speed_cap_mps;
     double fence_hold_speed_mps = 0.15;
     uint64_t now_ms = 0;
-    /// 当前新鲜的 TargetEstimator 目标状态（可空）。只用于延迟预测的
-    /// 目标 NED 速度前馈；不参与 S7 轨迹判定、不刷新视觉/测距新鲜度。
-    /// 放在结构体末尾，保持既有位置初始化调用兼容。
-    const common::TargetState* target = nullptr;
 };
 
 /// S7/S9/S10 视觉伺服单拍输出。
@@ -175,6 +175,9 @@ public:
     const std::optional<common::StereoTargetDistance>& LatestDistance() const {
         return latest_distance_;
     }
+    const control::RelativeTargetEstimate& LatestRelativeEstimate() const {
+        return latest_relative_estimate_;
+    }
 
 private:
     void UpdateVisualHysteresis(const common::VisualTargetStatus& status);
@@ -185,8 +188,7 @@ private:
                                        uint64_t now_ms) const;
     void MaybeLogHandoverDiag(const HandoverStepInput& input);
     std::optional<common::ControlIntent> BuildVisualIntent(
-        const common::FlightStateSnapshot* flight,
-        const common::TargetState* target, uint64_t now_ms);
+        const common::FlightStateSnapshot* flight, uint64_t now_ms);
 
     const config::HandoverConfig handover_;
     const uint64_t handover_timeout_ms_;
@@ -195,6 +197,8 @@ private:
     const uint64_t intent_valid_for_ms_;
 
     std::unique_ptr<control::IVisualControlLaw> visual_law_;
+    std::unique_ptr<control::RelativeTargetEstimator> relative_estimator_;
+    control::RelativeTargetEstimate latest_relative_estimate_;
     control::PixelToAngle azimuth_converter_;
     control::PixelToAngle elevation_converter_;
     double fow_half_left_deg_ = 0.0;
@@ -205,9 +209,6 @@ private:
     std::optional<common::VisualTargetStatus> latest_visual_status_;
     std::optional<common::StereoTargetDistance> latest_distance_;
     std::optional<common::StereoTargetDistance> last_valid_distance_;
-    /// 最近一次在“可信测距窗口满足”状态下记录的主目标有效距离：仅用于 S7
-    /// 短时（≤ s7_range_dropout_bridge）偶发丢测距微桥接，单帧假近距永远无法写入。
-    std::optional<common::StereoTargetDistance> last_trusted_distance_;
     struct RangeObservation {
         uint64_t frame_sequence = 0;
         uint64_t timestamp_ms = 0;

@@ -383,6 +383,41 @@ int ReadOptionalNonNegativeInt(const json& object, const char* key,
     return static_cast<int>(value);
 }
 
+// relative_estimator 整数字段同时接受 JSON 整数与整值浮点（如 250 / 250.0）；
+// 非有限、负数、非整值或非数值一律抛 std::invalid_argument，避免静默截断。
+std::int64_t ReadOptionalNonNegativeInteger(const json& object, const char* key,
+                                            std::int64_t default_value) {
+    if (object.find(key) == object.end()) {
+        return default_value;
+    }
+    const json& node = object.at(key);
+    if (node.is_number_unsigned()) {
+        const std::uint64_t value = node.get<std::uint64_t>();
+        if (value >
+            static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::invalid_argument(std::string(key) + " 超出整数范围");
+        }
+        return static_cast<std::int64_t>(value);
+    }
+    if (node.is_number_integer()) {
+        const std::int64_t value = node.get<std::int64_t>();
+        if (value < 0) {
+            throw std::invalid_argument(std::string(key) + " 必须为非负整数");
+        }
+        return value;
+    }
+    if (node.is_number_float()) {
+        const double value = node.get<double>();
+        if (!std::isfinite(value) || value < 0.0 ||
+            std::floor(value) != value ||
+            value >= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::invalid_argument(std::string(key) + " 必须为非负整数");
+        }
+        return static_cast<std::int64_t>(value);
+    }
+    throw std::invalid_argument(std::string(key) + " 必须为非负整数");
+}
+
 // 读取 3×3 / 3×4 矩阵字段；形状不符抛异常。
 void ReadMatrixField(const json& node, const char* field, double* out, int rows,
                      int cols) {
@@ -862,9 +897,6 @@ void HandoverConfig::Validate() const {
         enter_s6_range_max_jump_m <= 0.0)
         throw std::invalid_argument(
             "handover.enter_s6_range_max_jump_m 必须为有限正数");
-    if (s7_range_dropout_bridge.count() < 0)
-        throw std::invalid_argument(
-            "handover.s7_range_dropout_bridge_ms 不得为负");
     if (s6_revoke_grace.count() <= 0)
         throw std::invalid_argument("handover.s6_revoke_grace_ms 必须为正");
     if (exit_lost_frames <= enter_s6_lock_frames)
@@ -1656,6 +1688,11 @@ AppConfig LoadAppConfig(const std::string& path,
         throw std::invalid_argument(
             "handover.lock_frames 已更名为 handover.enter_s6_lock_frames，请更新配置");
     }
+    if (handover.contains("s7_range_dropout_bridge_ms")) {
+        throw std::invalid_argument(
+            "handover.s7_range_dropout_bridge_ms 已删除（S7 微桥接已移除），"
+            "请删除旧键");
+    }
     config.handover.enter_s6_lock_frames = static_cast<uint32_t>(
         ReadOptionalPositiveInt(
             handover, "enter_s6_lock_frames",
@@ -1675,10 +1712,6 @@ AppConfig LoadAppConfig(const std::string& path,
     config.handover.enter_s6_range_max_jump_m = ReadOptionalPositiveDouble(
         handover, "enter_s6_range_max_jump_m",
         config.handover.enter_s6_range_max_jump_m);
-    config.handover.s7_range_dropout_bridge =
-        ReadOptionalNonNegativeMilliseconds(
-            handover, "s7_range_dropout_bridge_ms",
-            config.handover.s7_range_dropout_bridge);
     config.handover.s6_revoke_grace = ReadOptionalPositiveMilliseconds(
         handover, "s6_revoke_grace_ms", config.handover.s6_revoke_grace);
     config.handover.fow_margin_deg = ReadOptionalPositiveDouble(
@@ -2352,12 +2385,6 @@ AppConfig LoadAppConfig(const std::string& path,
         stereo_ranger.value("near_pct", config.stereo_ranger.near_pct);
     config.stereo_ranger.near_tol_px =
         stereo_ranger.value("near_tol_px", config.stereo_ranger.near_tol_px);
-    config.stereo_ranger.smooth_alpha =
-        stereo_ranger.value("smooth_alpha", config.stereo_ranger.smooth_alpha);
-    config.stereo_ranger.median_window =
-        stereo_ranger.value("median_window", config.stereo_ranger.median_window);
-    config.stereo_ranger.temporal_assoc_radius_px = stereo_ranger.value(
-        "temporal_assoc_radius_px", config.stereo_ranger.temporal_assoc_radius_px);
     // 诊断开关默认 false，不在生产热路径留诊断调用（同 yolo.collect_* 约定）
     config.stereo_ranger.collect_detailed_latency = stereo_ranger.value(
         "collect_detailed_latency", config.stereo_ranger.collect_detailed_latency);
@@ -2396,47 +2423,29 @@ AppConfig LoadAppConfig(const std::string& path,
         config.visual_tracking.control.attitude_stale_ms = ReadOptionalPositiveInt(
             control, "attitude_stale_ms",
             static_cast<int>(config.visual_tracking.control.attitude_stale_ms));
-        config.visual_tracking.control.prediction_lead_frames =
-            ReadOptionalNonNegativeDouble(
-                control, "prediction_lead_frames",
-                config.visual_tracking.control.prediction_lead_frames);
-        config.visual_tracking.control.velocity_feedforward_gain =
-            ReadOptionalNonNegativeDouble(
-                control, "velocity_feedforward_gain",
-                config.visual_tracking.control.velocity_feedforward_gain);
-        config.visual_tracking.control.visual_fps_hz = ReadOptionalPositiveDouble(
-            control, "visual_fps_hz",
-            config.visual_tracking.control.visual_fps_hz);
-        const json prediction =
-            visual_tracking.value("prediction", json::object());
-        if (prediction.contains("enabled")) {
-            if (!prediction.at("enabled").is_boolean()) {
-                throw std::invalid_argument(
-                    "visual_tracking.prediction.enabled 必须为布尔值");
-            }
-            config.visual_tracking.prediction.enabled =
-                prediction.at("enabled").get<bool>();
+        // 2026-12-30 完整重构：旧 prediction/input_filter 组与 control 组像素预测/
+        // 前馈三键已删除；相对状态估计与时间对齐统一下沉到 relative_estimator。
+        // 旧键一律 fail-fast，避免“配置写了但解析器不再读取”的 shadow config。
+        if (visual_tracking.contains("prediction")) {
+            throw std::invalid_argument(
+                "visual_tracking.prediction 已删除：时间对齐与目标状态估计已统一下沉到 "
+                "visual_tracking.relative_estimator，请删除旧 prediction 配置");
         }
-        config.visual_tracking.prediction.max_observation_age_ms =
-            ReadOptionalPositiveInt(
-                prediction, "max_observation_age_ms",
-                static_cast<int>(
-                    config.visual_tracking.prediction.max_observation_age_ms));
-        config.visual_tracking.prediction.attenuation_start_ms =
-            ReadOptionalNonNegativeInt(
-                prediction, "attenuation_start_ms",
-                static_cast<int>(
-                    config.visual_tracking.prediction.attenuation_start_ms));
-        config.visual_tracking.prediction.gain = ReadOptionalNonNegativeDouble(
-            prediction, "gain", config.visual_tracking.prediction.gain);
-        config.visual_tracking.prediction.max_displacement_m =
-            ReadOptionalPositiveDouble(
-                prediction, "max_displacement_m",
-                config.visual_tracking.prediction.max_displacement_m);
-        config.visual_tracking.prediction.min_stable_frames =
-            ReadOptionalNonNegativeInt(
-                prediction, "min_stable_frames",
-                config.visual_tracking.prediction.min_stable_frames);
+        if (visual_tracking.contains("input_filter")) {
+            throw std::invalid_argument(
+                "visual_tracking.input_filter 已删除：控制端不再做输入 EMA/"
+                "变化率滤波，请删除旧 input_filter 配置");
+        }
+        for (const char* legacy_key : {"prediction_lead_frames",
+                                       "velocity_feedforward_gain",
+                                       "visual_fps_hz"}) {
+            if (control.is_object() && control.contains(legacy_key)) {
+                throw std::invalid_argument(
+                    std::string("visual_tracking.control.") + legacy_key +
+                    " 已删除：像素预测/前馈已由 relative_estimator 与 feedforward "
+                    "取代，请删除旧键");
+            }
+        }
         const json feedforward =
             visual_tracking.value("feedforward", json::object());
         if (feedforward.contains("enabled")) {
@@ -2459,30 +2468,6 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalNonNegativeDouble(
                 feedforward, "range_gain",
                 config.visual_tracking.feedforward.range_gain);
-        // 2026-12-30：控制端移除重复 EMA，仅保留输入变化率限幅（安全/合理性
-        // 限幅：方位/俯仰/距离）；目标速度直接使用 TargetEstimator 输出。
-        const json input_filter =
-            visual_tracking.value("input_filter", json::object());
-        if (input_filter.contains("enabled")) {
-            if (!input_filter.at("enabled").is_boolean()) {
-                throw std::invalid_argument(
-                    "visual_tracking.input_filter.enabled 必须为布尔值");
-            }
-            config.visual_tracking.input_filter.enabled =
-                input_filter.at("enabled").get<bool>();
-        }
-        config.visual_tracking.input_filter.bearing_max_rate_dps =
-            ReadOptionalNonNegativeDouble(
-                input_filter, "bearing_max_rate_dps",
-                config.visual_tracking.input_filter.bearing_max_rate_dps);
-        config.visual_tracking.input_filter.elevation_max_rate_dps =
-            ReadOptionalNonNegativeDouble(
-                input_filter, "elevation_max_rate_dps",
-                config.visual_tracking.input_filter.elevation_max_rate_dps);
-        config.visual_tracking.input_filter.distance_max_rate_mps =
-            ReadOptionalNonNegativeDouble(
-                input_filter, "distance_max_rate_mps",
-                config.visual_tracking.input_filter.distance_max_rate_mps);
         const json camera = visual_tracking.value("camera", json::object());
         config.visual_tracking.camera.image_width = ReadOptionalPositiveInt(
             camera, "image_width", config.visual_tracking.camera.image_width);
@@ -2576,44 +2561,18 @@ AppConfig LoadAppConfig(const std::string& path,
             ReadOptionalPositiveDouble(
                 distance, "retreat_velocity_limit_mps",
                 config.visual_tracking.distance.retreat_velocity_limit_mps);
-        // 省略键回退 TrackingDistanceGroupConfig::no_distance_action 结构体默认
-        // （kHold），不再写死旧解析器的 slow_approach，避免两处默认漂移。
-        const std::string default_no_distance_action =
-            config.visual_tracking.distance.no_distance_action ==
-                    control::NoDistanceAction::kSlowApproach
-                ? "slow_approach"
-                : (config.visual_tracking.distance.no_distance_action ==
-                           control::NoDistanceAction::kExit
-                       ? "exit"
-                       : "hold");
-        const std::string no_distance_action =
-            distance.value("no_distance_action", default_no_distance_action);
-        if (no_distance_action == "hold") {
-            config.visual_tracking.distance.no_distance_action =
-                control::NoDistanceAction::kHold;
-        } else if (no_distance_action == "slow_approach") {
-            config.visual_tracking.distance.no_distance_action =
-                control::NoDistanceAction::kSlowApproach;
-        } else if (no_distance_action == "exit") {
-            config.visual_tracking.distance.no_distance_action =
-                control::NoDistanceAction::kExit;
-        } else {
-            throw std::invalid_argument(
-                "visual_tracking.distance.no_distance_action 仅支持 "
-                "hold/slow_approach/exit");
+        // 2026-12-30：无距降级档位已删除，无有效测距统一由控制律冻结距离与
+        // 垂直通道；旧 no_distance_* 键一律 fail-fast。
+        for (const char* legacy_key : {"no_distance_action",
+                                       "no_distance_approach_limit_mps",
+                                       "no_distance_exit_grace_ms"}) {
+            if (distance.is_object() && distance.contains(legacy_key)) {
+                throw std::invalid_argument(
+                    std::string("visual_tracking.distance.") + legacy_key +
+                    " 已删除：无有效测距时由控制律冻结距离/垂直通道，"
+                    "请删除旧 no_distance_* 键");
+            }
         }
-        config.visual_tracking.distance.no_distance_approach_limit_mps =
-            ReadOptionalNonNegativeDouble(
-                distance, "no_distance_approach_limit_mps",
-                config.visual_tracking.distance.no_distance_approach_limit_mps);
-        // 2026-12-03 P2-1：`no_distance_exit_grace_ms` 此前在 JSON 与控制律中都有，
-        // 唯独 config.cpp 漏解析——生产把它调大也不生效，kExit 仍按默认 3000ms 退出。
-        config.visual_tracking.distance.no_distance_exit_grace_ms =
-            static_cast<std::int64_t>(ReadOptionalNonNegativeMilliseconds(
-                distance, "no_distance_exit_grace_ms",
-                std::chrono::milliseconds(
-                    config.visual_tracking.distance.no_distance_exit_grace_ms))
-                .count());
         const json accel_limit = visual_tracking.value("accel_limit", json::object());
         config.visual_tracking.accel_limit.ax_mps2 = ReadOptionalPositiveDouble(
             accel_limit, "ax_mps2", config.visual_tracking.accel_limit.ax_mps2);
@@ -2621,6 +2580,64 @@ AppConfig LoadAppConfig(const std::string& path,
             accel_limit, "ay_mps2", config.visual_tracking.accel_limit.ay_mps2);
         config.visual_tracking.accel_limit.az_mps2 = ReadOptionalPositiveDouble(
             accel_limit, "az_mps2", config.visual_tracking.accel_limit.az_mps2);
+        // relative_estimator：唯一相对状态估计器全部字段；省略回退结构体默认。
+        if (visual_tracking.contains("relative_estimator") &&
+            !visual_tracking.at("relative_estimator").is_object()) {
+            throw std::invalid_argument(
+                "visual_tracking.relative_estimator 必须为对象");
+        }
+        const json relative_estimator =
+            visual_tracking.value("relative_estimator", json::object());
+        auto& relative = config.visual_tracking.relative_estimator;
+        relative.max_coast_ms = ReadOptionalNonNegativeInteger(
+            relative_estimator, "max_coast_ms", relative.max_coast_ms);
+        relative.max_range_coast_ms = ReadOptionalNonNegativeInteger(
+            relative_estimator, "max_range_coast_ms", relative.max_range_coast_ms);
+        relative.max_position_std_m = ReadOptionalPositiveDouble(
+            relative_estimator, "max_position_std_m", relative.max_position_std_m);
+        relative.max_forward_std_m = ReadOptionalPositiveDouble(
+            relative_estimator, "max_forward_std_m", relative.max_forward_std_m);
+        relative.process_accel_std_mps2 = ReadOptionalPositiveDouble(
+            relative_estimator, "process_accel_std_mps2",
+            relative.process_accel_std_mps2);
+        relative.los_angle_std_rad = ReadOptionalPositiveDouble(
+            relative_estimator, "los_angle_std_rad", relative.los_angle_std_rad);
+        relative.range_sigma_floor_m = ReadOptionalPositiveDouble(
+            relative_estimator, "range_sigma_floor_m",
+            relative.range_sigma_floor_m);
+        relative.range_sigma_ratio = ReadOptionalPositiveDouble(
+            relative_estimator, "range_sigma_ratio", relative.range_sigma_ratio);
+        relative.measurement_gate_chi2 = ReadOptionalPositiveDouble(
+            relative_estimator, "measurement_gate_chi2",
+            relative.measurement_gate_chi2);
+        const auto read_frame_count =
+            [&relative_estimator](const char* key, int fallback) {
+                const std::int64_t value =
+                    ReadOptionalNonNegativeInteger(relative_estimator, key,
+                                                   fallback);
+                if (value > std::numeric_limits<int>::max()) {
+                    throw std::invalid_argument(std::string(key) +
+                                                " 超出整数范围");
+                }
+                return static_cast<int>(value);
+            };
+        relative.init_confirm_frames = read_frame_count(
+            "init_confirm_frames", relative.init_confirm_frames);
+        relative.init_max_step_m = ReadOptionalPositiveDouble(
+            relative_estimator, "init_max_step_m", relative.init_max_step_m);
+        relative.reset_confirm_frames = read_frame_count(
+            "reset_confirm_frames", relative.reset_confirm_frames);
+        relative.reset_max_step_m = ReadOptionalPositiveDouble(
+            relative_estimator, "reset_max_step_m", relative.reset_max_step_m);
+        relative.min_range_m = ReadOptionalPositiveDouble(
+            relative_estimator, "min_range_m", relative.min_range_m);
+        relative.max_range_m = ReadOptionalPositiveDouble(
+            relative_estimator, "max_range_m", relative.max_range_m);
+        relative.min_forward_m = ReadOptionalPositiveDouble(
+            relative_estimator, "min_forward_m", relative.min_forward_m);
+        relative.max_target_speed_mps = ReadOptionalPositiveDouble(
+            relative_estimator, "max_target_speed_mps",
+            relative.max_target_speed_mps);
         const json shadow = visual_tracking.value("shadow", json::object());
         config.visual_tracking_shadow.frequency_hz = ReadOptionalPositiveDouble(
             shadow, "frequency_hz", config.visual_tracking_shadow.frequency_hz);
@@ -2641,17 +2658,6 @@ AppConfig LoadAppConfig(const std::string& path,
             throw std::invalid_argument(
                 "visual_tracking.distance.d_exp_m 必须落在 "
                 "interception.min_range_m~max_range_m 内（S7 保持距离须在 S9 入口窗口）");
-        }
-        if (config.visual_tracking.distance.no_distance_action ==
-                control::NoDistanceAction::kExit &&
-            config.visual_tracking.distance.no_distance_exit_grace_ms >=
-                config.handover.distance_lost_ms.count()) {
-            SPDLOG_WARN(
-                "配置提示: visual_tracking.distance.no_distance_exit_grace_ms={}ms "
-                "不小于 handover.distance_lost_ms={}ms，S7 持续无距时会先由状态机退回 S5，"
-                "kNoDistanceExit 不会抢先触发",
-                config.visual_tracking.distance.no_distance_exit_grace_ms,
-                config.handover.distance_lost_ms.count());
         }
     }
 

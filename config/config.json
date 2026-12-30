@@ -173,29 +173,15 @@
         "default_alt_max_m": 30.0
     },
     "visual_tracking": {
-        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：prediction（时间戳延迟预测，gain=0.8 欠补偿）与 feedforward（TargetEstimator NED 目标速度三路前馈）按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；目标估计器发布周期同步改 33ms。2026-12-30：控制端不重复滤波——像素位置平滑由 OC-SORT 卡尔曼负责、目标 NED 速度估计由 TargetEstimator 卡尔曼负责、测距平滑由 StereoRanger 中值+EMA 负责；input_filter 仅保留安全/合理性输入变化率限幅（方位 90°/s、俯仰 60°/s、距离 12m/s，首帧直通、不做低通）；时间戳预测 lead 仅按观测年龄×gain×fade 计算，不再含控制端滤波滞后补偿。",
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：三路速度前馈按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；目标估计器发布周期同步改 33ms。2026-12-30：视觉相对状态统一由唯一相对估计器 relative_estimator（相对 NED 位置 + 目标 NED 速度 6 状态卡尔曼）融合 OC-SORT 平滑像素 LOS 与同帧双目测距，并时间对齐/预测到控制时刻；三路前馈使用估计器输出的目标 NED 速度，不再消费 TargetEstimator 速度。控制端不再做任何 EMA 或 Stereo 时序二次滤波，旧 prediction/input_filter 组、control 像素预测前馈三键与 distance.no_distance_* 键全部删除（旧键出现将 fail-fast 启动失败）；测距无效/超龄时由控制律冻结距离与垂直通道，仅保留航向对准。relative_estimator 生产参数全部显式列出：Coast 上限 250/250ms、位置/前向标准差门限 1.0/0.5m、过程噪声 8m/s²、LOS 角噪声 0.01rad、测距噪声 max(0.05m, 2%·z)、χ² 门控 16.266、建轨 3 帧/0.8m、重置确认 4 帧/1.0m、距离合法域 0.3~20m、最小前向距离 0.2m、目标速度上限 20m/s。",
         "control": {
             "frequency_hz": 30.0
-        },
-        "prediction": {
-            "enabled": true,
-            "max_observation_age_ms": 200,
-            "attenuation_start_ms": 120,
-            "gain": 0.8,
-            "max_displacement_m": 0.75,
-            "min_stable_frames": 2
         },
         "feedforward": {
             "enabled": true,
             "heading_gain": 1.0,
             "vertical_gain": 1.0,
             "range_gain": 1.0
-        },
-        "input_filter": {
-            "enabled": true,
-            "bearing_max_rate_dps": 90.0,
-            "elevation_max_rate_dps": 60.0,
-            "distance_max_rate_mps": 12.0
         },
         "heading": {
             "gain": 0.9,
@@ -219,11 +205,29 @@
             "integral_limit": 6.0,
             "derivative_filter_coef": 0.6,
             "integral_separation_m": 1.0,
-            "approach_velocity_limit_mps": 10.0,
-            "no_distance_action": "hold"
+            "approach_velocity_limit_mps": 10.0
         },
         "accel_limit": {
             "ax_mps2": 3.0
+        },
+        "relative_estimator": {
+            "max_coast_ms": 250,
+            "max_range_coast_ms": 250,
+            "max_position_std_m": 1.0,
+            "max_forward_std_m": 0.5,
+            "process_accel_std_mps2": 8.0,
+            "los_angle_std_rad": 0.01,
+            "range_sigma_floor_m": 0.05,
+            "range_sigma_ratio": 0.02,
+            "measurement_gate_chi2": 16.266,
+            "init_confirm_frames": 3,
+            "init_max_step_m": 0.8,
+            "reset_confirm_frames": 4,
+            "reset_max_step_m": 1.0,
+            "min_range_m": 0.3,
+            "max_range_m": 20.0,
+            "min_forward_m": 0.2,
+            "max_target_speed_mps": 20.0
         }
     }
 }
