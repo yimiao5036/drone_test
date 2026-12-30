@@ -31,3 +31,6 @@ build/config/zone.json
 # SITL 3D 演示/PID 整定的运行产物（日志、CSV、截图、GIF、临时配置）留在本地，不入库
 tools/evidence/sitl/track3d_*/
 tools/evidence/sitl/pid_tune_*/
+
+# 临时仿真分析产物（轨迹 CSV / 诊断图片）只留本地，不入库；需要时重新生成
+tools/evidence/tracking_pid_trace_*/

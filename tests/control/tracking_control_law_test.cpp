@@ -1432,6 +1432,53 @@ TEST(TrackingControlLawTest, DistanceInputFilterSmoothsAndRateLimitsOutliers) {
     EXPECT_NEAR(out.predicted_distance_m, 10.4, 1e-6);
 }
 
+TEST(TrackingControlLawTest, MeasurementFilteringPrecedesErrorAndPid) {
+    auto cfg = MakeConfig();
+    cfg.control.frequency_hz = 30.0;
+    cfg.input_filter.enabled = true;
+    cfg.input_filter.bearing_alpha = 0.5;
+    cfg.input_filter.elevation_alpha = 0.5;
+    cfg.input_filter.distance_alpha = 0.5;
+    // 隔离输入低通，避免变化率限幅改变本用例要验证的滤波前/后关系。
+    cfg.input_filter.bearing_max_rate_dps = 0.0;
+    cfg.input_filter.elevation_max_rate_dps = 0.0;
+    cfg.input_filter.distance_max_rate_mps = 0.0;
+    cfg.heading.yaw_rate_limit_dps = 1000.0;
+    cfg.vertical.vz_limit_mps = 1000.0;
+    cfg.distance.d_exp_m = 10.0;
+
+    TrackingControlLaw law(cfg);
+    auto snap = MakeSnapshot(1000);
+    snap.distance_valid = true;
+    snap.distance_time_ms = 1000;
+    snap.target_distance_m = 10.0;
+    auto out = law.Update(snap, 1000);
+    ASSERT_NEAR(out.filtered_distance_m, 10.0, 1e-9);
+
+    // 观测距离跳 1m：低通后 10.5m；PID 的 error 必须是 10.5-10=0.5m，
+    // 而不是未滤波观测的 11-10=1.0m。
+    snap.distance_time_ms = 1033;
+    snap.target_distance_m = 11.0;
+    out = law.Update(snap, 1033);
+    EXPECT_NEAR(out.raw_distance_m, 11.0, 1e-9);
+    EXPECT_NEAR(out.filtered_distance_m, 10.5, 1e-9);
+    EXPECT_NEAR(out.predicted_distance_m, 10.5, 1e-9);
+    EXPECT_NEAR(out.distance_pid_terms.error, 0.5, 1e-9);
+    EXPECT_NEAR(out.distance_pid_terms.p_term, 0.25, 1e-9);
+
+    // 俯仰观测从 0° 跳到 3.4336°：控制内部 α 必须是低通后的 1.7168°，
+    // 垂直纯 P 项 0.1*α 必须用滤波值，而不是原始观测/误差后加噪。
+    snap.track.center_y = 530.0;
+    snap.distance_time_ms = 1066;
+    snap.target_distance_m = 10.0;
+    out = law.Update(snap, 1066);
+    const double raw_alpha = std::atan(30.0 / 500.0) * kRadToDeg;
+    EXPECT_NEAR(out.raw_alpha_cam_deg, raw_alpha, 1e-6);
+    EXPECT_NEAR(out.filtered_alpha_cam_deg, 0.5 * raw_alpha, 1e-6);
+    EXPECT_NEAR(out.alpha_deg, 0.5 * raw_alpha, 1e-6);
+    EXPECT_NEAR(out.vz_mps, 0.1 * 0.5 * raw_alpha, 0.01);
+}
+
 TEST(TrackingControlLawTest, CoastBypassesLosFilterAndRearms) {
     auto cfg = MakeConfig();
     cfg.control.frequency_hz = 30.0;

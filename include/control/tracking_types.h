@@ -131,6 +131,13 @@ struct ControlOutput {
     bool coast_active = false;  // 本周期处于 Coast（is_predicted==true，§6.4）
     double beta_rel_deg = 0.0;  // 本周期去横滚耦合后的 NED 相对方位角（度，诊断/遥测用）
     double alpha_deg = 0.0;     // 本周期去姿态耦合后的真实俯仰角（度，诊断/遥测用）
+    // 输入链诊断：raw 为像素/测距观测直接换算值（含观测噪声），filtered 为
+    // 控制端输入低通+变化率限幅后的值；二者都在延迟预测和误差计算之前。
+    // 仅用于仿真/排查核对“滤波在误差之前”，不参与任何控制决策。
+    double raw_alpha_cam_deg = 0.0;
+    double filtered_alpha_cam_deg = 0.0;
+    double raw_distance_m = 0.0;
+    double filtered_distance_m = 0.0;
 
     // ---- 距离通道 PID 分解（2026-12-04，整定/排查用） ----
     /// 只有本拍距离可用且真正进了 PID 才 valid=true；无距离/降级/刹车路径下

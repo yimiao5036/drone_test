@@ -15,8 +15,14 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -32,6 +38,17 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
+
+// 不稳定注入分项掩码（诊断用；默认全开，保持既有回归口径不变）。
+constexpr unsigned kNoisePixelJitter = 1u << 0u;      // ±2px 像素抖动
+constexpr unsigned kNoisePixelOutlier = 1u << 1u;     // 周期性 55px/-35px 误关联
+constexpr unsigned kNoiseStereoDropout = 1u << 2u;    // 周期/突发测距失效
+constexpr unsigned kNoiseStereoSpike = 1u << 3u;      // 80ms 6m/0.5m 野值
+constexpr unsigned kNoiseRangeJitter = 1u << 4u;      // ±0.04m 测距抖动
+constexpr unsigned kNoiseVelocity = 1u << 5u;         // ±0.08m/s 目标速度噪声
+constexpr unsigned kNoiseAll =
+    kNoisePixelJitter | kNoisePixelOutlier | kNoiseStereoDropout |
+    kNoiseStereoSpike | kNoiseRangeJitter | kNoiseVelocity;
 
 struct ScopedLogMute {
     spdlog::level::level_enum prev = spdlog::get_level();
@@ -394,6 +411,48 @@ SimMetrics RunTrackingSimulation(bool inject, double heading_integral_gain,
     return m;
 }
 
+/// 诊断轨迹行：仅当调用方传入 trace_out（环境变量 DRONE_SIM_TRACE_DIR 开启）时记录。
+/// 真值误差与 PID 内部分解分开保存，绘图时必须用真值评价跟踪、用控制律内部值解释输出。
+struct FrequencyTraceRow {
+    double t_s = 0.0;
+    double true_alpha_deg = 0.0;
+    double true_beta_deg = 0.0;
+    double true_fwd_m = 0.0;
+    double range_error_m = 0.0;
+    // 输入链诊断：raw 是像素/测距观测直接值（含注入噪声），filtered 是控制端
+    // 输入低通+变化率限幅后的值；两者都早于延迟预测和误差/PID 计算。
+    double raw_alpha_cam_deg = 0.0;
+    double filtered_alpha_cam_deg = 0.0;
+    double raw_distance_m = 0.0;
+    double filtered_distance_m = 0.0;
+    // 当前所用视觉帧采集时刻的真实几何，用于和含噪观测直接比对注入量。
+    double capture_true_alpha_cam_deg = 0.0;
+    double capture_true_distance_m = 0.0;
+    double ctrl_alpha_deg = 0.0;
+    double ctrl_beta_deg = 0.0;
+    double meas_distance_m = 0.0;
+    double predicted_distance_m = 0.0;
+    bool distance_valid = false;
+    bool distance_pid_valid = false;
+    double distance_pid_error = 0.0;
+    double distance_pid_p = 0.0;
+    double distance_pid_i = 0.0;
+    double distance_pid_d = 0.0;
+    double distance_pid_raw = 0.0;
+    double distance_pid_output = 0.0;
+    double range_feedforward_mps = 0.0;
+    double vx_cmd_mps = 0.0;
+    double vertical_p_term_mps = 0.0;
+    double vertical_feedforward_mps = 0.0;
+    double vz_cmd_mps = 0.0;
+    double yaw_rate_cmd_dps = 0.0;
+    bool valid = false;
+    bool coast = false;
+    bool latency_compensated = false;
+    double observation_age_ms = 0.0;
+    double lead_ms = 0.0;
+};
+
 struct FrequencySimMetrics {
     int nonfinite_ticks = 0;
     double tail_range_mae_m = 0.0;
@@ -411,6 +470,7 @@ struct FrequencySimMetrics {
     double yaw_rate_rms_dps = 0.0;
     double max_yaw_rate_dps = 0.0;
     double max_abs_vz_mps = 0.0;
+    int tail_distance_invalid_ticks = 0;
 };
 
 /// 多频率外环对比（30Hz 视觉、采集→状态延迟、10–60Hz 控制外环）：
@@ -432,7 +492,10 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
                                            bool enable_input_filter = true,
                                            const TrackingInputFilterConfig&
                                                filter_override =
-                                                   ProductionInputFilterConfig()) {
+                                                   ProductionInputFilterConfig(),
+                                           std::vector<FrequencyTraceRow>*
+                                               trace_out = nullptr,
+                                           unsigned noise_mask = kNoiseAll) {
     TrackingConfig law_cfg = ProductionTrackingConfig(
         0.0, 0.0, hz, enable_prediction, enable_feedforward, prediction_gain,
         enable_input_filter, filter_override);
@@ -464,6 +527,8 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
     double yaw = 0.0, yaw_rate_dps = 0.0;
     double meas_px = 0.0, meas_py = 0.0;
     double meas_dist = 0.0;
+    double meas_true_alpha_cam_deg = 0.0;
+    double meas_true_distance_m = 0.0;
     std::array<double, 3> tvel{0.0, 0.0, 0.0};
     // 目标速度相位与 10Hz 控制节拍错开：若两者同相，10Hz 控制每一拍都恰好
     // 拿到最新速度，而 20–60Hz 有部分拍吃到最多 100ms 旧速度，频扫会得到
@@ -535,7 +600,8 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
         // ±0.08m/s 估计误差，干净场景必须无噪声。
         while (t >= next_tvel_s) {
             const auto tv = target_vel_at(next_tvel_s);
-            const double tvel_noise = inject ? 0.08 : 0.0;
+            const double tvel_noise =
+                (inject && (noise_mask & kNoiseVelocity) != 0u) ? 0.08 : 0.0;
             tvel = {tv[0] + tvel_noise * uniform(),
                     tv[1] + tvel_noise * uniform(),
                     tv[2] + tvel_noise * uniform()};
@@ -556,29 +622,40 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
             double u = cfg.camera.cx_px + cfg.camera.fx_px * right / fwd;
             double v = cfg.camera.cy_px + cfg.camera.fy_px * rd / fwd;
             double dist = fwd;
+            const double true_alpha_cam_deg =
+                std::atan2(rd, fwd) * kRadToDeg;
             stereo_ok = true;
             if (inject) {
-                u += 2.0 * uniform();
-                v += 2.0 * uniform();
-                if ((vis_index % 17u) == 5u) {
+                if ((noise_mask & kNoisePixelJitter) != 0u) {
+                    u += 2.0 * uniform();
+                    v += 2.0 * uniform();
+                }
+                if ((noise_mask & kNoisePixelOutlier) != 0u &&
+                    (vis_index % 17u) == 5u) {
                     u += 55.0;
                     v -= 35.0;
                 }
-                if ((vis_index % 13u) == 7u || (t >= 6.0 && t < 6.35) ||
-                    (t >= 14.0 && t < 14.25)) {
+                if ((noise_mask & kNoiseStereoDropout) != 0u &&
+                    ((vis_index % 13u) == 7u || (t >= 6.0 && t < 6.35) ||
+                     (t >= 14.0 && t < 14.25))) {
                     stereo_ok = false;
                 }
-                if (t >= 7.0 && t < 7.08) {
+                if ((noise_mask & kNoiseStereoSpike) != 0u &&
+                    t >= 7.0 && t < 7.08) {
                     dist = 6.0;
-                } else if (t >= 15.0 && t < 15.08) {
+                } else if ((noise_mask & kNoiseStereoSpike) != 0u &&
+                           t >= 15.0 && t < 15.08) {
                     dist = 0.5;
-                } else if (stereo_ok) {
+                } else if (stereo_ok &&
+                           (noise_mask & kNoiseRangeJitter) != 0u) {
                     dist += 0.04 * uniform();
                 }
             }
             meas_px = u;
             meas_py = v;
             meas_dist = dist;
+            meas_true_alpha_cam_deg = true_alpha_cam_deg;
+            meas_true_distance_m = fwd;
             last_meas_ms = now_ms;
             last_capture_ms = 10000 +
                 static_cast<std::int64_t>(std::llround(t_cap * 1000.0));
@@ -622,6 +699,53 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
         snap.target_velocity_d_mps = tvel[2];
 
         const ControlOutput out = law.Update(snap, now_ms);
+        if (trace_out != nullptr) {
+            FrequencyTraceRow row;
+            row.t_s = t;
+            const auto tgt = target_at(t);
+            const double rn = tgt[0] - self_n;
+            const double re = tgt[1] - self_e;
+            const double rd = tgt[2] - self_d;
+            const double true_beta = std::atan2(re, rn) - yaw;
+            row.true_beta_deg = true_beta * kRadToDeg;
+            row.true_alpha_deg = std::atan2(rd, std::hypot(rn, re)) * kRadToDeg;
+            row.true_fwd_m = rn * std::cos(yaw) + re * std::sin(yaw);
+            row.range_error_m = row.true_fwd_m - 2.0;
+            row.raw_alpha_cam_deg = out.raw_alpha_cam_deg;
+            row.filtered_alpha_cam_deg = out.filtered_alpha_cam_deg;
+            row.raw_distance_m = out.raw_distance_m;
+            row.filtered_distance_m = out.filtered_distance_m;
+            row.capture_true_alpha_cam_deg = meas_true_alpha_cam_deg;
+            row.capture_true_distance_m = meas_true_distance_m;
+            row.ctrl_alpha_deg = out.alpha_deg;
+            row.ctrl_beta_deg = out.beta_rel_deg;
+            row.meas_distance_m =
+                snap.distance_valid ? snap.target_distance_m : 0.0;
+            row.predicted_distance_m = out.predicted_distance_m;
+            row.distance_valid = snap.distance_valid;
+            row.distance_pid_valid = out.distance_pid_terms.valid;
+            row.distance_pid_error = out.distance_pid_terms.error;
+            row.distance_pid_p = out.distance_pid_terms.p_term;
+            row.distance_pid_i = out.distance_pid_terms.i_term;
+            row.distance_pid_d = out.distance_pid_terms.d_term;
+            row.distance_pid_raw = out.distance_pid_terms.raw;
+            row.distance_pid_output = out.distance_pid_terms.output;
+            row.range_feedforward_mps = out.range_feedforward_mps;
+            row.vx_cmd_mps = out.vx_mps;
+            // 俯仰通道当前为纯 P（integral_gain=0，k_d 默认 0）+ 目标垂直速度前馈，
+            // 再经 az 加速度限幅；下行输出记录最终 vz，用于与纯 P 分量区分。
+            row.vertical_p_term_mps =
+                cfg.vertical.vz_gain_mps_per_deg * out.alpha_deg;
+            row.vertical_feedforward_mps = out.vertical_feedforward_mps;
+            row.vz_cmd_mps = out.vz_mps;
+            row.yaw_rate_cmd_dps = out.yaw_rate_dps;
+            row.valid = out.valid;
+            row.coast = out.coast_active;
+            row.latency_compensated = out.latency_compensated;
+            row.observation_age_ms = out.observation_age_ms;
+            row.lead_ms = out.latency_lead_ms;
+            trace_out->push_back(row);
+        }
         if (!std::isfinite(out.vx_mps) || !std::isfinite(out.vy_mps) ||
             !std::isfinite(out.vz_mps) || !std::isfinite(out.yaw_rate_dps)) {
             ++m.nonfinite_ticks;
@@ -631,6 +755,9 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
             std::max(m.max_yaw_rate_dps, std::fabs(out.yaw_rate_dps));
         m.max_abs_vz_mps = std::max(m.max_abs_vz_mps, std::fabs(out.vz_mps));
         if (t >= 8.0) {
+            if (!snap.distance_valid) {
+                ++m.tail_distance_invalid_ticks;
+            }
             if (std::fabs(out.yaw_rate_dps) >=
                 cfg.heading.yaw_rate_limit_dps - 1e-6) {
                 ++yaw_sat_ticks;
@@ -710,6 +837,47 @@ FrequencySimMetrics RunFrequencySimulation(double hz, bool inject,
         m.yaw_rate_rms_dps = std::sqrt(yaw_rate_sq_sum / tail_n);
     }
     return m;
+}
+
+/// 导出闭环轨迹 CSV（供 tools/analysis/plot_pid_trace.py 生成 PID 调试图）。
+void WriteFrequencyTraceCsv(const std::filesystem::path& path,
+                            const std::vector<FrequencyTraceRow>& rows) {
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("无法写入仿真轨迹: " + path.string());
+    }
+    out << std::fixed << std::setprecision(6);
+    out << "t_s,true_alpha_deg,true_beta_deg,true_fwd_m,range_error_m,"
+           "ctrl_alpha_deg,ctrl_beta_deg,meas_distance_m,predicted_distance_m,"
+           "distance_valid,distance_pid_valid,distance_pid_error,"
+           "distance_pid_p,distance_pid_i,distance_pid_d,distance_pid_raw,"
+           "distance_pid_output,range_feedforward_mps,vx_cmd_mps,"
+           "vertical_p_term_mps,vertical_feedforward_mps,vz_cmd_mps,"
+           "yaw_rate_cmd_dps,valid,coast,latency_compensated,"
+           "observation_age_ms,lead_ms,raw_alpha_cam_deg,"
+           "filtered_alpha_cam_deg,raw_distance_m,filtered_distance_m,"
+           "capture_true_alpha_cam_deg,capture_true_distance_m\n";
+    for (const auto& r : rows) {
+        out << r.t_s << ',' << r.true_alpha_deg << ',' << r.true_beta_deg
+            << ',' << r.true_fwd_m << ',' << r.range_error_m << ','
+            << r.ctrl_alpha_deg << ',' << r.ctrl_beta_deg << ','
+            << r.meas_distance_m << ',' << r.predicted_distance_m << ','
+            << (r.distance_valid ? 1 : 0) << ','
+            << (r.distance_pid_valid ? 1 : 0) << ','
+            << r.distance_pid_error << ',' << r.distance_pid_p << ','
+            << r.distance_pid_i << ',' << r.distance_pid_d << ','
+            << r.distance_pid_raw << ',' << r.distance_pid_output << ','
+            << r.range_feedforward_mps << ',' << r.vx_cmd_mps << ','
+            << r.vertical_p_term_mps << ',' << r.vertical_feedforward_mps
+            << ',' << r.vz_cmd_mps << ',' << r.yaw_rate_cmd_dps << ','
+            << (r.valid ? 1 : 0) << ',' << (r.coast ? 1 : 0) << ','
+            << (r.latency_compensated ? 1 : 0) << ','
+            << r.observation_age_ms << ',' << r.lead_ms << ','
+            << r.raw_alpha_cam_deg << ',' << r.filtered_alpha_cam_deg << ','
+            << r.raw_distance_m << ',' << r.filtered_distance_m << ','
+            << r.capture_true_alpha_cam_deg << ','
+            << r.capture_true_distance_m << '\n';
+    }
 }
 
 }  // namespace
@@ -956,6 +1124,175 @@ TEST(TrackingInstabilitySimTest,
     EXPECT_LT(hz30_prod.tail_alpha_mae_deg, 2.0);
     EXPECT_LT(hz30_clean.tail_beta_mae_deg, hz30_prod.tail_beta_mae_deg);
     EXPECT_LT(hz30_clean.tail_alpha_mae_deg, hz30_prod.tail_alpha_mae_deg);
+
+    // 可选诊断导出：仅设置 DRONE_SIM_TRACE_DIR 时执行，不影响无环境变量时的回归。
+    // 复用同一 RunFrequencySimulation，确保图上的轨迹与 [sim30] 指标同源。
+    if (const char* trace_dir = std::getenv("DRONE_SIM_TRACE_DIR");
+        trace_dir != nullptr && trace_dir[0] != '\0') {
+        const std::filesystem::path dir(trace_dir);
+        std::filesystem::create_directories(dir);
+        std::vector<FrequencyTraceRow> noisy_trace;
+        std::vector<FrequencyTraceRow> clean_trace;
+        std::vector<FrequencyTraceRow> nofilter_trace;
+        (void)RunFrequencySimulation(30.0, true, true, true, 0.08, 0.8,
+                                     1.0 / 30.0, true,
+                                     ProductionInputFilterConfig(), &noisy_trace);
+        (void)RunFrequencySimulation(30.0, false, true, true, 0.08, 0.8,
+                                     1.0 / 30.0, true,
+                                     ProductionInputFilterConfig(), &clean_trace);
+        (void)RunFrequencySimulation(30.0, true, true, true, 0.08, 0.8,
+                                     1.0 / 30.0, false,
+                                     ProductionInputFilterConfig(),
+                                     &nofilter_trace);
+        WriteFrequencyTraceCsv(dir / "30hz_noisy_filter.csv", noisy_trace);
+        WriteFrequencyTraceCsv(dir / "30hz_clean_filter.csv", clean_trace);
+        WriteFrequencyTraceCsv(dir / "30hz_noisy_nofilter.csv",
+                               nofilter_trace);
+
+        // 输入滤波强度扫描（30Hz 下 α 不换算）：验证“有噪声误差大”是滤波缺失
+        // 还是更高控制带宽/相位滞后的折中。α=1.0 等效关闭 EMA 平滑（保留速率限幅）。
+        std::ofstream sweep(dir / "filter_alpha_sweep.csv", std::ios::trunc);
+        sweep << "alpha,noisy_range,noisy_beta,noisy_alpha,"
+                 "clean_range,clean_beta,clean_alpha\n";
+        sweep << std::fixed << std::setprecision(6);
+        for (const double alpha :
+             {0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0}) {
+            TrackingInputFilterConfig filter = ProductionInputFilterConfig();
+            filter.bearing_alpha = alpha;
+            filter.elevation_alpha = alpha;
+            filter.distance_alpha = alpha;
+            const FrequencySimMetrics noisy = RunFrequencySimulation(
+                30.0, true, true, true, 0.08, 0.8, 1.0 / 30.0, true, filter);
+            const FrequencySimMetrics clean = RunFrequencySimulation(
+                30.0, false, true, true, 0.08, 0.8, 1.0 / 30.0, true, filter);
+            sweep << alpha << ',' << noisy.tail_range_mae_m << ','
+                  << noisy.tail_beta_mae_deg << ','
+                  << noisy.tail_alpha_mae_deg << ','
+                  << clean.tail_range_mae_m << ','
+                  << clean.tail_beta_mae_deg << ','
+                  << clean.tail_alpha_mae_deg << '\n';
+        }
+        // 预测/前馈消融：判断有噪声时变差来自观测噪声还是速度前馈噪声。
+        std::ofstream ablation(dir / "feedforward_ablation.csv",
+                               std::ios::trunc);
+        ablation << "mode,range,beta,alpha,max_vz\n";
+        ablation << std::fixed << std::setprecision(6);
+        struct AblationCase {
+            const char* name;
+            bool prediction;
+            bool feedforward;
+        };
+        for (const auto& c : std::array<AblationCase, 4>{
+                 {{"none", false, false},
+                  {"prediction_only", true, false},
+                  {"feedforward_only", false, true},
+                  {"both", true, true}}}) {
+            const FrequencySimMetrics m = RunFrequencySimulation(
+                30.0, true, c.prediction, c.feedforward, 0.08, 0.8,
+                1.0 / 30.0, true);
+            ablation << c.name << ',' << m.tail_range_mae_m << ','
+                     << m.tail_beta_mae_deg << ',' << m.tail_alpha_mae_deg
+                     << ',' << m.max_abs_vz_mps << '\n';
+        }
+        // 噪声分项消融：定位 30Hz 有噪声误差主要来自哪类注入。
+        std::ofstream breakdown(dir / "noise_breakdown.csv", std::ios::trunc);
+        breakdown << "mode,range,beta,alpha,max_vz,max_yaw\n";
+        breakdown << std::fixed << std::setprecision(6);
+        struct NoiseCase {
+            const char* name;
+            unsigned mask;
+        };
+        constexpr unsigned kAll =
+            kNoisePixelJitter | kNoisePixelOutlier | kNoiseStereoDropout |
+            kNoiseStereoSpike | kNoiseRangeJitter | kNoiseVelocity;
+        for (const auto& c : std::array<NoiseCase, 11>{
+                 {{"all_noise", kAll},
+                  {"pixel_jitter_only", kNoisePixelJitter},
+                  {"pixel_outlier_only", kNoisePixelOutlier},
+                  {"stereo_dropout_only", kNoiseStereoDropout},
+                  {"stereo_spike_only", kNoiseStereoSpike},
+                  {"range_jitter_only", kNoiseRangeJitter},
+                  {"velocity_noise_only", kNoiseVelocity},
+                  {"without_velocity_noise", kAll & ~kNoiseVelocity},
+                  {"without_pixel_noise",
+                   kAll & ~(kNoisePixelJitter | kNoisePixelOutlier)},
+                  {"without_range_noise",
+                   kAll & ~(kNoiseStereoDropout | kNoiseStereoSpike |
+                            kNoiseRangeJitter)},
+                  {"no_noise", 0u}}}) {
+            const FrequencySimMetrics m = RunFrequencySimulation(
+                30.0, c.mask != 0u, true, true, 0.08, 0.8, 1.0 / 30.0, true,
+                ProductionInputFilterConfig(), nullptr, c.mask);
+            breakdown << c.name << ',' << m.tail_range_mae_m << ','
+                      << m.tail_beta_mae_deg << ',' << m.tail_alpha_mae_deg
+                      << ',' << m.max_abs_vz_mps << ','
+                      << m.max_yaw_rate_dps << '\n';
+        }
+        std::ofstream by_hz(dir / "noise_by_hz.csv", std::ios::trunc);
+        by_hz << "hz,noise,range,beta,alpha,invalid_ticks\n";
+        by_hz << std::fixed << std::setprecision(6);
+        for (const double hz : {10.0, 20.0, 30.0}) {
+            struct Case {
+                const char* name;
+                unsigned mask;
+            };
+            for (const auto& c : std::array<Case, 4>{
+                     {{"clean", 0u},
+                      {"all_noise", kNoiseAll},
+                      {"stereo_dropout_only", kNoiseStereoDropout},
+                      {"without_range_noise",
+                       kNoiseAll & ~(kNoiseStereoDropout | kNoiseStereoSpike |
+                                     kNoiseRangeJitter)}}}) {
+                const FrequencySimMetrics m = RunFrequencySimulation(
+                    hz, c.mask != 0u, true, true, 0.08, 0.8, 1.0 / 30.0,
+                    true, ProductionInputFilterConfig(), nullptr, c.mask);
+                by_hz << hz << ',' << c.name << ',' << m.tail_range_mae_m
+                      << ',' << m.tail_beta_mae_deg << ','
+                      << m.tail_alpha_mae_deg << ','
+                      << m.tail_distance_invalid_ticks << '\n';
+            }
+        }
+    }
+}
+
+TEST(TrackingInstabilitySimTest, SensorNoiseEntersObservationBeforeFiltering) {
+    ScopedLogMute mute;
+    std::vector<FrequencyTraceRow> noisy;
+    (void)RunFrequencySimulation(
+        30.0, true, true, true, 0.08, 0.8, 1.0 / 30.0, true,
+        ProductionInputFilterConfig(), &noisy);
+
+    const FrequencyTraceRow* pixel_spike = nullptr;
+    const FrequencyTraceRow* range_spike = nullptr;
+    for (const auto& row : noisy) {
+        if (std::fabs(row.t_s - 5.0) < 1e-6) {
+            pixel_spike = &row;
+        }
+        if (std::fabs(row.t_s - 7.0) < 1e-6) {
+            range_spike = &row;
+        }
+    }
+    ASSERT_NE(pixel_spike, nullptr);
+    ASSERT_NE(range_spike, nullptr);
+
+    // t=5.0 像素野值：含噪观测相对采集真值的偏差 >1.5°，经输入低通后的偏差
+    // 必须小于原始偏差；真值从未被修改，噪声只出现在观测通道。
+    const double raw_alpha_err =
+        std::fabs(pixel_spike->raw_alpha_cam_deg -
+                  pixel_spike->capture_true_alpha_cam_deg);
+    const double filt_alpha_err =
+        std::fabs(pixel_spike->filtered_alpha_cam_deg -
+                  pixel_spike->capture_true_alpha_cam_deg);
+    EXPECT_GT(raw_alpha_err, 1.5);
+    EXPECT_LT(filt_alpha_err, raw_alpha_err);
+
+    // t=7.0 的 6m 远距野值只存在于 raw 观测；真实采集距离仍在 2m 附近。
+    // PID 使用的 filtered/预测距离远小于原始 6m，误差应在 1m 内而不是 4m。
+    EXPECT_NEAR(range_spike->raw_distance_m, 6.0, 1e-6);
+    EXPECT_GT(range_spike->capture_true_distance_m, 1.8);
+    EXPECT_LT(range_spike->capture_true_distance_m, 2.8);
+    EXPECT_LT(std::fabs(range_spike->filtered_distance_m - 2.0), 1.0);
+    EXPECT_LT(std::fabs(range_spike->distance_pid_error), 1.0);
 }
 
 }  // namespace drone::control

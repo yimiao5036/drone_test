@@ -258,22 +258,22 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // 使用追踪器预测框（已在 ③ 复位滤波状态），恢复实测首帧重新初始化。
     double beta_rad = pixel_to_beta_.Convert(track_cx);
     double alpha_cam_rad = pixel_to_alpha_.Convert(track_cy);
+    const double raw_beta_cam_deg = beta_rad * kRadToDeg;
+    const double raw_alpha_cam_deg = alpha_cam_rad * kRadToDeg;
     if (cfg_.input_filter.enabled && !snapshot.track.is_predicted) {
         const auto& if_cfg = cfg_.input_filter;
-        const double raw_beta_deg = beta_rad * kRadToDeg;
-        const double raw_alpha_deg = alpha_cam_rad * kRadToDeg;
         if (!los_filter_initialized_) {
-            filtered_beta_cam_deg_ = raw_beta_deg;
-            filtered_alpha_cam_deg_ = raw_alpha_deg;
+            filtered_beta_cam_deg_ = raw_beta_cam_deg;
+            filtered_alpha_cam_deg_ = raw_alpha_cam_deg;
             bearing_input_limiter_.Reset(filtered_beta_cam_deg_);
             elevation_input_limiter_.Reset(filtered_alpha_cam_deg_);
             los_filter_initialized_ = true;
         } else {
             filtered_beta_cam_deg_ =
-                if_cfg.bearing_alpha * raw_beta_deg +
+                if_cfg.bearing_alpha * raw_beta_cam_deg +
                 (1.0 - if_cfg.bearing_alpha) * filtered_beta_cam_deg_;
             filtered_alpha_cam_deg_ =
-                if_cfg.elevation_alpha * raw_alpha_deg +
+                if_cfg.elevation_alpha * raw_alpha_cam_deg +
                 (1.0 - if_cfg.elevation_alpha) * filtered_alpha_cam_deg_;
             if (if_cfg.bearing_max_rate_dps > 0.0) {
                 filtered_beta_cam_deg_ = bearing_input_limiter_.Limit(
@@ -287,6 +287,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         beta_rad = filtered_beta_cam_deg_ * kDegToRad;
         alpha_cam_rad = filtered_alpha_cam_deg_ * kDegToRad;
     }
+    out.raw_alpha_cam_deg = raw_alpha_cam_deg;
+    out.filtered_alpha_cam_deg = alpha_cam_rad * kRadToDeg;
     // 内参式：偏移自主点（标定 cx/cy）量起，右正/下正；PixelToAngle 内部
     // 完成 (pixel − c)/f + atan。这里得到的是**相机系**角度 β_cam/α_cam，
     // 仅用于构造视线方向；两个通道的误差角一律取旋到 NED 之后的角度。
@@ -323,6 +325,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
     // 无效/Coast/判丢/降级时复位，恢复首帧直接取实测值（不产生爬升延迟）。
     double filtered_distance_m =
         distance_available ? snapshot.target_distance_m : 0.0;
+    out.raw_distance_m =
+        distance_available ? snapshot.target_distance_m : 0.0;
     if (!distance_available) {
         distance_filter_initialized_ = false;
         filtered_distance_m_ = 0.0;
@@ -344,6 +348,7 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         }
         filtered_distance_m = filtered_distance_m_;
     }
+    out.filtered_distance_m = filtered_distance_m;
 
     // 目标 NED 速度（预测与前馈共用）只做这一层一阶低通：TargetEstimator 的目标
     // 速度按固定周期发布并零阶保持，30Hz 外环会直接看到其台阶/噪声。
