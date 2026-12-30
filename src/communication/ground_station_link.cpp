@@ -64,16 +64,108 @@ uint64_t AbsoluteDifference(int64_t left, int64_t right) {
                          : static_cast<uint64_t>(right - left);
 }
 
-// 从 RTCM3 完整帧头提取 12-bit 报文类型号（0xD3 + 6位0保留 + 10位长度 + 12位类型号）。
-// 仅用于诊断统计，不校验 CRC 或拦截非 RTCM3 测试载荷。
-std::optional<uint16_t> ExtractRtcm3MessageType(const uint8_t* data,
-                                                std::size_t len) {
-    if (data == nullptr || len < 6 || data[0] != 0xD3U ||
-        (data[1] & 0xFCU) != 0U) {
-        return std::nullopt;
+// RTCM3 帧格式（RTCM 10403.x）：
+//   0xD3 | 保留高 6 位(必须为 0) + payload 长度高 2 位 | payload 长度低 8 位 |
+//   payload(payload_len 字节，至少 2 字节以容纳 12 位报文号) | CRC-24Q(3 字节大端)。
+// CRC-24Q 多项式 0x1864CFB，覆盖帧头与 payload 共 len-3 字节；
+// 算法与地面站 tools/web平台/server/rtcm3.ts 的 Crc24q 保持一致。
+constexpr uint32_t kRtcm3Crc24qPolynomial = 0x1864CFBU;
+constexpr std::size_t kRtcm3CrcBytes = 3;
+constexpr std::size_t kRtcm3MinFrameBytes = 6;
+constexpr uint16_t kRtcm3MinPayloadBytes = 2;
+constexpr uint16_t kRtcm3MaxPayloadBytes = 1023;
+
+// 计算 RTCM3 CRC-24Q：逐字节异或到高 8 位后按位左移，溢出位与多项式约简。
+uint32_t ComputeRtcm3Crc24q(const uint8_t* data, std::size_t len) {
+    uint32_t crc = 0;
+    for (std::size_t index = 0; index < len; ++index) {
+        crc ^= static_cast<uint32_t>(data[index]) << 16;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc <<= 1;
+            if ((crc & 0x1000000U) != 0U) {
+                crc ^= kRtcm3Crc24qPolynomial;
+            }
+        }
     }
-    return static_cast<uint16_t>(
+    return crc & 0xFFFFFFU;
+}
+
+// RTCM3 帧校验失败分类（用于 invalid_count 诊断与节流 WARN 的原因文本）。
+enum class Rtcm3FrameCheck {
+    kValid,
+    kTooShort,
+    kBadPreamble,
+    kReservedBitsNonZero,
+    kPayloadLengthInvalid,
+    kLengthMismatch,
+    kCrcMismatch,
+};
+
+const char* Rtcm3FrameCheckName(Rtcm3FrameCheck check) {
+    switch (check) {
+        case Rtcm3FrameCheck::kValid:
+            return "合法";
+        case Rtcm3FrameCheck::kTooShort:
+            return "帧长不足6B";
+        case Rtcm3FrameCheck::kBadPreamble:
+            return "同步头非0xD3";
+        case Rtcm3FrameCheck::kReservedBitsNonZero:
+            return "帧头保留位非0";
+        case Rtcm3FrameCheck::kPayloadLengthInvalid:
+            return "payload长度不足2B";
+        case Rtcm3FrameCheck::kLengthMismatch:
+            return "帧长与payload长度不符";
+        case Rtcm3FrameCheck::kCrcMismatch:
+            return "CRC-24Q校验失败";
+    }
+    return "未知错误";
+}
+
+struct Rtcm3FrameValidation {
+    Rtcm3FrameCheck check = Rtcm3FrameCheck::kTooShort;
+    uint16_t message_type = 0;
+};
+
+// 严格校验 RTCM3 帧结构、声明长度与 CRC-24Q；只有全部通过才提取 12-bit 报文类型。
+Rtcm3FrameValidation ValidateRtcm3Frame(const uint8_t* data, std::size_t len) {
+    Rtcm3FrameValidation result;
+    if (data == nullptr || len < kRtcm3MinFrameBytes) {
+        result.check = Rtcm3FrameCheck::kTooShort;
+        return result;
+    }
+    if (data[0] != 0xD3U) {
+        result.check = Rtcm3FrameCheck::kBadPreamble;
+        return result;
+    }
+    // 帧头第 2 字节高 6 位为保留位，必须为 0；低 2 位是 10 位 payload 长度的高位。
+    if ((data[1] & 0xFCU) != 0U) {
+        result.check = Rtcm3FrameCheck::kReservedBitsNonZero;
+        return result;
+    }
+    const uint16_t payload_len = static_cast<uint16_t>(
+        ((static_cast<uint16_t>(data[1]) & 0x03U) << 8) | data[2]);
+    if (payload_len < kRtcm3MinPayloadBytes ||
+        payload_len > kRtcm3MaxPayloadBytes) {
+        result.check = Rtcm3FrameCheck::kPayloadLengthInvalid;
+        return result;
+    }
+    if (len != static_cast<std::size_t>(payload_len) + kRtcm3MinFrameBytes) {
+        result.check = Rtcm3FrameCheck::kLengthMismatch;
+        return result;
+    }
+    const uint32_t calculated = ComputeRtcm3Crc24q(data, len - kRtcm3CrcBytes);
+    const uint32_t received =
+        (static_cast<uint32_t>(data[len - 3]) << 16) |
+        (static_cast<uint32_t>(data[len - 2]) << 8) |
+        static_cast<uint32_t>(data[len - 1]);
+    if (calculated != received) {
+        result.check = Rtcm3FrameCheck::kCrcMismatch;
+        return result;
+    }
+    result.check = Rtcm3FrameCheck::kValid;
+    result.message_type = static_cast<uint16_t>(
         (static_cast<uint16_t>(data[3]) << 4) | (data[4] >> 4));
+    return result;
 }
 
 const char* TimeSyncStateName(GroundStationTimeSyncState state) {
@@ -148,6 +240,8 @@ const char* TrackTargetAckReasonName(TrackTargetAckReason reason) {
             return "REMAINING_VALIDITY_TOO_SHORT";
         case TrackTargetAckReason::kModuleNotReady:
             return "MODULE_NOT_READY";
+        case TrackTargetAckReason::kFrameLengthInvalid:
+            return "FRAME_LENGTH_INVALID";
         case TrackTargetAckReason::kInternalError:
             return "INTERNAL_ERROR";
     }
@@ -444,13 +538,31 @@ public:
         } catch (const std::exception& error) {
             running_.store(false, std::memory_order_release);
             connected_.store(false, std::memory_order_release);
+            // 回滚清单与 Stop() 保持一致：订阅创建之后仍可能失败（如通信线程创建
+            // 失败），只清部分订阅会让下一次 Start 在旧订阅上叠新订阅并留下残留状态。
             flight_state_subscription_.Reset();
+            mission_status_subscription_.Reset();
+            health_subscription_.Reset();
             mission_assignment_ack_subscription_.Reset();
             net_fire_ack_subscription_.Reset();
             fence_status_subscription_.Reset();
             fence_zone_report_subscription_.Reset();
             mission_command_ack_subscription_.Reset();
+            latest_state_.reset();
+            latest_health_.reset();
+            latest_mission_status_.reset();
+            pending_fence_report_.reset();
+            pending_fence_status_.reset();
+            high_priority_tx_queue_.clear();
+            next_tx_time_ = std::chrono::steady_clock::time_point{};
+            telemetry_rr_cursor_ = 0;
             serial_.Close();
+            serial_reconnect_pending_ = false;
+            serial_read_error_streak_ = 0;
+            serial_reconnect_attempts_ = 0;
+            next_serial_reconnect_ms_ = 0;
+            ResetRtcmAssembly();
+            ResetTimeSync(false);
             RecordError((std::string("地面站通信启动失败: ") + error.what()).c_str());
             return false;
         }
@@ -663,8 +775,9 @@ private:
     };
 
     // 进入串口重连：关闭端口、摘掉连接状态并准备按间隔重开。
-    // 只在 WorkerLoop 调用。重连后必须彻底清掉半包缓冲与对端身份相关状态，
-    // 否则旧的 boot_id/序号/半包数据会污染新链路（协议 §6）。
+    // 只在 WorkerLoop 调用。重连后清掉序号、半包缓冲与拼装态，否则旧数据会污染
+    // 新链路（协议 §6）；但保留 boot_id 作为会话基线，重连首条 65010 据此检测
+    // 地面站重启并发布 session_reset。
     void EnterSerialReconnect(const char* reason, uint64_t now_ms) {
         if (serial_reconnect_pending_) {
             return;
@@ -680,12 +793,14 @@ private:
         latest_state_.reset();
         latest_health_.reset();
         latest_mission_status_.reset();
-        last_ground_station_boot_id_ = 0;
+        // 保留 last_ground_station_boot_id_：重连期间地面站若重启换了 boot_id，
+        // 重连后的首条 65010 仍需识别 boot 变化并发布 session_reset；不能清 0。
+        // 序号清零保证同 boot 重连后的首条目标可被接受（不同 boot 会先走会话复位）。
         last_target_update_seq_ = 0;
         last_gcs_heartbeat_ms_ = 0;
         ResetRtcmAssembly();
         // 2026-12-03 P2-3：围栏多帧拼装态同样必须清——否则重连后残余帧会把
-        // 新旧顶点拼进同一个区域快照（上面的注释只提到 boot_id/序号/半包）。
+        // 新旧顶点拼进同一个区域快照。
         ResetFenceAssembly();
         pending_fence_report_.reset();
         pending_fence_status_.reset();
@@ -1388,14 +1503,19 @@ private:
 
     void PublishRtcmFrame(uint8_t seq_id, const uint8_t* data, std::size_t len,
                           bool fragmented) {
-        if (len == 0 || len > kRtcmDataMaxFrameBytes) {
+        if (data == nullptr || len == 0 || len > kRtcmDataMaxFrameBytes) {
             RecordRtcmInvalid("完整帧长度非法", seq_id, len);
             return;
         }
-        const auto msg_type = ExtractRtcm3MessageType(data, len);
-        if (msg_type.has_value()) {
-            ++rtcm_msg_type_counts_[*msg_type];
+        // #233 与 65023 两条入口都汇聚到这里：严格校验 RTCM3 结构、长度与
+        // CRC-24Q，失败只计数/节流告警，绝不发布给 RtcmOutput（即不转发 PX4）。
+        const Rtcm3FrameValidation validation = ValidateRtcm3Frame(data, len);
+        if (validation.check != Rtcm3FrameCheck::kValid) {
+            RecordRtcmInvalid(Rtcm3FrameCheckName(validation.check), seq_id, len);
+            return;
         }
+        const uint16_t msg_type = validation.message_type;
+        ++rtcm_msg_type_counts_[msg_type];
         common::RtcmFrame frame;
         frame.header.sequence = ++rtcm_output_sequence_;
         frame.header.receive_time_ms = MonotonicMs();
@@ -1403,8 +1523,8 @@ private:
         frame.header.health = 1;
         frame.seq_id = seq_id;
         frame.data.assign(data, data + len);
-        (void)rtcm_output_.Publish(
-            std::make_shared<const common::RtcmFrame>(std::move(frame)));
+        // 先累加统计再发布：消费者一旦从 RtcmOutput 取到帧，GetRtcmStats() 必须
+        // 已经包含这一帧，避免监控/单测读到滞后计数。
         GroundStationRtcmStats snapshot;
         {
             std::lock_guard<std::mutex> lock(rtcm_stats_mutex_);
@@ -1418,14 +1538,14 @@ private:
                 std::max(rtcm_stats_.max_frame_bytes, len);
             snapshot = rtcm_stats_;
         }
+        (void)rtcm_output_.Publish(
+            std::make_shared<const common::RtcmFrame>(std::move(frame)));
         if (ShouldLogThrottled(snapshot.output_count)) {
             SPDLOG_INFO(
                 "收到地面站 RTCM 完整帧: seq={} msg={} len={}B ({}) 累计={} "
                 "(单包={} 分片={} 最大={}B) 丢弃(缺片={} 超长={} 非法={}) "
                 "串口MAV(解析错={} 丢包={}) 类型=[{}]",
-                seq_id,
-                msg_type.has_value() ? std::to_string(*msg_type)
-                                     : std::string("--"),
+                seq_id, msg_type,
                 len, fragmented ? "分片" : "单包", snapshot.output_count,
                 snapshot.single_frame_count, snapshot.fragmented_frame_count,
                 snapshot.max_frame_bytes, snapshot.incomplete_count,
@@ -2311,8 +2431,9 @@ private:
             }
             return;
         }
-        // 帧长不足时字段可能已被 MAVLink2 截尾成 0，直接按非法字段拒收；
+        // 帧长不足时字段可能已被 MAVLink2 截尾成 0，直接按帧长非法拒收；
         // 此时连 boot_id/seq 都不可信，ACK 用零值告知地面站帧被截断。
+        // 原因码使用语义明确的 kFrameLengthInvalid，不再复用 kInternalError(100)。
         if (payload_length < kTrackTargetUpdateMinimumPayloadLength) {
             const uint64_t invalid_count = ++target_update_invalid_count_;
             if (ShouldLogThrottled(invalid_count)) {
@@ -2321,7 +2442,7 @@ private:
                             invalid_count);
             }
             SendTrackTargetAck(0, 0, 0, 0, TrackTargetAckResult::kRejectedInvalidField,
-                               TrackTargetAckReason::kInternalError);
+                               TrackTargetAckReason::kFrameLengthInvalid);
             return;
         }
 
@@ -2954,11 +3075,10 @@ private:
     }
 
     // 地面站心跳超时：超过配置时长则置离线并清空时间同步（同步依赖在线心跳）。
-    // 2026-12-03 P2-3：同时清掉对端身份相关状态。此前只置 offline + 清时间同步，
-    // `last_ground_station_boot_id_`/`last_target_update_seq_` 与围栏半包拼装态
-    // 都保留着——地面站重启（boot_id 变、序号从头开始）后，重连上的第一条 65010
-    // 会被当成"序号回退"的重复帧丢弃，围栏多帧拼装也可能把重启前后的顶点拼到
-    // 同一个区域里（半新半旧的多边形，越界判定完全错位）。
+    // 同时清掉序号与半包拼装态，避免重启前后的分片/顶点拼进同一帧；
+    // 但必须保留 `last_ground_station_boot_id_`：若清 0，断链期间地面站重启换了
+    // boot_id，重连首条 65010 会绕过会话变化检测，不再发布 session_reset；清
+    // `last_target_update_seq_` 则保证同 boot 重连后的首条目标仍可被接受。
     void CheckHeartbeatTimeout(uint64_t now_ms) {
         if (!connected_.load(std::memory_order_acquire) || last_gcs_heartbeat_ms_ == 0 ||
             now_ms < last_gcs_heartbeat_ms_) {
@@ -2968,11 +3088,15 @@ private:
             static_cast<uint64_t>(config_.heartbeat_timeout.count())) {
             connected_.store(false, std::memory_order_release);
             ResetTimeSync(false);
-            last_ground_station_boot_id_ = 0;
             last_target_update_seq_ = 0;
+            ResetRtcmAssembly();
             ResetFenceAssembly();
-            SPDLOG_WARN("地面站心跳超时: timeout_ms={}（已清对端 boot_id/序号与围栏拼装态）",
-                        config_.heartbeat_timeout.count());
+            pending_fence_report_.reset();
+            pending_fence_status_.reset();
+            SPDLOG_WARN("地面站心跳超时: timeout_ms={}（已清序号、RTCM/围栏拼装与待发围栏状态，"
+                        "保留 boot_id={} 用于重连会话变化检测）",
+                        config_.heartbeat_timeout.count(),
+                        last_ground_station_boot_id_);
         }
     }
 
@@ -3589,7 +3713,6 @@ private:
     common::Topic<common::NetFireCommand> net_fire_command_output_;
     common::Topic<common::FenceZone> fence_zone_output_;
     common::Topic<common::MissionCommand> mission_command_output_;
-    common::Topic<common::FenceZone> fence_zone_report_output_;
     // RTCM3 差分重组（地面站 255/190 → GPS_RTCM_DATA 分片 → 完整帧 → RtcmOutput）。
     static constexpr std::size_t kRtcmDataFragmentMaxBytes = 180;
     static constexpr std::size_t kRtcmDataMaxFrameBytes = 720;

@@ -52,6 +52,7 @@ common::FlightStateSnapshot MakeNavigationReadyFlight() {
     flight.header.valid_for_ms = 1000;
     // 姿态真实到达时刻夹具（2026-12-28）：S7 姿态超龄按 attitude_time_ms
     // 判定，不得回退 header 时间；基线视为“刚收到 ATTITUDE”。
+    flight.attitude_valid = true;
     flight.attitude_time_valid = true;
     flight.attitude_time_ms = flight.header.receive_time_ms;
     flight.connected = true;
@@ -1227,12 +1228,14 @@ TEST(MissionStateMachineTest, VisualTrackingPublishesVelocityIntent) {
     EXPECT_EQ(last->header.valid_for_ms, 300U);
     EXPECT_EQ(last->valid_until_ms, last->header.receive_time_ms + 300U);
 
-    // 距离通道：Δd = 15−10 = 5m、kp=0.1 → 前向 0.5m/s（加速度限幅收敛后）
-    EXPECT_NEAR(last->target_x, ServoExpectedVx(), 1e-3);
+    // 距离通道：Δd ≈ 15−10 = 5m、kp=0.1 → 前向 ≈0.5m/s（加速度限幅收敛后）。
+    // 现由 RelativeTargetEstimator 融合 LOS+距离并按采集时间预测，允许估计噪声
+    // 与采样/预测时序造成的少量误差（或由控制律单测验证精确几何）。
+    EXPECT_NEAR(last->target_x, ServoExpectedVx(), 0.02);
     // 姿态 yaw=0：机体系侧向恒 0，NED 东向 0
     EXPECT_NEAR(last->target_y, 0.0, 1e-6);
     // 垂直通道：α 由标定内参算出
-    EXPECT_NEAR(last->target_z, ServoExpectedVz(), 1e-6);
+    EXPECT_NEAR(last->target_z, ServoExpectedVz(), 1e-4);
     // 航向通道（速率式）：增益×视线角
     EXPECT_NEAR(last->yaw_rate_dps, ServoExpectedBetaDeg(), 1e-3);
     EXPECT_FLOAT_EQ(last->yaw_deg, 0.0F);  // 速率式不使用 yaw_deg
@@ -1253,9 +1256,9 @@ TEST(MissionStateMachineTest, VisualTrackingIntentIsLocalNed) {
         intents, common::ControlIntentType::kVelocityHeading);
     ASSERT_NE(last, nullptr);
 
-    EXPECT_NEAR(last->target_x, 0.0, 1e-6);                // 北向≈0
-    EXPECT_NEAR(last->target_y, ServoExpectedVx(), 1e-3);  // 东向=机体前向
-    EXPECT_NEAR(last->target_z, ServoExpectedVz(), 1e-6);
+    EXPECT_NEAR(last->target_x, 0.0, 0.02);                // 北向≈0
+    EXPECT_NEAR(last->target_y, ServoExpectedVx(), 0.02);  // 东向=机体前向
+    EXPECT_NEAR(last->target_z, ServoExpectedVz(), 1e-4);
     // 速率式航向通道与自机航向无关：仍为增益×视线角
     EXPECT_NEAR(last->yaw_rate_dps, ServoExpectedBetaDeg(), 1e-3);
 }

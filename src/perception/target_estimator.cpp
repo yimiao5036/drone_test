@@ -496,7 +496,8 @@ struct TargetEstimator::Impl {
     //   - 视觉只细化、不初始化、不延展：滤波器须已被地面站目标初始化且
     //     地面站有效期未过，否则跳过（不计错误，过期政策归状态机）；
     //   - 同一左目帧只接受第一条有效观测（v2 单目标约定，多框歧义防线）；
-    //   - 视觉高频，早于滤波状态的观测直接丢弃（不走地面站的降级路径）。
+    //   - 视觉观测早于当前 state_time（地面站观测时刻更新或视觉链路延迟更大）时
+    //     不丢弃：按“非推进时间轴的测量修正”做时延补偿更新，保持 state_time 单调。
     void HandleVisualDistance(const common::StereoTargetDistance& msg,
                               uint64_t now_ms) {
         // 2026-12-03 P2-3：`valid=false` 与"字段非有限"必须分开。
@@ -546,8 +547,21 @@ struct TargetEstimator::Impl {
             ++visual_skipped_ground_expired;  // 不延展有效期（状态机政策）
             return;
         }
-        if (obs_time_ms < state_time_ms) {
-            VisualReject(visual_reject_out_of_order, "视觉观测早于滤波状态");
+        // 观测时刻早于当前滤波状态（地面站 observation_time=receive−transport_age
+        // 把 state_time 推得更近，而视觉 capture/frame split 时间戳延迟 80~150ms）
+        // 不能直接拒绝：旧实现会在每次地面站更新后一段时间拒收全部视觉观测，
+        // 导致视觉融合/创新更新率下降、error_count 增长，极端时创新诊断过期阻塞
+        // S5→S6。视觉观测已在上面通过 now 的未来/超龄门禁，这里只额外防御
+        // state_time 被异常超前时钟推得过远，保证时延补偿窗口有界。
+        const bool obs_before_state = obs_time_ms < state_time_ms;
+        const uint64_t visual_lag_ms =
+            obs_before_state ? (state_time_ms - obs_time_ms) : 0;
+        if (obs_before_state &&
+            visual_lag_ms >
+                static_cast<uint64_t>(
+                    config.visual.max_observation_age_ms.count())) {
+            VisualReject(visual_reject_out_of_order,
+                         "视觉观测早于滤波状态超过最大观测年龄");
             return;
         }
         const uint64_t max_flight_age_ms = static_cast<uint64_t>(
@@ -687,26 +701,68 @@ struct TargetEstimator::Impl {
         measurement.horizontal_position_std_m = sigma_z;
         measurement.vertical_position_std_m = sigma_z;
 
-        const double dt_seconds =
-            static_cast<double>(obs_time_ms - state_time_ms) *
-            kMillisecondsToSeconds;
-        // 先用只读 PredictedState 计算观测历元处的水平创新距离：
+        const double dt_seconds = obs_before_state
+            ? 0.0
+            : static_cast<double>(obs_time_ms - state_time_ms) *
+                  kMillisecondsToSeconds;
+        // 先用只读快照计算观测历元处的水平创新距离：
+        // - obs >= state_time：预测到观测时刻（原有语义）；
+        // - obs < state_time：状态已在更晚时刻，把观测按恒速度模型前移到状态时刻
+        //   做原地更新（不推进时间轴）；“前移后的观测 − 当前状态”在 CV 模型下
+        //   等价于“观测时刻测量 − 反推预测”，门控/诊断仍是观测历元处的新息。
         // 若超过 max_innovation_m 门限，在修改滤波器之前直接拒收野值，
         // 避免半路误检把卡尔曼状态拽偏（实飞日志 0010：23m 半路 0.65m 误检急刹），
         // 且不污染 state_time_ms 与 visual_innovation_m 诊断值。
-        const auto predicted = filter.PredictedState(dt_seconds);
+        const auto predicted =
+            obs_before_state ? filter.State() : filter.PredictedState(dt_seconds);
         if (!predicted.horizontal_valid) {
             Reject("线性卡尔曼预测失败");
             return;
         }
+        LinearTargetMeasurement aligned_measurement = measurement;
+        const bool predicted_vertical_valid = predicted.vertical_valid;
+        if (obs_before_state) {
+            const double lag_seconds =
+                static_cast<double>(visual_lag_ms) * kMillisecondsToSeconds;
+            const double delta_north_m =
+                predicted.velocity_north_mps * lag_seconds;
+            const double delta_east_m =
+                predicted.velocity_east_mps * lag_seconds;
+            // 观测前移到状态时刻，使原地 Update 使用的新息与观测历元一致，
+            // 避免把旧观测当成当前时刻测量把状态/速度系统性拉回。
+            aligned_measurement.north_m += delta_north_m;
+            aligned_measurement.east_m += delta_east_m;
+            if (predicted_vertical_valid && aligned_measurement.down_valid) {
+                const double delta_down_m =
+                    predicted.velocity_down_mps * lag_seconds;
+                aligned_measurement.down_m += delta_down_m;
+            }
+            // 时延补偿引入的额外不确定度：按白噪声加速度模型的 Δt²/2·σ_a 与
+            // 测量标准差平方和开方（200ms/8m/s² 仅约 0.16m），保守且不放大旧观测权重。
+            const double compensation_std_m =
+                0.5 * config.process_acceleration_std_mps2 * lag_seconds *
+                lag_seconds;
+            aligned_measurement.horizontal_position_std_m = std::hypot(
+                aligned_measurement.horizontal_position_std_m,
+                compensation_std_m);
+            if (aligned_measurement.down_valid) {
+                aligned_measurement.vertical_position_std_m = std::hypot(
+                    aligned_measurement.vertical_position_std_m,
+                    compensation_std_m);
+            }
+        }
+        // 新息统一用“状态时刻/观测时刻对齐后的测量 − predicted”：
+        // - obs >= state：aligned=原观测，predicted=预测到观测时刻，即旧语义；
+        // - obs < state：predicted 为状态时刻 State()，aligned=观测前移到状态时刻，
+        //   两者差值 = 观测时刻测量 − 反推预测，正好是观测历元处的新息。
         const double innovation_m =
-            std::hypot(ned->north_m - predicted.north_m,
-                       ned->east_m - predicted.east_m);
+            std::hypot(aligned_measurement.north_m - predicted.north_m,
+                       aligned_measurement.east_m - predicted.east_m);
         // 三维创新：预测垂直分量可用时把高度差也纳入门限，避免仅水平接近
         // 但高度严重不符的天空误检/错误目标被放行。
         const double vertical_innovation_m =
-            (predicted.vertical_valid && measurement.down_valid)
-                ? std::fabs(ned->down_m - predicted.down_m)
+            (predicted_vertical_valid && aligned_measurement.down_valid)
+                ? std::fabs(aligned_measurement.down_m - predicted.down_m)
                 : 0.0;
         const double innovation_3d_m =
             std::hypot(innovation_m, vertical_innovation_m);
@@ -725,11 +781,13 @@ struct TargetEstimator::Impl {
             }
             return;
         }
-        if (!filter.Predict(dt_seconds)) {
-            Reject("线性卡尔曼预测失败");
-            return;
-        }
-        if (!filter.Update(measurement)) {
+        // obs_before_state：非推进时间轴，不 Predict，仅在当前状态时刻做测量修正
+        //（state_time_ms 保持不变）。obs >= state_time 保持原有 Predict+Update。
+        const bool updated = obs_before_state
+            ? filter.Update(aligned_measurement)
+            : (filter.Predict(dt_seconds) &&
+               filter.Update(aligned_measurement));
+        if (!updated) {
             Reject("线性卡尔曼更新失败");
             return;
         }
@@ -743,8 +801,10 @@ struct TargetEstimator::Impl {
 
         visual_last_frame_sequence = msg.frame_sequence;
         visual_frame_seen = true;
-        state_time_ms = obs_time_ms;
-        last_observed_ms = obs_time_ms;
+        // 时间轴与最近观测时刻只前进不后退：旧视觉观测只做状态修正，不得把
+        // state_time_ms / last_observed_ms 回退（否则后续时间差计算与时效诊断错乱）。
+        state_time_ms = std::max(state_time_ms, obs_time_ms);
+        last_observed_ms = std::max(last_observed_ms, obs_time_ms);
         // 注意：不触碰 valid_until_ms / original_valid_for_ms（不延展有效期）
         const uint64_t count = ++visual_update_count;
         if (ShouldLogThrottled(count)) {

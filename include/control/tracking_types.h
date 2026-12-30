@@ -83,6 +83,13 @@ struct ControlOutput {
     double yaw_deg = 0.0;       // 目标绝对航向（度，NED，右转为正；仅位置式，
                                 // 由当前航向 + 限幅修正量合成并回绕 [-180,180)）
     double yaw_rate_dps = 0.0;  // 偏航角速度指令（度/秒；速率式为默认，天然相对量）
+    /// 航向/角速度通道有效位（2026-12-30）：位置式置 yaw_valid=true（yaw_deg
+    /// 可为 0° 正北）；速率式置 yaw_rate_valid=true（对准后 yaw_rate_dps=0
+    /// 表示显式保持航向）。刹车/降级模式两者均为 false（不指定航向）。
+    /// 消费方（VisualHandoverCoordinator）须据此填充 ControlIntent 的
+    /// yaw_valid / yaw_rate_valid，不得再用数值非零推断通道有效性。
+    bool yaw_valid = false;
+    bool yaw_rate_valid = false;
 
     // ---- 状态标注 ----
     DegradedReason degraded_reason = DegradedReason::kNone;  // 降级原因

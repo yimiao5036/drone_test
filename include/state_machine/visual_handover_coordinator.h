@@ -187,6 +187,9 @@ private:
     HandoverInputs BuildHandoverInputs(double innovation_distance_m,
                                        uint64_t now_ms) const;
     void MaybeLogHandoverDiag(const HandoverStepInput& input);
+    /// 将本拍收到的全部视觉状态/测距按到达顺序喂入相对估计器（避免单槽覆盖丢帧）。
+    void FeedEstimator(const common::FlightStateSnapshot* flight,
+                       uint64_t now_ms);
     std::optional<common::ControlIntent> BuildVisualIntent(
         const common::FlightStateSnapshot* flight, uint64_t now_ms);
 
@@ -209,6 +212,11 @@ private:
     std::optional<common::VisualTargetStatus> latest_visual_status_;
     std::optional<common::StereoTargetDistance> latest_distance_;
     std::optional<common::StereoTargetDistance> last_valid_distance_;
+    /// 估计器输入有界 FIFO：一控制拍可能收到多条异步视觉状态/测距，不能只保留最新。
+    std::deque<common::VisualTargetStatus> estimator_visual_queue_;
+    std::deque<common::StereoTargetDistance> estimator_distance_queue_;
+    uint64_t estimator_fed_at_ms_ = 0;
+    bool estimator_fed_valid_ = false;
     struct RangeObservation {
         uint64_t frame_sequence = 0;
         uint64_t timestamp_ms = 0;

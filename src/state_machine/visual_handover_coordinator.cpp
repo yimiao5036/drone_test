@@ -23,6 +23,9 @@ constexpr uint32_t kReasonVisualTracking = 100;
 constexpr uint32_t kReasonVisualBrake = 102;
 constexpr uint64_t kHotBackupCheckIntervalMs = 1000;
 constexpr double kRadToDeg = 57.29577951308232;
+/// 估计器输入 FIFO 上限：覆盖 Binder 10ms/相机 30fps 在多个控制拍内的突发，
+/// 正常每拍仅 0~2 条；超限丢最旧并在下一拍重新同步。
+constexpr std::size_t kEstimatorInputQueueMax = 16;
 
 constexpr const char* kReasonEnterHandover =
     "交接进入判据满足（连续锁定/测距有效/视场余量/创新门限）";
@@ -198,15 +201,35 @@ void VisualHandoverCoordinator::OnVisualStatus(
     // 延续给新目标或无锁状态。
     if (status.state != common::VisualTargetState::kLocked) {
         range_history_.clear();
+        // 失锁后旧测距不得继续成为“最近有效距离”供 S9 或新轨道沿用。
+        latest_distance_.reset();
+        last_valid_distance_.reset();
         relative_estimator_->Reset();
         latest_relative_estimate_ = control::RelativeTargetEstimate{};
+        estimator_visual_queue_.clear();
+        estimator_distance_queue_.clear();
+        estimator_fed_valid_ = false;
     }
     if (track_changed) {
         relative_estimator_->Reset();
         latest_relative_estimate_ = control::RelativeTargetEstimate{};
+        estimator_visual_queue_.clear();
+        estimator_distance_queue_.clear();
+        estimator_fed_valid_ = false;
     }
     latest_visual_status_ = status;
     UpdateVisualHysteresis(status);
+    // 仅实测 LOCKED 帧进入估计器 FIFO；同一帧心跳重发由估计器 frame_sequence
+    // 去重，不能在此合并掉不同视觉帧（会永久丢失同帧测距配对机会）。
+    if (status.state == common::VisualTargetState::kLocked &&
+        !status.is_predicted && status.track_id >= 0 &&
+        status.frame_sequence > 0) {
+        if (estimator_visual_queue_.size() >= kEstimatorInputQueueMax) {
+            estimator_visual_queue_.pop_front();
+        }
+        estimator_visual_queue_.push_back(status);
+        estimator_fed_valid_ = false;
+    }
 }
 
 void VisualHandoverCoordinator::RecordRangeObservation(
@@ -276,6 +299,25 @@ void VisualHandoverCoordinator::OnStereoDistance(
             last_valid_distance_ = distance;
         }
         RecordRangeObservation(distance);
+        if (distance.valid && !distance.is_predicted_reuse) {
+            common::StereoTargetDistance estimator_input = distance;
+            // 兼容未携带帧号的旧调用方/探针：在协调器入口绑定到当前主目标
+            // 视觉帧号，避免通配 key 在 FIFO 中合并掉多个不同拍的测距。
+            if (estimator_input.frame_sequence == 0 &&
+                latest_visual_status_.has_value() &&
+                latest_visual_status_->frame_sequence > 0 &&
+                latest_visual_status_->track_id >= 0 &&
+                estimator_input.track_id ==
+                    static_cast<uint32_t>(latest_visual_status_->track_id)) {
+                estimator_input.frame_sequence =
+                    latest_visual_status_->frame_sequence;
+            }
+            if (estimator_distance_queue_.size() >= kEstimatorInputQueueMax) {
+                estimator_distance_queue_.pop_front();
+            }
+            estimator_distance_queue_.push_back(estimator_input);
+            estimator_fed_valid_ = false;
+        }
     } else {
         // 旧轨道/无主目标样本不得成为有效快照；保留无效占位驱动失效计时。
         common::StereoTargetDistance rejected = distance;
@@ -291,6 +333,43 @@ void VisualHandoverCoordinator::OnStereoDistance(
             last_valid_distance_.reset();
         }
     }
+}
+
+void VisualHandoverCoordinator::FeedEstimator(
+    const common::FlightStateSnapshot* flight, uint64_t now_ms) {
+    if (estimator_fed_valid_ && estimator_fed_at_ms_ == now_ms) {
+        return;  // 同一控制拍（StepHandover 后紧接 StepVisualServo）只推进一次
+    }
+    const common::StereoTargetDistance* latest_distance_ptr =
+        latest_distance_.has_value() ? &(*latest_distance_) : nullptr;
+    bool ran = false;
+    // 先缓存本拍已到达的完整测距，再按视觉帧序灌入；使“视觉 N+1 与距离 N
+    // 同拍到达”的常见流水线相位也能按序配对 full，不触发队列溢出退化。
+    while (!estimator_distance_queue_.empty()) {
+        common::StereoTargetDistance distance =
+            std::move(estimator_distance_queue_.front());
+        estimator_distance_queue_.pop_front();
+        latest_relative_estimate_ = relative_estimator_->Update(
+            flight, nullptr, &distance, now_ms);
+        ran = true;
+    }
+    while (!estimator_visual_queue_.empty()) {
+        common::VisualTargetStatus status =
+            std::move(estimator_visual_queue_.front());
+        estimator_visual_queue_.pop_front();
+        latest_relative_estimate_ = relative_estimator_->Update(
+            flight, &status, nullptr, now_ms);
+        ran = true;
+    }
+    if (!ran) {
+        const common::VisualTargetStatus* latest_visual_ptr =
+            latest_visual_status_.has_value() ? &(*latest_visual_status_)
+                                              : nullptr;
+        latest_relative_estimate_ = relative_estimator_->Update(
+            flight, latest_visual_ptr, latest_distance_ptr, now_ms);
+    }
+    estimator_fed_at_ms_ = now_ms;
+    estimator_fed_valid_ = true;
 }
 
 void VisualHandoverCoordinator::UpdateVisualHysteresis(
@@ -337,6 +416,9 @@ void VisualHandoverCoordinator::ResetHandoverSegment() {
     last_valid_distance_.reset();
     relative_estimator_->Reset();
     latest_relative_estimate_ = control::RelativeTargetEstimate{};
+    estimator_visual_queue_.clear();
+    estimator_distance_queue_.clear();
+    estimator_fed_valid_ = false;
     range_history_.clear();
     s7_servo_started_ = false;
     servo_intent_active_ = false;
@@ -639,15 +721,9 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
     HandoverStepDecision decision;
     const uint64_t now_ms = input.now_ms;
     // 在 S5/S6 也持续运行相对估计器（未锁定/测距无效时自然保持初始化或
-    // Invalid），S7 入口即可直接使用；同帧在 BuildVisualIntent 重复调用会被
-    // Estimator 的 frame_sequence 去重，不会二次更新。
+    // Invalid），S7 入口即可直接使用；同拍在 BuildVisualIntent 复用结果。
     if (input.flight != nullptr) {
-        const common::VisualTargetStatus* visual_ptr =
-            latest_visual_status_.has_value() ? &(*latest_visual_status_) : nullptr;
-        const common::StereoTargetDistance* distance_ptr =
-            latest_distance_.has_value() ? &(*latest_distance_) : nullptr;
-        latest_relative_estimate_ = relative_estimator_->Update(
-            input.flight, visual_ptr, distance_ptr, now_ms);
+        FeedEstimator(input.flight, now_ms);
     }
 
     if (input.state == common::MissionState::kGpsApproach) {
@@ -700,7 +776,13 @@ HandoverStepDecision VisualHandoverCoordinator::StepHandover(
         } else {
             s6_invalid_since_ms_.reset();
         }
-        if (entry_ok && consecutive_lock_frames_ > s6_lock_baseline_) {
+        // S6→S7 必须已有可用的相对状态估计（至少已完成初始化且位置有效），
+        // 否则进入 S7 后控制律只能降级停发再超时回退，形成 S6/S7 振荡。
+        // input.flight 为空仅存在于旧单测/离线探针，保持兼容不额外门控。
+        const bool estimate_ready =
+            input.flight == nullptr || latest_relative_estimate_.position_valid;
+        if (entry_ok && consecutive_lock_frames_ > s6_lock_baseline_ &&
+            estimate_ready) {
             consecutive_lost_frames_ = 0;
             s7_entered_ms_ = now_ms;
             decision.action = HandoverStepAction::kEnterVisualTracking;
@@ -760,12 +842,7 @@ VisualHandoverCoordinator::BuildVisualIntent(
     const bool visual_locked =
         latest_visual_status_.has_value() &&
         latest_visual_status_->state == common::VisualTargetState::kLocked;
-    const common::VisualTargetStatus* visual_ptr =
-        latest_visual_status_.has_value() ? &(*latest_visual_status_) : nullptr;
-    const common::StereoTargetDistance* distance_ptr =
-        latest_distance_.has_value() ? &(*latest_distance_) : nullptr;
-    latest_relative_estimate_ =
-        relative_estimator_->Update(flight, visual_ptr, distance_ptr, now_ms);
+    FeedEstimator(flight, now_ms);
     snapshot.target = latest_relative_estimate_;
     snapshot.visual_locked = visual_locked;
     snapshot.visual_predicted =
@@ -867,7 +944,9 @@ VisualHandoverCoordinator::BuildVisualIntent(
             intent.target_x = static_cast<float>(output.vx_mps);
             intent.target_y = static_cast<float>(output.vy_mps);
             intent.target_z = static_cast<float>(output.vz_mps);
+            intent.yaw_valid = output.yaw_valid;
             intent.yaw_deg = static_cast<float>(output.yaw_deg);
+            intent.yaw_rate_valid = output.yaw_rate_valid;
             intent.yaw_rate_dps = static_cast<float>(output.yaw_rate_dps);
             intent.reason_code = common::kControlIntentReasonRequestControl |
                                  kReasonVisualTracking;

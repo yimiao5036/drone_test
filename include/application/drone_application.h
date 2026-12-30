@@ -18,7 +18,6 @@ class Px4Link;
 }
 namespace drone::control {
 class FlightController;
-class VisualTrackingShadow;
 }
 namespace drone::perception {
 class PrimaryTargetRangeBinder;
@@ -139,11 +138,10 @@ private:
     std::unique_ptr<video::VideoDecoder> decoder_;
     std::unique_ptr<video::StereoFrameSplitter> stereo_splitter_;
     std::unique_ptr<perception::YoloDetector> detector_;
-    std::unique_ptr<perception::StereoRanger> stereo_ranger_;   ///< 双目测距影子
+    std::unique_ptr<perception::StereoRanger> stereo_ranger_;   ///< 双目测距（观测）
     std::unique_ptr<perception::VisualTargetMonitor> visual_monitor_;
     /// 主目标视觉轨迹与双目测距的同帧同框绑定（原始距离 → 绑定主目标距离）。
     std::unique_ptr<perception::PrimaryTargetRangeBinder> range_binder_;
-    std::unique_ptr<control::VisualTrackingShadow> visual_tracking_shadow_;
     std::unique_ptr<video::FrameCompositor> compositor_;
     std::unique_ptr<video_transmission::VideoSender> video_sender_;
     std::unique_ptr<communication::Px4Link> px4_link_;

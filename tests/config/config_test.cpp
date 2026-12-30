@@ -193,9 +193,8 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.runtime.enable_visual_monitor,
               ConfigValueOr<bool>(source, {"runtime", "enable_visual_monitor"},
                                   defaults.runtime.enable_visual_monitor));
-    EXPECT_EQ(config.runtime.enable_visual_tracking,
-              ConfigValueOr<bool>(source, {"runtime", "enable_visual_tracking"},
-                                  defaults.runtime.enable_visual_tracking));
+    // 已删除的旧开关不得重新出现在生产配置中；显式出现会 fail-fast（见旧键用例）。
+    EXPECT_FALSE(source.at("runtime").contains("enable_visual_tracking"));
     EXPECT_EQ(config.runtime.enable_stereo_ranging,
               ConfigValueOr<bool>(source, {"runtime", "enable_stereo_ranging"},
                                   defaults.runtime.enable_stereo_ranging));
@@ -217,7 +216,7 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
         EXPECT_TRUE(config.runtime.enable_video);
         EXPECT_EQ(config.video_source.camera_source, "uvc");
         EXPECT_TRUE(config.video_source.stereo_split);
-        EXPECT_TRUE(config.runtime.enable_visual_tracking);
+        EXPECT_TRUE(config.runtime.enable_visual_monitor);
     }
     if (config.runtime.enable_visual_position_fusion) {
         EXPECT_TRUE(config.runtime.enable_target_estimator);
@@ -337,6 +336,13 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     EXPECT_EQ(config.ground_station.home_send_interval.count(),
               ConfigMsOr(source, {"ground_station", "send_interval_ms", "home"},
                          defaults.ground_station.home_send_interval.count()));
+    EXPECT_EQ(config.ground_station.tx_frame_min_gap.count(),
+              ConfigMsOr(source, {"ground_station", "tx_frame_min_gap_ms"},
+                         defaults.ground_station.tx_frame_min_gap.count()));
+    EXPECT_EQ(config.ground_station.fence_report_frame_gap.count(),
+              ConfigMsOr(source,
+                         {"ground_station", "fence_report_frame_gap_ms"},
+                         defaults.ground_station.fence_report_frame_gap.count()));
 
     // 视频/编码：源参数从 JSON 读取；UVC+拆分时分辨率/帧率由单一真源派生。
     EXPECT_EQ(config.video_source.camera_source,
@@ -443,6 +449,12 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
             source,
             {"visual_tracking", "relative_estimator", "max_range_coast_ms"},
             defaults.visual_tracking.relative_estimator.max_range_coast_ms));
+    EXPECT_EQ(
+        config.visual_tracking.relative_estimator.range_bind_wait_ms,
+        ConfigMsOr(
+            source,
+            {"visual_tracking", "relative_estimator", "range_bind_wait_ms"},
+            defaults.visual_tracking.relative_estimator.range_bind_wait_ms));
     EXPECT_DOUBLE_EQ(
         config.visual_tracking.relative_estimator.max_position_std_m,
         ConfigValueOr<double>(
@@ -455,6 +467,12 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
             source,
             {"visual_tracking", "relative_estimator", "max_forward_std_m"},
             defaults.visual_tracking.relative_estimator.max_forward_std_m));
+    EXPECT_DOUBLE_EQ(
+        config.visual_tracking.relative_estimator.max_velocity_std_mps,
+        ConfigValueOr<double>(
+            source,
+            {"visual_tracking", "relative_estimator", "max_velocity_std_mps"},
+            defaults.visual_tracking.relative_estimator.max_velocity_std_mps));
     EXPECT_DOUBLE_EQ(
         config.visual_tracking.relative_estimator.process_accel_std_mps2,
         ConfigValueOr<double>(
@@ -561,11 +579,6 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
                      ConfigValueOr<double>(
                          source, {"visual_tracking", "distance", "kd"},
                          defaults.visual_tracking.distance.kd));
-    EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz,
-                     ConfigValueOr<double>(
-                         source, {"visual_tracking_shadow", "frequency_hz"},
-                         defaults.visual_tracking_shadow.frequency_hz));
-
     // 派生关系：显式配置 camera 时以 JSON 为准，否则从校正矩阵基准目 K_ref 派生。
     if (config.runtime.enable_stereo_ranging) {
         ASSERT_GT(config.stereo_rectify.fxb_m_px, 0.0);
@@ -719,7 +732,6 @@ TEST(ConfigTest, DefaultsVisualTrackingWhenSectionMissing) {
               defaults.visual_tracking.relative_estimator.init_confirm_frames);
     EXPECT_EQ(config.visual_tracking.relative_estimator.reset_confirm_frames,
               defaults.visual_tracking.relative_estimator.reset_confirm_frames);
-    EXPECT_DOUBLE_EQ(config.visual_tracking_shadow.frequency_hz, 20.0);
     std::filesystem::remove(path);
 }
 
@@ -734,13 +746,14 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingHeadingMode) {
 }
 
 TEST(ConfigTest, ParsesVisualTrackingRelativeEstimator) {
-    // 全部 17 个字段显式覆写；整数字段接受整值浮点，浮点字段接受 JSON 整数。
+    // 相对估计器字段显式覆写；整数字段接受整值浮点，浮点字段接受 JSON 整数。
     json value = ReadSourceConfig();
     auto& rel = value["visual_tracking"]["relative_estimator"];
     rel["max_coast_ms"] = 180;
     rel["max_range_coast_ms"] = 120.0;
     rel["max_position_std_m"] = 1;
     rel["max_forward_std_m"] = 0.4;
+    rel["max_velocity_std_mps"] = 0.8;
     rel["process_accel_std_mps2"] = 6.5;
     rel["los_angle_std_rad"] = 0.008;
     rel["range_sigma_floor_m"] = 0.04;
@@ -763,6 +776,7 @@ TEST(ConfigTest, ParsesVisualTrackingRelativeEstimator) {
     EXPECT_EQ(parsed.max_range_coast_ms, 120);
     EXPECT_DOUBLE_EQ(parsed.max_position_std_m, 1.0);
     EXPECT_DOUBLE_EQ(parsed.max_forward_std_m, 0.4);
+    EXPECT_DOUBLE_EQ(parsed.max_velocity_std_mps, 0.8);
     EXPECT_DOUBLE_EQ(parsed.process_accel_std_mps2, 6.5);
     EXPECT_DOUBLE_EQ(parsed.los_angle_std_rad, 0.008);
     EXPECT_DOUBLE_EQ(parsed.range_sigma_floor_m, 0.04);
@@ -794,6 +808,8 @@ TEST(ConfigTest, VisualTrackingRelativeEstimatorFallsBackToDefaults) {
     EXPECT_EQ(parsed.max_range_coast_ms, expected.max_range_coast_ms);
     EXPECT_DOUBLE_EQ(parsed.max_position_std_m, expected.max_position_std_m);
     EXPECT_DOUBLE_EQ(parsed.max_forward_std_m, expected.max_forward_std_m);
+    EXPECT_DOUBLE_EQ(parsed.max_velocity_std_mps,
+                     expected.max_velocity_std_mps);
     EXPECT_DOUBLE_EQ(parsed.process_accel_std_mps2,
                      expected.process_accel_std_mps2);
     EXPECT_DOUBLE_EQ(parsed.los_angle_std_rad, expected.los_angle_std_rad);
@@ -822,6 +838,8 @@ TEST(ConfigTest, VisualTrackingRelativeEstimatorFallsBackToDefaults) {
     EXPECT_EQ(overridden.max_range_coast_ms, expected.max_range_coast_ms);
     EXPECT_DOUBLE_EQ(overridden.max_position_std_m,
                      expected.max_position_std_m);
+    EXPECT_DOUBLE_EQ(overridden.max_velocity_std_mps,
+                     expected.max_velocity_std_mps);
     EXPECT_EQ(overridden.init_confirm_frames, expected.init_confirm_frames);
     EXPECT_DOUBLE_EQ(overridden.min_range_m, expected.min_range_m);
     EXPECT_DOUBLE_EQ(overridden.max_target_speed_mps,
@@ -838,9 +856,9 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingRelativeEstimator) {
         std::filesystem::remove(path);
     };
 
-    // 13 个浮点字段：负数与 0 均拒绝。
+    // 14 个浮点字段：负数与 0 均拒绝。
     for (const char* key : {
-             "max_position_std_m", "max_forward_std_m",
+             "max_position_std_m", "max_forward_std_m", "max_velocity_std_mps",
              "process_accel_std_mps2", "los_angle_std_rad",
              "range_sigma_floor_m", "range_sigma_ratio",
              "measurement_gate_chi2", "init_max_step_m", "reset_max_step_m",
@@ -851,8 +869,9 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingRelativeEstimator) {
         expect_rejected(std::move(value),
                         "drone_config_vt_relative_bad_negative.json");
     }
-    for (const char* key : {"max_position_std_m", "measurement_gate_chi2",
-                            "min_range_m", "max_range_m"}) {
+    for (const char* key : {"max_position_std_m", "max_velocity_std_mps",
+                            "measurement_gate_chi2", "min_range_m",
+                            "max_range_m"}) {
         json value = ReadSourceConfig();
         value["visual_tracking"]["relative_estimator"][key] = 0.0;
         expect_rejected(std::move(value),
@@ -921,7 +940,7 @@ TEST(ConfigTest, RejectsInvalidVisualTrackingRelativeEstimator) {
 
 TEST(ConfigTest, RejectsRemovedVisualTrackingLegacyKeys) {
     // 旧 prediction/input_filter 组、control 旧像素预测/前馈三键与 distance
-    // no_distance_* 全部 fail-fast，避免旧配置被静默忽略（shadow config）。
+    // no_distance_* 全部 fail-fast，避免旧配置被静默忽略。
     const auto expect_rejected = [](json value, const char* name) {
         const auto path = WriteTemporaryConfig(std::move(value), name);
         EXPECT_THROW(
@@ -940,6 +959,12 @@ TEST(ConfigTest, RejectsRemovedVisualTrackingLegacyKeys) {
         value["visual_tracking"]["input_filter"] = {{"enabled", true}};
         expect_rejected(std::move(value),
                         "drone_config_vt_legacy_input_filter.json");
+    }
+    {
+        json value = ReadSourceConfig();
+        value["visual_tracking"]["shadow"] = {{"frequency_hz", 20.0}};
+        expect_rejected(std::move(value),
+                        "drone_config_vt_legacy_shadow.json");
     }
     for (const char* key : {"prediction_lead_frames",
                             "velocity_feedforward_gain", "visual_fps_hz"}) {
@@ -968,7 +993,7 @@ TEST(ConfigTest, RejectsVisualTrackingPrincipalPointOutOfFrame) {
     std::filesystem::remove(path);
 }
 
-TEST(ConfigTest, RejectsVisualTrackingWithoutVisualMonitor) {
+TEST(ConfigTest, RejectsStereoRangingWithoutVisualMonitor) {
     json value = ReadSourceConfig();
     value["runtime"]["enable_visual_monitor"] = false;
     const auto path = WriteTemporaryConfig(value, "drone_config_vt_no_monitor.json");
@@ -1305,6 +1330,102 @@ TEST(ConfigTest, RejectsInvalidGroundStationSendInterval) {
     std::filesystem::remove(path);
 }
 
+TEST(ConfigTest, GroundStationFrameGapsParseExplicitAndDefault) {
+    // 回归：tx_frame_min_gap / fence_report_frame_gap 此前只在
+    // GroundStationLinkConfig 中存在，ParseGroundStationConfig 未读取，JSON 写了
+    // 会被静默忽略（shadow config）。
+    const drone::config::AppConfig defaults;
+    // 缺省值与头文件/文档一致：下行最小帧间隔 12ms、65022 分帧间隔 100ms。
+    EXPECT_EQ(defaults.ground_station.tx_frame_min_gap.count(), 12);
+    EXPECT_EQ(defaults.ground_station.fence_report_frame_gap.count(), 100);
+
+    // 生产配置显式维护链路节拍（与默认一致）。
+    {
+        const auto config =
+            drone::config::LoadAppConfig(SourceConfigPath(), "/opt/drone");
+        EXPECT_EQ(config.ground_station.tx_frame_min_gap.count(), 12);
+        EXPECT_EQ(config.ground_station.fence_report_frame_gap.count(), 100);
+    }
+
+    // 显式覆写必须生效，而不是静默回退默认。
+    {
+        json value = ReadSourceConfig();
+        value["ground_station"]["tx_frame_min_gap_ms"] = 25;
+        value["ground_station"]["fence_report_frame_gap_ms"] = 60;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_ground_gaps_explicit.json");
+        const auto config =
+            drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        EXPECT_EQ(config.ground_station.tx_frame_min_gap.count(), 25);
+        EXPECT_EQ(config.ground_station.fence_report_frame_gap.count(), 60);
+        std::filesystem::remove(path);
+    }
+
+    // 省略键回退结构体默认（旧配置兼容）。
+    {
+        json value = ReadSourceConfig();
+        value["ground_station"].erase("tx_frame_min_gap_ms");
+        value["ground_station"].erase("fence_report_frame_gap_ms");
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_ground_gaps_default.json");
+        const auto config =
+            drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        EXPECT_EQ(config.ground_station.tx_frame_min_gap.count(), 12);
+        EXPECT_EQ(config.ground_station.fence_report_frame_gap.count(), 100);
+        std::filesystem::remove(path);
+    }
+
+    // 0 合法：关闭下行节拍 / 测试立即连发（语义见 ground_station_link.h）。
+    {
+        json value = ReadSourceConfig();
+        value["ground_station"]["tx_frame_min_gap_ms"] = 0;
+        value["ground_station"]["fence_report_frame_gap_ms"] = 0;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_ground_gaps_zero.json");
+        const auto config =
+            drone::config::LoadAppConfig(path.string(), "/opt/drone");
+        EXPECT_EQ(config.ground_station.tx_frame_min_gap.count(), 0);
+        EXPECT_EQ(config.ground_station.fence_report_frame_gap.count(), 0);
+        std::filesystem::remove(path);
+    }
+}
+
+TEST(ConfigTest, RejectsInvalidGroundStationFrameGaps) {
+    for (const char* key : {"tx_frame_min_gap_ms", "fence_report_frame_gap_ms"}) {
+        // 负数非法：加载期 fail-fast，消息必须包含字段名。
+        {
+            json value = ReadSourceConfig();
+            value["ground_station"][key] = -1;
+            const auto path = WriteTemporaryConfig(
+                value, "drone_config_ground_gap_negative.json");
+            try {
+                (void)drone::config::LoadAppConfig(path.string(), "/opt/drone");
+                ADD_FAILURE() << key << "=-1 应被拒绝";
+            } catch (const std::invalid_argument& error) {
+                EXPECT_NE(std::string(error.what()).find(key),
+                          std::string::npos)
+                    << "错误消息必须包含字段名，实际: " << error.what();
+            } catch (const std::exception& error) {
+                ADD_FAILURE() << key
+                              << "=-1 应抛 std::invalid_argument，实际: "
+                              << error.what();
+            }
+            std::filesystem::remove(path);
+        }
+        // 非整数类型非法（严格按字段类型解析，字符串不被接受）。
+        {
+            json value = ReadSourceConfig();
+            value["ground_station"][key] = "12";
+            const auto path = WriteTemporaryConfig(
+                value, "drone_config_ground_gap_type.json");
+            EXPECT_THROW(
+                (void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
+                std::exception);
+            std::filesystem::remove(path);
+        }
+    }
+}
+
 TEST(ConfigTest, RejectsInvalidTimeSyncWindow) {
     json value = ReadSourceConfig();
     value["ground_station"]["time_sync"]["minimum_samples"] = 11;
@@ -1592,8 +1713,8 @@ TEST(ConfigTest, VisualFusionRejectsInvalidValues) {
     }
 }
 
-TEST(ConfigTest, StereoRangingRequiresUvcSplitAndVisualTracking) {
-    // 依赖链：enable_video + camera_source=uvc + stereo_split + 视觉跟踪影子，
+TEST(ConfigTest, StereoRangingRequiresUvcSplitAndVisualMonitor) {
+    // 依赖链：enable_video + camera_source=uvc + stereo_split + enable_visual_monitor，
     // 任一环节缺失都必须拒绝。
     {
         json value = ReadSourceConfig();
@@ -1619,11 +1740,39 @@ TEST(ConfigTest, StereoRangingRequiresUvcSplitAndVisualTracking) {
     {
         json value = ReadSourceConfig();
         value["runtime"]["enable_stereo_ranging"] = true;
-        value["runtime"]["enable_visual_tracking"] = false;
+        value["runtime"]["enable_visual_monitor"] = false;
         const auto path =
-            WriteTemporaryConfig(value, "drone_config_stereo_no_tracking.json");
+            WriteTemporaryConfig(value, "drone_config_stereo_no_monitor.json");
         EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                      std::invalid_argument);
+        std::filesystem::remove(path);
+    }
+}
+
+TEST(ConfigTest, RejectsRemovedRuntimeEnableVisualTrackingKey) {
+    // runtime.enable_visual_tracking 已删除：视觉跟踪不再由独立开关控制，
+    // S7 视觉伺服随视觉监控/控制链装配。无论旧键写 true 还是 false，
+    // 出现即 fail-fast 并提示已删除，避免旧配置被静默忽略。
+    for (bool flag : {true, false}) {
+        json value = ReadSourceConfig();
+        value["runtime"]["enable_visual_tracking"] = flag;
+        const auto path = WriteTemporaryConfig(
+            value, "drone_config_runtime_legacy_visual_tracking.json");
+        try {
+            (void)drone::config::LoadAppConfig(path.string(), "/opt/drone");
+            ADD_FAILURE() << "旧键 enable_visual_tracking=" << flag
+                          << " 应触发 fail-fast";
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            EXPECT_NE(message.find("enable_visual_tracking"),
+                      std::string::npos)
+                << "错误消息必须包含旧键名，实际: " << message;
+            EXPECT_NE(message.find("已删除"), std::string::npos)
+                << "错误消息必须提示已删除，实际: " << message;
+        } catch (const std::exception& error) {
+            ADD_FAILURE() << "旧键应抛 std::invalid_argument，实际: "
+                          << error.what();
+        }
         std::filesystem::remove(path);
     }
 }

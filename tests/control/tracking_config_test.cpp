@@ -27,6 +27,7 @@ TEST(TrackingConfigTest, DefaultsAreValid) {
     // 相对估计器默认生产参数（与 config/config.json 显式值一致）
     EXPECT_EQ(cfg.relative_estimator.max_coast_ms, 250);
     EXPECT_EQ(cfg.relative_estimator.max_range_coast_ms, 250);
+    EXPECT_EQ(cfg.relative_estimator.range_bind_wait_ms, 100);
     EXPECT_DOUBLE_EQ(cfg.relative_estimator.max_position_std_m, 1.0);
     EXPECT_DOUBLE_EQ(cfg.relative_estimator.max_forward_std_m, 0.5);
     EXPECT_DOUBLE_EQ(cfg.relative_estimator.process_accel_std_mps2, 8.0);
@@ -135,6 +136,12 @@ TEST(TrackingConfigTest, RejectsBadRelativeEstimatorGroup) {
         c.relative_estimator.max_coast_ms = 200;
         c.relative_estimator.max_range_coast_ms = 250;
     });
+    expect_bad([](TrackingConfig& c) {
+        c.relative_estimator.range_bind_wait_ms = -1;
+    });
+    expect_bad([](TrackingConfig& c) {
+        c.relative_estimator.range_bind_wait_ms = 251;
+    });
 
     // 噪声/门限/步长/合法域：必须为有限正数（0 与负数拒绝）。
     expect_bad([](TrackingConfig& c) {
@@ -210,6 +217,7 @@ TEST(TrackingConfigTest, AcceptsRelativeEstimatorBoundaryValues) {
     TrackingConfig cfg;
     cfg.relative_estimator.max_coast_ms = 0;
     cfg.relative_estimator.max_range_coast_ms = 0;
+    cfg.relative_estimator.range_bind_wait_ms = 0;
     EXPECT_NO_THROW(cfg.Validate());
 
     cfg = TrackingConfig{};

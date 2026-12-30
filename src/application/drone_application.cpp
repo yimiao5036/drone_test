@@ -14,7 +14,6 @@
 #include "communication/px4_link.h"
 #include "control/flight_controller.h"
 #include "control/visual_control_law.h"
-#include "control/visual_tracking_shadow.h"
 #include "perception/detection_backend.h"
 #include "perception/primary_target_range_binder.h"
 #include "perception/stereo_ranger.h"
@@ -116,13 +115,6 @@ void DroneApplication::BuildComponents() {
             std::make_unique<perception::PrimaryTargetRangeBinder>(binder_config);
     }
 
-    // 视觉跟踪控制律影子：消费视觉稳定性状态（+ PX4 姿态，可选）发布影子
-    // ControlIntent；kControlIntent 无消费者，不产生真实控制输出。
-    if (config_.runtime.enable_visual_tracking && visual_monitor_ != nullptr) {
-        visual_tracking_shadow_ = std::make_unique<control::VisualTrackingShadow>(
-            config_.visual_tracking, config_.visual_tracking_shadow);
-    }
-
     if (config_.runtime.enable_px4) {
         px4_link_ = std::make_unique<communication::Px4Link>(config_.px4);
     }
@@ -170,9 +162,8 @@ void DroneApplication::BuildComponents() {
         // 降落两段（landing 节，2026-11-25 重构）整节同源注入。是否真走 S13a 由
         // `landing.enabled` 与命令接口是否注入共同决定；S13b 绝不主动发 DISARM。
         state_machine_config.landing = config_.landing;
-        // 估计器保护（estimator_guard 节，2026-11-25 重构）整节同源注入：L1/L2 可升级
-        // 两级保护，命中后置 65013 bit14、切 AUTO.LOITER(4/3) HOLD 悬停、停发意图并
-        // 冻结任务；只在命令接口已注入（控制运行）时处置，只读运行只告警不冻结。
+        // 估计器保护（estimator_guard 节）整节同源注入：现行层级为纯观测，仅记录
+        // 65013 bit14 与告警日志，不主动切 HOLD、不冻结任务，交由 PX4 原生保护处置。
         state_machine_config.estimator_guard = config_.estimator_guard;
         // 重置动作（mission 节，2026-11-17 P4b）整节同源注入：65020 type=2 受理后
         // "清状态 + 重启 PX4" 的超时/重试/最小间隔都来自 JSON。`reset_reboot_px4=false`
@@ -306,17 +297,6 @@ void DroneApplication::BindTopics() {
                 stereo_ranger_->SetDetectionInput(detector_->DetectionOutput());
                 stereo_ranger_->SetLeftFrameInput(stereo_splitter_->LeftOutput());
                 stereo_ranger_->SetRightFrameInput(stereo_splitter_->RightOutput());
-                // 距离输出经主目标绑定器后再接视觉跟踪影子；未装配绑定器时保留
-                // 原始直连（影子，无真实控制），不允许空指针解引用。
-                if (visual_tracking_shadow_ != nullptr) {
-                    if (range_binder_ != nullptr) {
-                        visual_tracking_shadow_->SetDistanceInput(
-                            range_binder_->BoundDistanceOutput());
-                    } else {
-                        visual_tracking_shadow_->SetDistanceInput(
-                            stereo_ranger_->DistanceOutput());
-                    }
-                }
             }
         } else {
             detector_->SetInput(decoder_->FrameOutput());
@@ -345,13 +325,6 @@ void DroneApplication::BindTopics() {
         if (compositor_ != nullptr) {
             compositor_->SetBoundDistanceInput(
                 range_binder_->BoundDistanceOutput());
-        }
-    }
-
-    if (visual_tracking_shadow_ != nullptr && visual_monitor_ != nullptr) {
-        visual_tracking_shadow_->SetVisualInput(visual_monitor_->StatusOutput());
-        if (px4_link_ != nullptr) {
-            visual_tracking_shadow_->SetFlightInput(px4_link_->StateOutput());
         }
     }
 
@@ -476,10 +449,8 @@ void DroneApplication::BindTopics() {
         mission_state_machine_->SetEstimationDiagnostics(target_estimator_.get());
     }
 
-    // 飞行控制器接线（阶段四装配门禁）。意图输入纪律：只接
-    // MissionStateMachine::IntentOutput()——VisualTrackingShadow 的观测意图不带
-    // 授权请求位（common::kControlIntentReasonRequestControl，reason_code bit31），
-    // 若接入控制器会每拍清锁存压死授权门禁，故观测输出永不接 FlightController。
+    // 飞行控制器接线（阶段四装配门禁）：只接 MissionStateMachine::IntentOutput()，
+    // 它是全工程唯一控制意图生产者；S7 视觉伺服经同一状态机输出并携带授权请求位。
     if (flight_controller_ != nullptr && mission_state_machine_ != nullptr) {
         flight_controller_->SetInput(mission_state_machine_->IntentOutput());
         control_assembly_.intent_input_bound = true;
@@ -521,7 +492,7 @@ bool DroneApplication::Start() {
     bool degraded = false;
 
     // 视觉稳定性判定是YOLO帧级观测的消费者，必须先于检测器启动；
-    // 它只是影子状态，失败不影响视频链路本身。
+    // 它只提供观测状态，失败不影响视频链路本身。
     if (visual_monitor_ != nullptr) {
         if (!visual_monitor_->Start()) {
             degraded = true;
@@ -532,7 +503,7 @@ bool DroneApplication::Start() {
     }
 
     // 主目标测距绑定器位于视觉/双目生产者与下游消费者之间；先于消费者启动，
-    // 使首批状态/距离进入绑定流程后再供状态机与跟踪影子使用。
+    // 使首批状态/距离进入绑定流程后再供状态机与目标估计器使用。
     if (range_binder_ != nullptr) {
         if (!range_binder_->Start()) {
             degraded = true;
@@ -542,18 +513,7 @@ bool DroneApplication::Start() {
         }
     }
 
-    // 视觉跟踪影子是视觉稳定性状态的消费者，紧随其启动；纯影子输出，
-    // 失败不影响任何数据链路。
-    if (visual_tracking_shadow_ != nullptr) {
-        if (!visual_tracking_shadow_->Start()) {
-            degraded = true;
-            SPDLOG_ERROR("主程序视觉跟踪影子启动失败，控制律影子观察不可用");
-        } else {
-            any_started = true;
-        }
-    }
-
-    // 双目测距是左右检测结果的消费者，必须先于检测器启动；纯影子，失败不阻断。
+    // 双目测距是左右检测结果的消费者，必须先于检测器启动；属观测模块，失败不阻断。
     if (stereo_ranger_ != nullptr) {
         if (!stereo_ranger_->Start()) {
             degraded = true;
@@ -801,8 +761,8 @@ void DroneApplication::Stop() {
     }
 
     SPDLOG_INFO("主程序开始停止");
-    // 2026-12-03 P1-11：先停所有控制/决策消费者（飞行控制器、任务状态机、直控发射、
-    // 视觉跟踪影子），再停视频/双目/视觉/健康生产者，最后停地面站与 PX4 遥测生产者：
+    // 2026-12-03 P1-11：先停所有控制/决策消费者（飞行控制器、任务状态机、直控发射），
+    // 再停视频/双目/视觉/健康生产者，最后停地面站与 PX4 遥测生产者：
     // 1) 杜绝空中停机窗口内视频/视觉/健康先断引发状态机误判视觉断流刹车；
     // 2) 仍严格保证 PX4 链路最后停止，停机窗口内不会产生遥测陈旧误触发（2026-11-02 P1）。
     if (flight_controller_ != nullptr) {
@@ -814,10 +774,6 @@ void DroneApplication::Stop() {
     if (gcs_net_fire_ != nullptr) {
         gcs_net_fire_->Stop();
     }
-    if (visual_tracking_shadow_ != nullptr) {
-        visual_tracking_shadow_->Stop();
-    }
-
     if (camera_ != nullptr) {
         camera_->Stop();
         decoder_->Stop();

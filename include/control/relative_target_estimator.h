@@ -113,7 +113,8 @@ public:
                                   const common::StereoTargetDistance* distance,
                                   std::uint64_t now_ms);
 
-    /// 清空全部状态（S7 退出/重新进入时调用）。
+    /// 清空目标滤波、待配对队列、轨道与诊断状态（保留最近 2s 自机姿态/速度
+    /// 历史，供重新捕获时按采集时刻对齐）。
     void Reset();
 
 private:

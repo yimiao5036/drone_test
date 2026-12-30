@@ -14,6 +14,7 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -584,6 +585,129 @@ TEST(VideoDecoderTest, DetailedLatencyDisabledCollectsOnlyIngress) {
     EXPECT_EQ(decoder.FrameCopyLatency().total_count, 0u);
     // ingress→解码输出链不受影响
     EXPECT_GT(decoder.IngressToDecodedLatency().total_count, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// 送包 EAGAIN 有界重试纯逻辑（detail::SendPacketWithBoundedDrain）
+// 通过注入 mock send/drain 模拟真实解码器无法在单测中稳定触发的 EAGAIN 序列。
+// ---------------------------------------------------------------------------
+TEST(VideoDecoderTest, SendRetryPolicyNormalPathCallsSendOnceWithoutDrain) {
+    using video::detail::PacketSendOutcome;
+    int send_calls = 0;
+    int drain_calls = 0;
+    const auto outcome = video::detail::SendPacketWithBoundedDrain(
+        [&] {
+            ++send_calls;
+            return PacketSendOutcome::kAccepted;
+        },
+        [&] {
+            ++drain_calls;
+            return true;
+        },
+        3);
+    EXPECT_EQ(outcome, PacketSendOutcome::kAccepted);
+    EXPECT_EQ(send_calls, 1) << "正常路径只允许一次送包";
+    EXPECT_EQ(drain_calls, 0) << "正常路径不得插入额外 drain，保持原有时序";
+}
+
+TEST(VideoDecoderTest, SendRetryPolicyDrainsThenResendsSamePacketAfterEagain) {
+    using video::detail::PacketSendOutcome;
+    // 前两次送包 EAGAIN、第三次成功：验证每次重送前都先 drain，顺序为
+    // send → drain → send → drain → send，且不会提前停止或漏掉重送。
+    std::vector<std::string> events;
+    int send_calls = 0;
+    const auto outcome = video::detail::SendPacketWithBoundedDrain(
+        [&] {
+            ++send_calls;
+            events.push_back("send" + std::to_string(send_calls));
+            return send_calls < 3 ? PacketSendOutcome::kAgain
+                                  : PacketSendOutcome::kAccepted;
+        },
+        [&] {
+            events.push_back("drain");
+            return true;
+        },
+        3);
+    EXPECT_EQ(outcome, PacketSendOutcome::kAccepted);
+    EXPECT_EQ(send_calls, 3);
+    EXPECT_EQ(events, (std::vector<std::string>{"send1", "drain", "send2",
+                                                "drain", "send3"}));
+}
+
+TEST(VideoDecoderTest, SendRetryPolicyStopsAfterMaxRetriesOnPersistentEagain) {
+    using video::detail::PacketSendOutcome;
+    int send_calls = 0;
+    int drain_calls = 0;
+    const auto outcome = video::detail::SendPacketWithBoundedDrain(
+        [&] {
+            ++send_calls;
+            return PacketSendOutcome::kAgain;
+        },
+        [&] {
+            ++drain_calls;
+            return true;
+        },
+        3);
+    EXPECT_EQ(outcome, PacketSendOutcome::kAgain);
+    EXPECT_EQ(send_calls, 4) << "首次送包 + 最多 3 次 drain 后重送，必须有界";
+    EXPECT_EQ(drain_calls, 3);
+}
+
+TEST(VideoDecoderTest, SendRetryPolicyZeroRetriesDisablesResend) {
+    using video::detail::PacketSendOutcome;
+    int send_calls = 0;
+    int drain_calls = 0;
+    const auto outcome = video::detail::SendPacketWithBoundedDrain(
+        [&] {
+            ++send_calls;
+            return PacketSendOutcome::kAgain;
+        },
+        [&] {
+            ++drain_calls;
+            return true;
+        },
+        0);
+    EXPECT_EQ(outcome, PacketSendOutcome::kAgain);
+    EXPECT_EQ(send_calls, 1);
+    EXPECT_EQ(drain_calls, 0);
+}
+
+TEST(VideoDecoderTest, SendRetryPolicyStopsWhenDrainFails) {
+    using video::detail::PacketSendOutcome;
+    int send_calls = 0;
+    int drain_calls = 0;
+    const auto outcome = video::detail::SendPacketWithBoundedDrain(
+        [&] {
+            ++send_calls;
+            return PacketSendOutcome::kAgain;
+        },
+        [&] {
+            ++drain_calls;
+            return false;  // 模拟 drain 取帧失败，不得继续重送
+        },
+        3);
+    EXPECT_EQ(outcome, PacketSendOutcome::kAgain);
+    EXPECT_EQ(send_calls, 1);
+    EXPECT_EQ(drain_calls, 1);
+}
+
+TEST(VideoDecoderTest, SendRetryPolicyDoesNotRetryNonAgainFailure) {
+    using video::detail::PacketSendOutcome;
+    int send_calls = 0;
+    int drain_calls = 0;
+    const auto outcome = video::detail::SendPacketWithBoundedDrain(
+        [&] {
+            ++send_calls;
+            return PacketSendOutcome::kFailed;
+        },
+        [&] {
+            ++drain_calls;
+            return true;
+        },
+        3);
+    EXPECT_EQ(outcome, PacketSendOutcome::kFailed);
+    EXPECT_EQ(send_calls, 1);
+    EXPECT_EQ(drain_calls, 0);
 }
 
 }  // namespace

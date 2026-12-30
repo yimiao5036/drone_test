@@ -270,6 +270,8 @@ TEST(RelativeTargetEstimatorTest, RejectsInvalidConfigAndCameraIntrinsics) {
     expect_bad_config([](auto& c) { c.max_range_m = c.min_range_m; });
     expect_bad_config([](auto& c) { c.min_forward_m = -0.1; });
     expect_bad_config([](auto& c) { c.max_target_speed_mps = 0.0; });
+    expect_bad_config([](auto& c) { c.range_bind_wait_ms = -1; });
+    expect_bad_config([](auto& c) { c.range_bind_wait_ms = 251; });
 
     TrackingCameraGroupConfig bad_cam = cfg.camera;
     bad_cam.fx_px = 0.0;
@@ -600,6 +602,7 @@ TEST(RelativeTargetEstimatorTest, InconsistentResetCandidatesAreDiscarded) {
 
 TEST(RelativeTargetEstimatorTest, LosOnlyUpdatesAndCoastTimeoutSemantics) {
     TrackingConfig cfg;
+    cfg.relative_estimator.range_bind_wait_ms = 0;  // 本用例验证同步输入下立即 LOS-only
     RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
     const Vec3d p0{6.0, 0.3, -0.1};
     std::int64_t now = 40000 - 33;
@@ -634,7 +637,8 @@ TEST(RelativeTargetEstimatorTest, LosOnlyUpdatesAndCoastTimeoutSemantics) {
     EXPECT_TRUE(out.is_coasting);
     EXPECT_TRUE(out.position_valid);
     EXPECT_TRUE(out.range_valid);
-    EXPECT_TRUE(out.target_velocity_valid);
+    // 无新完整测距且经历多帧后速度标准差超过 1.0 m/s，Coast 期间自动关闭前馈。
+    EXPECT_FALSE(out.target_velocity_valid);
     EXPECT_EQ(out.state, RelativeEstimateState::kTracking);
     EXPECT_NEAR(out.position_n_m, p0.n, 0.2);
     EXPECT_NEAR(out.position_e_m, p0.e, 0.2);
@@ -667,7 +671,7 @@ TEST(RelativeTargetEstimatorTest, LosOnlyUpdatesAndCoastTimeoutSemantics) {
     EXPECT_EQ(out.measurement_age_ms, 0);
     EXPECT_TRUE(out.position_valid);
     EXPECT_FALSE(out.range_valid);
-    EXPECT_TRUE(out.target_velocity_valid);
+    EXPECT_FALSE(out.target_velocity_valid);
     EXPECT_TRUE(out.is_coasting);
     EXPECT_EQ(out.state, RelativeEstimateState::kCoasting);
     EXPECT_NEAR(out.position_n_m, p0.n, 0.2);
@@ -700,7 +704,7 @@ TEST(RelativeTargetEstimatorTest, LosOnlyUpdatesAndCoastTimeoutSemantics) {
         EXPECT_EQ(out.range_age_ms, t - range_time);
         EXPECT_TRUE(out.position_valid);
         EXPECT_FALSE(out.range_valid);
-        EXPECT_TRUE(out.target_velocity_valid);
+        EXPECT_FALSE(out.target_velocity_valid);
         EXPECT_TRUE(out.is_coasting);
         EXPECT_EQ(out.state, RelativeEstimateState::kCoasting);
         EXPECT_NEAR(out.position_n_m, p0.n, 0.3);
@@ -722,6 +726,7 @@ TEST(RelativeTargetEstimatorTest, LosOnlyUpdatesAndCoastTimeoutSemantics) {
 
 TEST(RelativeTargetEstimatorTest, LosOnlyCannotInitializeWithoutRange) {
     TrackingConfig cfg;
+    cfg.relative_estimator.range_bind_wait_ms = 0;  // 无测距立即走方位通道（不初始化）
     RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
     const Vec3d p0{6.0, 0.3, 0.0};
     std::int64_t now = 85000 - 33;
@@ -776,7 +781,7 @@ TEST(RelativeTargetEstimatorTest, CoastsToInvalidWithoutMeasurements) {
         EXPECT_EQ(out.range_age_ms, t - t_measure);
         EXPECT_TRUE(out.position_valid);
         EXPECT_TRUE(out.range_valid);
-        EXPECT_TRUE(out.target_velocity_valid);
+        EXPECT_FALSE(out.target_velocity_valid);
         EXPECT_TRUE(out.is_coasting);
         EXPECT_EQ(out.state, RelativeEstimateState::kTracking);
         EXPECT_NEAR(out.forward_range_m, p0.n, 0.2);
@@ -1057,6 +1062,7 @@ TEST(RelativeTargetEstimatorTest, DuplicateFrameSequenceIsNotProcessedTwice) {
 
 TEST(RelativeTargetEstimatorTest, DistanceMismatchFallsBackToLosOnly) {
     TrackingConfig cfg;
+    cfg.relative_estimator.range_bind_wait_ms = 0;  // 本用例验证失配立即退化
     RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
     const Attitude zero{};
     const Vec3d self{};
@@ -1107,7 +1113,8 @@ TEST(RelativeTargetEstimatorTest, DistanceMismatchFallsBackToLosOnly) {
         EXPECT_EQ(out.measurement_age_ms, 0);
         EXPECT_EQ(out.range_age_ms, t - range_time);
         EXPECT_TRUE(out.position_valid);
-        EXPECT_TRUE(out.target_velocity_valid);
+        // Coast 中速度协方差已超 max_velocity_std_mps，前馈必须关闭。
+        EXPECT_FALSE(out.target_velocity_valid);
         EXPECT_TRUE(out.is_coasting);
         EXPECT_EQ(out.state, RelativeEstimateState::kTracking);
         EXPECT_NEAR(out.position_n_m, p0.n, 0.2);
@@ -1404,7 +1411,8 @@ TEST(RelativeTargetEstimatorTest, SeparatesPositionAndRangeValidityGates) {
     }
 }
 
-TEST(RelativeTargetEstimatorTest, ResetClearsAllStateHistoryAndCounters) {
+TEST(RelativeTargetEstimatorTest,
+     ResetClearsTargetStateAndKeepsSelfHistoryForReacquisition) {
     TrackingConfig cfg;
     RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
     const Attitude zero{};
@@ -1453,28 +1461,21 @@ TEST(RelativeTargetEstimatorTest, ResetClearsAllStateHistoryAndCounters) {
     EXPECT_DOUBLE_EQ(out.slant_range_m, 0.0);
     EXPECT_DOUBLE_EQ(out.forward_range_m, 0.0);
 
-    // Reset 同时清空自身姿态历史：无 flight 时无法把像素旋到 NED，测量被忽略。
-    {
-        const FrameInputs f =
-            MakeFrame(cfg.camera, t, t, 30, 2, p0, zero, zero, self, true);
+    // Reset 只清目标状态/计数，保留最近 2s 自机姿态与速度历史：即使本拍暂时
+    // 没有 flight 输入，也能把新视觉帧按采集时刻姿态对齐并重新建轨。
+    for (std::uint64_t seq = 30; seq <= 32; ++seq) {
+        const FrameInputs f = MakeFrame(cfg.camera, t, t, seq, 2, p0, zero,
+                                        zero, self, true);
         out = est.Update(nullptr, &f.visual, &f.distance,
                          static_cast<std::uint64_t>(t));
-        EXPECT_EQ(out.state, RelativeEstimateState::kUninitialized);
-        EXPECT_EQ(out.frame_sequence, 0u);
-        EXPECT_EQ(out.accepted_full_count, 0u);
-        EXPECT_EQ(out.measurement_age_ms, -1);
-    }
-    // 重新累积 3 帧完整测量才能初始化（此前 pending/候选均被清空）。
-    for (std::uint64_t seq = 20; seq <= 22; ++seq) {
-        out = FeedStatic(est, cfg, t, seq, 2, p0, true);
         t += 33;
-        if (seq < 22) {
+        if (seq < 32) {
             EXPECT_EQ(out.state, RelativeEstimateState::kUninitialized);
         }
     }
     EXPECT_EQ(out.state, RelativeEstimateState::kTracking);
     EXPECT_EQ(out.track_id, 2u);
-    EXPECT_EQ(out.frame_sequence, 22u);
+    EXPECT_EQ(out.frame_sequence, 32u);
     EXPECT_EQ(out.accepted_full_count, 1u);
     EXPECT_EQ(out.reset_count, 0u);
     EXPECT_EQ(out.reject_count, 0u);
@@ -1606,6 +1607,139 @@ TEST(RelativeTargetEstimatorTest, InvalidVisualFramesAreIgnored) {
     EXPECT_EQ(out.frame_sequence, 6u);
     EXPECT_EQ(out.track_id, 1u);
     EXPECT_NEAR(out.position_n_m, p0.n, 0.05);
+}
+
+TEST(RelativeTargetEstimatorTest,
+     AsyncVisualBeforeDistanceInitializesAndKeepsFullUpdates) {
+    TrackingConfig cfg;
+    RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
+    const Vec3d p0{6.0, 0.8, -0.2};
+    const Attitude zero{};
+    const Vec3d self{};
+    const std::int64_t t0 = 120000;
+    RelativeTargetEstimate out;
+
+    // 生产时序：视觉帧 N 在本拍到达，同帧双目距离 N 在下一拍才到达。
+    // 每拍传入 visual(N+1) + distance(N)，持续 11 拍；不得丢弃任何一帧的
+    // 完整测距，且必须能在异步输入下完成 3 帧初始化。
+    for (int tick = 0; tick <= 10; ++tick) {
+        const std::int64_t now = t0 + tick * 33;
+        const std::uint64_t visual_seq = static_cast<std::uint64_t>(tick + 1);
+        FrameInputs current = MakeFrame(cfg.camera, now, now, visual_seq, 7, p0,
+                                       zero, zero, self, true);
+        common::StereoTargetDistance stale_distance;
+        stale_distance.valid = false;
+        const common::StereoTargetDistance* distance =
+            tick == 0 ? &stale_distance : nullptr;
+        if (tick > 0) {
+            const std::int64_t prev_time = t0 + (tick - 1) * 33;
+            FrameInputs previous =
+                MakeFrame(cfg.camera, prev_time, prev_time,
+                          static_cast<std::uint64_t>(tick), 7, p0, zero,
+                          zero, self, true);
+            stale_distance = previous.distance;
+            distance = &stale_distance;
+        }
+        out = est.Update(&current.flight, &current.visual, distance,
+                         static_cast<std::uint64_t>(now));
+    }
+    EXPECT_EQ(out.state, RelativeEstimateState::kTracking);
+    EXPECT_TRUE(out.position_valid);
+    EXPECT_TRUE(out.range_valid);
+    EXPECT_EQ(out.accepted_full_count, 8u);  // 初始化 1 + 帧 4..10 共 7 次更新
+    EXPECT_EQ(out.accepted_bearing_count, 0u);
+    EXPECT_EQ(out.frame_sequence, 10u);
+    EXPECT_EQ(out.measurement_age_ms, 33);
+    EXPECT_EQ(out.range_age_ms, 33);
+    EXPECT_NEAR(out.position_n_m, p0.n, 0.1);
+    EXPECT_NEAR(out.position_e_m, p0.e, 0.1);
+    EXPECT_NEAR(out.forward_range_m, p0.n, 0.1);
+}
+
+TEST(RelativeTargetEstimatorTest, SameFrameRangeWithinBindWaitCompletesFullUpdate) {
+    TrackingConfig cfg;
+    RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
+    const Vec3d p0{6.0, 0.4, 0.0};
+    const Attitude zero{};
+    const Vec3d self{};
+    RelativeTargetEstimate out;
+    for (int i = 0; i < 3; ++i) {
+        const std::int64_t t = 130000 + i * 33;
+        out = FeedStatic(est, cfg, t, static_cast<std::uint64_t>(i + 1), 3, p0,
+                         true);
+    }
+    ASSERT_EQ(out.state, RelativeEstimateState::kTracking);
+    ASSERT_EQ(out.accepted_full_count, 1u);
+
+    // 视觉帧 4 先到（无测距）：进入等待，不立即消费成 LOS-only。
+    const std::int64_t t4 = 130099;
+    const FrameInputs frame4 =
+        MakeFrame(cfg.camera, t4, t4, 4, 3, p0, zero, zero, self, true);
+    common::StereoTargetDistance unavailable;
+    unavailable.valid = false;
+    out = est.Update(&frame4.flight, &frame4.visual, &unavailable,
+                     static_cast<std::uint64_t>(t4));
+    EXPECT_EQ(out.accepted_full_count, 1u);
+    EXPECT_EQ(out.accepted_bearing_count, 0u);
+    EXPECT_EQ(out.frame_sequence, 3u);
+    EXPECT_TRUE(out.position_valid);
+    EXPECT_TRUE(out.range_valid);
+
+    // 33ms 后（小于 range_bind_wait_ms=100）同帧测距到达：补做完整测量。
+    const std::int64_t t4_late = t4 + 33;
+    const FrameInputs flight_now =
+        MakeFrame(cfg.camera, t4_late, t4, 4, 3, p0, zero, zero, self, true);
+    out = est.Update(&flight_now.flight, &frame4.visual, &frame4.distance,
+                     static_cast<std::uint64_t>(t4_late));
+    EXPECT_EQ(out.accepted_full_count, 2u);
+    EXPECT_EQ(out.accepted_bearing_count, 0u);
+    EXPECT_EQ(out.frame_sequence, 4u);
+    EXPECT_EQ(out.measurement_age_ms, 33);
+    EXPECT_EQ(out.range_age_ms, 33);
+    EXPECT_TRUE(out.position_valid);
+    EXPECT_TRUE(out.range_valid);
+    EXPECT_NEAR(out.position_e_m, p0.e, 0.1);
+}
+
+TEST(RelativeTargetEstimatorTest, LosOnlyFallbackAfterRangeBindWaitExpires) {
+    TrackingConfig cfg;
+    RelativeTargetEstimator est(cfg.camera, cfg.relative_estimator);
+    const Vec3d p0{6.0, 0.2, 0.0};
+    const Attitude zero{};
+    const Vec3d self{};
+    RelativeTargetEstimate out;
+    for (int i = 0; i < 3; ++i) {
+        const std::int64_t t = 140000 + i * 33;
+        out = FeedStatic(est, cfg, t, static_cast<std::uint64_t>(i + 1), 4, p0,
+                         true);
+    }
+    ASSERT_EQ(out.state, RelativeEstimateState::kTracking);
+    const std::int64_t t4 = 140099;
+    const FrameInputs frame4 =
+        MakeFrame(cfg.camera, t4, t4, 4, 4, p0, zero, zero, self, true);
+    common::StereoTargetDistance unavailable;
+    unavailable.valid = false;
+    // 到达时入队，等待未满不消费。
+    out = est.Update(&frame4.flight, &frame4.visual, &unavailable,
+                     static_cast<std::uint64_t>(t4));
+    EXPECT_EQ(out.accepted_bearing_count, 0u);
+    EXPECT_EQ(out.frame_sequence, 3u);
+    // 等待 66ms：仍未退化。
+    out = est.Update(&frame4.flight, &frame4.visual, &unavailable,
+                     static_cast<std::uint64_t>(t4 + 66));
+    EXPECT_EQ(out.accepted_bearing_count, 0u);
+    EXPECT_EQ(out.frame_sequence, 3u);
+    // 等待达到 100ms：没有完整测距，退化为 LOS-only 并释放帧。
+    const std::int64_t t_fallback = t4 + 100;
+    out = est.Update(&frame4.flight, &frame4.visual, &unavailable,
+                     static_cast<std::uint64_t>(t_fallback));
+    EXPECT_EQ(out.accepted_full_count, 1u);
+    EXPECT_EQ(out.accepted_bearing_count, 1u);
+    EXPECT_EQ(out.frame_sequence, 4u);
+    EXPECT_EQ(out.measurement_age_ms, 100);
+    EXPECT_TRUE(out.position_valid);
+    EXPECT_TRUE(out.is_coasting);
+    EXPECT_EQ(out.state, RelativeEstimateState::kTracking);
 }
 
 }  // namespace

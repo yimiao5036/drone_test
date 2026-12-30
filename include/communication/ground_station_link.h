@@ -68,7 +68,8 @@ constexpr uint16_t kMissionCommandAckMessageType = 65021;
 ///   [0] seq_id (0..255)   [1] frag_index (0..frag_count-1)
 ///   [2] frag_count (1..18) [3] chunk_len (1..40，显式长度防 MAVLink2 尾零截断)
 ///   [4..4+chunk_len-1] RTCM3 原始切片
-/// 机载重组出完整 RTCM3 帧后与标准 GPS_RTCM_DATA(#233) 共用 RtcmOutput 发布给 PX4。
+/// 机载重组出完整 RTCM3 帧后与标准 GPS_RTCM_DATA(#233) 共用 RtcmOutput 发布给 PX4；
+/// 两条入口都必须通过严格 RTCM3 帧结构、长度与 CRC-24Q 校验后才会发布。
 constexpr uint16_t kRtcmChunkMessageType = 65023;
 constexpr std::size_t kRtcmChunkHeaderBytes = 4;
 constexpr std::size_t kRtcmChunkMaxDataBytes = 40;
@@ -118,6 +119,10 @@ enum class TrackTargetAckReason : uint16_t {
     kTargetExpired = 15,
     kRemainingValidityTooShort = 16,
     kModuleNotReady = 17,
+    /// 65010 等 V2_EXTENSION 帧的有效负载短于协议最小长度（如 65010 截断帧），
+    /// 或帧格式/长度非法。地面站端需同步 `18 FRAME_LENGTH_INVALID`；
+    /// 帧长不足不再复用 `kInternalError(100)`。
+    kFrameLengthInvalid = 18,
     kInternalError = 100,
 };
 
@@ -216,7 +221,9 @@ struct GroundStationRtcmStats {
     uint64_t fragmented_frame_count = 0;  ///< 分片重组（>180B）完整帧数
     uint64_t incomplete_count = 0;        ///< 缺片/乱序/被打断导致的重组丢弃次数
     uint64_t too_large_count = 0;         ///< 超过 720B 上限丢弃次数
-    uint64_t invalid_count = 0;           ///< 长度非法（0 或 >180B）丢弃次数
+    /// RTCM3 校验失败丢弃次数：长度非法（0 或 >720B）、同步头/保留位/长度与
+    /// payload 长度不符、payload 不足 2B 或 CRC-24Q 不匹配（#233 与 65023 共用）。
+    uint64_t invalid_count = 0;
     std::size_t max_frame_bytes = 0;      ///< 已发布帧的最大字节数
 };
 
@@ -264,8 +271,9 @@ public:
     virtual void SetMissionCommandAckInput(
         common::Topic<common::MissionCommandAck>& ack) = 0;
 
-    /// RTCM3 差分数据输出（已通过 CRC-24Q 校验的完整帧，供机载 RTK 注入 PX4）。
-    /// 默认返回空主题；真实链路实现会发布收到的合法 GPS_RTCM_DATA 重组帧。
+    /// RTCM3 差分数据输出（已通过严格 RTCM3 帧结构、长度与 CRC-24Q 校验的完整帧，
+    /// 供机载 RTK 注入 PX4）。默认返回空主题；真实链路实现会发布收到的合法
+    /// GPS_RTCM_DATA(#233) 或 65023 分片重组帧，校验失败不会发布。
     virtual common::Topic<common::RtcmFrame>& RtcmOutput() {
         static common::Topic<common::RtcmFrame> empty;
         return empty;

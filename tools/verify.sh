@@ -11,7 +11,7 @@
 #   ./tools/verify.sh --fast              # 仅跑 fast 标签测试（含 PBT，几秒级）
 #   ./tools/verify.sh --pbt               # 仅跑基于安全不变量的随机状态测试
 #   ./tools/verify.sh --module <label>    # 仅跑指定 CTest 标签（如 state_machine）
-#   ./tools/verify.sh --full              # 提交前完整门禁：编译 + 并行全量 ctest + check_docs
+#   ./tools/verify.sh --full              # 提交前完整门禁：编译 + 并行全量 ctest + check_docs + check_rules
 #   ./tools/verify.sh --asan [label]      # 独立 build-asan 目录启用 ASan+UBSan 测试
 #   ./tools/verify.sh --tsan [label]      # 独立 build-tsan 目录启用 TSan 并发检测
 #   ./tools/verify.sh --coverage [label]  # 独立 build-cov 目录采集行/分支覆盖率
@@ -159,6 +159,7 @@ case "$cmd" in
         ensure_configured "$BUILD_DIR"
         build_and_test_label "$BUILD_DIR" ""
         python3 tools/check_docs.py
+        python3 tools/check_rules.py
         python3 tools/check_docs.py --changed
         ;;
     --asan)

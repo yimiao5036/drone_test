@@ -502,6 +502,7 @@ private:
         bootstrap_origin_x_ = intent.target_x;
         bootstrap_origin_y_ = intent.target_y;
         bootstrap_origin_z_ = intent.target_z;
+        bootstrap_origin_yaw_valid_ = intent.yaw_valid;
         bootstrap_origin_yaw_deg_ = intent.yaw_deg;
         if (bootstrap_started_ms_ == 0) {
             bootstrap_started_ms_ = now_ms;
@@ -608,14 +609,16 @@ private:
 
     /// 发布原点保持设定值（kBootstrap 每拍）：位置式、valid=true、坐标
     /// frame_id 由 Publish 统一填 3（局部 NED），不带速度前馈；航向保持
-    /// 进入 bootstrap 时的意图航向（约定 yaw_deg==0 表示不指定）。
+    /// 进入 bootstrap 时的意图航向（显式 yaw_valid 可表达正北 0°；兼容旧
+    /// 约定 yaw_deg!=0 即指定航向）。
     void PublishBootstrapHold(uint64_t now_ms) {
         common::Px4Setpoint setpoint;
         setpoint.type = common::SetpointType::kPosition;
         setpoint.x = bootstrap_origin_x_;
         setpoint.y = bootstrap_origin_y_;
         setpoint.z = bootstrap_origin_z_;
-        setpoint.use_yaw = bootstrap_origin_yaw_deg_ != 0.f;
+        setpoint.use_yaw =
+            bootstrap_origin_yaw_valid_ || bootstrap_origin_yaw_deg_ != 0.f;
         setpoint.yaw_deg = bootstrap_origin_yaw_deg_;
         setpoint.valid = true;
         last_source_ = 0;  // 位置链，与状态机起飞/空中恢复保持一致
@@ -1034,10 +1037,13 @@ private:
         }
         setpoint.z = static_cast<float>(setpoint_vz);
         // 航向通道透传（2026-12-03 P1-12：显式裁决 yaw 与 yaw_rate 互斥，
-        // 避免两者同时为 true 被 Px4Link::IsSetpointStructurallyValid 整帧拒发）。
+        // 避免两者同时为 true 被 Px4Link::IsSetpointStructurallyValid 整帧拒发；
+        // 2026-12-30：显式有效位表达 yaw=0° 与 yaw_rate=0 保持，兼容历史
+        // “数值非零即有效”约定）。
         setpoint.use_yaw = intent.yaw_valid || intent.yaw_deg != 0.f;
         setpoint.yaw_deg = intent.yaw_deg;
-        setpoint.use_yaw_rate = intent.yaw_rate_dps != 0.f;
+        setpoint.use_yaw_rate =
+            intent.yaw_rate_valid || intent.yaw_rate_dps != 0.f;
         setpoint.yaw_rate_dps = intent.yaw_rate_dps;
         if (setpoint.use_yaw && setpoint.use_yaw_rate) {
             if (intent.yaw_valid) {
@@ -1564,9 +1570,11 @@ private:
         // 避免两者同置导致 Px4Link 整帧拒发设定值）。
         // 2026-10-29：显式 yaw_valid 优先（可表达正北 0°），兼容历史
         // "yaw_deg != 0 即指定航向"的约定（视觉/S6 冻结等旧路径仍按旧值填）。
+        // 2026-12-30：速率通道同样支持显式 yaw_rate_valid（可表达 0 保持）。
         setpoint.use_yaw = intent.yaw_valid || intent.yaw_deg != 0.f;
         setpoint.yaw_deg = intent.yaw_deg;
-        setpoint.use_yaw_rate = intent.yaw_rate_dps != 0.f;
+        setpoint.use_yaw_rate =
+            intent.yaw_rate_valid || intent.yaw_rate_dps != 0.f;
         setpoint.yaw_rate_dps = intent.yaw_rate_dps;
         if (setpoint.use_yaw && setpoint.use_yaw_rate) {
             if (intent.yaw_valid) {
@@ -1657,6 +1665,7 @@ private:
     float bootstrap_origin_x_ = 0.f;
     float bootstrap_origin_y_ = 0.f;
     float bootstrap_origin_z_ = 0.f;
+    bool bootstrap_origin_yaw_valid_ = false;
     float bootstrap_origin_yaw_deg_ = 0.f;
     std::atomic<ControlAuthority> authority_{ControlAuthority::kIdle};
     std::atomic<uint64_t> setpoint_count_{0};

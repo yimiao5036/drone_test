@@ -87,8 +87,9 @@ OcSort::OcSort(OcSortConfig config) : config_(config) {
 void OcSort::Reset() {
     tracks_.clear();
     snapshots_.clear();
-    next_id_ = 1;
     frame_count_ = 0;
+    // 不复位 next_id_：超时/新架次重置后 track_id 继续单调递增，协调器只比较
+    // 数值 track_id 的换轨判断才不会把新轨迹误认为旧轨迹（P1-11）。
 }
 
 std::size_t OcSort::MaxObservationCacheSize() const {
@@ -101,13 +102,19 @@ std::size_t OcSort::MaxObservationCacheSize() const {
 
 void OcSort::PredictAll() {
     for (Track& track : tracks_) {
-        // 已进入 Coasting（time_since_update > 0）的轨迹：冻结面积变化率 vs=0
-        // 防止预测框持续膨胀，并对中心像素速度做阻尼衰减（每帧 ×0.75），避免长 Coast
-        // 期间预测框飞出画面。重连时 KalmanFilter7::Unfreeze() 会恢复冻结前状态做 ORU
-        // 回放，不影响恢复后的真实速度估计。
-        if (track.time_since_update > 0) {
-            track.kf.MutableState()[4] *= 0.75;
-            track.kf.MutableState()[5] *= 0.75;
+        // Coasting 预测策略（2026-12-30 P1-9 审计复核）：
+        // - time_since_update 为上一帧连续漏检数；漏检后的前 4 次预测（0..3，覆盖
+        //   漏检 1~3 帧后的重连帧）保持完整中心速度，按恒速度模型精确外推，避免
+        //   高速目标短时遮挡后预测框滞后导致门控/IoU 拒配而换 ID；
+        // - 第 5 次及以后（>=4）清零中心/面积速度，预测框冻结在 4×速度的外推位置，
+        //   长时 Coast 的总漂移上界仍等于旧 ×0.75 几何衰减的 4×速度上界，不会持续
+        //   飞出画面；重连时 KalmanFilter7::Unfreeze() 恢复冻结前状态做 ORU 回放，
+        //   恢复后的真实速度估计不受影响。
+        if (track.time_since_update >= 4) {
+            track.kf.MutableState()[4] = 0.0;
+            track.kf.MutableState()[5] = 0.0;
+            track.kf.MutableState()[6] = 0.0;
+        } else if (track.time_since_update > 0) {
             track.kf.MutableState()[6] = 0.0;
         } else if (track.kf.State()[6] + track.kf.State()[2] <= 0.0) {
             // 面积速度会把面积推成非正时先清零，避免下一帧出现负面积。
@@ -190,8 +197,16 @@ bool OcSort::PassesUpdateGate(const Track& track,
            mahalanobis_sq <= config_.gate_max_center_mahalanobis_sq;
 }
 
-void OcSort::TrackUpdate(Track& track, const OcSortDetection& detection) {
+bool OcSort::TrackUpdate(Track& track, const OcSortDetection& detection) {
     const OcSortBox box = detection.box();
+
+    // 先做卡尔曼更新；失败（非有限测量/奇异协方差）时回滚由滤波器保证，本帧按
+    // 未匹配进入 Coast，不得污染 last_observation/observations/hits/hit_streak。
+    if (!track.kf.Update(BoxToZ(box))) {
+        track.kf.UpdateMissing();
+        track.hit_streak = 0;
+        return false;
+    }
 
     if (track.has_last_observation) {
         std::optional<OcSortBox> previous = PreviousObservation(track);
@@ -221,7 +236,7 @@ void OcSort::TrackUpdate(Track& track, const OcSortDetection& detection) {
     }
     track.confidence = detection.conf;
     track.cls_id = detection.cls_id;
-    track.kf.Update(BoxToZ(box));
+    return true;
 }
 
 OcSort::Track OcSort::CreateTrack(const OcSortDetection& detection) {
@@ -524,8 +539,9 @@ std::vector<TrackOutput> OcSort::Update(
         association = Associate(high, predicted_boxes, velocities,
                                 previous_observations);
         for (const auto& match : association.matches) {
-            TrackUpdate(tracks_[static_cast<std::size_t>(match.second)],
-                        high[static_cast<std::size_t>(match.first)]);
+            (void)TrackUpdate(
+                tracks_[static_cast<std::size_t>(match.second)],
+                high[static_cast<std::size_t>(match.first)]);
         }
     }
 
@@ -587,8 +603,8 @@ std::vector<TrackOutput> OcSort::Update(
                     }
                     const int track_index =
                         byte_track_indices[static_cast<std::size_t>(trk_local)];
-                    TrackUpdate(tracks_[static_cast<std::size_t>(track_index)],
-                                low[i]);
+                    (void)TrackUpdate(
+                        tracks_[static_cast<std::size_t>(track_index)], low[i]);
                     matched_tracks.push_back(track_index);
                 }
                 if (!matched_tracks.empty()) {
@@ -656,8 +672,9 @@ std::vector<TrackOutput> OcSort::Update(
                 const int det_index = association.unmatched_dets[i];
                 const int track_index =
                     association.unmatched_trks[static_cast<std::size_t>(trk_local)];
-                TrackUpdate(tracks_[static_cast<std::size_t>(track_index)],
-                            high[static_cast<std::size_t>(det_index)]);
+                (void)TrackUpdate(
+                    tracks_[static_cast<std::size_t>(track_index)],
+                    high[static_cast<std::size_t>(det_index)]);
                 matched_dets.push_back(det_index);
                 matched_tracks.push_back(track_index);
             }

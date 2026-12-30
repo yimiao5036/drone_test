@@ -13,10 +13,10 @@
 ## 安全基线
 
 - **运行模式**：`config/config.json` 的 `runtime.enable_control=true`（2026-10-30 起为仓库默认，现场实测期）= **控制运行**（装配层绑定 `Px4Setpoint` 并注入 PX4 快照源与命令接口）；改成 `false` 重启即 **只读运行**（只采日志、不下发控制，用于地面排查）。唯一权威定义见 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md)。
-- **估计器保护与降级边界**（以 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md) 与 [`docs/开发进度.md`](docs/开发进度.md) 为准）：`Px4Link` 读真气压 `ALTITUDE.altitude_monotonic`、拆出 `warn_statustext_*` 并将 `ESTIMATOR_STATUS(230)` 提频至 5 Hz；`EstimatorGuard` / `EstimatorRecovery` 自 2026-12-23 起**仅作纯观测**，`estimator_guard.enabled=false` 为默认值，显式置 `true` 也只记录 L0/L1/L2 日志与严重度——**不切 HOLD、不置 65013 bit14、不冻结任务、不停发控制意图**，估计器重置与故障保护交由 PX4 原生处理。上层只通过 `FlightController` 局部坐标跳变重锚定与单次边沿撤控守住坐标一致性和控制边界；S13b 绝不主动发 `DISARM`。2026-11-25 的 L2 主动 HOLD 方案仅作历史设计记录（[`docs/archive/降落与估计器保护重构方案-2026-11-25.md`](docs/archive/降落与估计器保护重构方案-2026-11-25.md)）。
+- **估计器保护与降级边界**（以 [`docs/运行模式与模块状态定义.md`](docs/运行模式与模块状态定义.md) 与 [`docs/开发进度.md`](docs/开发进度.md) 为准）：`Px4Link` 读真气压 `ALTITUDE.altitude_monotonic`、拆出 `warn_statustext_*` 并将 `ESTIMATOR_STATUS(230)` 提频至 5 Hz；`EstimatorGuard` / `EstimatorRecovery` 自 2026-12-23 起**仅作纯观测**，`estimator_guard.enabled=false` 为默认值，显式置 `true` 也只记录 L0/L1/L2 日志与严重度——**不切 HOLD、不置 65013 bit14、不冻结任务、不停发控制意图**，估计器重置与故障保护交由 PX4 原生处理。上层只通过 `FlightController` 局部坐标跳变重锚定与单次边沿撤控守住坐标一致性和控制边界；S13b 绝不主动发 `DISARM`。
 - **重置任务状态会重启飞控**（2026-11-17 P4b）：65020 `type=2` 重置 = 清任务状态 + 重启 PX4（发 `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN(246)`，飞控约 20~30 s 不可用，S1 SELF_CHECK 等飞控回来，超时置 65013 bit10）；`mission.reset_reboot_px4=false` 回滚为“只清状态回 S2”。
 - **发射闸门默认关闭**：`interception.enabled=false`（S9/S10 自动拦截不可达）、`actuator.gcs_fire_enabled=false`（65016 直控不装配）。
-- **观测模块边界**：`TargetEstimator`、`VisualTargetMonitor`、`StereoRanger` 是**观测**模块（跑真实算法、无控制输出）；`VisualTrackingShadow` 的输出 Topic 无消费者、永不接控制器。
+- **观测模块边界**：`TargetEstimator`、`VisualTargetMonitor`、`StereoRanger` 是**观测**模块（跑真实算法、无控制输出），不直接接入控制器；控制意图只有 `MissionStateMachine` 一个生产者（由 `tools/check_rules.py` 静态检查装配边界）。
 - **实机验证进度**：门禁 G1~G4 已完成，实机已飞多个场次（G5 首飞已完成）；当前按新保护方案进行 G5-1 复飞验收（判定线见 [`docs/PX4实链验证清单.md`](docs/PX4实链验证清单.md) §7.5）。
 
 ## 系统目标与主流程
@@ -95,7 +95,7 @@ drone_test/
 ├── main.cpp                 # 唯一正式入口：配置/日志/信号 + DroneApplication
 ├── README.md                # 项目说明（本文件）
 ├── AGENTS.md                # 开发与 AI 协作规则
-├── docs/                    # 当前维护文档 + archive/ 历史材料
+├── docs/                    # 当前维护文档（唯一入口 docs/README.md）
 ├── include/                 # 正式头文件（与 src/ 镜像）
 │   ├── application/         # drone_application.h（组件装配根）
 │   ├── common/              # topic.h, types.h, logger.h, latency_statistics.h
@@ -132,6 +132,7 @@ cmake -S . -B build
 cmake --build build -j$(nproc)
 ctest --test-dir build -j$(nproc) --output-on-failure  # 最新基线见 docs/README.md
 python3 tools/check_docs.py                            # 文档基线/链接检查
+python3 tools/check_rules.py                           # 仓库硬规则（配置红线/模块边界/LF/证据目录/文档）
 ./build/drone_control                                  # 生成 logs/0001_xxx.log
 ./build/drone_control --config /路径/config.json
 
@@ -183,5 +184,5 @@ cd tools/web平台 && npm run dev
 - [`docs/新增设备接入指南.md`](docs/新增设备接入指南.md)：替换/新增硬件步骤
 - [`docs/部署与打包.md`](docs/部署与打包.md)：香橙派部署、依赖与自检
 - [`docs/开发进度.md`](docs/开发进度.md)：当前状态、门禁与最近变更
-- [`docs/开发历史.md`](docs/开发历史.md)：历史时间线（只读）
-- [`docs/archive/`](docs/archive/README.md)：历史设计与已废弃口径归档
+- [`docs/物理追踪思路.md`](docs/物理追踪思路.md)：视觉跟踪控制律规格与参数/节拍
+- [`docs/硬件资料/README.md`](docs/硬件资料/README.md)：硬件厂商 PDF 索引（PDF 本地保留不入库）

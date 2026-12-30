@@ -108,6 +108,21 @@ struct VideoSender::Impl {
             backend->Stop();
         }
     }
+
+    // 启动阶段线程创建/订阅失败时的回滚：此时 thread 不可 join，Impl::Stop 会
+    // 直接返回而不会停止后端；必须显式停止已 Start 成功的后端并复位订阅与停止
+    // 标志，避免后端运行残留，并保证后续 Stop/Start 仍幂等可重试。
+    void RollbackStartFailed() noexcept {
+        stop_requested = true;
+        input_sub.Reset();
+        if (backend != nullptr) {
+            try {
+                backend->Stop();
+            } catch (...) {
+                SPDLOG_ERROR("图传发送器启动失败回滚时停止编码后端发生异常");
+            }
+        }
+    }
 };
 
 VideoSender::VideoSender(VideoSenderConfig config)
@@ -150,12 +165,30 @@ bool VideoSender::Start() {
         SPDLOG_ERROR("图传发送器后端启动失败（推流地址不可达或无可用编码器）");
         return false;
     }
-    // Stop 会 Reset 订阅，重启时重新订阅（幂等：已打开则不重复）
-    if (!impl_->input_sub.IsOpen() && impl_->input_topic != nullptr) {
-        impl_->input_sub =
-            impl_->input_topic->Subscribe(impl_->config.input_queue);
+    try {
+        // Stop 会 Reset 订阅，重启时重新订阅（幂等：已打开则不重复）
+        if (!impl_->input_sub.IsOpen() && impl_->input_topic != nullptr) {
+            impl_->input_sub =
+                impl_->input_topic->Subscribe(impl_->config.input_queue);
+        }
+        auto send_loop = [this]() { impl_->SendLoop(); };
+        if (impl_->config.thread_launcher) {
+            impl_->thread = impl_->config.thread_launcher(std::move(send_loop));
+        } else {
+            impl_->thread = std::thread(std::move(send_loop));
+        }
+    } catch (const std::exception& e) {
+        // 后端已 Start 成功但消费线程创建失败：回滚后端，避免资源/后端运行残留。
+        impl_->RollbackStartFailed();
+        impl_->error_count.fetch_add(1);
+        SPDLOG_ERROR("图传发送器启动消费线程失败: {}，已回滚编码后端", e.what());
+        return false;
+    } catch (...) {
+        impl_->RollbackStartFailed();
+        impl_->error_count.fetch_add(1);
+        SPDLOG_ERROR("图传发送器启动消费线程失败（未知异常），已回滚编码后端");
+        return false;
     }
-    impl_->thread = std::thread(&Impl::SendLoop, impl_.get());
     SPDLOG_INFO("图传发送器启动");
     return true;
 }

@@ -34,7 +34,7 @@ StereoDepthSensor::Query(rect)     —— ROI 匹配 + 区域聚合 + 深度 + �
 DistanceResult{distance_m, disparity_px, confidence, valid, valid_pixel_ratio_x100}
         │  适配器映射到 StereoTargetDistance（字段复用，不改主项目类型）
         ▼
-下游 VisualTrackingShadow 距离通道（语义不变）
+下游主目标距离通道（语义不变）
 ```
 
 对外类型（`include/stereo_depth/stereo_depth_types.h`）：

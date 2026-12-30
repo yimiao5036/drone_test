@@ -115,6 +115,8 @@ public:
     std::vector<TrackOutput> Update(
         const std::vector<OcSortDetection>& detections);
 
+    /// 清空轨迹并复位帧计数；track_id 保持单调递增、跨 Reset 不复用，
+    /// 使协调器按数值 track_id 判换轨在超时/新架次重置后仍可靠。
     void Reset();
 
     /// 所有存活轨迹的只读快照（不含刚超过 max_age 被回收的轨迹）。
@@ -150,7 +152,9 @@ private:
     };
 
     void PredictAll();
-    void TrackUpdate(Track& track, const OcSortDetection& detection);
+    /// 返回 false 表示卡尔曼测量更新失败（数值奇异/非有限），此时只进入 Coast，
+    /// 不提交 last_observation/observations/hits 等实测记账。
+    bool TrackUpdate(Track& track, const OcSortDetection& detection);
     Track CreateTrack(const OcSortDetection& detection);
     void RemoveDeadTracks();
     void BuildSnapshots();
@@ -174,6 +178,7 @@ private:
     OcSortConfig config_;
     std::vector<Track> tracks_;
     std::vector<TrackSnapshot> snapshots_;
+    /// 轨迹 ID 分配器：构造后从 1 开始单调递增，Reset() 不清零（防换轨误判）。
     int next_id_ = 1;
     int frame_count_ = 0;
 };

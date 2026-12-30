@@ -20,6 +20,27 @@
 #include "perception/ocsort_geometry.h"
 
 namespace drone::perception {
+
+/// 测试辅助（friend 声明于 kalman_filter7.h）：构造奇异新息协方差以覆盖回滚路径。
+class KalmanFilter7TestHelper {
+public:
+    using Matrix7 = std::array<std::array<double, 7>, 7>;
+    using Matrix4 = std::array<std::array<double, 4>, 4>;
+
+    static Matrix7 BackupP(const KalmanFilter7& filter) { return filter.p_; }
+    static Matrix4 BackupR(const KalmanFilter7& filter) { return filter.r_; }
+    static void Restore(KalmanFilter7& filter, const Matrix7& p,
+                        const Matrix4& r) {
+        filter.p_ = p;
+        filter.r_ = r;
+    }
+    /// 令 S[0][0] = p00 + r00 = -1e-9：Invert4 加 1e-9 正则后主元为 0 触发失败。
+    static void MakeInnovationCovarianceSingular(KalmanFilter7& filter) {
+        filter.p_[0][0] = -1e-9;
+        filter.r_[0][0] = 0.0;
+    }
+};
+
 namespace {
 
 OcSortBox MakeBox(double x1, double y1, double x2, double y2) {
@@ -153,6 +174,55 @@ TEST(KalmanFilter7GateTest,
     EXPECT_TRUE(std::isfinite(valid));
     EXPECT_GE(valid, 0.0);
     EXPECT_EQ(filter.State(), before);
+}
+
+// 回归（2026-12-30 P2）：新息协方差求逆失败不得静默返回并让调用方当作命中。
+// Update 必须返回 false，并完整回滚状态/观测记账；恢复数值后仍可正常更新。
+TEST(KalmanFilter7GateTest,
+     UpdateReturnsFalseAndRollsBackWhenCovarianceInversionFails) {
+    KalmanFilter7 filter;
+    filter.Initiate(CenteredBox(100.0, 100.0, 80.0));
+    filter.Predict();
+    ASSERT_TRUE(filter.Update(BoxToZ(CenteredBox(102.0, 100.0, 80.0))));
+    filter.Predict();
+    const KfState before_state = filter.State();
+    const bool observed_before = filter.Observed();
+    const auto saved_p = KalmanFilter7TestHelper::BackupP(filter);
+    const auto saved_r = KalmanFilter7TestHelper::BackupR(filter);
+
+    KalmanFilter7TestHelper::MakeInnovationCovarianceSingular(filter);
+    EXPECT_FALSE(filter.Update(BoxToZ(CenteredBox(140.0, 100.0, 80.0))))
+        << "S 奇异时 Update 必须返回 false";
+    EXPECT_EQ(filter.State(), before_state)
+        << "求逆失败不得部分修改状态/速度";
+    EXPECT_EQ(filter.Observed(), observed_before)
+        << "求逆失败不得改写观测记账";
+    // 再失败一次也应幂等回滚，不得累积污染。
+    EXPECT_FALSE(filter.Update(BoxToZ(CenteredBox(150.0, 100.0, 80.0))));
+    EXPECT_EQ(filter.State(), before_state);
+
+    KalmanFilter7TestHelper::Restore(filter, saved_p, saved_r);
+    EXPECT_TRUE(filter.Update(BoxToZ(CenteredBox(104.0, 100.0, 80.0))))
+        << "恢复协方差后正常观测应可更新";
+    EXPECT_NE(filter.State()[0], before_state[0]);
+}
+
+TEST(KalmanFilter7GateTest, UpdateRejectsNonFiniteMeasurementWithoutMutation) {
+    KalmanFilter7 filter;
+    filter.Initiate(CenteredBox(100.0, 100.0, 80.0));
+    filter.Predict();
+    const KfState before = filter.State();
+    const bool observed_before = filter.Observed();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(filter.Update(KfMeasurement{nan, 100.0, 6400.0, 1.0}));
+    EXPECT_FALSE(filter.Update(KfMeasurement{100.0, inf, 6400.0, 1.0}));
+    EXPECT_FALSE(
+        filter.Update(KfMeasurement{100.0, 100.0, nan, 1.0}));
+    EXPECT_EQ(filter.State(), before);
+    EXPECT_EQ(filter.Observed(), observed_before);
+    EXPECT_TRUE(filter.Update(BoxToZ(CenteredBox(101.0, 100.0, 80.0))));
+    EXPECT_TRUE(filter.Observed());
 }
 
 }  // namespace

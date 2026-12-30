@@ -4,6 +4,7 @@
 // 覆盖（物理追踪思路 §6.2 / §6.4）：
 //   位置式 P/I/D 三项、积分钳位、输出限幅、异常节拍保护、
 //   anti-windup 条件积分（C1 修复回归：饱和冻结 + 误差反号回卷）、
+//   运行期动态限幅/制动包络 anti-windup（非对称上下限、卷绕积分回退）、
 //   ResetIntegral / Reset 行为。
 // =============================================================================
 
@@ -207,6 +208,128 @@ TEST(PidControllerTest, IntegralSeparationUnwindsOnReverseLargeStepWithoutOversh
     // 后续保持 -2.0：积分留在 0.0
     EXPECT_DOUBLE_EQ(pid.Update(-2.0, 1.0), 0.0);
     EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 0.0);
+}
+
+// 回归（2026-12-30 动态包络 anti-windup）：运行期动态限幅比静态限幅更紧时，
+// 积分必须在动态 cap 处冻结（而非继续卷绕到静态上限/积分限幅），输出被
+// 钳在动态 cap；正负动态 cap 非对称时两侧都精确生效。
+TEST(PidControllerTest, DynamicLimitsClampAsymmetricallyAndFreezeIntegralAtCap) {
+    PidParams p;
+    p.kp = 0.0;
+    p.ki = 1.0;
+    p.kd = 0.0;
+    p.integral_limit = 10.0;
+    p.output_limit = 10.0;  // 静态 ±10，动态包络更紧
+    PidController pid(p);
+
+    // 正向动态上限 +2.0：每拍 +0.5（error=5, dt=0.1），第 4 拍积分=2.0（raw=2.0
+    // 未超过 cap），第 5 拍候选 2.5 → raw=2.5 > 2.0：冻结积分并钳位到 +2.0。
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_DOUBLE_EQ(pid.Update(5.0, 0.1, -1.0, 2.0), 0.5 * (i + 1));
+    }
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 2.0);
+    for (int i = 0; i < 15; ++i) {
+        EXPECT_DOUBLE_EQ(pid.Update(5.0, 0.1, -1.0, 2.0), 2.0);
+        EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 2.0)
+            << "触及动态上限后积分必须冻结，不得向静态上限/积分限幅方向卷绕";
+        EXPECT_TRUE(pid.LastTerms().saturated_high);
+    }
+
+    // 负向动态下限 -1.0（与正向上限不对称）：误差反号后卷绕积分清零，
+    // 首拍即输出负向（-0.1），随后在 -1.0 处饱和冻结（而非静态 -10）。
+    EXPECT_DOUBLE_EQ(pid.Update(-1.0, 0.1, -1.0, 2.0), -0.1);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, -0.1);
+    double out = -0.1;
+    for (int i = 0; i < 20; ++i) {
+        out = pid.Update(-1.0, 0.1, -1.0, 2.0);
+        EXPECT_GE(out, -1.0 - 1e-12);
+        EXPECT_GE(pid.LastTerms().integral, -1.0 - 1e-12);
+    }
+    EXPECT_DOUBLE_EQ(out, -1.0);
+    EXPECT_DOUBLE_EQ(pid.LastTerms().integral, -1.0)
+        << "负向动态 cap 在 -1.0 处冻结积分，而非静态 -10";
+    EXPECT_TRUE(pid.LastTerms().saturated_low);
+}
+
+// 回归（2026-12-30 动态包络 anti-windup）：距离 PID 最小模型复现
+// Δd=+0.8 持续 5s（kp=1.8/ki=0.25/integral_limit=6、静态 [-1,+10]、
+// 动态包络上限 sqrt(2·3·0.8)≈2.1909）后 Δd=-0.2：
+// 1) 正向阶段积分在包络边界冻结（≈3.0），不得卷绕到 4.0+；
+// 2) 误差反向后旧积分清零，PID 输出立即为负，并收敛到反向包络内。
+TEST(PidControllerTest, DynamicEnvelopeWindupResetsOnReversalAndRetreats) {
+    constexpr double kDt = 0.05;
+    constexpr double kAx = 3.0;
+    PidParams p;
+    p.kp = 1.8;
+    p.ki = 0.25;
+    p.kd = 0.0;
+    p.integral_limit = 6.0;
+    p.integral_separation_error = 1.0;
+    p.output_limit = 10.0;
+    p.min_output_limit = -1.0;
+    p.max_output_limit = 10.0;
+    PidController pid(p);
+
+    const double forward_env = std::sqrt(2.0 * kAx * 0.8);
+    double out = 0.0;
+    for (int i = 0; i < 100; ++i) {  // 5s
+        out = pid.Update(0.8, kDt, -1.0, forward_env);
+        EXPECT_LE(out, forward_env + 1e-9);
+        EXPECT_GE(out, 0.0);
+    }
+    EXPECT_NEAR(out, forward_env, 1e-9);
+    EXPECT_NEAR(pid.LastTerms().integral, 3.0, 1e-9)
+        << "积分应在动态包络上限处冻结（P=1.44 时 I 只剩 0.75/0.25=3.0），"
+           "不得继续卷绕到 4.0";
+    EXPECT_TRUE(pid.LastTerms().saturated_high);
+
+    const double retreat_env = std::sqrt(2.0 * kAx * 0.2);
+    const double retreat_cap = std::min(1.0, retreat_env);
+    // 误差反号首拍：卷绕积分清零，输出 = kp·(-0.2) + ki·(-0.2·dt) < 0。
+    out = pid.Update(-0.2, kDt, -retreat_cap, retreat_env);
+    EXPECT_LT(out, 0.0) << "距离反向后 PID 必须立即输出后退速度";
+    EXPECT_GE(out, -retreat_cap - 1e-9);
+    EXPECT_LT(pid.LastTerms().integral, 0.0)
+        << "旧正向卷绕积分必须清零，并从反向误差重新累积";
+    EXPECT_GT(pid.LastTerms().integral, -0.1);
+
+    for (int i = 0; i < 19; ++i) {  // 持续 1s
+        out = pid.Update(-0.2, kDt, -retreat_cap, retreat_env);
+        EXPECT_LT(out, 0.0);
+        EXPECT_GE(out, -retreat_cap - 1e-9);
+        EXPECT_LE(out, retreat_env + 1e-9);
+    }
+    EXPECT_LT(pid.LastTerms().integral, 0.0);
+    EXPECT_GE(pid.LastTerms().integral, -p.integral_limit - 1e-9);
+}
+
+// 回归（2026-12-30）：动态限幅只能收紧、绝不能放宽静态输出限幅；
+// 动态上下界非法（NaN/矛盾）时退回静态限幅，保证安全边界。
+TEST(PidControllerTest, DynamicLimitsNeverLoosenStaticLimitsAndFallbackWhenInvalid) {
+    {
+        PidController pid(MakeParams(0.0, 1.0, 0.0, 0.0, /*output_limit=*/3.0));
+        for (int i = 0; i < 10; ++i) {
+            EXPECT_DOUBLE_EQ(pid.Update(10.0, 1.0, -100.0, 100.0), 3.0)
+                << "动态限幅宽于静态时必须仍钳在静态 ±3";
+            EXPECT_DOUBLE_EQ(pid.LastTerms().integral, 0.0);
+        }
+    }
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        PidController pid(MakeParams(0.0, 1.0, 0.0, 0.0, /*output_limit=*/3.0));
+        EXPECT_DOUBLE_EQ(pid.Update(10.0, 1.0, nan, 100.0), 3.0)
+            << "动态下界非有限时忽略动态限幅并退回静态限幅";
+    }
+    {
+        PidController pid(MakeParams(0.0, 1.0, 0.0, 0.0, /*output_limit=*/3.0));
+        EXPECT_DOUBLE_EQ(pid.Update(10.0, 1.0, 5.0, -5.0), 3.0)
+            << "动态上下界矛盾（min>max）时退回静态限幅";
+    }
+    {
+        // 包络在 |Δd|=0 处为 0：允许动态上下界相等（[0,0]），输出必须钳为 0。
+        PidController pid(MakeParams(1.0, 0.0, 0.0, 0.0, 0.0));
+        EXPECT_DOUBLE_EQ(pid.Update(5.0, 0.1, 0.0, 0.0), 0.0);
+    }
 }
 
 }  // namespace

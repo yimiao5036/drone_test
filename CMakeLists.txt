@@ -213,8 +213,7 @@ add_library(drone_control_core STATIC
     src/control/return_speed_law.cpp
     src/control/tracking_config.cpp
     src/control/tracking_control_law.cpp
-    src/control/visual_control_law.cpp
-    src/control/visual_tracking_shadow.cpp)
+    src/control/visual_control_law.cpp)
 target_include_directories(drone_control_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_compile_features(drone_control_core PUBLIC cxx_std_17)
@@ -393,6 +392,14 @@ if(BUILD_TESTING)
                          --selftest)
         set_tests_properties(tla_visual_safety_model_check
                              PROPERTIES LABELS "tools;fast")
+
+        # 仓库硬规则自动检查：默认配置安全红线、命令禁用、模块边界与文档一致性。
+        add_test(NAME repo_rules_check
+                 COMMAND ${Python3_EXECUTABLE}
+                         "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_rules.py"
+                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(repo_rules_check
+                             PROPERTIES LABELS "tools;slow" TIMEOUT 180)
     endif()
 
     find_package(GTest QUIET)
@@ -507,10 +514,10 @@ if(BUILD_TESTING)
                 tracking_config_test
                 tracking_control_law_test
                 relative_target_estimator_test
+                visual_response_simulation_test
                 approach_speed_law_test
                 return_speed_law_test
                 visual_control_law_test
-                visual_tracking_shadow_test
                 flight_controller_test
                 flight_controller_link_contract_test
                 fence_geometry_test)
@@ -522,8 +529,7 @@ if(BUILD_TESTING)
             else()
                 target_compile_options(${control_test} PRIVATE -Wall -Wextra -Wpedantic)
             endif()
-            if(control_test STREQUAL "flight_controller_link_contract_test" OR
-               control_test STREQUAL "visual_tracking_shadow_test")
+            if(control_test STREQUAL "flight_controller_link_contract_test")
                 drone_discover_gtest(${control_test} control slow)
             else()
                 drone_discover_gtest(${control_test} control fast)

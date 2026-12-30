@@ -12,6 +12,9 @@
 //   - 积分钳位：积分项限幅在 ±integral_limit；
 //   - anti-windup（条件积分）：输出饱和且本拍积分增量仍推深饱和时冻结积分，
 //     误差反号后允许积分回卷，防止积分饱和与残留；
+//   - 运行期动态限幅（2026-12-30）：Update(e, dt, min, max) 叠加本拍动态输出
+//     上下限（如距离制动包络），anti-windup 与输出钳位同时感知包络；饱和
+//     卷绕后误差反号/归零时清零旧积分，保证反向指令立即生效；
 //   - 微分一阶低通：derivative_filter_coef ∈ [0,1)，0 = 不滤波；
 //   - ResetIntegral() / Reset() 均 O(1)（Coast 清积分，§6.4）。
 // =============================================================================
@@ -62,6 +65,15 @@ public:
     /// dt_s <= 0 时保持上次输出（异常节拍保护）。
     double Update(double error, double dt_s);
 
+    /// 单步更新（运行期动态限幅版）：min_output_limit / max_output_limit 为
+    /// 本拍额外生效的输出上下限（如距离制动包络），与构造期静态限幅取交集
+    /// 后共同参与 anti-windup 与输出钳位；动态边界非有限或 min > max 时
+    /// 忽略动态限幅。无饱和时与两参 Update 行为一致；触及限幅且误差同向
+    /// 推深时冻结积分，饱和卷绕后误差反号/归零时清零卷绕积分，避免旧积分
+    /// 对抗反向控制（例如距离由远变近后仍残留前进速度）。
+    double Update(double error, double dt_s, double min_output_limit,
+                  double max_output_limit);
+
     /// 清空积分项（§6.4：Coast 时防止积分饱和）；保留微分历史与上次输出
     void ResetIntegral();
 
@@ -75,6 +87,11 @@ public:
     const PidTerms& LastTerms() const { return last_terms_; }
 
 private:
+    /// 单步更新实现：use_dynamic_limits=true 时把运行期动态限幅与静态限幅
+    /// 取交集（交集为空或动态边界非法时退回静态限幅）。
+    double UpdateInternal(double error, double dt_s, bool use_dynamic_limits,
+                          double dynamic_min, double dynamic_max);
+
     PidParams params_;
 
     double integral_ = 0.0;            // 积分累计（已钳位）
@@ -82,6 +99,8 @@ private:
     double filtered_derivative_ = 0.0; // 低通后的微分值
     double last_output_ = 0.0;         // 上次输出
     bool has_prev_error_ = false;      // 是否存在有效微分历史
+    bool windup_high_ = false;         // 正向饱和卷绕过积分（误差反号/归零时清零）
+    bool windup_low_ = false;          // 负向饱和卷绕过积分（误差反号/归零时清零）
     PidTerms last_terms_{};            // 最近一拍的三项分解
 };
 

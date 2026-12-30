@@ -12,7 +12,6 @@
         "enable_target_estimator": true,
         "enable_visual_monitor": true,
         "enable_control": true,
-        "enable_visual_tracking": true,
         "enable_stereo_ranging": true,
         "enable_visual_position_fusion": true
     },
@@ -44,7 +43,7 @@
         ]
     },
     "ground_station": {
-        "_comment": "多机换机只需改下方身份字段与串口；地面站 255/190、TIMESYNC、target_input 与遥测回传周期均走生产默认值。",
+        "_comment": "多机换机只需改下方身份字段与串口；地面站 255/190、TIMESYNC、target_input 与遥测回传周期均走生产默认值。下行最小帧间隔与 65022 回读分帧间隔显式维护（12ms/100ms，与结构体默认及文档一致；0 表示关闭节拍）。",
         "aircraft_system_id": 1,
         "aircraft_component_id": 25,
         "aircraft_type": "net_capture",
@@ -53,7 +52,9 @@
         "serial": {
             "device": "/dev/ttyS6",
             "baud_rate": 115200
-        }
+        },
+        "tx_frame_min_gap_ms": 12,
+        "fence_report_frame_gap_ms": 100
     },
     "video": {
         "_comment": "UVC+双目拆分时图传输出分辨率与帧率默认继承单目尺寸(1280x720)与 uvc_fps(30)，消除 30fps 采集/25fps 编码的 PTS 漂移。",
@@ -86,7 +87,7 @@
         }
     },
     "stereo_ranger": {
-        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。生产主程序已接线 VisualTargetStatus：双目只对当前 LOCKED 非预测主目标的同帧原始框测距，非锁定/预测/背景候选不再参与；主目标 track_id 透传到 StereoTargetDistance，时序中值/EMA 按 (class_id, track_id) 隔离、换轨清窗，新轨需连续 3 帧确认（前两帧 reject_reason=6），同轨跳变超过 max(0.08m,30%) 先挂起、连续 3 帧同向确认后才接受；这些阈值当前为 StereoRangerCore 命名常量。max_boxes_per_frame=2 仅在未接线主目标状态（探针/旧单测兼容）时作为按置信度 Top-K 上限。low_texture_fallback_enabled=true 时严格路径无法产出有效测距（点数不足或近端簇失败）均会按更宽松唯一性/LR 门限重试一次，回退结果须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；近距离大框整框回退使用中心距离加权中位数；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
+        "_comment": "稀疏 Census 内部超参走 StereoRangerConfig 默认值；校正矩阵为物理左目内参 K_ref 与基线单一真源。生产主程序已接线 VisualTargetStatus：双目只对当前 LOCKED 非预测主目标的同帧原始框测距，非锁定/预测/背景候选不再参与；主目标 track_id 透传到 StereoTargetDistance，只输出单帧原始前向距离，不做时序中值/EMA、新轨确认或跳变挂起；时序门控/野值拒绝/预测统一由 RelativeTargetEstimator 负责。max_boxes_per_frame=2 仅在未接线主目标状态（探针/旧单测兼容）时作为按置信度 Top-K 上限。low_texture_fallback_enabled=true 时严格路径无法产出有效测距（点数不足或近端簇失败）均会按更宽松唯一性/LR 门限重试一次，回退结果须通过近端簇点数与 IQR 紧致度（≤2.0px）保护，否则仍判点不足；近距离大框整框回退使用中心距离加权中位数；逐帧拒绝原因/ROI/点数写入 vision_debug.csv。",
         "rectify_matrices_path": "stereo_rectify_uvc_1280x720.json",
         "max_roi_width": 240,
         "max_roi_height": 240,
@@ -173,7 +174,7 @@
         "default_alt_max_m": 30.0
     },
     "visual_tracking": {
-        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：三路速度前馈按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；目标估计器发布周期同步改 33ms。2026-12-30：视觉相对状态统一由唯一相对估计器 relative_estimator（相对 NED 位置 + 目标 NED 速度 6 状态卡尔曼）融合 OC-SORT 平滑像素 LOS 与同帧双目测距，并时间对齐/预测到控制时刻；三路前馈使用估计器输出的目标 NED 速度，不再消费 TargetEstimator 速度。控制端不再做任何 EMA 或 Stereo 时序二次滤波，旧 prediction/input_filter 组、control 像素预测前馈三键与 distance.no_distance_* 键全部删除（旧键出现将 fail-fast 启动失败）；测距无效/超龄时由控制律冻结距离与垂直通道，仅保留航向对准。relative_estimator 生产参数全部显式列出：Coast 上限 250/250ms、位置/前向标准差门限 1.0/0.5m、过程噪声 8m/s²、LOS 角噪声 0.01rad、测距噪声 max(0.05m, 2%·z)、χ² 门控 16.266、建轨 3 帧/0.8m、重置确认 4 帧/1.0m、距离合法域 0.3~20m、最小前向距离 0.2m、目标速度上限 20m/s。",
+        "_comment": "启用双目测距时 camera 组省略，自动从 stereo_rectify_uvc_1280x720.json 的 K_ref（物理左目）派生；角度积分暂保持 0.0 待 SITL 斜坡段复核后开启。distance.kp=1.8 来自 2026-12-18 生产同源 SITL 近距三轴跟踪整定（Ki=0.25/Kd=0.1/滤波0.6 保持不变）：距离标准差约0.454→0.245m；大误差段的制动安全由控制律运行期制动包络限幅保证，见 ConfigTest.VisualDistancePidRespectsBrakingEnvelopeAndIntegralAuthority。2026-12-29：三路速度前馈按不稳定注入仿真启用；外环提升到 30Hz（S7/状态机真实调度 33ms），并对快速横移目标把偏航限幅提高到 60dps/180dps²，避免旧 30dps 贴边饱和；目标估计器发布周期同步改 33ms。2026-12-30：视觉相对状态统一由唯一相对估计器 relative_estimator（相对 NED 位置 + 目标 NED 速度 6 状态卡尔曼）融合 OC-SORT 平滑像素 LOS 与同帧双目测距，并时间对齐/预测到控制时刻；三路前馈使用估计器输出的目标 NED 速度，不再消费 TargetEstimator 速度。控制端不再做任何 EMA 或 Stereo 时序二次滤波，旧 prediction/input_filter 组、control 像素预测前馈三键与 distance.no_distance_* 键全部删除（旧键出现将 fail-fast 启动失败）；测距无效/超龄时由控制律冻结距离与垂直通道，仅保留航向对准。2026-12-30 闭环仿真整定（含动态包络抗饱和与异步测距配对）：distance.velocity_lag_s=0.2、accel_limit.az_mps2=3.0、heading.gain=1.2。relative_estimator 生产参数全部显式列出：Coast 上限 250/250ms、range_bind_wait_ms=100（视觉先到时等待同帧测距配对的宽限，0=立即 LOS-only）、位置/前向/Coast速度标准差门限 1.0/0.5/1.0、过程噪声 8m/s²、LOS 角噪声 0.01rad、测距噪声 max(0.05m, 2%·z)、χ² 门控 16.266、建轨 3 帧/0.8m、重置确认 4 帧/1.0m、距离合法域 0.3~20m、最小前向距离 0.2m、目标速度上限 20m/s。",
         "control": {
             "frequency_hz": 30.0
         },
@@ -184,7 +185,7 @@
             "range_gain": 1.0
         },
         "heading": {
-            "gain": 0.9,
+            "gain": 1.2,
             "integral_gain": 0.0,
             "integral_limit": 120.0,
             "integral_separation_deg": 3.0,
@@ -205,16 +206,20 @@
             "integral_limit": 6.0,
             "derivative_filter_coef": 0.6,
             "integral_separation_m": 1.0,
+            "velocity_lag_s": 0.2,
             "approach_velocity_limit_mps": 10.0
         },
         "accel_limit": {
-            "ax_mps2": 3.0
+            "ax_mps2": 3.0,
+            "az_mps2": 3.0
         },
         "relative_estimator": {
             "max_coast_ms": 250,
             "max_range_coast_ms": 250,
+            "range_bind_wait_ms": 100,
             "max_position_std_m": 1.0,
             "max_forward_std_m": 0.5,
+            "max_velocity_std_mps": 1.0,
             "process_accel_std_mps2": 8.0,
             "los_angle_std_rad": 0.01,
             "range_sigma_floor_m": 0.05,

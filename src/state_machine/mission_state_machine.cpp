@@ -142,9 +142,6 @@ constexpr uint32_t kWarningPredictedFenceBreach = 1U << 8U;
 constexpr uint32_t kWarningTargetOutsideFence = 1U << 9U;
 /// 到点判据的"停稳"地速门限（m/s）：设计 §4.2 冻结值，不做配置键。
 constexpr double kHandoverArrivalSpeedMps = 0.5;
-/// 意图重发上限（生产 30Hz；FlightController 生产 33ms 周期消费，C++ 回退 50ms）；
-/// 内容无变化时按该间隔重发，内容变化立即发。
-constexpr uint64_t kIntentRepublishIntervalMs = 100;
 /// 位置引导意图低位原因码：地面站任务下发（docs/数据接口文档.md §3.5 编码 7），
 /// 与 bit31 控制权请求位正交叠加。
 constexpr uint32_t kReasonGroundStationTask = 7;
@@ -160,30 +157,6 @@ constexpr uint32_t kReasonTargetOutsideFence = 11;
 /// 设计稿写"types.h"，实际沿用本文件既有的低位原因码常量集中定义（7~11 均在
 /// 此），避免同一枚举分散两处；docs/数据接口文档.md §3.5 同步登记该码。
 constexpr uint32_t kReasonLandingDescent = 12;
-/// 估计器悬停自愈复核通过后的空中 Offboard 恢复保持意图低位原因码（13，2026-12-10）：
-/// 搭配 kControlIntentReasonRequestControl | kControlIntentReasonOffboardReentry，
-/// 仅在 PX4 处于 AUTO.LOITER(HOLD 4/3) 时预发悬停流以安全切回 Offboard(6/0) 执行 S12 返航。
-/// `height_mismatch_m == 0` 仅观测模式下，空中解锁态真气压 AGL 与 EKF 相对高度偏差告警阈值（m）。
-constexpr double kBaroMismatchObsThresholdM = 3.0;
-/// MAVLink 命令号/模式编码（状态机不引 MAVLink 头，与 Px4Link/工具同源）。
-constexpr uint16_t kMavCmdDoSetMode = 176;          // MAV_CMD_DO_SET_MODE
-constexpr uint16_t kMavCmdComponentArmDisarm = 400; // MAV_CMD_COMPONENT_ARM_DISARM
-constexpr float kMavModeFlagCustomModeEnabled = 1.0F;
-constexpr float kPx4MainModeOffboard = 6.0F;
-constexpr float kPx4SubModeOffboard = 0.0F;
-constexpr float kPx4MainModeAuto = 4.0F;
-/// 估计器保护统一让权模式（2026-11-25 重构裁决 D6）：PX4 `AUTO.LOITER`（HOLD 悬停，
-/// main=4, sub=3）。不吃遥控器油门杆、不要求 RC 在线，与飞控 `COM_OBL_RC_ACT=5`
-/// 同向对齐。
-constexpr float kPx4SubModeAutoLoiter = 3.0F;
-constexpr float kPx4SubModeAutoLand = 6.0F;
-/// 估计器降级时切 AUTO.LOITER(HOLD) 的基础重试上限：仅在入队失败或未确认切入 HOLD
-/// （COMMAND_ACK accepted 或模式快照 4/3）时按 `return_home.command_retry` 有限重试；
-/// 确认后立即停止发送。仅 L2 硬故障进入此处置；L1 可疑只记录告警，不发切模式命令。
-constexpr uint64_t kEstimatorModeMaxAttempts = 3;
-/// 降级冻结期间的存活摘要周期：冻结后日志会安静下来，现场需要能确认
-/// "机载还活着、仍在等飞手接管"，又不至于刷屏。
-constexpr uint64_t kEstimatorFreezeDiagIntervalMs = 10000;
 /// 65013 告警位 bit10：PX4 重启超时（`mission.reboot_timeout` 内飞控没回来）。
 /// 位 0~9 已被围栏/目标/执行器/伺服等占用，本项是 2026-11-17 P4b 新增。
 /// 仅机载侧在重启等待期间置位，回到 S2 后自然清除。
@@ -198,20 +171,8 @@ constexpr uint32_t kWarningPx4RebootTimeout = 1U << 10U;
 constexpr uint32_t kWarningEstimatorDegraded = 1U << 14U;
 constexpr uint8_t kPx4FlightMainModeOffboard = 6;
 constexpr uint8_t kPx4FlightSubModeOffboard = 0;
-constexpr uint8_t kPx4FlightMainModeAuto = 4;
-constexpr uint8_t kPx4FlightSubModeAutoLoiter = 3;
-constexpr uint8_t kPx4FlightSubModeAutoLand = 6;
-/// PX4 手动接管主模式（MANUAL=1 / ALTCTL=2 / POSCTL=3 / ACRO=5 / STABILIZED=7）：
-/// 飞手已切入手动模式时，L2 硬故障也不得再发切 HOLD 与飞手争控。
-bool IsPx4ManualTakeoverMode(uint8_t main_mode) {
-    return main_mode == 1U || main_mode == 2U || main_mode == 3U ||
-           main_mode == 5U || main_mode == 7U;
-}
 /// 局部 NED 坐标系编码（types.h 文件头约定：3=局部NED）。
 constexpr uint8_t kFrameLocalNed = 3;
-/// S4 爬升：距目标高度小于该值即从速度型切回位置保持（末段收敛）。
-/// 与到达判据容差取较大者，避免切回位置时离目标仍太远。
-constexpr double kClimbHandoverMeters = 0.20;
 /// 弧度 → 度换算（视线角与视场半角比较统一用度，与配置项单位一致）。
 constexpr double kRadToDeg = 57.29577951308232;
 
@@ -2763,7 +2724,7 @@ private:
             }
         }
         if (flight.flight_mode != kPx4FlightMainModeOffboard ||
-            flight.flight_sub_mode != kPx4SubModeOffboard) {
+            flight.flight_sub_mode != kPx4FlightSubModeOffboard) {
             return false;
         }
         if (command_sender_ == nullptr || intercept_device_ == nullptr ||

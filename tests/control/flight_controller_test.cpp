@@ -672,6 +672,109 @@ TEST_F(FlightControllerPipelineTest, PositionGuidePassthrough) {
     EXPECT_EQ(out->header.frame_id, 3);
 }
 
+// 回归（2026-12-30 航向 0° 有效位语义）：速度意图显式
+// 1) yaw_valid=true + yaw_deg=0（正北）：必须下发 use_yaw=true，不得按数值非零
+//    约定当成“未指定航向”忽略；
+// 2) yaw_rate_valid=true + yaw_rate_dps=0（对准后显式保持）：必须下发
+//    use_yaw_rate=true；
+// 3) 兼容历史：两有效位 false 且数值为 0 时保持两通道关闭。
+TEST_F(FlightControllerPipelineTest, VelocityIntentPreservesZeroYawAndZeroYawRateValidity) {
+    // 1) 位置式正北 0°。
+    {
+        auto intent = MakeVelocityIntent(0.5, 0.0, 0.0);
+        intent.control_source = 1;
+        intent.yaw_valid = true;
+        intent.yaw_deg = 0.f;
+        PublishIntent(intent);
+        while (TakeOutput().has_value()) {
+        }
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_TRUE(out->use_yaw)
+            << "yaw_valid=true 且 yaw_deg=0°（正北）必须启用航向通道";
+        EXPECT_FLOAT_EQ(out->yaw_deg, 0.f);
+        EXPECT_FALSE(out->use_yaw_rate);
+        EXPECT_EQ(out->header.frame_id, 3);
+    }
+    // 2) 速率式显式 0（保持当前航向）。
+    {
+        auto intent = MakeVelocityIntent(0.5, 0.0, 0.0);
+        intent.control_source = 1;
+        intent.yaw_rate_valid = true;
+        intent.yaw_rate_dps = 0.f;
+        PublishIntent(intent);
+        while (TakeOutput().has_value()) {
+        }
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_TRUE(out->use_yaw_rate)
+            << "yaw_rate_valid=true 且 yaw_rate_dps=0 必须启用角速度通道（显式保持航向）";
+        EXPECT_FLOAT_EQ(out->yaw_rate_dps, 0.f);
+        EXPECT_FALSE(out->use_yaw);
+    }
+    // 3) 历史约定：不设有效位且数值为 0 → 不指定航向（行为不变）。
+    {
+        auto intent = MakeVelocityIntent(0.5, 0.0, 0.0);
+        intent.control_source = 1;
+        PublishIntent(intent);
+        while (TakeOutput().has_value()) {
+        }
+        Tick();
+        auto out = TakeOutput();
+        ASSERT_TRUE(out.has_value());
+        EXPECT_FALSE(out->use_yaw);
+        EXPECT_FALSE(out->use_yaw_rate);
+    }
+}
+
+// 回归（2026-12-30）：位置意图同样保留 yaw_valid=true + yaw_deg=0°（正北）。
+TEST_F(FlightControllerPipelineTest, PositionIntentPreservesZeroYawValidity) {
+    common::ControlIntent intent;
+    intent.type = common::ControlIntentType::kPositionGuide;
+    intent.control_source = 0;
+    intent.target_x = 10.f;
+    intent.target_y = 20.f;
+    intent.target_z = -5.f;
+    intent.yaw_valid = true;
+    intent.yaw_deg = 0.f;
+    PublishIntent(intent);
+    while (TakeOutput().has_value()) {
+    }
+    Tick();
+    auto out = TakeOutput();
+    ASSERT_TRUE(out.has_value());
+    EXPECT_EQ(out->type, common::SetpointType::kPosition);
+    EXPECT_TRUE(out->use_yaw)
+        << "位置意图 yaw_valid=true 且 yaw_deg=0°（正北）必须启用航向通道";
+    EXPECT_FLOAT_EQ(out->yaw_deg, 0.f);
+    EXPECT_FALSE(out->use_yaw_rate);
+}
+
+// 回归（2026-12-30）：显式 yaw_valid 与 yaw_rate_valid 同置（生产端不应出现）
+// 时按既有优先级裁决（yaw_valid 优先）并互斥，避免 Px4Link 结构校验整帧拒发。
+TEST_F(FlightControllerPipelineTest, ExplicitYawAndYawRateRemainMutuallyExclusive) {
+    auto intent = MakeVelocityIntent(0.0, 0.0, 0.0);
+    intent.control_source = 1;
+    intent.yaw_valid = true;
+    intent.yaw_deg = 0.f;
+    intent.yaw_rate_valid = true;
+    intent.yaw_rate_dps = 0.f;
+    PublishIntent(intent);
+    while (TakeOutput().has_value()) {
+    }
+    Tick();
+    auto out = TakeOutput();
+    ASSERT_TRUE(out.has_value());
+    EXPECT_TRUE(out->use_yaw);
+    EXPECT_FLOAT_EQ(out->yaw_deg, 0.f);
+    EXPECT_FALSE(out->use_yaw_rate)
+        << "显式 yaw 与 yaw_rate 同置时必须裁决互斥，避免 Px4Link 整帧拒发";
+    EXPECT_FLOAT_EQ(out->yaw_rate_dps, 0.f);
+    EXPECT_GT(controller_.ClampedCount(), 0u);
+}
+
 TEST_F(FlightControllerPipelineTest, PositionFeedforwardIgnoredWhenSwitchOff) {
     // 开关关闭：即使意图误带前馈，控制器也完全忽略（掩码/值清零）。
     common::ControlIntent intent;
@@ -1510,6 +1613,31 @@ TEST_F(FlightControllerBootstrapTest, EntersBootstrapAndHoldsOriginWithoutRc) {
     EXPECT_FLOAT_EQ(second->x, 1.f);
     EXPECT_FLOAT_EQ(second->y, 2.f);
     EXPECT_FLOAT_EQ(second->z, -0.2f);
+}
+
+// 回归（2026-12-30）：起飞意图显式 yaw_valid=true + yaw_deg=0°（正北）时，
+// bootstrap 原点保持流必须继续下发 use_yaw=true/yaw_deg=0，不得丢失航向。
+TEST_F(FlightControllerBootstrapTest, BootstrapHoldPreservesExplicitZeroYawValidity) {
+    common::ControlIntent intent;
+    intent.type = common::ControlIntentType::kTakeoff;
+    intent.control_source = 0;
+    intent.target_x = 1.f;
+    intent.target_y = 2.f;
+    intent.target_z = -0.2f;
+    intent.yaw_valid = true;
+    intent.yaw_deg = 0.f;
+    PublishIntent(intent);
+    Tick();
+
+    ASSERT_EQ(controller_.Authority(), ControlAuthority::kBootstrap);
+    auto out = TakeOutput();
+    ASSERT_TRUE(out.has_value());
+    EXPECT_EQ(out->type, common::SetpointType::kPosition);
+    EXPECT_TRUE(out->valid);
+    EXPECT_TRUE(out->use_yaw)
+        << "bootstrap 原点保持必须保留显式 yaw_valid（正北 0°）";
+    EXPECT_FLOAT_EQ(out->yaw_deg, 0.f);
+    EXPECT_FALSE(out->use_yaw_rate);
 }
 
 TEST_F(FlightControllerBootstrapTest, EntryRequiresGroundConditions) {

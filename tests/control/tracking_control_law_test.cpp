@@ -232,6 +232,28 @@ TEST(TrackingControlLawTest, LockedButInvalidEstimateDegrades) {
     EXPECT_FALSE(out.estimate_position_valid);
 }
 
+TEST(TrackingControlLawTest, PredictedCoastTimeoutOutputsZeroVelocityBrake) {
+    // 视觉流仍以预测帧存活但估计位置已超时（Invalid）：不得停发意图，
+    // 应输出有效零速刹车，避免 FC 超龄 COAST 前出现无控窗口。
+    TrackingControlLaw law(MakeConfig());
+    auto snap = MakeSnapshot(1300);
+    snap.visual_locked = true;
+    snap.visual_predicted = true;
+    snap.visual_stream_stale = false;
+    snap.target.position_valid = false;
+    snap.target.range_valid = false;
+    snap.target.is_coasting = true;
+    snap.target.position_n_m = 5.0;
+    const auto out = law.Update(snap, 1300);
+    EXPECT_EQ(out.mode, ControlMode::kBrakeHover);
+    EXPECT_EQ(out.degraded_reason, DegradedReason::kNone);
+    EXPECT_TRUE(out.valid);
+    EXPECT_DOUBLE_EQ(out.vx_mps, 0.0);
+    EXPECT_DOUBLE_EQ(out.vy_mps, 0.0);
+    EXPECT_DOUBLE_EQ(out.vz_mps, 0.0);
+    EXPECT_DOUBLE_EQ(out.yaw_rate_dps, 0.0);
+}
+
 TEST(TrackingControlLawTest, CoastFlagFollowsEstimatorState) {
     auto cfg = MakeConfig();
     TrackingControlLaw law(cfg);
@@ -653,6 +675,71 @@ TEST(TrackingControlLawTest, PositionModeOutputUsesBetaOnlyWithoutHeadingFeedfor
     EXPECT_NEAR(out.yaw_deg, 10.0, 1e-6);  // 只有 gain×β_rel
     EXPECT_DOUBLE_EQ(out.yaw_rate_dps, 0.0);
     EXPECT_NEAR(out.heading_feedforward_dps, 30.0, 1e-6);
+}
+
+// 航向通道有效位（2026-12-30）：速率式对准后 yaw_rate=0 仍是“显式保持航向”，
+// 必须由 yaw_rate_valid 表达；否则 FlightController 按数值非零判定会把
+// 该指令当作“未指定航向”忽略。
+TEST(TrackingControlLawTest, RateModeZeroYawRateMarksChannelValid) {
+    TrackingControlLaw law(MakeConfig());  // 默认 rate 模式
+    auto aligned = MakeSnapshot(1000);
+    SetPolar(aligned, 0.0, 4.0);  // 目标正前方 → β_rel=0 → yaw_rate=0
+    const auto aligned_out = law.Update(aligned, 1000);
+    EXPECT_NEAR(aligned_out.beta_rel_deg, 0.0, 1e-9);
+    EXPECT_DOUBLE_EQ(aligned_out.yaw_rate_dps, 0.0);
+    EXPECT_TRUE(aligned_out.yaw_rate_valid)
+        << "速率式对准后 yaw_rate=0 必须带显式有效位（保持航向）";
+    EXPECT_FALSE(aligned_out.yaw_valid);
+    EXPECT_DOUBLE_EQ(aligned_out.yaw_deg, 0.0);
+
+    auto offset = MakeSnapshot(1050);
+    SetPolar(offset, 12.0, 4.0);
+    const auto offset_out = law.Update(offset, 1050);
+    EXPECT_NEAR(offset_out.yaw_rate_dps, 12.0, 1e-6);
+    EXPECT_TRUE(offset_out.yaw_rate_valid);
+    EXPECT_FALSE(offset_out.yaw_valid);
+}
+
+// 航向通道有效位（2026-12-30）：位置式 yaw_deg=0°（正北）必须显式有效，
+// 兼容历史“yaw_deg!=0 即指定航向”的旧约定不再足以表达正北。
+TEST(TrackingControlLawTest, PositionModeZeroYawDegMarksHeadingValid) {
+    auto cfg = MakeConfig();
+    cfg.heading.mode = HeadingMode::kPosition;
+    TrackingControlLaw law(cfg);
+    auto aligned = MakeSnapshot(1000);
+    aligned.yaw_rad = 0.0;
+    SetPolar(aligned, 0.0, 4.0);  // 目标正北且当前朝北 → yaw_deg=0°
+    const auto out = law.Update(aligned, 1000);
+    EXPECT_DOUBLE_EQ(out.yaw_deg, 0.0);
+    EXPECT_TRUE(out.yaw_valid) << "位置式 yaw=0°（正北）必须显式有效";
+    EXPECT_FALSE(out.yaw_rate_valid);
+    EXPECT_DOUBLE_EQ(out.yaw_rate_dps, 0.0);
+
+    auto rotated = MakeSnapshot(1050);
+    rotated.yaw_rad = 45.0 * kDegToRad;
+    SetPolar(rotated, 65.0, 4.0);
+    const auto rotated_out = law.Update(rotated, 1050);
+    EXPECT_NEAR(rotated_out.yaw_deg, 65.0, 1e-6);
+    EXPECT_TRUE(rotated_out.yaw_valid);
+    EXPECT_FALSE(rotated_out.yaw_rate_valid);
+}
+
+// 刹车/降级路径不指定航向：两个有效位必须保持 false（不得把 0 值误当有效）。
+TEST(TrackingControlLawTest, BrakeAndDegradeDoNotMarkHeadingValid) {
+    TrackingControlLaw law(MakeConfig());
+    auto brake_snap = MakeSnapshot(1000);
+    brake_snap.visual_locked = false;
+    const auto brake = law.Update(brake_snap, 1000);
+    ASSERT_EQ(brake.mode, ControlMode::kBrakeHover);
+    EXPECT_FALSE(brake.yaw_valid);
+    EXPECT_FALSE(brake.yaw_rate_valid);
+
+    auto degrade_snap = MakeSnapshot(1050);
+    degrade_snap.attitude_present = false;
+    const auto degraded = law.Update(degrade_snap, 1050);
+    ASSERT_EQ(degraded.mode, ControlMode::kDegradedHold);
+    EXPECT_FALSE(degraded.yaw_valid);
+    EXPECT_FALSE(degraded.yaw_rate_valid);
 }
 
 TEST(TrackingControlLawTest, ProfileReturnsConfiguredValue) {
@@ -1129,6 +1216,145 @@ TEST(TrackingControlLawTest, ProductionDistanceParametersRespectBrakingEnvelope)
         EXPECT_NEAR(min_forward_mps, -allowed_retreat_mps, 0.02)
             << "error=-" << error_m << "m 后退指令未收敛到包络/后退限幅边界";
     }
+}
+
+// 回归（2026-12-30 动态包络 anti-windup）：复现生产距离参数下
+// Δd=+0.8m 持续 5s 后 Δd=-0.2m 的场景：
+// 1) 包络外钳位时积分在包络边界冻结（不再卷绕到 4.0），输出不超过包络；
+// 2) 误差反向后 PID 合成输出立即转负、旧卷绕积分清零；
+// 3) 最终速度仍受 ax 加速度限幅约束（不得绕过 slew），但 1s 内必转为
+//    后退且全过程处于制动包络内。
+TEST(TrackingControlLawTest, DistanceEnvelopeWindupResetsOnReversalAndRetreats) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.control.frequency_hz = 20.0;  // dt=0.05s
+    cfg.distance.d_exp_m = 2.0;
+    cfg.distance.kp = 1.8;
+    cfg.distance.ki = 0.25;
+    cfg.distance.kd = 0.1;
+    cfg.distance.integral_limit = 6.0;
+    cfg.distance.derivative_filter_coef = 0.6;
+    cfg.distance.integral_separation_m = 1.0;
+    cfg.distance.velocity_lag_s = 0.0;
+    cfg.distance.approach_velocity_limit_mps = 10.0;
+    cfg.distance.retreat_velocity_limit_mps = 1.0;
+    cfg.accel_limit.ax_mps2 = 3.0;
+    TrackingControlLaw law(cfg);
+
+    const double forward_env = std::sqrt(2.0 * cfg.accel_limit.ax_mps2 * 0.8);
+    const double retreat_env = std::sqrt(2.0 * cfg.accel_limit.ax_mps2 * 0.2);
+    const double retreat_cap =
+        std::min(cfg.distance.retreat_velocity_limit_mps, retreat_env);
+    constexpr double kDtS = 0.05;
+    const double max_step = cfg.accel_limit.ax_mps2 * kDtS;
+
+    ControlOutput out;
+    for (int i = 0; i < 100; ++i) {  // 5s：Δd=+0.8m
+        const std::int64_t t = 1000 + static_cast<std::int64_t>((i + 1) * 50);
+        out = law.Update(MakeSnapshot(t, cfg.distance.d_exp_m + 0.8), t);
+        ASSERT_TRUE(out.valid);
+        EXPECT_LE(out.vx_mps, forward_env + 1e-6);
+        EXPECT_GE(out.vx_mps, 0.0);
+    }
+    EXPECT_NEAR(out.vx_mps, forward_env, 1e-3);
+    EXPECT_TRUE(out.distance_pid_terms.saturated_high);
+    EXPECT_LE(out.distance_pid_terms.integral, 3.01)
+        << "积分必须在包络边界冻结，不得卷绕到 4.0（旧缺陷）";
+
+    // 误差反号首拍：PID 输出（raw/p_term）立即转负、旧卷绕积分清零；
+    // 最终 vx 受加速度限幅约束按 ax·dt 减速，不得绕过 slew 瞬跳。
+    const std::int64_t t_flip = 1000 + 100 * 50 + 50;
+    const double prev_vx = out.vx_mps;
+    out = law.Update(MakeSnapshot(t_flip, cfg.distance.d_exp_m - 0.2), t_flip);
+    ASSERT_TRUE(out.valid);
+    ASSERT_TRUE(out.distance_pid_terms.valid);
+    EXPECT_LT(out.distance_pid_terms.p_term, 0.0);
+    EXPECT_LT(out.distance_pid_terms.raw, 0.0)
+        << "距离反向后 PID 合成输出必须立即为负（旧缺陷为 +0.64 附近）";
+    EXPECT_DOUBLE_EQ(out.distance_pid_terms.integral, 0.0)
+        << "正向卷绕积分（≈3.0）必须清零，不得残留对抗反向控制";
+    EXPECT_TRUE(out.distance_pid_terms.saturated_low);
+    EXPECT_GE(out.vx_mps, prev_vx - max_step - 1e-6)
+        << "包络/抗饱和修复不得绕过 vx_limiter_ 加速度限幅";
+    EXPECT_LE(out.vx_mps, forward_env + 1e-6);
+    EXPECT_GE(out.vx_mps, -retreat_cap - 1e-6);
+
+    // 持续 1s：过渡期按 ax 减速且不突破速度硬限幅，最终必为后退。
+    for (int i = 0; i < 19; ++i) {
+        const std::int64_t t = t_flip + static_cast<std::int64_t>((i + 1) * 50);
+        out = law.Update(MakeSnapshot(t, cfg.distance.d_exp_m - 0.2), t);
+        ASSERT_TRUE(out.valid);
+        // 包络在 slew 之前钳制 PID 目标，过渡期实际下发速度允许暂时高于
+        // 新包络（受 ax·dt 减速约束），但不得突破接近/后退硬限幅。
+        EXPECT_LE(out.vx_mps, forward_env + 1e-6);
+        EXPECT_GE(out.vx_mps, -retreat_cap - 1e-6);
+    }
+    EXPECT_LT(out.vx_mps, 0.0)
+        << "Δd=-0.2m 持续 1s 应已按加速度限幅完成减速并后退（旧缺陷停在 +0.6）";
+    EXPECT_LT(out.distance_pid_terms.integral, 0.0);
+    EXPECT_GE(out.distance_pid_terms.integral, -cfg.distance.integral_limit);
+}
+
+// 回归（2026-12-30 动态包络 anti-windup）：负向动态包络比静态后退限幅更紧时
+// （|Δd|=0.1 → env≈0.7746 < retreat_limit 1.0），积分必须在 -env 处冻结；
+// 距离误差反号后旧负积分清零，PID 合成输出立即转正并最终前进。
+TEST(TrackingControlLawTest, NegativeEnvelopeCapFreezesIntegralAndResetsOnReversal) {
+    TrackingConfig cfg = MakeConfig();
+    cfg.control.frequency_hz = 20.0;  // dt=0.05s
+    cfg.distance.kp = 0.5;
+    cfg.distance.ki = 5.0;
+    cfg.distance.kd = 0.0;
+    cfg.distance.integral_limit = 10.0;
+    cfg.distance.integral_separation_m = 0.0;
+    cfg.distance.velocity_lag_s = 0.0;
+    cfg.distance.approach_velocity_limit_mps = 10.0;
+    cfg.distance.retreat_velocity_limit_mps = 1.0;
+    cfg.accel_limit.ax_mps2 = 3.0;
+    TrackingControlLaw law(cfg);
+
+    const double env = std::sqrt(2.0 * cfg.accel_limit.ax_mps2 * 0.1);
+    ASSERT_LT(env, cfg.distance.retreat_velocity_limit_mps);
+    ControlOutput out;
+    for (int i = 0; i < 100; ++i) {  // 5s：Δd=-0.1m
+        const std::int64_t t = 1000 + static_cast<std::int64_t>((i + 1) * 50);
+        out = law.Update(MakeSnapshot(t, cfg.distance.d_exp_m - 0.1), t);
+        ASSERT_TRUE(out.valid);
+        EXPECT_GE(out.vx_mps, -env - 1e-6);
+        EXPECT_LE(out.vx_mps, 0.0);
+    }
+    EXPECT_NEAR(out.vx_mps, -env, 1e-3);
+    EXPECT_TRUE(out.distance_pid_terms.saturated_low);
+    // 理论冻结边界：（-env - kp·e）/ki；条件积分在越界前一拍冻结，误差不超过一拍积分量。
+    const double boundary = (-env - cfg.distance.kp * (-0.1)) / cfg.distance.ki;
+    const double one_step = 0.1 * 0.05;
+    // 条件积分在越过边界的前一拍冻结：冻结值应位于 [boundary, boundary+一拍积分量]。
+    EXPECT_GE(out.distance_pid_terms.integral, boundary - 1e-9);
+    EXPECT_LE(out.distance_pid_terms.integral, boundary + one_step + 1e-9)
+        << "负向积分必须在动态包络 cap 处冻结，而非静态 -1.0 或积分限幅";
+
+    // 反转到 Δd=+0.2：旧负积分清零，PID 合成输出立即转正；slew 限制下 1s 内转正。
+    const std::int64_t t_flip = 1000 + 100 * 50 + 50;
+    out = law.Update(MakeSnapshot(t_flip, cfg.distance.d_exp_m + 0.2), t_flip);
+    ASSERT_TRUE(out.valid);
+    ASSERT_TRUE(out.distance_pid_terms.valid);
+    EXPECT_GT(out.distance_pid_terms.p_term, 0.0);
+    EXPECT_GT(out.distance_pid_terms.raw, 0.0)
+        << "负向卷绕积分清零后 PID 合成输出必须立即转正（旧缺陷残留负积分）";
+    EXPECT_GT(out.distance_pid_terms.integral, 0.0)
+        << "旧负积分必须清零，本拍仅按反向误差重新累积";
+    EXPECT_LE(out.distance_pid_terms.integral, 0.2 * 0.05 + 1e-12);
+    for (int i = 0; i < 19; ++i) {
+        const std::int64_t t = t_flip + static_cast<std::int64_t>((i + 1) * 50);
+        out = law.Update(MakeSnapshot(t, cfg.distance.d_exp_m + 0.2), t);
+        ASSERT_TRUE(out.valid);
+        const double forward_cap =
+            std::min(cfg.distance.approach_velocity_limit_mps,
+                     std::sqrt(2.0 * cfg.accel_limit.ax_mps2 * 0.2));
+        EXPECT_LE(out.vx_mps, forward_cap + 1e-6);
+        EXPECT_GE(out.vx_mps, -env - 1e-6);
+    }
+    EXPECT_GT(out.vx_mps, 0.0) << "Δd=+0.2m 持续 1s 后应已前进";
+    EXPECT_GE(out.distance_pid_terms.integral, 0.0);
+    EXPECT_LE(out.distance_pid_terms.integral, cfg.distance.integral_limit);
 }
 
 // =============================================================================

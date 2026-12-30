@@ -162,14 +162,13 @@ SITL 门禁运行环境：本机 WSL2 Ubuntu 24.04（`~/PX4-Autopilot` v1.17.0 +
 |---|---|---|---|
 | 1 | G0~G4 全部通过 | 本文件 §7.1/§7.3 + [`开发进度.md`](开发进度.md) | ✅ 2026-10-28（G1~G3 SITL 全 PASS；G4-1~G4-5 全绿） |
 | 2 | 双目测距卷尺级精度验收 + fxB 绝对精度对齐 | 独立测试工程结论回填 | 🟡 调试期非阻塞（**2026-10-29 维护者裁决**：双目现在可用，不需要很高精度）。现状：室外 <8m 近距有效占比 99.2%（2026-10-20）；卷尺级/fxB 对齐未做。当前 S7 `d_exp_m=2.0`、S9 窗口 `[2.0, 8.0]m`，误差会影响近距交会与射程判据，**转正式打靶前必须复核** |
-| 3 | 控制律参数整定完成（非占位值：heading.gain / vertical.vz_gain / distance PID） | SITL/回放整定记录 | ✅ 2026-10-14 SITL `--sitl-stage4-tune` 五轮整定；当前生产：`heading.gain=0.9`、`vertical.vz_gain=0.1`、`distance` PID **1.8/0.25/0.1**（2026-12-18 近距三轴整定，Kp 1.0→1.8）、`d_exp_m=2.0`（2026-12-17 由 4.0 调整为 2.0，与 S5 standoff 2.0m 对齐） |
+| 3 | 控制律参数整定完成（非占位值：heading.gain / vertical.vz_gain / distance PID / 限幅） | SITL/回放整定记录 + 闭环仿真 | ✅ 2026-10-14 SITL `--sitl-stage4-tune` 五轮整定；2026-12-30 闭环仿真整定（`visual_response_simulation_test` 10 项：6→2m 过冲、垂直丢锁与横向 settle 改善）后当前生产：`heading.gain=1.2`（0.9→1.2）、`vertical.vz_gain=0.1`、`distance` PID **1.8/0.25/0.1**（Ki/积分限幅保持 0.25/6.0，2026-12-18 近距三轴整定 Kp 1.0→1.8）、`velocity_lag_s=0.2`（0→0.2）、`accel_limit.ax_mps2=3.0`、`az_mps2=3.0`（1.5→3.0）、`d_exp_m=2.0`（2026-12-17 由 4.0 调整为 2.0，与 S5 standoff 2.0m 对齐） |
 | 4 | 相机安装外参（`target_estimator.visual.mount_*`） | 标定参数入库 | 🟡 调试期非阻塞（2026-10-29 裁决：双目非固定安装、平视向前即可）。当前 `mount_x_m=0`、`mount_y_m=-0.030`、`mount_z_m=-0.035`（左目光心相对飞控/IMU，机体系前/右/下，单位 m；基线约 0.060m）、`mount_*_deg` 保持 0；双目架改动后若出现系统性左右偏，再补标定 |
 | 5 | 围栏参数按试飞场地冻结 | **改为场次操作** | 🟡 已由地面站接管：每场起飞前 Web「共享区域」划多边形 → `65018` 下发 → 机载 `config/zone.json` 缓存并自治执行；`fence.enabled=true` 默认开启，无缓存且未收到 65018 时按 `fence.default_*`（100m 半边长/高度带 0~30m）以 Home 为中心生成默认方形区域并落盘；围栏只有多边形一种 |
 | 6 | 室外实链只读验证通过（状态机越自检、NED 观测正常） | 本文件 §4/§6 回填 | ✅ 2026-10-15（SELF_CHECK→READY 两会话复现；目标 UPDATE→估计器出 NED→GPS_APPROACH；Home 漂移对照坐实 PX4/GNSS 侧行为；链路无超时。双目 0% 已于 2026-10-20 定位为超出 ≈7.95m 量程，<8m 近距有效占比 99.2%；卷尺级精度仍待验收） |
 
 > 2026-10-19 补测（0041/0043）：方案 C 板上核对通过（Home 漂移仅诊断、锚点 `收1` 恒定、无 Home 重置）；
 > 0041 中 GS 心跳/时间同步两次中断复现后均自动恢复；0043 目标流窗口未再出现心跳超时。
-> 历史清单见 `docs/archive/方案C锚点基准实施清单.md` §8。
 
 回滚通道：把 `config/config.json` 的 `runtime.enable_control` 改回 `false` 重启即 **只读运行**
 （定义见 [`运行模式与模块状态定义.md`](运行模式与模块状态定义.md)）。2026-10-30 起仓库默认 `true`；
@@ -353,7 +352,8 @@ G5 原定是**第一次真机室外飞行**，已于 2026-10-28（遥控）/ 10-
 `interception.max_range_m=8.0` 同窗口，另立清单。S7 目标状态由 `RelativeTargetEstimator` 提供（S5/S6 预跑、
 S7 每拍更新；旧控制端 EMA/预测、`handover.s7_range_dropout_bridge_ms` 微桥接与双目时序滤波已删除）；
 `range_valid=false` 时控制律冻结 `vx/vz` 保留航向；判定顺序为姿态/视觉流超龄 → 未锁定零速刹车 →
-已锁定且视觉流新鲜时 `position_valid=false` 降级保持，`visual_stream_stale` 视觉降级；退出口径不变
+已锁定且视觉流新鲜时 `position_valid=false`：预测帧（`visual_predicted=true`）输出有效零速
+`BrakeHover`（`degraded_reason=none`），非预测帧才降级保持；`visual_stream_stale` 视觉降级；退出口径不变
 （视觉 stale、测距失效 1000ms、连续 LOST、伺服未启动）。现场核对
 `_visual.csv` 的 `estimate_position_valid/measurement_age_ms/range_age_ms/forward_range_m` 与 `dist_valid/dist_m`。
 

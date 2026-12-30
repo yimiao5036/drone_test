@@ -9,6 +9,7 @@
 tools/
 ├── README.md            # 本索引
 ├── check_docs.py        # 仓库文档基线与链接一致性检查（提交前必跑）
+├── check_rules.py       # 仓库硬规则检查（配置红线/模块边界/LF/本地证据/文档一致性，提交前必跑）
 ├── verify.sh            # 分层/按改动精准测试、ASan/TSan 与 gcov 覆盖率一键入口
 ├── probes/              # C++ 探针/性能基准与板端硬件探测
 ├── sitl/                # PX4 SITL 验收装置与协议验收脚本
@@ -25,7 +26,8 @@ tools/
 | 工具 | 运行环境 | 用途 | 常用命令 |
 |---|---|---|---|
 | [`check_docs.py`](check_docs.py) | WSL2 / Python 3 | 检查测试基线数字、Markdown 相对链接与改动文档提示（提交前必跑） | `python3 tools/check_docs.py` / `--changed` |
-| [`verify.sh`](verify.sh) | WSL2 Ubuntu 24.04 | 按 git 改动精准测试、分层快测/PBT、全量并行门禁、ASan+UBSan、TSan 与 gcov 行/分支覆盖率体检 | `./tools/verify.sh --changed` / `--fast` / `--pbt` / `--full` / `--asan` / `--tsan` / `--coverage` |
+| [`check_rules.py`](check_rules.py) | WSL2 / Python 3（标准库） | 自动检查仓库硬规则：默认配置安全红线、禁止按 `enable_control` 分支、已删除观测模块不得重现、观测模块边界、非 `third_party/` 文本 LF 行尾、本地仿真证据目录不得入库、文档基线与链接（复用 `check_docs.py`）；可从任意 cwd 运行 | `python3 tools/check_rules.py` / `--list` / `--rule <id>` |
+| [`verify.sh`](verify.sh) | WSL2 Ubuntu 24.04 | 按 git 改动精准测试、分层快测/PBT、全量并行门禁（含 `check_docs.py` + `check_rules.py`）、ASan+UBSan、TSan 与 gcov 行/分支覆盖率体检 | `./tools/verify.sh --changed` / `--fast` / `--pbt` / `--full` / `--asan` / `--tsan` / `--coverage` |
 
 ## 2. C++ 探针、基准与硬件探测（`probes/`）
 
@@ -85,7 +87,7 @@ tools/
 - [`evidence/return/`](evidence/return/)：返航段 SITL 验收 CSV 与日志
 - [`evidence/tune/`](evidence/tune/)：控制律整定 CSV
 
-> 说明：建议新增证据默认入库 `README.md` 与关键 `.csv`，大体积原始 `.log` 由根 `.gitignore` 的 `*.log` 规则本地留存，避免仓库膨胀。
+> 说明：手工验收证据可按需入库 `README.md` 与关键 `.csv`，大体积原始 `.log` 由根 `.gitignore` 的 `*.log` 规则本地留存；**本地仿真图片/CSV 证据目录**（`tools/evidence/sitl/track3d_*/`、`tools/evidence/sitl/pid_tune_*/`、`tools/evidence/tracking_pid_trace_*/` 等）禁止纳入版本库，由 `.gitignore` 与 `tools/check_rules.py::tracked-local-artifacts` 双重约束。
 
 ## 8. 本地未入库目录（已配置 `.gitignore`）
 

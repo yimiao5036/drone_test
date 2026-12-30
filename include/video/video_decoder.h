@@ -193,4 +193,37 @@ private:
     common::Topic<FrameHandle> frame_output_;
 };
 
+/// 解码送包有界重试的纯逻辑（与 FFmpeg 错误码解耦，便于单元测试模拟 EAGAIN）。
+namespace detail {
+
+/// avcodec_send_packet 返回值的三分类（公开头文件不引入 FFmpeg 错误码）。
+enum class PacketSendOutcome {
+    kAccepted,  ///< 已接收
+    kAgain,     ///< EAGAIN：输入槽已满，需先 drain 输出再重送同一 packet
+    kFailed,    ///< 其他错误（不可重试）
+};
+
+/// 有界“送包 EAGAIN → drain 输出 → 重送同一 packet”顺序控制。
+/// @param send 调用一次送包并返回三分类结果。
+/// @param drain 取出并发布当前全部可用输出帧；返回 false 表示 drain 阶段
+///              遇到不可恢复错误（错误已由调用方处理），应立即停止重试。
+/// @param max_retries EAGAIN 后最多补送次数（0 表示不重试）。
+/// @return 最后一次 send 的结果；drain 返回 false 时返回 kAgain。
+/// 正常路径（非 EAGAIN）只调用一次 send 且不触发 drain，行为与原实现一致。
+template <typename SendFn, typename DrainFn>
+PacketSendOutcome SendPacketWithBoundedDrain(SendFn&& send, DrainFn&& drain,
+                                             int max_retries) {
+    PacketSendOutcome outcome = send();
+    for (int retry = 0;
+         outcome == PacketSendOutcome::kAgain && retry < max_retries; ++retry) {
+        if (!drain()) {
+            break;
+        }
+        outcome = send();
+    }
+    return outcome;
+}
+
+}  // namespace detail
+
 }  // namespace drone::video

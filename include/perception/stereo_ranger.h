@@ -18,7 +18,8 @@
 //   Topic<VisualTargetStatus>(可选主目标过滤)     ─┘
 //                                            Topic<StereoTargetDistance>
 //                                                        ▼
-//                              VisualTrackingShadow::SetDistanceInput（可选，语义不变）
+//                     PrimaryTargetRangeBinder → 主目标绑定距离
+//                     （FrameCompositor 显示 / MissionStateMachine 融合）
 //
 // 帧/批次配对语义：
 //   - 帧环形缓冲（深度 frame_buffer_depth，受拆分器内存池容量约束）：左右帧
@@ -32,8 +33,7 @@
 //   - 未接线主目标状态（兼容模式）：按置信度取 Top-K 后每框发布一条。
 //   - 帧缺失/被挤出/预热期：已保留的框仍发布 valid=false 占位，保持测距失效节拍。
 //
-// 边界（影子链路）：只发布 kStereoTargetDistance；唯一消费者是
-//   VisualTrackingShadow 的距离通道；不产生控制输出；不注册健康源。
+// 边界（观测链路）：只发布 kStereoTargetDistance；不产生控制输出；不注册健康源。
 //
 // 线程模型：独立消费线程以 10ms 节拍阻塞等待左目检测驱动 Pump，同时排空帧
 //   订阅、闭合超时批次、节流摘要；Stop() 置停止标志 → Reset 三路订阅唤醒 →

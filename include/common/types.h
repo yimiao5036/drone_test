@@ -760,6 +760,12 @@ struct ControlIntent {
     float yaw_deg = 0.f;         ///< 绝对航向（度，NED；位置式航向通道）
     float yaw_rate_dps = 0.f;    ///< 偏航角速度指令（度/秒；速率式航向通道，
                                  ///< 2026-09-23 视觉跟踪移植新增，默认 0=不使用）
+    /// 偏航角速度通道是否有效（2026-12-30 新增）。历史约定用 `yaw_rate_dps != 0`
+    /// 判“是否指定角速度”，无法表达“显式保持角速度 0（对准后保持航向）”，
+    /// 故新增显式有效位。true：按 yaw_rate_dps（可为 0）控制角速度；
+    /// false：兼容旧约定，yaw_rate_dps != 0 仍视为有效。与 yaw_valid 互斥，
+    /// 同置时 FlightController 按既有优先级裁决（yaw_valid 优先）。
+    bool yaw_rate_valid = false;
     /// 航向角通道是否有效（2026-10-29 返航机头朝飞行方向）。历史约定用
     /// `yaw_deg != 0` 判“是否指定航向”，无法表达正北 0°，故新增显式有效位。
     /// false：不指定航向，PX4 保持原机头平移；true：按 yaw_deg 控制机头。

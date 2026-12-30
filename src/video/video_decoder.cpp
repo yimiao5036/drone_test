@@ -148,6 +148,10 @@ std::uint32_t AlignUp(std::uint32_t value, std::uint32_t alignment) {
 /// 持续全败（如 MPP 输出缓冲分配失败）时，重建为软解，避免无限报错且永不出图。
 constexpr std::uint32_t kHwFailureFallbackThreshold = 90;
 
+/// 送包 EAGAIN 的最大“drain 后重送”次数：EAGAIN 时先取出全部已解码帧再重送
+/// 同一访问单元；理论上 drain 后重送不应再 EAGAIN，3 次上限兜底异常解码器。
+constexpr int kMaxSendPacketRetries = 3;
+
 }  // namespace
 
 /// VideoDecoder 实现细节（PIMPL）：FFmpeg 解码上下文、内存池与解码线程。
@@ -343,6 +347,7 @@ struct VideoDecoder::Impl {
         if (codec_ctx == nullptr) {
             ++error_count;
             SPDLOG_ERROR("视频解码器分配上下文失败: {}", decoder->name);
+            CleanupCodec();
             return false;
         }
         codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
@@ -372,6 +377,7 @@ struct VideoDecoder::Impl {
             if (codec_ctx->extradata == nullptr) {
                 ++error_count;
                 SPDLOG_ERROR("视频解码器分配参数集内存失败: {}", decoder->name);
+                CleanupCodec();
                 return false;
             }
             std::memcpy(codec_ctx->extradata, parameter_sets.data(),
@@ -387,6 +393,7 @@ struct VideoDecoder::Impl {
                     SPDLOG_WARN("视频解码器初始化 RK 硬件设备失败，回退软解，累计 {}",
                                 error_count.load());
                 }
+                CleanupCodec();
                 return false;
             }
             codec_ctx->hw_device_ctx = av_buffer_ref(hw_device);
@@ -408,6 +415,9 @@ struct VideoDecoder::Impl {
                                 error_count.load());
                 }
             }
+            // 失败返回前释放本次已分配的上下文/硬件设备，保证
+            // TryCreateCodec 返回 false 时 codec_ctx 必为 nullptr，不残留半初始化资源。
+            CleanupCodec();
             return false;
         }
 
@@ -524,6 +534,43 @@ struct VideoDecoder::Impl {
         CleanupCodec();
     }
 
+    /// 取出解码器当前所有可用输出帧并发布。
+    /// 正常路径在送包成功后调用一次；送包 EAGAIN 时由重试流程先调用本函数
+    /// drain 出已解码帧（并发布），再重送同一访问单元。
+    /// @return false 表示取帧遇到不可恢复错误（已计数、记录并触发硬解失败保护）。
+    bool ReceiveAndPublishFrames(const common::EncodedFrame& encoded,
+                                 std::int64_t ingress_ms,
+                                 std::int64_t decode_start_us,
+                                 double packet_prepare_ms,
+                                 double send_packet_ms) {
+        for (;;) {
+            av_frame_unref(decoded_frame);
+            const std::int64_t receive_start_us = MonotonicUs();
+            const int recv_ret = avcodec_receive_frame(codec_ctx, decoded_frame);
+            const std::int64_t receive_elapsed_us = MonotonicUs() - receive_start_us;
+            if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF) {
+                return true;
+            }
+            if (recv_ret < 0) {
+                ++error_count;
+                if (ShouldLogThrottled(error_count)) {
+                    SPDLOG_ERROR("视频解码器取帧失败: {}，累计 {}",
+                                 AvErrorToString(recv_ret), error_count.load());
+                }
+                NoteHardwareDecodeFailure();
+                return false;
+            }
+            consecutive_hw_failures = 0;  // 成功出帧，硬解失败计数清零
+            const double receive_frame_ms =
+                static_cast<double>(receive_elapsed_us) / 1000.0;
+            if (config.collect_detailed_latency) {
+                receive_frame_latency.Add(receive_frame_ms);
+            }
+            PublishFrame(decoded_frame, encoded, ingress_ms, decode_start_us,
+                         packet_prepare_ms, send_packet_ms, receive_frame_ms);
+        }
+    }
+
     /// 解码单个码流块并发布所有输出帧。
     // packet 使用独立 FFmpeg 缓冲，处理完后由下一次 av_packet_unref 回收复用。
     void DecodeOne(const common::EncodedFrame& encoded, AVPacket* packet) {
@@ -583,50 +630,73 @@ struct VideoDecoder::Impl {
             packet_prepare_latency.Add(packet_prepare_ms);
         }
 
-        const std::int64_t send_start_us = MonotonicUs();
-        const int send_ret = avcodec_send_packet(codec_ctx, packet);
+        // 送包：正常路径单次 avcodec_send_packet 后统一 drain；
+        // 若返回 EAGAIN（解码器输入槽已满），必须先取出并发布已解码帧，
+        // 再重送同一 AVPacket——官方语义要求此时不得丢弃该访问单元，否则
+        // H.264/H.265 参考链断裂会导致后续花屏。重试次数有界（kMaxSendPacketRetries）。
+        std::int64_t send_elapsed_us = 0;
+        int last_send_ret = 0;
+        auto send_once = [&]() {
+            const std::int64_t attempt_start_us = MonotonicUs();
+            last_send_ret = avcodec_send_packet(codec_ctx, packet);
+            send_elapsed_us += MonotonicUs() - attempt_start_us;
+            if (last_send_ret == 0) {
+                return detail::PacketSendOutcome::kAccepted;
+            }
+            if (last_send_ret == AVERROR(EAGAIN)) {
+                return detail::PacketSendOutcome::kAgain;
+            }
+            return detail::PacketSendOutcome::kFailed;
+        };
+        bool drain_failed = false;
+        auto drain_once = [&]() {
+            // EAGAIN 时 packet 保持未 unref 状态，drain 后直接把同一 AVPacket 重送。
+            const double partial_send_ms =
+                static_cast<double>(send_elapsed_us) / 1000.0;
+            if (!ReceiveAndPublishFrames(encoded, ingress_ms, decode_start_us,
+                                         packet_prepare_ms, partial_send_ms)) {
+                drain_failed = true;
+                return false;
+            }
+            return true;
+        };
+        const detail::PacketSendOutcome send_outcome =
+            detail::SendPacketWithBoundedDrain(send_once, drain_once,
+                                               kMaxSendPacketRetries);
         const double send_packet_ms =
-            static_cast<double>(MonotonicUs() - send_start_us) / 1000.0;
+            static_cast<double>(send_elapsed_us) / 1000.0;
         if (config.collect_detailed_latency) {
             send_packet_latency.Add(send_packet_ms);
         }
-        if (send_ret < 0 && send_ret != AVERROR(EAGAIN)) {
+        if (drain_failed) {
+            return;  // drain 阶段错误已由 ReceiveAndPublishFrames 计数并记录
+        }
+        if (send_outcome == detail::PacketSendOutcome::kFailed) {
             ++error_count;
             if (ShouldLogThrottled(error_count)) {
                 SPDLOG_ERROR("视频解码器送包失败: {}，累计 {}",
-                             AvErrorToString(send_ret), error_count.load());
+                             AvErrorToString(last_send_ret), error_count.load());
+            }
+            NoteHardwareDecodeFailure();
+            return;
+        }
+        if (send_outcome == detail::PacketSendOutcome::kAgain) {
+            // 已 drain 并重试上限次后仍 EAGAIN：解码器拒绝输入，计数本次访问单元
+            // 丢弃并走硬解失败保护（软解场景仅计数）。
+            ++error_count;
+            ++dropped_count;
+            if (ShouldLogThrottled(error_count)) {
+                SPDLOG_ERROR(
+                    "视频解码器送包持续 EAGAIN（已重试 {} 次），丢弃当前访问单元，累计 {}",
+                    kMaxSendPacketRetries, error_count.load());
             }
             NoteHardwareDecodeFailure();
             return;
         }
 
-        // 取出全部可用输出帧
-        for (;;) {
-            av_frame_unref(decoded_frame);
-            const std::int64_t receive_start_us = MonotonicUs();
-            const int recv_ret = avcodec_receive_frame(codec_ctx, decoded_frame);
-            const std::int64_t receive_elapsed_us = MonotonicUs() - receive_start_us;
-            if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF) {
-                break;
-            }
-            if (recv_ret < 0) {
-                ++error_count;
-                if (ShouldLogThrottled(error_count)) {
-                    SPDLOG_ERROR("视频解码器取帧失败: {}，累计 {}",
-                                 AvErrorToString(recv_ret), error_count.load());
-                }
-                NoteHardwareDecodeFailure();
-                break;
-            }
-            consecutive_hw_failures = 0;  // 成功出帧，硬解失败计数清零
-            const double receive_frame_ms =
-                static_cast<double>(receive_elapsed_us) / 1000.0;
-            if (config.collect_detailed_latency) {
-                receive_frame_latency.Add(receive_frame_ms);
-            }
-            PublishFrame(decoded_frame, encoded, ingress_ms, decode_start_us,
-                         packet_prepare_ms, send_packet_ms, receive_frame_ms);
-        }
+        // 取出全部可用输出帧；正常路径与旧实现一致，仅此处调用一次 drain。
+        (void)ReceiveAndPublishFrames(encoded, ingress_ms, decode_start_us,
+                                      packet_prepare_ms, send_packet_ms);
     }
 
     /// 首次收到DRM_PRIME帧时记录DMA-BUF对象/图层/平面布局，为RGA直通适配提供依据。

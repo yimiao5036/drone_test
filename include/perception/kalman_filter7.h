@@ -33,7 +33,9 @@ public:
     void Predict();
 
     /// 有观测更新；失联恢复时自动触发 ORU unfreeze 虚拟轨迹回放，当前实测只应用一次。
-    void Update(const KfMeasurement& z);
+    /// 返回 false 表示测量未应用（非有限测量或新息协方差求逆失败/结果非有限），
+    /// 此时状态、协方差、观测记账与 ORU 冻结快照均保持调用前不变。
+    bool Update(const KfMeasurement& z);
 
     /// 本帧无观测：推进缺失步数，首次缺失时 Freeze 保存状态。
     void UpdateMissing();
@@ -65,9 +67,11 @@ private:
     };
 
     void Freeze();
-    /// 回放 ORU 虚拟轨迹；返回 true 表示 current_z 已由回放末步应用，调用方勿重复更新。
-    bool Unfreeze(const KfMeasurement& current_z);
-    void ApplyMeasurement(const KfMeasurement& z);
+    /// 回放 ORU 虚拟轨迹；返回 false 表示回放中测量更新失败（调用方需回滚）。
+    /// measurement_applied=true 表示 current_z 已由回放末步应用，调用方勿重复更新。
+    bool Unfreeze(const KfMeasurement& current_z, bool& measurement_applied);
+    /// 返回 false 表示未应用（测量非有限或 S 奇异/结果非有限），状态与协方差不变。
+    bool ApplyMeasurement(const KfMeasurement& z);
 
     KfState x_{};
     Matrix7 p_{};
@@ -77,6 +81,9 @@ private:
     std::optional<KfMeasurement> last_observed_;
     std::size_t steps_since_last_observed_ = 0;
     std::optional<SavedState> saved_state_;
+
+    /// 单测辅助：构造奇异/非有限协方差以覆盖安全回滚路径（不参与生产逻辑）。
+    friend class KalmanFilter7TestHelper;
 };
 
 /// [x1, y1, x2, y2] → z = [cx, cy, s, r]。

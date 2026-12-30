@@ -2,7 +2,7 @@
 // ocsort_test.cpp —— 主工程 OC-SORT 核心、锁定状态机、观测适配与会话单测
 //
 // 覆盖自 oc_sort_pc/tests 移植的全部核心算法回归，以及主工程新增的机载加固项：
-//   - OcSort：空帧老化回收、ID 从 1 开始与 Reset、BYTE 低分续命但不新建、
+//   - OcSort：空帧老化回收、ID 从 1 开始且跨 Reset 单调不复用、BYTE 低分续命但不新建、
 //             min_hits 成熟度、ORU 跨缺失保 ID、IoU/GIoU/DIoU/CIoU/ct_dist、
 //             kf_velocity 像素速度导出、10000 帧长飞 observations 缓存有界；
 //   - KalmanFilter7：ORU 重连时当前实测只应用一次，与参考单次更新轨迹一致；
@@ -163,7 +163,7 @@ TEST(OcSortTest, EmptyFramesAdvanceAgingAndRemoveAfterMaxAge) {
     EXPECT_EQ(tracker.FrameCount(), 4);
 }
 
-TEST(OcSortTest, IdsStartAtOneAndResetRestartsFromOne) {
+TEST(OcSortTest, IdsStartAtOneAndStayMonotonicAcrossReset) {
     OcSort tracker(BaseOcSortConfig());
     auto outputs = tracker.Update({MakeDetection(10, 10, 30, 30, 0.9)});
     ASSERT_EQ(outputs.size(), 1u);
@@ -175,7 +175,17 @@ TEST(OcSortTest, IdsStartAtOneAndResetRestartsFromOne) {
     EXPECT_EQ(tracker.ActiveCount(), 0);
     outputs = tracker.Update({MakeDetection(50, 50, 70, 70, 0.9)});
     ASSERT_EQ(outputs.size(), 1u);
-    EXPECT_EQ(outputs[0].id, 1);
+    EXPECT_EQ(outputs[0].id, 2)
+        << "Reset 后 track_id 必须单调不复用，避免协调器按数值 ID 漏判换轨（P1-11）";
+
+    // 多目标再 Reset：新 ID 继续递增，且同一帧内两条轨迹 ID 不冲突。
+    tracker.Reset();
+    outputs = tracker.Update({MakeDetection(50, 50, 70, 70, 0.9),
+                              MakeDetection(200, 50, 220, 70, 0.9)});
+    ASSERT_EQ(outputs.size(), 2u);
+    EXPECT_NE(outputs[0].id, outputs[1].id);
+    EXPECT_GE(outputs[0].id, 3);
+    EXPECT_GE(outputs[1].id, 3);
 }
 
 TEST(OcSortTest, ByteLowScoreCanExtendTrackButCannotCreateOne) {
@@ -305,17 +315,32 @@ TEST(OcSortTest, CoastingFreezesScaleVelocityAndDampsCenterDrift) {
     const OcSortBox before_coast = tracker.Snapshots()[0].state_box;
     const double area_before = before_coast.width() * before_coast.height();
 
-    // 连续 15 帧 Coasting：第 1 帧之后面积速度冻结，框面积不持续暴涨，速度显著衰减
+    // 连续 15 帧 Coasting：第 1 帧之后面积速度冻结，框面积不持续暴涨；中心速度在
+    // 前 4 次预测保持完整速度，第 5 次起清零冻结，总位移上界 = 4×速度（与旧几何
+    // 衰减的 4×速度上界一致），不会无界漂出画面。
+    const double vx_before_coast = tracker.Snapshots()[0].kf_velocity[0];
+    ASSERT_GT(std::fabs(vx_before_coast), 10.0);
     double area_after_first = 0.0;
+    double center_x_after_fourth = 0.0;
     for (int miss = 1; miss <= 15; ++miss) {
         tracker.Update({});
         ASSERT_EQ(tracker.Snapshots().size(), 1u);
         const OcSortBox& sb = tracker.Snapshots()[0].state_box;
         if (miss == 1) {
             area_after_first = sb.width() * sb.height();
+        } else if (miss == 4) {
+            center_x_after_fourth = sb.center_x();
+            // 前 4 次预测保持完整速度：相对首帧预测框继续匀速外推。
+            EXPECT_NEAR(sb.center_x() - before_coast.center_x(),
+                        4.0 * vx_before_coast, 1e-6);
         } else {
             EXPECT_NEAR(sb.width() * sb.height(), area_after_first, 1.0)
                 << "Coasting 期间面积应冻结不再膨胀 (miss=" << miss << ")";
+            if (miss > 4) {
+                EXPECT_NEAR(sb.center_x(), center_x_after_fourth, 1e-9)
+                    << "第 5 次预测起中心速度清零，预测框位置冻结 (miss="
+                    << miss << ")";
+            }
         }
     }
     const TrackSnapshot& last = tracker.Snapshots()[0];
@@ -323,7 +348,75 @@ TEST(OcSortTest, CoastingFreezesScaleVelocityAndDampsCenterDrift) {
         << "长 Coasting 后水平像素速度应衰减收敛，不得无阻尼飞出画面";
     EXPECT_LT(std::fabs(last.kf_velocity[1]), 1.0);
     EXPECT_LT(last.state_box.center_x() - before_coast.center_x(), 120.0);
+    EXPECT_LE(last.state_box.center_x() - before_coast.center_x(),
+              4.0 * vx_before_coast + 1e-6)
+        << "长 Coast 总漂移不得超过 4×速度上界";
     EXPECT_GT(area_after_first, area_before);
+}
+
+// 回归（2026-12-30 P1-9 审计复核）：旧实现每帧 ×0.75 衰减中心速度，100px/帧目标
+// 漏检 3 帧后预测速度仅剩约 0.42×，预测框落后真实位置导致门控/IoU 拒配并换 ID。
+// 新策略漏检后前 4 次预测保持完整中心速度（覆盖漏检 3 帧后的重连帧），长 Coast
+// 从第 5 次预测起冻结中心速度，总漂移上界仍为 4×速度，不牺牲长时稳定性。
+TEST(OcSortTest, CoastingPreservesFastTargetIdAcrossThreeMissedFrames) {
+    OcSortConfig config = BaseOcSortConfig();
+    config.min_hits = 3;
+    config.max_age = 45;
+    OcSort tracker(config);
+
+    constexpr double kBoxSize = 120.0;
+    constexpr double kSpeedPxPerFrame = 25.0;
+    double center_x = 300.0;
+    for (int frame = 1; frame <= 30; ++frame) {
+        const auto outputs = tracker.Update({MakeDetection(
+            center_x - kBoxSize * 0.5, 240.0, center_x + kBoxSize * 0.5,
+            360.0, 0.9)});
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        EXPECT_EQ(tracker.Snapshots()[0].id, 1);
+        if (frame >= 3) {
+            ASSERT_EQ(outputs.size(), 1u);
+            EXPECT_EQ(outputs[0].id, 1);
+        }
+        center_x += kSpeedPxPerFrame;
+    }
+    ASSERT_GT(tracker.Snapshots()[0].kf_velocity[0], 20.0);
+    const double last_observed_x = tracker.Snapshots()[0].last_box.center_x();
+    const double state_x_before_coast =
+        tracker.Snapshots()[0].state_box.center_x();
+    const double vx_before_coast = tracker.Snapshots()[0].kf_velocity[0];
+
+    // 连续漏检 3 帧：预测框应按恒速度外推到真实位置（而不是衰减到 0.42×速度）。
+    for (int missed = 1; missed <= 3; ++missed) {
+        EXPECT_TRUE(tracker.Update({}).empty());
+        ASSERT_EQ(tracker.Snapshots().size(), 1u);
+        EXPECT_EQ(tracker.Snapshots()[0].id, 1);
+        EXPECT_EQ(tracker.Snapshots()[0].time_since_update, missed);
+        EXPECT_NEAR(tracker.Snapshots()[0].state_box.center_x(),
+                    state_x_before_coast +
+                        static_cast<double>(missed) * vx_before_coast,
+                    1e-6)
+            << "漏检 " << missed << " 帧后应保持匀速外推 (missed=" << missed
+            << ")";
+    }
+
+    // 第 4 帧重连：真实位置 = 最后观测 + 4×速度，应与原轨迹 1 关联而非新建轨迹。
+    center_x += 3.0 * kSpeedPxPerFrame;
+    EXPECT_NEAR(center_x - last_observed_x, 4.0 * kSpeedPxPerFrame, 1e-9);
+    const auto reacquired = tracker.Update({MakeDetection(
+        center_x - kBoxSize * 0.5, 240.0, center_x + kBoxSize * 0.5, 360.0,
+        0.9)});
+    ASSERT_EQ(reacquired.size(), 1u);
+    EXPECT_EQ(reacquired[0].id, 1)
+        << "高速目标漏检 3 帧后重连必须保持原 ID（新策略不应衰减预测速度）";
+    EXPECT_EQ(tracker.ActiveCount(), 1);
+    const TrackSnapshot& snapshot = tracker.Snapshots()[0];
+    EXPECT_EQ(snapshot.id, 1);
+    EXPECT_EQ(snapshot.time_since_update, 0);
+    EXPECT_TRUE(snapshot.confirmed);
+    EXPECT_NEAR(snapshot.last_box.center_x(), center_x, 1e-9);
+    EXPECT_NEAR(snapshot.state_box.center_x(), center_x, 2.0);
+    EXPECT_GT(snapshot.kf_velocity[0], 20.0)
+        << "ORU 重连后应恢复真实正向速度";
 }
 
 TEST(OcSortTest, OruKeepsIdAcrossMissingFramesAndRecoversVelocity) {

@@ -130,7 +130,7 @@ def check_baseline(baseline: str) -> list[str]:
 
 def discover_link_targets() -> list[str]:
     """自动发现全部当前有效文档（含根 README/AGENTS、docs/*.md、目录索引与 tools 下有效文档）。
-    docs/archive/ 下历史归档正文已冻结，仅检查 docs/archive/README.md；
+    历史归档与开发历史文档已删除，docs/ 下只检查当前维护文档；
     tools/ 下跳过本地未入库目录（web平台、camera_test_ok）与冻结的历史证据目录（evidence）。
     """
     targets: list[str] = ["README.md", "AGENTS.md"]
@@ -138,7 +138,7 @@ def discover_link_targets() -> list[str]:
     if docs_dir.exists():
         for md in sorted(docs_dir.glob("*.md")):
             targets.append(md.relative_to(ROOT).as_posix())
-    for extra in ("docs/archive/README.md", "docs/硬件资料/README.md"):
+    for extra in ("docs/硬件资料/README.md",):
         if (ROOT / extra).exists():
             targets.append(extra)
     tools_dir = ROOT / "tools"
@@ -185,17 +185,37 @@ def check_links() -> list[str]:
 
 
 def changed_files() -> list[str]:
+    # 兼容 WSL 下访问 Windows 创建的 worktree：.git 文件中的 gitdir 可能是
+    # `E:/...` 形式，普通 `git -C` 无法解析，需要转换为 /mnt/<drive>/... 后
+    # 显式传 --git-dir/--work-tree。普通仓库/正常 worktree 仍走 `git -C`。
+    git_prefix: list[str] = ["git", "-C", str(ROOT)]
+    git_file = ROOT / ".git"
+    if git_file.is_file():
+        try:
+            match = re.search(r"^gitdir:\s*(.+?)\s*$", git_file.read_text(encoding="utf-8"), re.M)
+        except OSError:
+            match = None
+        if match:
+            raw_gitdir = match.group(1)
+            win_match = re.match(r"^([A-Za-z]):[\\/](.*)$", raw_gitdir)
+            if win_match:
+                drive = win_match.group(1).lower()
+                candidate = Path(f"/mnt/{drive}") / win_match.group(2).replace("\\", "/")
+                if candidate.exists():
+                    git_prefix = [
+                        "git", "--git-dir", str(candidate), "--work-tree", str(ROOT),
+                    ]
     # 关闭 core.quotepath，保证中文路径以 UTF-8 原文返回而非八进制转义串。
     commands = [
-        ["git", "-c", "core.quotepath=false", "diff", "--name-only"],
-        ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only"],
-        ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+        ["-c", "core.quotepath=false", "diff", "--name-only"],
+        ["-c", "core.quotepath=false", "diff", "--cached", "--name-only"],
+        ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
     ]
     files: set[str] = set()
     for command in commands:
         try:
             output = subprocess.run(
-                command,
+                [*git_prefix, *command],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,

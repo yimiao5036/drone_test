@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <thread>
 
 #include "common/topic.h"
 #include "video/video_frame.h"
@@ -37,6 +38,10 @@ struct VideoSenderConfig {
     /// 编码后端注入工厂（测试用）：为空时用默认 FFmpeg 后端。
     /// 测试注入 Mock 以验证发送线程/计数逻辑而不依赖真实 RTSP 目标。
     std::function<std::unique_ptr<IVideoEncoderBackend>()> backend_factory;
+
+    /// 消费线程创建器（测试用）：为空时用 std::thread 启动发送循环；
+    /// 测试可注入抛异常的创建器，验证线程创建失败后的后端回滚路径。
+    std::function<std::thread(std::function<void()>)> thread_launcher;
 };
 
 /// 图传发送部件抽象接口。

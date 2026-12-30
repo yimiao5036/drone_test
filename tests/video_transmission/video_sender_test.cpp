@@ -17,6 +17,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -82,13 +83,17 @@ protected:
     /// 构建 VideoSender，注入 Mock 后端；返回裸指针供测试读取。
     /// Mock 所有权在 Start() 时转移给 VideoSender（由 sender 销毁）。
     std::unique_ptr<VideoSender> MakeSender(MockBackend** mock_out,
-                                            std::size_t input_queue = 2) {
+                                            std::size_t input_queue = 2,
+                                            std::function<std::thread(
+                                                std::function<void()>)>
+                                                thread_launcher = {}) {
         VideoSenderConfig config;
         config.encode.url = "rtsp://127.0.0.1:8554/drone_out";
         config.encode.width = 64;
         config.encode.height = 64;
         config.encode.fps = 25;
         config.input_queue = input_queue;
+        config.thread_launcher = std::move(thread_launcher);
 
         auto mock = std::make_unique<MockBackend>();
         MockBackend* raw = mock.get();
@@ -206,6 +211,47 @@ TEST_F(VideoSenderTest, StartFailsWhenBackendFails) {
     EXPECT_FALSE(sender->Start());
     EXPECT_GT(sender->ErrorCount(), 0u);
     EXPECT_FALSE(sender->IsRunning());
+}
+
+TEST_F(VideoSenderTest, StartRollsBackBackendWhenThreadCreationThrows) {
+    MockBackend* mock = nullptr;
+    bool throw_on_launch = true;
+    auto sender = MakeSender(
+        &mock, 2,
+        [&throw_on_launch](std::function<void()> body) -> std::thread {
+            if (throw_on_launch) {
+                throw std::runtime_error("模拟消费线程创建失败");
+            }
+            return std::thread(std::move(body));
+        });
+    ASSERT_NE(mock, nullptr);
+
+    // backend->Start() 成功后线程创建抛异常：Start 必须返回 false 并回滚后端。
+    EXPECT_FALSE(sender->Start());
+    EXPECT_FALSE(sender->IsRunning());
+    EXPECT_EQ(mock->start_count, 1u);
+    EXPECT_EQ(mock->stop_count, 1u) << "线程创建失败必须停止已启动的后端";
+    EXPECT_GT(sender->ErrorCount(), 0u);
+
+    // 幂等：线程未创建的 Stop 与析构不得重复停止后端或残留运行状态。
+    sender->Stop();
+    EXPECT_FALSE(sender->IsRunning());
+    EXPECT_EQ(mock->stop_count, 1u);
+
+    // 线程创建恢复后同一实例可成功重启：复用后端、重新订阅输入并正常发送。
+    throw_on_launch = false;
+    ASSERT_TRUE(sender->Start());
+    EXPECT_TRUE(sender->IsRunning());
+    EXPECT_EQ(mock->start_count, 2u);
+    PublishFrame();
+    EXPECT_TRUE(WaitFor([&] {
+        return mock->encode_count == 1u && sender->SentFrameCount() == 1u;
+    }));
+    EXPECT_EQ(sender->DroppedFrameCount(), 0u);
+
+    sender->Stop();
+    EXPECT_FALSE(sender->IsRunning());
+    EXPECT_EQ(mock->stop_count, 2u);
 }
 
 // collect_detailed_latency=false：中间阶段（输入队列/编码推送）不统计，

@@ -7,7 +7,7 @@
 //     ─► 映射为 VisualTargetStatus（SEARCHING / ACQUIRING / LOCKED / LOST）
 //
 // 状态映射约定（保证下游 PrimaryTargetRangeBinder / VisualHandoverCoordinator /
-// VisualTrackingShadow / FrameCompositor 契约完全兼容）：
+// MissionStateMachine / FrameCompositor 契约完全兼容）：
 //   - LockState::kLocked   → VisualTargetState::kLocked，is_predicted=false，
 //                            raw_match_valid=true（last_box 供双目同框绑定），
 //                            center/bbox 取 7 维卡尔曼 state_box，velocity 取 kf_velocity；

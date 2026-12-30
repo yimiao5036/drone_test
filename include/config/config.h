@@ -11,7 +11,6 @@
 #include "communication/px4_link.h"
 #include "control/approach_speed_law.h"
 #include "control/tracking_config.h"
-#include "control/visual_tracking_shadow.h"
 #include "perception/stereo_ranger_core.h"
 #include "perception/target_estimator.h"
 #include "perception/visual_target_monitor.h"
@@ -37,8 +36,11 @@ struct RuntimeConfig {
     bool enable_ground_station = false;
     bool enable_target_estimator = false;
     bool enable_visual_monitor = false;
-    bool enable_visual_tracking = false;  ///< 视觉跟踪控制律独立观测节拍（产物 Topic 无消费者）
-    bool enable_stereo_ranging = false;  ///< 双目测距（观测：输出供控制律距离通道；依赖 uvc+stereo_split+视觉跟踪）
+    /// 双目测距（观测：经主目标绑定后供状态机 S7 与控制律距离通道；
+    /// 依赖视频链路 + camera_source=uvc + stereo_split + enable_visual_monitor）。
+    /// 历史键 runtime.enable_visual_tracking 已删除（出现即加载期 fail-fast）：
+    /// S7 视觉伺服随视觉监控/控制链装配，不再由独立开关控制。
+    bool enable_stereo_ranging = false;
     /// 双目视觉观测 → 局部 NED 融合进目标估计器（观测；依赖 target_estimator +
     /// stereo_ranging + px4；不延展地面站有效期，docs/物理追踪思路.md §6.3）
     bool enable_visual_position_fusion = false;
@@ -631,8 +633,7 @@ struct AppConfig {
     perception::TargetEstimatorConfig target_estimator;
     perception::VisualTargetMonitorConfig visual_monitor;
     control::TrackingConfig visual_tracking;              ///< 视觉跟踪控制律（含标定内参）
-    control::VisualTrackingShadowConfig visual_tracking_shadow;
-    perception::StereoRangerConfig stereo_ranger;  ///< 双目测距 v2（稀疏 Census，影子）
+    perception::StereoRangerConfig stereo_ranger;  ///< 双目测距 v2（稀疏 Census，观测：为 S7 视觉伺服与视觉融合提供距离）
     /// 预置校正矩阵：由 stereo_ranger.rectify_matrices_path 指向的 JSON 加载
     /// （基准=SBS右半=物理左目；重标定后必须重跑 export_rectify.py）。
     perception::StereoRectifyMatrices stereo_rectify;

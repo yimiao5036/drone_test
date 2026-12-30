@@ -571,7 +571,8 @@ std::string ResolveVideoOutputRtsp(
     return value;
 }
 
-// 解析地面站配置节：身份、心跳、时间同步、目标协议、遥测发送周期、串口参数。
+// 解析地面站配置节：身份、心跳、时间同步、目标协议、遥测发送周期、
+// 下行最小帧间隔、围栏回读分帧间隔与串口参数。
 // 协议固定项（地面站 255/190、MAVLink v2、TIMESYNC/target_input/send_interval_ms、
 // 串口 8N1 与读写超时）支持在 JSON 中省略并回退 GroundStationLinkConfig 的
 // 结构体默认值（本函数不另写一套默认）；显式提供时仍严格校验。
@@ -658,6 +659,14 @@ communication::GroundStationLinkConfig ParseGroundStationConfig(
         rates, "health", config.health_status_send_interval);
     config.mission_status_send_interval = ReadOptionalPositiveMilliseconds(
         rates, "mission", config.mission_status_send_interval);
+    // 下行节拍（tx_frame_min_gap_ms）与 65022 围栏回读分帧间隔
+    // （fence_report_frame_gap_ms）：0 合法（关闭节拍/测试立即连发），负数非法。
+    // 此前字段只在 GroundStationLinkConfig 中存在、解析器未读取，JSON 写了会被
+    // 静默忽略；现补齐解析，避免“配置写了却不生效”的 shadow config。
+    config.tx_frame_min_gap = ReadOptionalNonNegativeMilliseconds(
+        ground, "tx_frame_min_gap_ms", config.tx_frame_min_gap);
+    config.fence_report_frame_gap = ReadOptionalNonNegativeMilliseconds(
+        ground, "fence_report_frame_gap_ms", config.fence_report_frame_gap);
 
     // 地面站订阅 PX4 FlightStateSnapshot 的队列容量。
     config.flight_state_queue_capacity = ReadOptionalPositiveSize(
@@ -1459,6 +1468,12 @@ AppConfig LoadAppConfig(const std::string& path,
     // 定义见 docs/运行模式与模块状态定义.md；它只在这里与装配门禁被读取，
     // 功能代码不得据它分支。
     const json runtime = root.value("runtime", json::object());
+    if (runtime.contains("enable_visual_tracking")) {
+        throw std::invalid_argument(
+            "runtime.enable_visual_tracking 已删除：S7 视觉伺服随视觉监控/控制链装配，"
+            "不再由独立开关控制（关闭它不会关闭视觉跟踪）；双目测距依赖 "
+            "enable_visual_monitor，请删除旧键");
+    }
     config.runtime.enable_video =
         runtime.value("enable_video", config.runtime.enable_video);
     config.runtime.enable_px4 =
@@ -1472,9 +1487,6 @@ AppConfig LoadAppConfig(const std::string& path,
     config.runtime.enable_visual_monitor =
         runtime.value("enable_visual_monitor",
                       config.runtime.enable_visual_monitor);
-    config.runtime.enable_visual_tracking =
-        runtime.value("enable_visual_tracking",
-                      config.runtime.enable_visual_tracking);
     config.runtime.enable_stereo_ranging =
         runtime.value("enable_stereo_ranging",
                       config.runtime.enable_stereo_ranging);
@@ -1509,12 +1521,6 @@ AppConfig LoadAppConfig(const std::string& path,
         throw std::invalid_argument(
             "enable_visual_monitor=true时必须启用视频链路（观测来源为YoloDetector）");
     }
-    if (config.runtime.enable_visual_tracking &&
-        (!config.runtime.enable_visual_monitor || !config.runtime.enable_video)) {
-        throw std::invalid_argument(
-            "enable_visual_tracking=true时必须启用视频链路与视觉稳定性判定"
-            "（视觉输入来源为VisualTargetMonitor）");
-    }
     // 装配门禁：控制运行要求状态机依赖链齐备（PX4 + 地面站；PX4 上面已校验，
     // 此处补地面站）。controller 配置节在后段解析并无条件 Validate——非法即
     // 加载期 fail-fast，不静默降级。2026-10-30 起仓库生产 config.json 即为
@@ -1542,7 +1548,7 @@ AppConfig LoadAppConfig(const std::string& path,
     config.health.ground_station_max_age = ReadOptionalPositiveMilliseconds(
         health, "ground_station_max_age_ms", config.health.ground_station_max_age);
 
-    // 单目标线性卡尔曼影子参数。数值为第一阶段初值，必须由录制数据复核整定。
+    // 单目标线性卡尔曼估计参数。数值为第一阶段初值，必须由录制数据复核整定。
     const json target_estimator =
         root.value("target_estimator", json::object());
     config.target_estimator.ground_target_queue_capacity =
@@ -2310,7 +2316,7 @@ AppConfig LoadAppConfig(const std::string& path,
                                          config.visual_monitor.status_log_interval);
     config.visual_monitor.Validate();
 
-    // 双目测距 v2（稀疏 Census，影子）：全部字段可选，默认值即参考实现实测配置。
+    // 双目测距 v2（稀疏 Census，观测）：全部字段可选，默认值即参考实现实测配置。
     // rectify_matrices_path 按可执行文件目录解析（与模型路径同规则）；
     // 矩阵文件由 tools/camera_calibration/export_rectify.py 生成，构造期加载并校验。
     const json stereo_ranger = root.value("stereo_ranger", json::object());
@@ -2435,6 +2441,11 @@ AppConfig LoadAppConfig(const std::string& path,
             throw std::invalid_argument(
                 "visual_tracking.input_filter 已删除：控制端不再做输入 EMA/"
                 "变化率滤波，请删除旧 input_filter 配置");
+        }
+        if (visual_tracking.contains("shadow")) {
+            throw std::invalid_argument(
+                "visual_tracking.shadow 已删除：历史视觉跟踪观测模块已移除，"
+                "正式视觉伺服由 S7 直接消费 RelativeTargetEstimator，请删除旧配置");
         }
         for (const char* legacy_key : {"prediction_lead_frames",
                                        "velocity_feedforward_gain",
@@ -2593,10 +2604,15 @@ AppConfig LoadAppConfig(const std::string& path,
             relative_estimator, "max_coast_ms", relative.max_coast_ms);
         relative.max_range_coast_ms = ReadOptionalNonNegativeInteger(
             relative_estimator, "max_range_coast_ms", relative.max_range_coast_ms);
+        relative.range_bind_wait_ms = ReadOptionalNonNegativeInteger(
+            relative_estimator, "range_bind_wait_ms", relative.range_bind_wait_ms);
         relative.max_position_std_m = ReadOptionalPositiveDouble(
             relative_estimator, "max_position_std_m", relative.max_position_std_m);
         relative.max_forward_std_m = ReadOptionalPositiveDouble(
             relative_estimator, "max_forward_std_m", relative.max_forward_std_m);
+        relative.max_velocity_std_mps = ReadOptionalPositiveDouble(
+            relative_estimator, "max_velocity_std_mps",
+            relative.max_velocity_std_mps);
         relative.process_accel_std_mps2 = ReadOptionalPositiveDouble(
             relative_estimator, "process_accel_std_mps2",
             relative.process_accel_std_mps2);
@@ -2638,18 +2654,7 @@ AppConfig LoadAppConfig(const std::string& path,
         relative.max_target_speed_mps = ReadOptionalPositiveDouble(
             relative_estimator, "max_target_speed_mps",
             relative.max_target_speed_mps);
-        const json shadow = visual_tracking.value("shadow", json::object());
-        config.visual_tracking_shadow.frequency_hz = ReadOptionalPositiveDouble(
-            shadow, "frequency_hz", config.visual_tracking_shadow.frequency_hz);
-        config.visual_tracking_shadow.virtual_attitude_when_absent =
-            shadow.value("virtual_attitude_when_absent",
-                         config.visual_tracking_shadow.virtual_attitude_when_absent);
-        config.visual_tracking_shadow.summary_log_interval =
-            ReadOptionalPositiveMilliseconds(
-                shadow, "summary_log_interval_ms",
-                config.visual_tracking_shadow.summary_log_interval);
         config.visual_tracking.Validate();
-        config.visual_tracking_shadow.Validate();
         // S7 保持距离必须落在 S9 入口窗口内；否则 interception.enabled=true 时
         // S7 永远停在窗口外，S9 不可达（2026-11-11 审计发现的重复定义）。
         if (config.interception.enabled &&
@@ -2712,19 +2717,20 @@ AppConfig LoadAppConfig(const std::string& path,
         config.decoder.height = config.uvc_camera.height;
     }
 
-    // 双目测距依赖链：右目帧来自 uvc 拆分，距离消费者是视觉跟踪影子。
+    // 双目测距依赖链：右目帧来自 uvc 拆分，主目标测距与 S7 距离通道依赖
+    // 视觉稳定性判定（VisualTargetMonitor）。
     if (config.runtime.enable_stereo_ranging &&
         (!config.runtime.enable_video ||
          config.video_source.camera_source != "uvc" ||
          !config.video_source.stereo_split ||
-         !config.runtime.enable_visual_tracking)) {
+         !config.runtime.enable_visual_monitor)) {
         throw std::invalid_argument(
             "enable_stereo_ranging=true时必须启用视频链路、camera_source=uvc、"
-            "stereo_split=true且启用视觉跟踪影子");
+            "stereo_split=true且启用视觉稳定性判定（enable_visual_monitor）");
     }
     // 预置校正矩阵：仅启用双目测距时加载（禁用时不依赖该文件）；路径与
     // config.json 同目录解析（生产部署即 <可执行文件>/config/）。缺失/不自洽
-    // 即启动失败，避免带病影子运行。
+    // 即启动失败，避免带病运行。
     if (config.runtime.enable_stereo_ranging) {
         config.stereo_ranger.rectify_matrices_path = ResolveAdjacentPath(
             ConfigDirectoryOf(path), config.stereo_ranger.rectify_matrices_path);

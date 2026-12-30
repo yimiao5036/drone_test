@@ -206,13 +206,22 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         return FinishAndLog("未锁定，零速刹车");
     }
 
-    // ---- ④ 已锁定但相对估计位置无效 → 降级保持 ----
-    // 估计器处于 Invalid（初始化失败/Coast 超时/不确定性超限）时禁止任何
-    // 正常控制；复位内部状态，由 S7 随后退出/降级。
+    // ---- ④ 已锁定但相对估计位置无效 → 降级保持（预测超走零速刹车） ----
+    // 估计器处于 Invalid（初始化失败/Coast 超时/不确定性超限）时禁止正常
+    // 控制并复位内部状态。若当前视觉仍处于预测（Coast）帧，说明视觉链路
+    // 还活着但目标位置已不可信（250ms 估计超时早于 800ms 流超时），此时输出
+    // 有效零速刹车而不是停发意图，避免 FlightController 超龄后直接 COAST
+    // 导致约 550ms 无控窗口；S7 仍按流超时/距离丢失门限退出。
     if (!target.position_valid) {
+        ResetInternalControllers();
+        if (snapshot.visual_predicted) {
+            out.mode = ControlMode::kBrakeHover;
+            out.valid = true;
+            out.degraded_reason = DegradedReason::kNone;
+            return FinishAndLog("预测超时，零速刹车");
+        }
         out.mode = ControlMode::kDegradedHold;
         out.degraded_reason = DegradedReason::kRelativeEstimateInvalid;
-        ResetInternalControllers();
         return FinishAndLog("相对估计位置无效");
     }
 
@@ -312,12 +321,17 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         const double slewed = yaw_rate_limiter_.Limit(target_rate, dt_s);
         out.yaw_rate_dps = Clamp(slewed, -cfg_.heading.yaw_rate_limit_dps,
                                  cfg_.heading.yaw_rate_limit_dps);
+        // 速率式通道恒有效：对准后 yaw_rate_dps=0 是“显式保持航向”，
+        // 必须由有效位表达，不能靠数值非零推断。
+        out.yaw_rate_valid = true;
     } else {
         // 位置式：只用 β_rel（无旧像素前馈）。输出是绝对 NED 航向 =
         // 当前航向 + 限幅修正量，回绕 [-180, 180)；姿态已通过超龄校验。
         const double target_yaw = cfg_.heading.gain * beta_rel_deg;
         const double correction_deg = yaw_deg_limiter_.Limit(target_yaw, dt_s);
         out.yaw_deg = WrapDeg180(snapshot.yaw_rad * kRadToDeg + correction_deg);
+        // 位置式通道恒有效：yaw_deg=0°（正北）同样必须生效。
+        out.yaw_valid = true;
     }
 
     // ---- ⑧ 垂直速度通道（§5：统一速度支路，仅测距有效时） ----
@@ -350,6 +364,9 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
         //   → v ≤ −ax·t_lag + √((ax·t_lag)² + 2·ax·|Δd|)
         // 与 P 增益是两条独立防线：远距放行、近端强制收敛。先按包络与速度
         // 上限钳位再送入加速度限幅器，防止 vx_limiter_ 状态卷绕超限。
+        // 2026-12-30：包络作为运行期动态限幅直接传给 PID（而非 PID 后再
+        // Clamp），使 anti-windup 与输出钳位都感知包络——否则包络外钳位时
+        // 积分持续风饱和，距离反向后旧积分仍把输出顶在正向（不后退）。
         const double lag_term = cfg_.accel_limit.ax_mps2 *
                                 std::max(0.0, cfg_.distance.velocity_lag_s);
         const double envelope_mps =
@@ -362,8 +379,8 @@ ControlOutput TrackingControlLaw::Update(const ControlSnapshot& snapshot,
             std::min(cfg_.distance.retreat_velocity_limit_mps, envelope_mps);
         // 距离 PID 只负责相对误差（含制动包络）；目标前向速度前馈在包络外
         // 单独叠加，再经非对称速度硬限幅与加速度限幅。
-        const double vx_pid = Clamp(distance_pid_.Update(delta_d, dt_s),
-                                    -retreat_cap, forward_cap);
+        const double vx_pid =
+            distance_pid_.Update(delta_d, dt_s, -retreat_cap, forward_cap);
         const double vx_raw = Clamp(
             vx_pid + out.range_feedforward_mps,
             -cfg_.distance.retreat_velocity_limit_mps,

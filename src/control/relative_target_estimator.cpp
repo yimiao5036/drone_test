@@ -47,7 +47,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace drone::control {
 namespace {
@@ -67,6 +66,11 @@ constexpr double kMinLateralSigmaM = 0.05;
 constexpr double kLosRadialVarianceM2 = 25.0;
 /// 完整测量前向距离/像素角的最小可用预测距离（米）。
 constexpr double kMinPredictedRangeM = 1.0e-3;
+/// 异步视觉帧等待同帧双目测距的队列上限（防止异常时钟/断距时无界增长）。
+constexpr std::size_t kMaxPendingVisualFrames = 8;
+/// 尚未被视觉帧消费的测距缓存保留时长（毫秒）与条数上限。
+constexpr std::int64_t kPendingRangeRetentionMs = 1000;
+constexpr std::size_t kMaxPendingRanges = 16;
 
 using Vec3 = std::array<double, 3>;
 using Mat3 = std::array<std::array<double, 3>, 3>;
@@ -268,6 +272,25 @@ struct PositionSample {
     Vec3 position_ned{};
 };
 
+/// 已到达但尚未与同帧测距配对的视觉测量（保留采集时刻、姿态与视线）。
+struct PendingVisualMeasurement {
+    std::uint64_t frame_sequence = 0;
+    std::int32_t track_id = -1;
+    std::int64_t t_meas = 0;
+    std::int64_t enqueued_at_ms = 0;
+    AttitudeSample attitude{};
+    Vec3 ray_ned{};
+    Vec3 unit_los_ned{};
+};
+
+/// 已到达但等待对应视觉帧的完整测距（按 track_id + frame_sequence 配对）。
+struct PendingRangeMeasurement {
+    std::uint64_t frame_sequence = 0;
+    std::int32_t track_id = -1;
+    double forward_range_m = 0.0;
+    std::int64_t ingested_at_ms = 0;
+};
+
 enum class GateOutcome : std::uint8_t {
     kAccepted = 0,
     kRejected,
@@ -342,8 +365,18 @@ void ValidateCameraAndConfig(const TrackingCameraGroupConfig& camera,
         throw std::invalid_argument(
             "visual_tracking.relative_estimator.max_range_coast_ms 必须为正");
     }
+    if (config.range_bind_wait_ms < 0) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.range_bind_wait_ms 不得为负");
+    }
+    if (config.range_bind_wait_ms > config.max_range_coast_ms) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.range_bind_wait_ms 不得大于 "
+            "max_range_coast_ms");
+    }
     require_positive(config.max_position_std_m, "max_position_std_m");
     require_positive(config.max_forward_std_m, "max_forward_std_m");
+    require_positive(config.max_velocity_std_mps, "max_velocity_std_mps");
     require_positive(config.process_accel_std_mps2, "process_accel_std_mps2");
     require_positive(config.los_angle_std_rad, "los_angle_std_rad");
     require_positive(config.range_sigma_floor_m, "range_sigma_floor_m");
@@ -385,8 +418,16 @@ struct RelativeTargetEstimator::Impl {
 
 private:
     bool VisualIsMeasurable(const common::VisualTargetStatus* visual) const;
-    bool DistanceIsBound(const common::VisualTargetStatus& visual,
-                         const common::StereoTargetDistance* distance) const;
+    bool IsUsableRange(const common::StereoTargetDistance* distance) const;
+    bool EnqueueVisual(const common::VisualTargetStatus& visual,
+                       std::int64_t now_ms);
+    void IngestDistance(const common::StereoTargetDistance* distance,
+                        std::int64_t now_ms);
+    bool TakeMatchingRange(std::uint64_t frame_sequence,
+                           std::int32_t track_id, double& forward_range_m);
+    bool HasMatchingRange(std::uint64_t frame_sequence,
+                          std::int32_t track_id) const;
+    void DrainPendingMeasurements(std::int64_t now_ms, bool& accepted_full);
     void IngestFlight(const common::FlightStateSnapshot* flight,
                       std::uint64_t now_ms);
     void PruneHistory(std::int64_t now_ms);
@@ -424,12 +465,17 @@ private:
     Mat6 p_{};
     std::deque<PositionSample> pending_;          // 未初始化阶段的确认帧
     std::deque<PositionSample> reset_candidates_; // 已初始化阶段的超门候选
+    std::deque<PendingVisualMeasurement> pending_visual_;  // 等待同帧测距的视觉帧
+    std::deque<PendingRangeMeasurement> pending_ranges_;   // 已到达的完整测距
     std::deque<AttitudeSample> attitude_history_;
     std::deque<VelocitySample> velocity_history_;
 
     // ---- 跟踪/诊断元数据 ----
     std::int32_t track_id_ = -1;
     std::uint64_t last_frame_sequence_ = 0;
+    std::uint64_t last_processed_frame_sequence_ = 0;
+    std::uint64_t last_ingested_distance_frame_ = 0;
+    std::int32_t last_ingested_distance_track_ = -1;
     std::int64_t source_time_ms_ = 0;
     std::int64_t last_update_time_ms_ = 0;
     bool has_update_time_ = false;
@@ -465,10 +511,13 @@ void RelativeTargetEstimator::Impl::ResetFilter() {
 
 void RelativeTargetEstimator::Impl::ResetAll() {
     ResetFilter();
-    attitude_history_.clear();
-    velocity_history_.clear();
+    pending_visual_.clear();
+    pending_ranges_.clear();
     track_id_ = -1;
     last_frame_sequence_ = 0;
+    last_processed_frame_sequence_ = 0;
+    last_ingested_distance_frame_ = 0;
+    last_ingested_distance_track_ = -1;
     reset_count_ = 0;
     accepted_full_count_ = 0;
     accepted_bearing_count_ = 0;
@@ -492,8 +541,7 @@ bool RelativeTargetEstimator::Impl::VisualIsMeasurable(
            std::isfinite(visual->center_pixel_y);
 }
 
-bool RelativeTargetEstimator::Impl::DistanceIsBound(
-    const common::VisualTargetStatus& visual,
+bool RelativeTargetEstimator::Impl::IsUsableRange(
     const common::StereoTargetDistance* distance) const {
     if (distance == nullptr) {
         return false;
@@ -501,14 +549,8 @@ bool RelativeTargetEstimator::Impl::DistanceIsBound(
     if (!distance->valid || distance->is_predicted_reuse) {
         return false;
     }
-    if (visual.track_id < 0 ||
-        static_cast<std::int64_t>(distance->track_id) !=
-            static_cast<std::int64_t>(visual.track_id)) {
-        return false;
-    }
-    // 两侧都有帧序号时必须同帧；distance.frame_sequence==0 视为未携带帧号。
-    if (distance->frame_sequence != 0 &&
-        distance->frame_sequence != visual.frame_sequence) {
+    if (distance->track_id >
+        static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         return false;
     }
     const double forward_range = static_cast<double>(distance->forward_distance_m);
@@ -517,6 +559,150 @@ bool RelativeTargetEstimator::Impl::DistanceIsBound(
     }
     return forward_range >= config_.min_range_m &&
            forward_range <= config_.max_range_m;
+}
+
+bool RelativeTargetEstimator::Impl::EnqueueVisual(
+    const common::VisualTargetStatus& visual, std::int64_t now_ms) {
+    const std::int64_t t_meas = ResolveMeasurementTime(
+        visual, static_cast<std::uint64_t>(std::max<std::int64_t>(0, now_ms)));
+    AttitudeSample attitude;
+    if (!AttitudeAt(t_meas, attitude)) {
+        return false;
+    }
+    Vec3 b_body{};
+    Vec3 ray_ned{};
+    Vec3 unit_los_ned{};
+    if (!BuildBodyRay(visual, b_body) ||
+        !RotateRayToNed(b_body, attitude, ray_ned, unit_los_ned)) {
+        return false;
+    }
+    PendingVisualMeasurement measurement;
+    measurement.frame_sequence = visual.frame_sequence;
+    measurement.track_id = visual.track_id;
+    measurement.t_meas = t_meas;
+    measurement.enqueued_at_ms = now_ms;
+    measurement.attitude = attitude;
+    measurement.ray_ned = ray_ned;
+    measurement.unit_los_ned = unit_los_ned;
+    pending_visual_.push_back(measurement);
+    last_frame_sequence_ = visual.frame_sequence;
+    return true;
+}
+
+void RelativeTargetEstimator::Impl::IngestDistance(
+    const common::StereoTargetDistance* distance, std::int64_t now_ms) {
+    if (!IsUsableRange(distance)) {
+        return;
+    }
+    const std::int32_t track_id = static_cast<std::int32_t>(distance->track_id);
+    while (!pending_ranges_.empty() &&
+           (pending_ranges_.size() > kMaxPendingRanges ||
+            now_ms - pending_ranges_.front().ingested_at_ms >
+                kPendingRangeRetentionMs)) {
+        pending_ranges_.pop_front();
+    }
+
+    // frame_sequence==0 为未携带帧号的兼容消息：保留通配项，配对时匹配同 track
+    // 的待处理视觉帧（兼容旧调用方；生产 StereoRanger 总是携带帧号）。
+    const std::uint64_t frame_sequence = distance->frame_sequence;
+    // 同一最新测距会被每拍重复传入；同 key 不重复入队，避免消费后再次入队。
+    if (frame_sequence == last_ingested_distance_frame_ &&
+        track_id == last_ingested_distance_track_) {
+        return;
+    }
+    const double forward_range =
+        static_cast<double>(distance->forward_distance_m);
+    for (auto& range : pending_ranges_) {
+        if (range.frame_sequence == frame_sequence &&
+            range.track_id == track_id) {
+            range.forward_range_m = forward_range;
+            range.ingested_at_ms = now_ms;
+            last_ingested_distance_frame_ = frame_sequence;
+            last_ingested_distance_track_ = track_id;
+            return;
+        }
+    }
+    pending_ranges_.push_back(
+        {frame_sequence, track_id, forward_range, now_ms});
+    last_ingested_distance_frame_ = frame_sequence;
+    last_ingested_distance_track_ = track_id;
+}
+
+bool RelativeTargetEstimator::Impl::TakeMatchingRange(
+    std::uint64_t frame_sequence, std::int32_t track_id,
+    double& forward_range_m) {
+    // 先精确帧号匹配；无精确项时再匹配同 track 的通配测距（frame_sequence==0）。
+    for (auto it = pending_ranges_.begin(); it != pending_ranges_.end(); ++it) {
+        if (it->frame_sequence == frame_sequence &&
+            it->track_id == track_id) {
+            forward_range_m = it->forward_range_m;
+            pending_ranges_.erase(it);
+            return true;
+        }
+    }
+    for (auto it = pending_ranges_.begin(); it != pending_ranges_.end(); ++it) {
+        if (it->frame_sequence == 0 && it->track_id == track_id) {
+            forward_range_m = it->forward_range_m;
+            pending_ranges_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RelativeTargetEstimator::Impl::HasMatchingRange(
+    std::uint64_t frame_sequence, std::int32_t track_id) const {
+    for (const auto& range : pending_ranges_) {
+        if (range.track_id != track_id) {
+            continue;
+        }
+        if (range.frame_sequence == frame_sequence ||
+            range.frame_sequence == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RelativeTargetEstimator::Impl::DrainPendingMeasurements(
+    std::int64_t now_ms, bool& accepted_full) {
+    while (!pending_visual_.empty()) {
+        PendingVisualMeasurement visual = pending_visual_.front();
+        double forward_range = 0.0;
+        if (TakeMatchingRange(visual.frame_sequence, visual.track_id,
+                              forward_range)) {
+            pending_visual_.pop_front();
+            Vec3 z{};
+            Mat3 r{};
+            BuildFullMeasurement(visual.ray_ned, forward_range,
+                                 visual.attitude, z, r);
+            last_processed_frame_sequence_ = visual.frame_sequence;
+            ProcessFullMeasurement(visual.t_meas, z, r, accepted_full);
+            continue;
+        }
+        // 视觉帧通常先于同帧双目距离 1~2 个处理拍到达：宽限期内等待完整
+        // 测距配对，超时或队列过长才降级 LOS-only（保留航向，不丢失完整测距）。
+        const bool grace_expired =
+            now_ms - visual.enqueued_at_ms >= config_.range_bind_wait_ms;
+        const bool queue_overflow =
+            pending_visual_.size() > kMaxPendingVisualFrames;
+        // 后续帧的同帧测距已就绪而队首仍缺测距时，提前把队首按 LOS-only 收口，
+        // 避免头阻塞（HOL）让已就绪的新帧一直等到宽限超时甚至被拖过有效期。
+        bool later_full_ready = false;
+        for (std::size_t i = 1; i < pending_visual_.size(); ++i) {
+            if (HasMatchingRange(pending_visual_[i].frame_sequence,
+                                 pending_visual_[i].track_id)) {
+                later_full_ready = true;
+                break;
+            }
+        }
+        if (!grace_expired && !queue_overflow && !later_full_ready) {
+            break;
+        }
+        pending_visual_.pop_front();
+        last_processed_frame_sequence_ = visual.frame_sequence;
+        ProcessLosOnly(visual.t_meas, visual.unit_los_ned);
+    }
 }
 
 void RelativeTargetEstimator::Impl::PruneHistory(std::int64_t now_ms) {
@@ -667,23 +853,26 @@ Vec3 RelativeTargetEstimator::Impl::IntegrateSelfVelocity(
     }
     // 断点 = 区间端点 + 区间内历史样本时刻；速度在断点间线性，
     // 分段梯形积分即精确积分（无中间样本时退化为端点平均）。
-    std::vector<std::int64_t> times;
-    times.push_back(from_ms);
+    // 直接遍历历史样本、不构造临时时间数组，避免 30Hz 热路径每拍堆分配。
+    std::int64_t prev_time = from_ms;
+    Vec3 prev = VelocityAt(from_ms);
     for (const auto& sample : velocity_history_) {
-        if (sample.time_ms > from_ms && sample.time_ms < to_ms) {
-            times.push_back(sample.time_ms);
+        if (sample.time_ms <= from_ms || sample.time_ms >= to_ms) {
+            continue;
         }
-    }
-    times.push_back(to_ms);
-    Vec3 prev = VelocityAt(times.front());
-    for (std::size_t i = 1; i < times.size(); ++i) {
-        const Vec3 cur = VelocityAt(times[i]);
+        const Vec3 cur = {sample.vx_mps, sample.vy_mps, sample.vz_mps};
         const double dt =
-            static_cast<double>(times[i] - times[i - 1]) / 1000.0;
+            static_cast<double>(sample.time_ms - prev_time) / 1000.0;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             delta[axis] += 0.5 * (prev[axis] + cur[axis]) * dt;
         }
         prev = cur;
+        prev_time = sample.time_ms;
+    }
+    const Vec3 last = VelocityAt(to_ms);
+    const double tail_dt = static_cast<double>(to_ms - prev_time) / 1000.0;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        delta[axis] += 0.5 * (prev[axis] + last[axis]) * tail_dt;
     }
     return delta;
 }
@@ -873,6 +1062,11 @@ void RelativeTargetEstimator::Impl::ProcessFullMeasurement(
     if (initialized_ && t_meas - state_time_ms_ > kMaxPropagationDtMs) {
         ResetFilter();
     }
+    if (initialized_ && t_meas < state_time_ms_) {
+        // 采集时刻早于已融合状态：旧观测不得被当作当前测量回灌。
+        ++reject_count_;
+        return;
+    }
     if (!initialized_) {
         // 初始化确认：相邻完整测量（NED 相对位置）跨度 ≤ init_max_step_m 才累计；
         // 时间回退或间隔 >1s 同样重新累计。
@@ -1038,6 +1232,11 @@ void RelativeTargetEstimator::Impl::ProcessLosOnly(std::int64_t t_meas,
     if (t_meas - state_time_ms_ > kMaxPropagationDtMs) {
         return;  // 状态过旧：跳过本次 LOS 更新，等待完整测量重新确认
     }
+    if (t_meas < state_time_ms_) {
+        // 乱序旧帧不得回灌当前状态（等宽时序由完整测量/下一条 LOS 推进）。
+        ++reject_count_;
+        return;
+    }
     const std::int64_t t_update = std::max(t_meas, state_time_ms_);
     Propagate(x_, p_, state_time_ms_, t_update);
     state_time_ms_ = t_update;
@@ -1071,10 +1270,12 @@ void RelativeTargetEstimator::Impl::ProcessLosOnly(std::int64_t t_meas,
     }
     const GateOutcome outcome = GateAndUpdate(z, r_los);
     if (outcome == GateOutcome::kAccepted) {
-        reject_count_ = 0;
         last_update_time_ms_ = t_update;
         has_update_time_ = true;
         ++accepted_bearing_count_;
+        // LOS-only 不是完整测距确认帧：打断“连续完整超门帧”候选链，避免
+        // 稀疏 full 野值跨方位帧拼凑出 reset；reject_count_ 只统计 full 拒绝。
+        reset_candidates_.clear();
     } else {
         ++reject_count_;  // 不混入完整测量的 reset 候选
     }
@@ -1086,7 +1287,7 @@ RelativeTargetEstimate RelativeTargetEstimator::Impl::BuildOutput(
     const std::int64_t now = static_cast<std::int64_t>(now_ms);
     out.receive_time_ms = now;
     out.track_id = track_id_ >= 0 ? static_cast<std::uint32_t>(track_id_) : 0U;
-    out.frame_sequence = last_frame_sequence_;
+    out.frame_sequence = last_processed_frame_sequence_;
     out.source_time_ms = source_time_ms_;
     out.last_update_time_ms = last_update_time_ms_;
     out.last_range_update_time_ms = last_range_update_time_ms_;
@@ -1158,11 +1359,14 @@ RelativeTargetEstimate RelativeTargetEstimator::Impl::BuildOutput(
     out.slant_range_m = Norm3(Vec3{x[0], x[1], x[2]});
 
     out.position_valid = position_valid;
+    const double max_velocity_std =
+        std::max({out.velocity_std_n_mps, out.velocity_std_e_mps,
+                  out.velocity_std_d_mps});
     out.target_velocity_valid =
         position_valid && std::isfinite(x[3]) && std::isfinite(x[4]) &&
-        std::isfinite(x[5]) && std::isfinite(out.velocity_std_n_mps) &&
-        std::isfinite(out.velocity_std_e_mps) &&
-        std::isfinite(out.velocity_std_d_mps);
+        std::isfinite(x[5]) && std::isfinite(max_velocity_std) &&
+        (!out.is_coasting ||
+         max_velocity_std <= config_.max_velocity_std_mps);
 
     const bool range_fresh =
         has_range_update_time_ && out.range_age_ms >= 0 &&
@@ -1204,36 +1408,14 @@ RelativeTargetEstimate RelativeTargetEstimator::Impl::Update(
 
     IngestFlight(flight, now_ms);
 
-    if (visual_measurable) {
-        const std::uint64_t frame_sequence = visual->frame_sequence;
-        // 同 frame_sequence 不重复更新；回退已在上面 Reset 后顺序处理。
-        if (frame_sequence > last_frame_sequence_) {
-            const std::int64_t t_meas = ResolveMeasurementTime(*visual, now_ms);
-            AttitudeSample attitude;
-            if (AttitudeAt(t_meas, attitude)) {
-                Vec3 b_body{};
-                Vec3 ray_ned{};
-                Vec3 unit_los_ned{};
-                if (BuildBodyRay(*visual, b_body) &&
-                    RotateRayToNed(b_body, attitude, ray_ned, unit_los_ned)) {
-                    if (DistanceIsBound(*visual, distance)) {
-                        Vec3 z{};
-                        Mat3 r_ned{};
-                        BuildFullMeasurement(
-                            ray_ned,
-                            static_cast<double>(distance->forward_distance_m),
-                            attitude, z, r_ned);
-                        last_frame_sequence_ = frame_sequence;
-                        ProcessFullMeasurement(t_meas, z, r_ned, accepted_full);
-                    } else {
-                        last_frame_sequence_ = frame_sequence;
-                        // LOS-only 不刷新完整测距时间，也不改变本拍完整接受标志。
-                        ProcessLosOnly(t_meas, unit_los_ned);
-                    }
-                }
-            }
-        }
+    // 新视觉帧只入待配对队列；同 frame_sequence 重复发布不重复入队。
+    if (visual_measurable && visual->frame_sequence > last_frame_sequence_) {
+        (void)EnqueueVisual(*visual, static_cast<std::int64_t>(now_ms));
     }
+    // 测距独立于视觉帧到达时刻入缓存；配对与处理统一在队列中按帧序完成，
+    // 避免“视觉先到→先走 LOS-only→同帧距离随后到达却永远被去重丢弃”。
+    IngestDistance(distance, static_cast<std::int64_t>(now_ms));
+    DrainPendingMeasurements(static_cast<std::int64_t>(now_ms), accepted_full);
 
     return BuildOutput(now_ms, accepted_full);
 }

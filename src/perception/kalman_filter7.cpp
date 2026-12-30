@@ -28,7 +28,8 @@ bool Invert4(const std::array<std::array<double, 4>, 4>& s,
                 pivot = row;
             }
         }
-        if (std::fabs(a[pivot][col]) < 1e-12) {
+        if (!std::isfinite(a[pivot][col]) ||
+            std::fabs(a[pivot][col]) < 1e-12) {
             return false;
         }
         if (pivot != col) {
@@ -142,7 +143,12 @@ void KalmanFilter7::Predict() {
     p_ = next;
 }
 
-void KalmanFilter7::ApplyMeasurement(const KfMeasurement& z) {
+bool KalmanFilter7::ApplyMeasurement(const KfMeasurement& z) {
+    for (const double value : z) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
     // H = [I4 | 0]，残差 y = z - x[0..3]。
     double y[4]{};
     for (int i = 0; i < 4; ++i) {
@@ -167,7 +173,7 @@ void KalmanFilter7::ApplyMeasurement(const KfMeasurement& z) {
 
     Matrix4 si{};
     if (!Invert4(s, si)) {
-        return;  // 极端数值下放弃本帧观测更新，保留预测状态。
+        return false;  // 极端数值下放弃本帧观测更新，保留预测状态。
     }
 
     // K = PHT * S^-1（7×4）。
@@ -238,6 +244,17 @@ void KalmanFilter7::ApplyMeasurement(const KfMeasurement& z) {
             p_[i][j] = next[i][j] + krk[i][j];
         }
     }
+    for (int i = 0; i < 7; ++i) {
+        if (!std::isfinite(x_[i])) {
+            return false;
+        }
+        for (int j = 0; j < 7; ++j) {
+            if (!std::isfinite(p_[i][j])) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void KalmanFilter7::Freeze() {
@@ -245,9 +262,11 @@ void KalmanFilter7::Freeze() {
     saved_state_ = SavedState{x_, p_, observed_, last_observed_};
 }
 
-bool KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
+bool KalmanFilter7::Unfreeze(const KfMeasurement& current_z,
+                             bool& measurement_applied) {
+    measurement_applied = false;
     if (!saved_state_.has_value()) {
-        return false;
+        return true;
     }
 
     SavedState saved = std::move(*saved_state_);
@@ -260,7 +279,7 @@ bool KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
     // 缺失前必须存在上次实测观测且间隔步数 >= 1 才回放 ORU 虚拟轨迹。
     const std::size_t time_gap = steps_since_last_observed_;
     if (!saved.last_observed.has_value() || time_gap == 0) {
-        return false;
+        return true;
     }
 
     const KfMeasurement& box1 = *saved.last_observed;
@@ -295,32 +314,63 @@ bool KalmanFilter7::Unfreeze(const KfMeasurement& current_z) {
         const double s = w * h;
         const double r = w / std::max(h, kOcSortEpsilon);
         const KfMeasurement virtual_box{x, y, s, r};
-        ApplyMeasurement(virtual_box);
+        if (!ApplyMeasurement(virtual_box)) {
+            return false;
+        }
         if (i + 1 != time_gap) {
             Predict();
         }
     }
     // 回放末步的 virtual_box 与 current_z 重合，当前实测已在此处应用一次；
-    // 返回 true 让 Update 跳过末尾的重复 ApplyMeasurement。
+    // measurement_applied=true 让 Update 跳过末尾的重复 ApplyMeasurement。
+    measurement_applied = true;
     return true;
 }
 
-void KalmanFilter7::Update(const KfMeasurement& z) {
+bool KalmanFilter7::Update(const KfMeasurement& z) {
+    for (const double value : z) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    // 任何一步失败都要完整回滚到调用前（含 ORU 冻结快照/步数/观测标志），
+    // 使调用方可以安全地把本帧当作未匹配进入 Coast，而不会留下半更新状态。
+    const KfState x_before = x_;
+    const Matrix7 p_before = p_;
+    const bool observed_before = observed_;
+    const std::optional<KfMeasurement> last_observed_before = last_observed_;
+    const std::size_t steps_before = steps_since_last_observed_;
+    const std::optional<SavedState> saved_before = saved_state_;
+    auto rollback = [&]() {
+        x_ = x_before;
+        p_ = p_before;
+        observed_ = observed_before;
+        last_observed_ = last_observed_before;
+        steps_since_last_observed_ = steps_before;
+        saved_state_ = saved_before;
+    };
+
     if (last_observed_.has_value()) {
         ++steps_since_last_observed_;
     }
     bool measurement_applied = false;
+    bool applied_ok = true;
     if (!observed_) {
         // 失联恢复：回放已应用当前实测时，Update 不得再次更新；
-        // 无冻结快照、无上次实测或 gap==0 时 Unfreeze 返回 false，仍走常规单次更新。
-        measurement_applied = Unfreeze(z);
+        // 无冻结快照、无上次实测或 gap==0 时 applied=false，仍走常规单次更新。
+        applied_ok = Unfreeze(z, measurement_applied);
+    }
+    if (applied_ok && !measurement_applied) {
+        applied_ok = ApplyMeasurement(z);
+    }
+    if (!applied_ok) {
+        rollback();
+        return false;
     }
     observed_ = true;
     last_observed_ = z;
     steps_since_last_observed_ = 0;
-    if (!measurement_applied) {
-        ApplyMeasurement(z);
-    }
+    return true;
 }
 
 void KalmanFilter7::UpdateMissing() {

@@ -772,18 +772,148 @@ TEST(TargetEstimatorFusionTest, LowConfidenceMeasuredObservationStillFused) {
     EXPECT_NEAR(f.estimator.LastVisualInnovationM(), 3.0, 0.5);
 }
 
-TEST(TargetEstimatorFusionTest, VisualOlderThanStateRejected) {
-    FusionFixture f;
+// 回归（2026-12-30 P1-10）：视觉观测时刻早于当前 state_time 时不得直接丢弃。
+// 地面站 5Hz 更新（observation_time≈receive）会把 state_time 推近当前时刻，而视觉
+// capture/frame split 时间戳带 80~150ms 延迟，必然更早；旧实现直接拒绝导致视觉更新率
+// 下降、error_count 增长，极端时 FreshVisualInnovationM 过期阻塞 S5→S6。新语义：按
+// 非推进时间轴的时延补偿测量修正，state_time/last_observed_ms 保持单调不回退。
+TEST(TargetEstimatorFusionTest,
+     VisualOlderThanStateAcceptedAsNonAdvancingCorrection) {
+    TargetEstimatorConfig cfg = MakeFusionConfig();
+    // 仅放宽超龄门限避免调度抖动干扰；旧观测滞后仍由 state_time-obs_time=60~120ms 构造。
+    cfg.visual.max_observation_age_ms = std::chrono::milliseconds(2000);
+    FusionFixture f(cfg);
     ASSERT_TRUE(f.estimator.Start());
-    f.InitByGroundTarget();
-    ASSERT_TRUE(f.WaitGroundUpdates(1));  // 等初始化落地
+    f.PublishFlight();
+    const uint64_t now = NowMs();
+    const uint64_t base = now - 1600;
+    // 5Hz 地面站位置流：200ms 一包、每包向北约 2m（≈10m/s），覆盖 1.6s 建立速度。
+    constexpr int kGroundUpdates = 9;
+    constexpr int32_t kLatStep1e7 = 180;  // ≈2.0m
+    for (int i = 0; i < kGroundUpdates; ++i) {
+        auto target = MakeTarget(static_cast<uint32_t>(i + 1));
+        target.latitude_1e7 = 300000000 + i * kLatStep1e7;
+        target.longitude_1e7 = 1200000000;
+        target.altitude_mm = 100000;
+        target.validity_flags = (1U << 5U);  // 仅水平精度位：无显式速度/高度
+        target.horizontal_accuracy_m = 1.0F;
+        target.vertical_accuracy_m = 0.0F;
+        target.header.receive_time_ms = base + static_cast<uint64_t>(i) * 200;
+        target.header.valid_for_ms = 5000;
+        target.transport_age_ms = 0;
+        ASSERT_TRUE(f.ground
+                        .Publish(std::make_shared<const common::GroundStationTarget>(
+                            target))
+                        .accepted);
+        ASSERT_TRUE(f.WaitGroundUpdates(static_cast<uint64_t>(i + 1)))
+            << "ground update " << i;
+    }
+    ASSERT_TRUE(f.WaitForValidLastState());
+    const double step_north = GeodeticToLocalNed(
+        GeodeticCoordinate{30.0, 120.0, 100.0},
+        GeodeticCoordinate{30.0 + kLatStep1e7 * 1e-7, 120.0, 100.0})
+                                  ->north_m;
+    const double speed_mps = step_north / 0.2;
+    // 最后一包地面站观测（第 8 步）处的真实北向位置（= state_time 处目标位置）。
+    const double true_north_now =
+        GeodeticToLocalNed(
+            GeodeticCoordinate{30.0, 120.0, 100.0},
+            GeodeticCoordinate{
+                30.0 + (kGroundUpdates - 1) * kLatStep1e7 * 1e-7, 120.0, 100.0})
+            ->north_m;
+
+    // 视觉帧采集时刻均早于地面站状态时刻 now（延迟 120/90/60ms），且按 CV 真值
+    // 在各自观测历元处给出目标位置（准直安装下 NED north = 相机前向距离）。
+    const uint64_t lags_ms[] = {120, 90, 60};
     const uint64_t errors_before = f.estimator.ErrorCount();
-    // 观测时刻早于滤波状态（但不超龄）：视觉直接拒绝
-    f.PublishVisual(MakeVisual(1, 10.0F, 0.0F, 0.0F, NowMs() - 150));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (std::size_t i = 0; i < 3; ++i) {
+        const uint64_t obs_time = now - lags_ms[i];
+        const float observed_north = static_cast<float>(
+            true_north_now -
+            speed_mps * static_cast<double>(lags_ms[i]) * 1e-3);
+        f.PublishVisual(
+            MakeVisual(100 + i, observed_north, 0.0F, 0.0F, obs_time));
+        ASSERT_TRUE(f.WaitVisualUpdates(static_cast<uint64_t>(i + 1)))
+            << "滞后 " << lags_ms[i] << "ms 的视觉观测应被接受";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    f.estimator.Stop();
+    const auto state = f.estimator.LastState();
+    EXPECT_EQ(f.estimator.ErrorCount(), errors_before);
+    EXPECT_TRUE(state.valid);
+    // 时延补偿后观测历元新息应接近 0，位置不被 120ms 旧观测拉回约 1.2m。
+    EXPECT_LT(f.estimator.LastVisualInnovationM(), 0.8);
+    // 发布状态会按速度外推到发布时刻，因此不会低于 state_time 处真值。
+    EXPECT_GE(state.pos_x_m, static_cast<float>(true_north_now - 0.2));
+    EXPECT_LE(state.pos_x_m, static_cast<float>(true_north_now + 3.0));
+    // 时间轴不回退：最近观测时刻仍为地面站最新观测时刻 now。
+    EXPECT_EQ(state.last_observed_ms, now);
+}
+
+TEST(TargetEstimatorFusionTest,
+     VisualOlderThanStateBeyondMaxObservationAgeStillRejected) {
+    TargetEstimatorConfig cfg = MakeFusionConfig();
+    cfg.visual.max_observation_age_ms = std::chrono::milliseconds(150);
+    FusionFixture f(cfg);
+    ASSERT_TRUE(f.estimator.Start());
+    f.PublishFlight();
+    auto target = MakeTarget(1);
+    target.latitude_1e7 = 300000000;
+    target.altitude_mm = 100000;
+    target.validity_flags = (1U << 5U);
+    target.horizontal_accuracy_m = 1.0F;
+    target.header.receive_time_ms = NowMs();
+    target.header.valid_for_ms = 5000;
+    target.transport_age_ms = 0;
+    ASSERT_TRUE(f.ground
+                    .Publish(std::make_shared<const common::GroundStationTarget>(
+                        target))
+                    .accepted);
+    ASSERT_TRUE(f.WaitGroundUpdates(1));
+    ASSERT_TRUE(f.WaitForValidLastState());
+    const uint64_t errors_before = f.estimator.ErrorCount();
+    f.PublishFlight();
+    // 观测时刻早于 state_time 且距当前已超过 max_observation_age_ms=150ms。
+    f.PublishVisual(MakeVisual(1, 10.0F, 0.0F, 0.0F, NowMs() - 260));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
     f.estimator.Stop();
     EXPECT_EQ(f.estimator.VisualUpdateCount(), 0U);
     EXPECT_GT(f.estimator.ErrorCount(), errors_before);
+    EXPECT_TRUE(std::isnan(f.estimator.LastVisualInnovationM()));
+}
+
+// 安全回归：接受旧视觉观测后，未来时间戳/零时刻/非有限输入仍被拒绝，
+// 且旧观测不得回退 state_time / last_observed_ms，后续新观测继续正常融合。
+TEST(TargetEstimatorFusionTest,
+     OldVisualCorrectionKeepsTimeMonotonicAndRejectsInvalidInputs) {
+    FusionFixture f;
+    ASSERT_TRUE(f.estimator.Start());
+    f.InitByGroundTarget();
+    ASSERT_TRUE(f.WaitGroundUpdates(1));
+    ASSERT_TRUE(f.WaitForValidLastState());
+    const uint64_t ground_time = f.estimator.LastState().last_observed_ms;
+    f.PublishFlight();
+    // 先接受一条早于 state_time、但在最大观测年龄内的视觉观测。
+    f.PublishVisual(MakeVisual(1, 10.0F, 0.0F, 0.0F, ground_time - 100));
+    ASSERT_TRUE(f.WaitVisualUpdates(1));
+    EXPECT_EQ(f.estimator.LastState().last_observed_ms, ground_time)
+        << "旧视觉观测不得回退最近观测时刻";
+    const uint64_t errors_before = f.estimator.ErrorCount();
+    // 未来时间戳（钟域回跳/超前）与零时刻仍拒绝，且不影响已接受状态。
+    f.PublishVisual(MakeVisual(2, 10.0F, 0.0F, 0.0F, NowMs() + 60000));
+    auto zero_time = MakeVisual(3, 10.0F);
+    zero_time.header.source_time_ms = 0;
+    f.PublishVisual(zero_time);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    EXPECT_EQ(f.estimator.VisualUpdateCount(), 1U);
+    EXPECT_EQ(f.estimator.ErrorCount(), errors_before + 2);
+    EXPECT_EQ(f.estimator.LastState().last_observed_ms, ground_time);
+    // 时间继续前进后的新观测仍可融合（时间轴未被旧观测卡死）。
+    f.PublishFlight();
+    f.PublishVisual(MakeVisual(4, 10.0F));
+    ASSERT_TRUE(f.WaitVisualUpdates(2));
+    f.estimator.Stop();
+    EXPECT_TRUE(f.estimator.LastState().valid);
 }
 
 TEST(TargetEstimatorFusionTest, LateGroundTargetDegradedNotStarved) {

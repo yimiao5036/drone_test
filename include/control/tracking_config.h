@@ -167,9 +167,17 @@ struct TrackingRelativeEstimatorConfig {
     /// 距离测量（完整 LOS+range 更新或 confirmed reset）的最长年龄；超过后
     /// range_valid=false，只保留航向/LOS 控制，距离与垂直通道冻结。
     std::int64_t max_range_coast_ms = 250;
+    /// 视觉帧与同帧双目距离的异步配对等待上限（ms）：视觉通常先于测距一个
+    /// 处理拍到达，等待同帧完整测距后再做 full 更新；超时才退化为 LOS-only。
+    /// 0=立即 LOS-only（旧同步语义）；不得大于 max_range_coast_ms。
+    std::int64_t range_bind_wait_ms = 100;
     /// 位置/前向距离标准差门限：超过后对应 valid 置 false（不确定性太大）。
     double max_position_std_m = 1.0;
     double max_forward_std_m = 0.5;
+    /// Coast 期间目标速度最大轴标准差门限：超过后 target_velocity_valid=false，
+    /// 关闭三路速度前馈（速度协方差膨胀时防止噪声放大控制）；本拍有完整测量时
+    /// 不因此门限关闭（初始化/重置后的首拍仍可使用速度估计）。
+    double max_velocity_std_mps = 1.0;
     /// 目标加速度过程噪声标准差（m/s²）。
     double process_accel_std_mps2 = 8.0;
     /// OC-SORT 平滑中心换算 LOS 的等效角噪声标准差（rad）。

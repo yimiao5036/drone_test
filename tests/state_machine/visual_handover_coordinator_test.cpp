@@ -917,5 +917,32 @@ TEST(VisualHandoverCoordinatorTest, StatefulPbtSafetyInvariants) {
         "VisualHandoverCoordinator 换轨隔离/测距窗一致性/无距禁爬升不变量", pbt,
         gen, run, fmt);
 }
+
+TEST(VisualHandoverCoordinatorTest,
+     PreservesMultipleVisualAndRangeFramesInOneTick) {
+    ScopedLogMute mute;
+    VisualHandoverCoordinator coord(MakeConfig());
+    auto flight = MakeFlightWithAttitude(1040);
+    const uint64_t t0 = 1000;
+    // 模拟状态机一拍的 DrainInputs 同时收到两帧视觉与两条同帧测距：
+    // 协调器不得仅保留最后一条，必须按序让两帧都进入估计器完成完整更新。
+    for (uint64_t seq = 1; seq <= 2; ++seq) {
+        coord.OnVisualStatus(MakeVisual(common::VisualTargetState::kLocked, seq,
+                                        t0 + (seq - 1) * 33, 1, 740.f, 300.f));
+    }
+    for (uint64_t seq = 1; seq <= 2; ++seq) {
+        auto distance =
+            MakeDist(6.0f, true, t0 + (seq - 1) * 33 + 1, 1);
+        distance.frame_sequence = seq;
+        coord.OnStereoDistance(distance);
+    }
+    auto sv = coord.StepVisualServo({&flight, std::nullopt, 0.15, 1040});
+    ASSERT_TRUE(sv.intent.has_value());
+    const auto& estimate = coord.LatestRelativeEstimate();
+    EXPECT_EQ(estimate.accepted_full_count, 2u);
+    EXPECT_EQ(estimate.frame_sequence, 2u);
+    EXPECT_TRUE(estimate.range_valid);
+    EXPECT_TRUE(estimate.position_valid);
+}
 }  // namespace
 }  // namespace drone::state_machine

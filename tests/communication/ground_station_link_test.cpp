@@ -1775,7 +1775,8 @@ TEST(GroundStationLinkTest, TrackTargetAcceptsTruncatedAltReference) {
     link.Stop();
 }
 
-// A-05b：帧长不足 59 字节（payload 缺 alt_reference 之外的必需字段）必须拒收并回 ACK。
+// A-05b：帧长不足 59 字节（payload 缺 alt_reference 之外的必需字段）必须拒收并回 ACK，
+// 原因码为语义明确的 FRAME_LENGTH_INVALID，不得复用 INTERNAL_ERROR(100)。
 TEST(GroundStationLinkTest, TrackTargetUpdateRejectsTruncatedFrame) {
     PseudoTerminal terminal;
     common::Topic<common::FlightStateSnapshot> flight_state;
@@ -1795,7 +1796,8 @@ TEST(GroundStationLinkTest, TrackTargetUpdateRejectsTruncatedFrame) {
     const auto ack = ReadTrackTargetAck(terminal);
     ASSERT_TRUE(ack.has_value());
     EXPECT_EQ(std::get<0>(*ack), TrackTargetAckResult::kRejectedInvalidField);
-    EXPECT_EQ(std::get<1>(*ack), TrackTargetAckReason::kInternalError);
+    EXPECT_EQ(std::get<1>(*ack), TrackTargetAckReason::kFrameLengthInvalid);
+    EXPECT_EQ(static_cast<uint16_t>(TrackTargetAckReason::kFrameLengthInvalid), 18U);
     link.Stop();
 }
 
@@ -2379,6 +2381,93 @@ TEST(GroundStationLinkTest, ForwardsDistanceSensorReadingToGroundStation) {
     link.Stop();
 }
 
+// 心跳超时后必须保留上次地面站 boot_id：断链期间地面站重启换了 boot_id，
+// 重连首条 65010 必须先发布 session_reset（即使时间同步已被清空），
+// 随后同 boot 重连并重新同步后目标可正常恢复接收。
+TEST(GroundStationLinkTest,
+     HeartbeatTimeoutThenBootChangeStillPublishesSessionReset) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 100ms;
+    GroundStationLink link(config);
+    auto target_subscription = link.TargetOutput().Subscribe(4);
+    link.SetFlightStateInput(flight_state);
+    ASSERT_TRUE(link.Start());
+    EstablishTimeSync(terminal, link);
+
+    TargetUpdateFixture first;
+    first.source_time_ms =
+        MonotonicMs() + link.GetTimeSyncStatus().offset_ns / 1000000LL;
+    ASSERT_TRUE(terminal.Write(EncodeTrackTargetUpdate(first)));
+    auto first_target = target_subscription.WaitTakeFor(300ms);
+    ASSERT_TRUE(first_target.has_value());
+    EXPECT_FALSE((*first_target)->session_reset);
+    ASSERT_TRUE(ReadTrackTargetAck(terminal).has_value());
+
+    // 不再发送心跳：等待心跳超时（连接与时间同步被清空，但 boot_id 必须保留）。
+    ASSERT_TRUE(WaitUntil([&] { return !link.IsConnected(); }, 800ms));
+    ASSERT_NE(link.GetTimeSyncStatus().state,
+              GroundStationTimeSyncState::kSynchronized);
+
+    // 断链期间地面站重启：boot_id 变化必须先发布会话失效事件。
+    TargetUpdateFixture restarted = first;
+    restarted.boot_id = 77;
+    restarted.update_seq = 1;
+    restarted.source_time_ms = MonotonicMs();
+    ASSERT_TRUE(terminal.Write(EncodeTrackTargetUpdate(restarted)));
+    auto reset_event = target_subscription.WaitTakeFor(300ms);
+    ASSERT_TRUE(reset_event.has_value())
+        << "心跳超时后换 boot_id 仍必须发布 session_reset";
+    EXPECT_TRUE((*reset_event)->session_reset);
+    EXPECT_EQ((*reset_event)->ground_station_boot_id, restarted.boot_id);
+    EXPECT_EQ((*reset_event)->target_id, 0u);
+    EXPECT_EQ((*reset_event)->update_seq, 0u);
+    EXPECT_EQ((*reset_event)->header.valid_for_ms, 0u);
+    const auto reset_ack = ReadTrackTargetAck(terminal);
+    ASSERT_TRUE(reset_ack.has_value());
+    EXPECT_EQ(std::get<0>(*reset_ack),
+              TrackTargetAckResult::kRejectedTimeSyncUnavailable);
+    EXPECT_EQ(std::get<1>(*reset_ack),
+              TrackTargetAckReason::kBootIdInvalidOrChanged);
+
+    // 同 boot 恢复：重新建立心跳与时间同步后，新 boot 的目标正常接受，不再复位。
+    EstablishTimeSync(terminal, link);
+    TargetUpdateFixture recovered = restarted;
+    recovered.update_seq = 2;
+    recovered.source_time_ms =
+        MonotonicMs() + link.GetTimeSyncStatus().offset_ns / 1000000LL;
+    ASSERT_TRUE(terminal.Write(EncodeTrackTargetUpdate(recovered)));
+    auto target = target_subscription.WaitTakeFor(300ms);
+    ASSERT_TRUE(target.has_value());
+    EXPECT_FALSE((*target)->session_reset);
+    EXPECT_EQ((*target)->ground_station_boot_id, recovered.boot_id);
+    EXPECT_EQ((*target)->update_seq, recovered.update_seq);
+    const auto accepted_ack = ReadTrackTargetAck(terminal);
+    ASSERT_TRUE(accepted_ack.has_value());
+    EXPECT_EQ(std::get<0>(*accepted_ack), TrackTargetAckResult::kAccepted);
+    EXPECT_EQ(std::get<1>(*accepted_ack), TrackTargetAckReason::kOk);
+    link.Stop();
+}
+
+// Start 失败路径（串口无法打开）必须回滚运行/连接状态且可幂等重试，不留半启动状态。
+// 说明：订阅创建之后的失败只可能来自通信线程构造异常（资源耗尽），无法在单测中
+// 稳定触发；该分支的清理清单已与 Stop() 对齐，由代码审查/故障注入覆盖。
+TEST(GroundStationLinkTest, StartFailureOnUnopenableSerialRollsBackCleanly) {
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(
+        MakeConfig("/dev/definitely_missing_gs_link_test_device"));
+    link.SetFlightStateInput(flight_state);
+    EXPECT_FALSE(link.Start());
+    EXPECT_FALSE(link.IsRunning());
+    EXPECT_FALSE(link.IsConnected());
+    EXPECT_GT(link.ErrorCount(), 0u);
+    link.Stop();  // 幂等
+    EXPECT_FALSE(link.Start());
+    EXPECT_FALSE(link.IsRunning());
+    link.Stop();
+}
+
 // ============================================================================
 // RTK 差分中转：地面站 GPS_RTCM_DATA 分片 → 机载重组（RtcmOutput）
 // ============================================================================
@@ -2399,6 +2488,48 @@ std::vector<uint8_t> EncodeGpsRtcmData(uint8_t flags, const uint8_t* data,
     });
 }
 
+// ---- 测试侧独立 RTCM3 构造/CRC 工具（算法与地面站 tools/web平台/server/rtcm3.ts 一致） ----
+// 计算 RTCM3 CRC-24Q（多项式 0x1864CFB），独立实现，不复用被测校验函数。
+uint32_t TestRtcm3Crc24q(const uint8_t* data, std::size_t len) {
+    uint32_t crc = 0;
+    for (std::size_t index = 0; index < len; ++index) {
+        crc ^= static_cast<uint32_t>(data[index]) << 16;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc <<= 1;
+            if ((crc & 0x1000000U) != 0U) {
+                crc ^= 0x1864CFBU;
+            }
+        }
+    }
+    return crc & 0xFFFFFFU;
+}
+
+// 按当前帧内容重算并写入末尾 3 字节 CRC-24Q（大端）。
+void RefreshTestRtcm3Crc(std::vector<uint8_t>& frame) {
+    ASSERT_GE(frame.size(), 6U);
+    const std::size_t crc_offset = frame.size() - 3;
+    const uint32_t crc = TestRtcm3Crc24q(frame.data(), crc_offset);
+    frame[crc_offset] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+    frame[crc_offset + 1] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+    frame[crc_offset + 2] = static_cast<uint8_t>(crc & 0xFFU);
+}
+
+// 构造合法 RTCM3 帧：0xD3 | 长度高2位 | 长度低8位 | payload | CRC-24Q(大端)。
+// payload 前 12 位写入 message_type，其余字节填充 fill；payload_len 至少 2。
+std::vector<uint8_t> BuildValidRtcm3Frame(uint16_t message_type,
+                                          std::size_t payload_len,
+                                          uint8_t fill = 0x00) {
+    std::vector<uint8_t> frame(payload_len + 6, fill);
+    frame[0] = 0xD3U;
+    frame[1] = static_cast<uint8_t>((payload_len >> 8) & 0x03U);
+    frame[2] = static_cast<uint8_t>(payload_len & 0xFFU);
+    frame[3] = static_cast<uint8_t>((message_type >> 4) & 0xFFU);
+    frame[4] = static_cast<uint8_t>(
+        (frame[4] & 0x0FU) | ((message_type & 0x0FU) << 4));
+    RefreshTestRtcm3Crc(frame);
+    return frame;
+}
+
 TEST(GroundStationLinkRtcmTest, ReassemblesFragmentedGpsRtcmDataIntoRtcmOutput) {
     PseudoTerminal terminal;
     common::Topic<common::FlightStateSnapshot> flight_state;
@@ -2407,11 +2538,9 @@ TEST(GroundStationLinkRtcmTest, ReassemblesFragmentedGpsRtcmDataIntoRtcmOutput) 
     auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
     ASSERT_TRUE(link.Start());
 
-    // 400 字节 RTCM 帧按 180 字节分 3 片发送，seq=5
-    std::array<uint8_t, 400> frame{};
-    for (std::size_t i = 0; i < frame.size(); ++i) {
-        frame[i] = static_cast<uint8_t>((0x31 + i * 5) & 0xff);
-    }
+    // 400 字节合法 RTCM3 帧（payload=394B）按 180 字节分 3 片发送，seq=5
+    const std::vector<uint8_t> frame = BuildValidRtcm3Frame(1124U, 394U, 0x31);
+    ASSERT_EQ(frame.size(), 400U);
     const uint8_t seq = 5;
     const std::size_t pieces[3] = {180, 180, 40};
     for (std::size_t frag = 0; frag < 3; ++frag) {
@@ -2445,10 +2574,8 @@ TEST(GroundStationLinkRtcmTest, ReassemblesUnfragmentedFrameAndZeroLengthTermina
     auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
     ASSERT_TRUE(link.Start());
 
-    std::array<uint8_t, 60> small{};
-    for (std::size_t i = 0; i < small.size(); ++i) {
-        small[i] = static_cast<uint8_t>(0x90 + i);
-    }
+    const std::vector<uint8_t> small = BuildValidRtcm3Frame(1005U, 54U, 0x90);
+    ASSERT_EQ(small.size(), 60U);
     // 未分片（<=180 字节）：flags bit0=0
     ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
         static_cast<uint8_t>((3 << 3) & 0xf8), small.data(), 60)));
@@ -2464,10 +2591,8 @@ TEST(GroundStationLinkRtcmTest, ReassemblesUnfragmentedFrameAndZeroLengthTermina
     EXPECT_EQ(std::memcmp(got_small->data.data(), small.data(), small.size()), 0);
 
     // 360 字节整倍数：两片 180 + len=0 结束片（frag_id=2）
-    std::array<uint8_t, 360> big{};
-    for (std::size_t i = 0; i < big.size(); ++i) {
-        big[i] = static_cast<uint8_t>((0x11 + i) & 0xff);
-    }
+    const std::vector<uint8_t> big = BuildValidRtcm3Frame(1124U, 354U, 0x11);
+    ASSERT_EQ(big.size(), 360U);
     ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
         static_cast<uint8_t>(((7 << 3) | 0x01) & 0xff), big.data(), 180)));
     ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
@@ -2512,19 +2637,9 @@ TEST(GroundStationLinkRtcmTest, TracksRtcmStatsForSingleFragmentedAndDroppedFram
     auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
     ASSERT_TRUE(link.Start());
 
-    auto make_rtcm_header = [](uint8_t* buf, std::size_t total_len,
-                               uint16_t msg_type) {
-        const uint16_t payload_len = static_cast<uint16_t>(total_len - 6);
-        buf[0] = 0xD3U;
-        buf[1] = static_cast<uint8_t>((payload_len >> 8) & 0x03U);
-        buf[2] = static_cast<uint8_t>(payload_len & 0xFFU);
-        buf[3] = static_cast<uint8_t>((msg_type >> 4) & 0xFFU);
-        buf[4] = static_cast<uint8_t>((msg_type & 0x0FU) << 4);
-    };
-
-    // 1) 未分片 RTCM 1005 帧（25B）
-    std::array<uint8_t, 25> frame_1005{};
-    make_rtcm_header(frame_1005.data(), frame_1005.size(), 1005U);
+    // 1) 未分片合法 RTCM3 1005 帧（payload=19B，总长 25B）
+    const std::vector<uint8_t> frame_1005 = BuildValidRtcm3Frame(1005U, 19U, 0x33);
+    ASSERT_EQ(frame_1005.size(), 25U);
     ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
         static_cast<uint8_t>((1 << 3) & 0xf8), frame_1005.data(), 25)));
     ASSERT_TRUE(rtcm_subscription.WaitTakeFor(500ms).has_value());
@@ -2543,9 +2658,9 @@ TEST(GroundStationLinkRtcmTest, TracksRtcmStatsForSingleFragmentedAndDroppedFram
         static_cast<uint8_t>(((5 << 3) | (1 << 1) | 0x01) & 0xff),
         partial.data(), 40)));
 
-    // 4) 完整 2 片 RTCM 1124 帧（220B，seq=4）
-    std::array<uint8_t, 220> frame_1124{};
-    make_rtcm_header(frame_1124.data(), frame_1124.size(), 1124U);
+    // 4) 完整 2 片合法 RTCM3 1124 帧（payload=214B，总长 220B，seq=4）
+    const std::vector<uint8_t> frame_1124 = BuildValidRtcm3Frame(1124U, 214U, 0x44);
+    ASSERT_EQ(frame_1124.size(), 220U);
     ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
         static_cast<uint8_t>(((4 << 3) | 0x01) & 0xff), frame_1124.data(), 180)));
     ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
@@ -2601,14 +2716,9 @@ TEST(GroundStationLinkRtcmTest,
     auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
     ASSERT_TRUE(link.Start());
 
-    // 1) 25B 单片 1005（广播 0/0）
-    std::array<uint8_t, 25> small{};
-    small[0] = 0xD3U;
-    small[1] = 0x00U;
-    small[2] = 19U;
-    small[3] = static_cast<uint8_t>((1005U >> 4) & 0xFFU);
-    small[4] = static_cast<uint8_t>((1005U & 0x0FU) << 4);
-    small[24] = 0x00U;  // 末尾故意放 0x00 验证 MAVLink2 尾零截断恢复
+    // 1) 25B 单片合法 RTCM3 1005（payload=19B，广播 0/0）
+    const std::vector<uint8_t> small = BuildValidRtcm3Frame(1005U, 19U, 0x00);
+    ASSERT_EQ(small.size(), 25U);
     const auto small_wire = EncodeRtcmChunk65023(9, 0, 1, small.data(), 25);
     EXPECT_LE(small_wire.size(), 61U);
     ASSERT_TRUE(terminal.Write(small_wire));
@@ -2619,18 +2729,25 @@ TEST(GroundStationLinkRtcmTest,
     EXPECT_EQ((*got_small)->data.size(), 25U);
     EXPECT_EQ(std::memcmp((*got_small)->data.data(), small.data(), 25), 0);
 
-    // 2) 135B 多片 1074（4 片：40+40+40+15；每片线长严格 <= 61B，且第 0/3 片末尾含 0x00）
-    std::array<uint8_t, 135> big{};
-    for (std::size_t i = 0; i < big.size(); ++i) {
-        big[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+    // 2) 135B 多片合法 RTCM3 1074（payload=129B，4 片：40+40+40+15；每片线长严格 <= 61B，
+    //    且第 0/3 片末尾含 0x00，验证 65023 显式 chunk_len 对 MAVLink2 尾零截断的恢复）
+    std::vector<uint8_t> big = BuildValidRtcm3Frame(1074U, 129U, 0x00);
+    ASSERT_EQ(big.size(), 135U);
+    big[39] = 0x00U;  // frag 0 尾字节 0x00
+    // 调整 payload 最后两个字节并重算 CRC，使 CRC 最低字节为 0x00，从而 frag 3 尾字节
+    // 也为 0x00；两字节穷举必然能在 65536 种组合内找到（CRC 低字节遍历 0..255）。
+    bool found_zero_tail = false;
+    for (uint16_t first = 0; first < 256 && !found_zero_tail; ++first) {
+        big[130] = static_cast<uint8_t>(first);
+        for (uint16_t second = 0; second < 256 && !found_zero_tail; ++second) {
+            big[131] = static_cast<uint8_t>(second);
+            RefreshTestRtcm3Crc(big);
+            found_zero_tail = big[134] == 0x00U;
+        }
     }
-    big[0] = 0xD3U;
-    big[1] = 0x00U;
-    big[2] = 129U;
-    big[3] = static_cast<uint8_t>((1074U >> 4) & 0xFFU);
-    big[4] = static_cast<uint8_t>((1074U & 0x0FU) << 4);
-    big[39] = 0x00U;   // frag 0 尾字节 0x00
-    big[134] = 0x00U;  // frag 3 尾字节 0x00
+    ASSERT_TRUE(found_zero_tail);
+    EXPECT_EQ(big[39], 0x00U);
+    EXPECT_EQ(big[134], 0x00U);
 
     constexpr std::array<uint8_t, 4> lens = {40, 40, 40, 15};
     std::size_t offset = 0;
@@ -2670,6 +2787,8 @@ TEST(GroundStationLinkRtcmTest,
 
     std::array<uint8_t, 40> part{};
     part.fill(0x5AU);
+    const std::vector<uint8_t> valid_frame = BuildValidRtcm3Frame(1005U, 18U, 0x5A);
+    ASSERT_EQ(valid_frame.size(), 24U);
 
     // 1) 发给其他飞机的 65023 应静默忽略（不计入收包）
     ASSERT_TRUE(terminal.Write(
@@ -2680,9 +2799,9 @@ TEST(GroundStationLinkRtcmTest,
     // 3) 缺首片（直接来 frag=1/2）应丢弃并计 incomplete
     ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(3, 1, 2, part.data(), 20)));
     // 4) seq=4 只发 frag=0/2 后被定向本机(1/25)单包 seq=5 打断 -> 再计 incomplete 并成功发布 seq=5
-    ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(4, 0, 2, part.data(), 40)));
+    ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(4, 0, 2, valid_frame.data(), 24)));
     ASSERT_TRUE(terminal.Write(EncodeRtcmChunk65023(
-        5, 0, 1, part.data(), 24, /*target_sys=*/1, /*target_comp=*/25)));
+        5, 0, 1, valid_frame.data(), 24, /*target_sys=*/1, /*target_comp=*/25)));
 
     auto got = rtcm_subscription.WaitTakeFor(500ms);
     ASSERT_TRUE(got.has_value());
@@ -2694,6 +2813,205 @@ TEST(GroundStationLinkRtcmTest,
     EXPECT_EQ(stats.output_count, 1U);
     EXPECT_EQ(stats.incomplete_count, 2U);
     EXPECT_EQ(stats.invalid_count, 0U);
+    link.Stop();
+}
+
+// RTCM3 契约：单包 #233 路径必须严格校验同步头、保留位、声明长度、帧长与 CRC-24Q；
+// 任何一项非法都计入 invalid_count、不发布（即不转发 PX4），合法帧仍能正常发布。
+TEST(GroundStationLinkRtcmTest,
+     RejectsGpsRtcmSingleFramesWithInvalidRtcm3StructureOrCrc) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    const std::vector<uint8_t> valid = BuildValidRtcm3Frame(1005U, 19U, 0x11);
+    ASSERT_EQ(valid.size(), 25U);
+    auto send = [&](uint8_t seq, const std::vector<uint8_t>& frame) {
+        const uint8_t flags = static_cast<uint8_t>((seq << 3) & 0xF8);
+        return terminal.Write(EncodeGpsRtcmData(
+            flags, frame.data(), static_cast<uint8_t>(frame.size())));
+    };
+
+    // 1) 帧长不足 6 字节
+    const std::vector<uint8_t> too_short = {0xD3, 0x00, 0x02, 0x3E, 0xD0};
+    ASSERT_TRUE(send(1, too_short));
+    // 2) 同步头错误（CRC 已重算，隔离出仅同步头非法）
+    std::vector<uint8_t> bad_preamble = valid;
+    bad_preamble[0] = 0xD2U;
+    RefreshTestRtcm3Crc(bad_preamble);
+    ASSERT_TRUE(send(2, bad_preamble));
+    // 3) 帧头保留位非 0（高 6 位必须为 0）
+    std::vector<uint8_t> bad_reserved = valid;
+    bad_reserved[1] |= 0x04U;
+    RefreshTestRtcm3Crc(bad_reserved);
+    ASSERT_TRUE(send(3, bad_reserved));
+    // 4) payload 长度不足 2 字节（声明长度 1，总长 7 字节且 CRC 合法）
+    std::vector<uint8_t> too_small_payload = {0xD3, 0x00, 0x01, 0x00,
+                                              0x00, 0x00, 0x00};
+    RefreshTestRtcm3Crc(too_small_payload);
+    ASSERT_TRUE(send(4, too_small_payload));
+    // 5) 帧长与 payload 声明长度不符：多 1 字节 / 少 1 字节
+    std::vector<uint8_t> extra = valid;
+    extra.push_back(0x00U);
+    ASSERT_TRUE(send(5, extra));
+    std::vector<uint8_t> truncated = valid;
+    truncated.pop_back();
+    ASSERT_TRUE(send(6, truncated));
+    // 6) CRC-24Q 不匹配：翻转末尾 CRC 字节
+    std::vector<uint8_t> bad_crc = valid;
+    bad_crc.back() ^= 0xFFU;
+    ASSERT_TRUE(send(7, bad_crc));
+    // 7) 合法帧：必须发布且内容原样
+    ASSERT_TRUE(send(8, valid));
+    auto got = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ((*got)->seq_id, 8U);
+    EXPECT_EQ((*got)->data.size(), valid.size());
+    EXPECT_EQ(std::memcmp((*got)->data.data(), valid.data(), valid.size()), 0);
+    EXPECT_FALSE(rtcm_subscription.WaitTakeFor(100ms).has_value());
+
+    const GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.packet_rx_count, 8U);
+    EXPECT_EQ(stats.invalid_count, 7U);
+    EXPECT_EQ(stats.output_count, 1U);
+    EXPECT_EQ(stats.single_frame_count, 1U);
+    EXPECT_EQ(stats.fragmented_frame_count, 0U);
+    EXPECT_EQ(stats.max_frame_bytes, valid.size());
+    link.Stop();
+}
+
+// #233 分片重组完成后同样必须通过 RTCM3 CRC-24Q 校验：坏 CRC 帧不得发布。
+TEST(GroundStationLinkRtcmTest,
+     RejectsFragmentedGpsRtcmFramesWithBadCrcAfterReassembly) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    // 结构与长度合法、仅 CRC 错误的 220B 帧，分 180+40 两片。
+    std::vector<uint8_t> bad = BuildValidRtcm3Frame(1124U, 214U, 0x22);
+    ASSERT_EQ(bad.size(), 220U);
+    bad.back() ^= 0x5AU;
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((6 << 3) | 0x01) & 0xff), bad.data(), 180)));
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((6 << 3) | (1 << 1) | 0x01) & 0xff),
+        bad.data() + 180, 40)));
+
+    EXPECT_FALSE(rtcm_subscription.WaitTakeFor(250ms).has_value())
+        << "重组完成但 CRC-24Q 错误的 RTCM3 帧不得发布给 PX4";
+    const GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.packet_rx_count, 2U);
+    EXPECT_EQ(stats.invalid_count, 1U);
+    EXPECT_EQ(stats.output_count, 0U);
+    EXPECT_EQ(stats.fragmented_frame_count, 0U);
+    EXPECT_EQ(stats.max_frame_bytes, 0U);
+    link.Stop();
+}
+
+// 65023 单片与分片重组路径同样受 RTCM3 契约约束：坏 CRC 不发布，后续合法帧可恢复。
+TEST(GroundStationLinkRtcmTest,
+     RejectsRtcmChunks65023WithBadCrcSingleAndFragmented) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    GroundStationLink link(MakeConfig(terminal.SlaveName()));
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+
+    // 1) 65023 单片坏 CRC（25B）
+    std::vector<uint8_t> bad_single = BuildValidRtcm3Frame(1005U, 19U, 0x33);
+    ASSERT_EQ(bad_single.size(), 25U);
+    bad_single.back() ^= 0xFFU;
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(1, 0, 1, bad_single.data(), 25)));
+    // 2) 65023 两片重组后坏 CRC（80B，payload 篡改 1 字节）
+    std::vector<uint8_t> bad_frag = BuildValidRtcm3Frame(1124U, 74U, 0x44);
+    ASSERT_EQ(bad_frag.size(), 80U);
+    bad_frag[10] ^= 0x01U;
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(2, 0, 2, bad_frag.data(), 40)));
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(2, 1, 2, bad_frag.data() + 40, 40)));
+    // 3) 随后合法单片必须正常发布（证明拒绝坏帧不是链路停摆）
+    const std::vector<uint8_t> good = BuildValidRtcm3Frame(1005U, 19U, 0x33);
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(4, 0, 1, good.data(), 25)));
+
+    auto got = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ((*got)->seq_id, 4U);
+    EXPECT_EQ((*got)->data.size(), good.size());
+    EXPECT_EQ(std::memcmp((*got)->data.data(), good.data(), good.size()), 0);
+    EXPECT_FALSE(rtcm_subscription.WaitTakeFor(100ms).has_value());
+
+    const GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.packet_rx_count, 4U);
+    EXPECT_EQ(stats.invalid_count, 2U);
+    EXPECT_EQ(stats.output_count, 1U);
+    EXPECT_EQ(stats.single_frame_count, 1U);
+    EXPECT_EQ(stats.fragmented_frame_count, 0U);
+    EXPECT_EQ(stats.max_frame_bytes, good.size());
+    link.Stop();
+}
+
+// 心跳超时必须清理 #233 与 65023 两套 RTCM 拼装状态：断链前残留的半包在超时后
+// 不能与补发分片拼成完整帧，否则会把无效/陈旧差分帧转发给 PX4。
+TEST(GroundStationLinkRtcmTest, HeartbeatTimeoutResetsRtcmAssemblyState) {
+    PseudoTerminal terminal;
+    common::Topic<common::FlightStateSnapshot> flight_state;
+    auto config = MakeConfig(terminal.SlaveName());
+    config.heartbeat_timeout = 150ms;
+    GroundStationLink link(config);
+    link.SetFlightStateInput(flight_state);
+    auto rtcm_subscription = link.RtcmOutput().Subscribe(8);
+    ASSERT_TRUE(link.Start());
+    ASSERT_TRUE(terminal.Write(EncodeGcsHeartbeat()));
+    ASSERT_TRUE(WaitUntil([&] { return link.IsConnected(); }, 300ms));
+
+    // 1) #233 分片帧：先发 frag0（180B），半包留在拼装缓冲。
+    const std::vector<uint8_t> big = BuildValidRtcm3Frame(1124U, 214U, 0x22);
+    ASSERT_EQ(big.size(), 220U);
+    const uint8_t seq233 = 5;
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((seq233 << 3) | 0x01) & 0xff), big.data(), 180)));
+    // 2) 65023 分片：先发 seq=4 的 frag0/2（40B），半包留在 chunk 拼装缓冲。
+    const std::vector<uint8_t> framed = BuildValidRtcm3Frame(1005U, 74U, 0x33);
+    ASSERT_EQ(framed.size(), 80U);
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(4, 0, 2, framed.data(), 40)));
+
+    // 等待心跳超时：必须清空两条 RTCM 拼装状态。
+    ASSERT_TRUE(WaitUntil([&] { return !link.IsConnected(); }, 1000ms));
+
+    // 超时后补发剩余分片：旧半包已被清掉，不得拼成完整帧发布。
+    ASSERT_TRUE(terminal.Write(EncodeGpsRtcmData(
+        static_cast<uint8_t>(((seq233 << 3) | (1 << 1) | 0x01) & 0xff),
+        big.data() + 180, 40)));
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(4, 1, 2, framed.data() + 40, 40)));
+    EXPECT_FALSE(rtcm_subscription.WaitTakeFor(250ms).has_value());
+
+    GroundStationRtcmStats stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.output_count, 0U);
+    EXPECT_EQ(stats.incomplete_count, 2U);
+    EXPECT_EQ(stats.invalid_count, 0U);
+
+    // 之后新到一个完整合法帧仍能正常发布，证明拼装状态可恢复。
+    const std::vector<uint8_t> good = BuildValidRtcm3Frame(1005U, 19U, 0x44);
+    ASSERT_TRUE(terminal.Write(
+        EncodeRtcmChunk65023(6, 0, 1, good.data(), 25)));
+    auto got = rtcm_subscription.WaitTakeFor(500ms);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ((*got)->seq_id, 6U);
+    EXPECT_EQ(std::memcmp((*got)->data.data(), good.data(), good.size()), 0);
+    stats = link.GetRtcmStats();
+    EXPECT_EQ(stats.output_count, 1U);
     link.Stop();
 }
 

@@ -141,6 +141,15 @@ void TrackingConfig::Validate() const {
             "visual_tracking.relative_estimator.max_range_coast_ms 不得大于 "
             "max_coast_ms（距离有效期不能超过位置有效期）");
     }
+    if (relative.range_bind_wait_ms < 0) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.range_bind_wait_ms 不得为负");
+    }
+    if (relative.range_bind_wait_ms > relative.max_range_coast_ms) {
+        throw std::invalid_argument(
+            "visual_tracking.relative_estimator.range_bind_wait_ms 不得大于 "
+            "max_range_coast_ms（等待超过测距有效期将永远无法使用完整测距）");
+    }
     const auto check_positive_finite = [](double value, const char* name) {
         if (!std::isfinite(value) || value <= 0.0) {
             throw std::invalid_argument(
@@ -150,6 +159,8 @@ void TrackingConfig::Validate() const {
     };
     check_positive_finite(relative.max_position_std_m, "max_position_std_m");
     check_positive_finite(relative.max_forward_std_m, "max_forward_std_m");
+    check_positive_finite(relative.max_velocity_std_mps,
+                          "max_velocity_std_mps");
     check_positive_finite(relative.process_accel_std_mps2,
                           "process_accel_std_mps2");
     check_positive_finite(relative.los_angle_std_rad, "los_angle_std_rad");
