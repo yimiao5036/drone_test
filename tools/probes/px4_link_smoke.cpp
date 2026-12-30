@@ -2795,7 +2795,9 @@ constexpr float kMissionMaxHeightM = 1.30f;        // armed 期间硬性高度�
 constexpr float kMissionMinHeightM = 0.50f;        // armed 期间硬性高度下限
 constexpr float kMissionMaxEastM = 2.0f;           // 全段东西向硬边界
 constexpr float kMissionNorthMarginM = 6.0f;       // 主目标北向包线余量
-constexpr double kMissionTargetNorthM = 40.0;      // 主目标北向距离（Home 相对）
+// 主目标北向距离（Home 相对）。必须落在相对估计器距离合法域内，S5 先导引
+// 2s 再注入视觉/测距；历史 40m 超出 20m 合法域会令全套 S6/S7 永不初始化。
+constexpr double kMissionTargetNorthM = 15.0;
 /// 任务剧本的多边形围栏半边长（m）。圆形兜底围栏（controller.max_radius_m）
 /// 已于 2026-10-29 删除，本剧本改为装配期让状态机生成同尺寸默认区域，
 /// 由多边形钳制提供"围栏外目标被拉回"的证据。
@@ -3116,9 +3118,18 @@ public:
         const uint64_t frame_sequence = ++vision_frame_sequence_;
 
         drone::common::VisualTargetStatus visual;
+        visual.header.sequence = frame_sequence;
+        visual.header.source_time_ms = now_ms;
         visual.header.receive_time_ms = now_ms;
         visual.state = state;
         visual.frame_sequence = frame_sequence;
+        // 与生产 VisualTargetMonitor 同口径：实测 LOCKED 帧必须带轨道号、采集
+        // 时刻与最近观测时刻，RelativeTargetEstimator 才能按 frame/track 对齐。
+        visual.track_id = 1;
+        visual.capture_time_ms = now_ms;
+        visual.last_observation_ms = now_ms;
+        visual.observation_frame_sequence = frame_sequence;
+        visual.is_predicted = false;
         visual.last_seen_ms = locked ? now_ms : visual_last_seen_ms_;
         visual.consecutive_detected_frames = locked ? visual_locked_streak_ : 0;
         visual.consecutive_missed_frames = locked ? 0 : visual_lost_streak_;
@@ -3143,7 +3154,7 @@ public:
         distance.header.source_time_ms = now_ms;  // 估计器按 source_time 排序/超龄
         distance.frame_sequence = frame_sequence;
         distance.class_id = 0;
-        distance.track_id = 0;
+        distance.track_id = 1;  // 与注入视觉主目标 track_id 一致
         distance.forward_distance_m = static_cast<float>(cam_z);
         distance.slant_range_m =
             static_cast<float>(std::sqrt(cam_x * cam_x + cam_y * cam_y + cam_z * cam_z));
