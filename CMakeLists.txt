@@ -65,8 +65,6 @@ message(STATUS "RGA DMA-BUF转存: ${DRONE_HAVE_RGA_DMA}")
 add_library(drone_video STATIC
     src/video/video_frame_pool.cpp
     src/video/drm_nv12_transfer.cpp
-    src/video/camera_receiver.cpp
-    src/video/camera_receiver_stub.cpp
     src/video/uvc_camera_receiver.cpp
     src/video/video_decoder.cpp
     src/video/video_decoder_stub.cpp

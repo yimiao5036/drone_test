@@ -15,7 +15,6 @@
 #include "perception/target_estimator.h"
 #include "perception/visual_target_monitor.h"
 #include "perception/yolo_detector.h"
-#include "video/camera_receiver.h"
 #include "video/frame_compositor.h"
 #include "video/stereo_frame_splitter.h"
 #include "video/uvc_camera_receiver.h"
@@ -37,7 +36,7 @@ struct RuntimeConfig {
     bool enable_target_estimator = false;
     bool enable_visual_monitor = false;
     /// 双目测距（观测：经主目标绑定后供状态机 S7 与控制律距离通道；
-    /// 依赖视频链路 + camera_source=uvc + stereo_split + enable_visual_monitor）。
+    /// 依赖视频链路（USB UVC 输入）+ stereo_split + enable_visual_monitor）。
     /// 历史键 runtime.enable_visual_tracking 已删除（出现即加载期 fail-fast）：
     /// S7 视觉伺服随视觉监控/控制链装配，不再由独立开关控制。
     bool enable_stereo_ranging = false;
@@ -70,10 +69,9 @@ struct HealthManagerConfig {
     std::chrono::milliseconds ground_station_max_age{3000};
 };
 
-/// 视频输入源选择（video 配置节）：RTSP 单目链路与 USB UVC 双目链路二选一。
+/// 视频输入侧配置（video 配置节）：输入固定为 USB UVC MJPEG 相机。
 struct VideoSourceConfig {
-    std::string camera_source = "rtsp";  ///< rtsp | uvc
-    bool stereo_split = false;           ///< uvc 时是否装配 StereoFrameSplitter 左右拆分
+    bool stereo_split = false;  ///< 是否装配 StereoFrameSplitter 左右拆分
 };
 
 /// FlightController 配置（controller 配置节，阶段四控制接入）。
@@ -621,7 +619,6 @@ struct AppConfig {
     RuntimeConfig runtime;
     HealthManagerConfig health;
     VideoSourceConfig video_source;
-    video::CameraReceiverConfig camera;
     video::UvcCameraReceiverConfig uvc_camera;
     video::VideoDecoderConfig decoder;
     video::StereoFrameSplitterConfig stereo_splitter;

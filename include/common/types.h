@@ -56,9 +56,9 @@ struct EncodedFrame {
     uint64_t capture_time_ms = 0;  ///< 摄像头时间；不可用时为 0（不得伪造）
     bool is_key_frame = false;     ///< 是否关键帧（I 帧）
     /// 流级参数集（H.264 SPS/PPS 或 H.265 VPS/SPS/PPS，annexb 或 avcC/hvcC
-    /// 原始字节）。RTSP/容器流的参数集在流级（SDP/容器头）而非逐帧码流中，
-    /// 由 CameraReceiver 在连接建立后单独发布一条仅含参数集的消息（data 为空）；
-    /// 裸码流无独立参数集时留空，解码器从关键帧内嵌参数集解析。
+    /// 原始字节）。仅容器/封装提供流级参数集时使用：由接收端在参数集更新后
+    /// 单独发布一条仅含参数集的消息（data 为空）；裸码流（含当前 USB MJPEG）
+    /// 无独立参数集时留空，解码器从关键帧内嵌参数集解析。
     std::vector<uint8_t> parameter_sets;
     std::vector<uint8_t> data;     ///< 码流字节（一个可送入解码器的访问单元，含帧边界）
 };

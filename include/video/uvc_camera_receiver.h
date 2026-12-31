@@ -6,9 +6,8 @@
  * （SBS 同帧单流，如 2560×720@30 MJPG），逐帧产出 EncodedFrame
  * （codec=kMjpeg）发布到输出主题；断流/拔线自动关流重连。
  *
- * 与 CameraReceiver（RTSP 版）同实现 ICameraReceiver 接口，二者由
- * DroneApplication 按 video.camera_source 配置二选一装配，下游
- * （VideoDecoder/健康监控）无感。
+ * 当前生产唯一支持的相机输入；实现 ICameraReceiver 接口，下游
+ * （VideoDecoder/健康监控）不依赖具体采集实现。网络摄像头/RTSP 输入已移除。
  *
  * 数据流：UVC /dev/videoN ──► ICameraReceiver ──► common::Topic<EncodedFrame> ──► IVideoDecoder
  * 可替换边界：视频协议适配器。
@@ -22,7 +21,7 @@
 
 #include "common/topic.h"
 #include "common/types.h"
-#include "video/camera_receiver.h"
+#include "video/icamera_receiver.h"
 
 namespace drone::video {
 

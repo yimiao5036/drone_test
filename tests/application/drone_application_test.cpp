@@ -54,7 +54,6 @@ config::AppConfig MakeProbeLikeConfig() {
     config.runtime.enable_visual_monitor = false;
     config.runtime.enable_stereo_ranging = true;
     config.runtime.enable_control = false;
-    config.video_source.camera_source = "uvc";
     config.video_source.stereo_split = true;
     config.stereo_rectify = MakeTestMatrices();
     return config;
