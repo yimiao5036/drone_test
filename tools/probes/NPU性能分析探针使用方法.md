@@ -42,7 +42,7 @@ cmake -S . -B build && cmake --build build -j$(nproc)
 | Y1C | CPU letterbox 复制 |
 | Y2W | `rknn_run` 墙钟 |
 | Y3 | 输出布局转换（NC1HWC2→NCHW） |
-| Y4 | 阈值过滤+NMS |
+| Y4 | 阈值过滤+NMS（不含结果转换） |
 
 ### 3.2 NPU 内部执行时间：`--rknn-perf-run`
 
@@ -61,6 +61,10 @@ cmake -S . -B build && cmake --build build -j$(nproc)
 
 板端 runtime 不支持当前零拷贝模式下查询时，只打印一次 WARN 并停止后续查询，
 不影响推理。
+
+Y 系列只记录成功推理帧（RGA 预处理或 `rknn_run` 失败不进入耗时分布，错误计数
+仍由后端累计）；`Y1` 在预处理总耗时封口后才写 `Y1R/Y1C`；`Y2O` 为墙钟减内部，
+两个时钟的微小负差按 0 钳制后记录，避免样本数少于 `Y2W/Y2N`。
 
 ### 3.3 逐层 OP 报告：`--rknn-perf-detail`
 

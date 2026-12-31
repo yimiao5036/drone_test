@@ -52,7 +52,7 @@ public:
     void Unload() noexcept override;
     bool IsLoaded() const override;
 
-    std::vector<BackendDetection> Detect(const video::FrameHandle& frame) override;
+    DetectionBackendResult Detect(const video::FrameHandle& frame) override;
     DetectionBackendLatencySnapshot LatencySnapshot() const override;
 
 private:

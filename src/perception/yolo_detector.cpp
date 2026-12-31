@@ -13,7 +13,11 @@
  *   不静默降级为空转。
  * - 检测线程与 Topic 订阅解耦：SetInput 绑定订阅，Stop 通过 Reset 订阅
  *   唤醒等待并 join，确定性停机。
- * - 推理平均耗时用指数滑动平均（EMA, alpha=0.1），对长时间运行友好。
+ * - 推理平均耗时用指数滑动平均（EMA, alpha=0.1），对长时间运行友好；
+ *   窗口平均/P50/P95 由 InferenceLatency() 提供。
+ * - 耗时口径：inference_time_ms 仅包住成功的 backend->Detect() 调用
+ *   （RGA 预处理 + NPU 推理 + 后处理），不含队列等待、统计写入与结果发布；
+ *   失败帧只计 ErrorCount()，不写入耗时样本、不发布帧级观测。
  */
 #include "perception/yolo_detector.h"
 
@@ -165,16 +169,26 @@ struct YoloDetector::Impl {
             }
 
             // 推理：后端只返回原图坐标系检测框，检测器负责计时和消息格式转换。
-            std::vector<BackendDetection> detections;
+            // 队列等待在开始推理前计算、成功后补记，既排除在推理计时窗口之外，
+            // 也保证失败帧不进入“推理成功”的延迟分布。
+            const auto detect_loop_start = std::chrono::steady_clock::now();
+            const std::int64_t detect_loop_start_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    detect_loop_start.time_since_epoch()).count();
+            const std::int64_t frame_timestamp_ms = frame.Info().timestamp_ms;
+            const bool record_queue_latency =
+                config.collect_detailed_latency && frame_timestamp_ms > 0;
+            const double queue_wait_ms = record_queue_latency
+                                             ? static_cast<double>(detect_loop_start_ms -
+                                                                   frame_timestamp_ms)
+                                             : 0.0;
+
+            // 计时窗口只包住 backend->Detect() 本身，不包含队列统计写入。
+            // 后端内部各子阶段的统计写入仍属于调用开销（详见探针文档观察者效应）。
+            DetectionBackendResult backend_result;
             const auto start = std::chrono::steady_clock::now();
-            const std::int64_t start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                start.time_since_epoch()).count();
-            if (config.collect_detailed_latency && frame.Info().timestamp_ms > 0) {
-                input_queue_latency.Add(
-                    static_cast<double>(start_ms - frame.Info().timestamp_ms));
-            }
             try {
-                detections = backend->Detect(frame);
+                backend_result = backend->Detect(frame);
             } catch (const std::exception& e) {
                 const uint64_t errors = error_count.fetch_add(1) + 1;
                 if (ShouldLogThrottled(errors)) {
@@ -183,24 +197,37 @@ struct YoloDetector::Impl {
                 continue;
             }
             const auto end = std::chrono::steady_clock::now();
+            if (!backend_result.success) {
+                // 后端已记录具体失败原因（RGA/NPU 等），这里只累计错误计数；
+                // 失败帧不写入推理耗时、不发布检测结果与“无目标”帧级观测。
+                ++error_count;
+                continue;
+            }
+            if (record_queue_latency) {
+                input_queue_latency.Add(queue_wait_ms);
+            }
             const float elapsed_ms =
                 std::chrono::duration<float, std::milli>(end - start).count();
             UpdateAvg(elapsed_ms);
             if (config.collect_detailed_latency) {
                 inference_latency.Add(elapsed_ms);
             }
-            float e2e_ms = elapsed_ms;
+            // 端到端延迟只在携带有效入口时间戳时填写；缺失入口时间戳时保持 0，
+            // 不能用纯推理耗时冒充 ingress→推理完成。
+            float e2e_ms = 0.f;
             if (frame.Info().pipeline_ingress_time_ms > 0) {
                 const auto end_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     end.time_since_epoch()).count();
                 const double diff = static_cast<double>(
                     end_ms - frame.Info().pipeline_ingress_time_ms);
                 ingress_to_inference_latency.Add(diff);
-                if (diff > 0.0) {
+                if (diff >= 0.0) {
                     e2e_ms = static_cast<float>(diff);
                 }
             }
             ++processed_count;
+            std::vector<BackendDetection> detections =
+                std::move(backend_result.detections);
 
             // 采样统计 NV12 亮度均值与过曝像素占比（步长 16，1280x720 仅读 ~3600 字节，
             // 耗时 <0.02 ms），用于离线 CSV 关联定位摄像头过曝导致的置信度骤降。
