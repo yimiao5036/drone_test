@@ -31,6 +31,8 @@ namespace drone::perception {
 
 /// 后端检测结果（原图坐标系，像素）。
 /// 检测后端各子阶段固定窗口延迟，单位毫秒。
+/// 统计约定：仅成功完成预处理、NPU 推理与后处理的帧写入延迟样本；
+/// RGA/NPU 失败不污染耗时分布，也不会被误判为“本帧无目标”。
 struct DetectionBackendLatencySnapshot {
     common::LatencySummary preprocess_total;
     common::LatencySummary rga_resize_color;
@@ -52,6 +54,12 @@ struct BackendDetection {
     float y2 = 0.f;      ///< 右下角 y
 };
 
+/// 单帧后端检测结果：成功标志与检测列表分离，空列表不再隐式代表失败。
+struct DetectionBackendResult {
+    bool success = false;  ///< 是否成功完成整条推理流程（无目标也是 success=true）
+    std::vector<BackendDetection> detections;  ///< 成功时的检测结果（可为空）
+};
+
 /// 检测后端抽象接口。
 class IDetectionBackend {
 public:
@@ -69,8 +77,10 @@ public:
 
     /// 对一帧执行推理。
     /// @param frame 解码帧（NV12）；后端自行处理分辨率变化与格式校验。
-    /// @return 检测结果列表（原图坐标系）；推理失败返回空列表并计数错误。
-    virtual std::vector<BackendDetection> Detect(const video::FrameHandle& frame) = 0;
+    /// @return 成功标志与原图坐标系检测列表；预处理/NPU 失败返回
+    ///         success=false（detections 为空）并由后端计数/记录错误。
+    ///         success=true 且列表为空表示“本帧推理成功但没有目标”。
+    virtual DetectionBackendResult Detect(const video::FrameHandle& frame) = 0;
 
     /// 后端内部子阶段统计；不支持细分的Mock/第三方后端返回空快照。
     virtual DetectionBackendLatencySnapshot LatencySnapshot() const { return {}; }

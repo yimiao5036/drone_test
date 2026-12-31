@@ -37,6 +37,8 @@ public:
     bool load_result = true;               ///< Load() 返回
     std::vector<BackendDetection> detections;  ///< Detect() 返回
     bool throw_on_detect = false;          ///< Detect() 抛异常（模拟后端故障）
+    bool fail_on_detect = false;           ///< Detect() 返回 success=false（模拟 RGA/NPU 失败）
+    int detect_delay_ms = 0;               ///< Detect() 模拟耗时（验证计时口径）
     std::uint64_t load_count = 0;
     std::uint64_t detect_count = 0;
     bool loaded = false;
@@ -48,12 +50,20 @@ public:
     }
     void Unload() noexcept override { loaded = false; }
     bool IsLoaded() const override { return loaded; }
-    std::vector<BackendDetection> Detect(const video::FrameHandle&) override {
+    DetectionBackendResult Detect(const video::FrameHandle&) override {
         ++detect_count;
         if (throw_on_detect) {
             throw std::runtime_error("mock detect failure");
         }
-        return detections;
+        if (detect_delay_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(detect_delay_ms));
+        }
+        DetectionBackendResult result;
+        result.success = !fail_on_detect;
+        if (result.success) {
+            result.detections = detections;
+        }
+        return result;
     }
 };
 
@@ -408,6 +418,73 @@ TEST_F(YoloDetectorTest, DetailedLatencyDisabledCollectsOnlyIngress) {
     EXPECT_EQ(detector->InputQueueLatency().total_count, 0u);
     EXPECT_EQ(detector->InferenceLatency().total_count, 0u);
     EXPECT_EQ(detector->IngressToInferenceLatency().total_count, 1u);
+}
+
+TEST_F(YoloDetectorTest, BackendFailureSkipsTimingAndObservation) {
+    // 后端失败（RGA/NPU 错误）不能伪装成“推理成功但无目标”：
+    // 不计入处理帧/推理耗时、不发布帧级观测，只累计错误；恢复后统计继续。
+    ASSERT_TRUE(detector_->Start());
+    mock_->fail_on_detect = true;
+    PublishFrame();
+
+    EXPECT_TRUE(WaitFor([this] { return detector_->ErrorCount() == 1; }));
+    EXPECT_EQ(detector_->ProcessedFrameCount(), 0u);
+    EXPECT_EQ(detector_->ObservationCount(), 0u);
+    EXPECT_EQ(detector_->InferenceLatency().total_count, 0u);
+    EXPECT_EQ(detector_->IngressToInferenceLatency().total_count, 0u);
+    EXPECT_FLOAT_EQ(detector_->InferenceTimeMsAvg(), 0.f);
+    EXPECT_EQ(observation_sub_.PendingCount(), 0u);
+    EXPECT_TRUE(observation_sub_.TryTake() == std::nullopt);
+
+    mock_->fail_on_detect = false;
+    mock_->detections = {};
+    PublishFrame();
+    common::VisualTargetObservation observation;
+    ASSERT_TRUE(WaitObservation(&observation));
+    EXPECT_FALSE(observation.detected);
+    EXPECT_TRUE(WaitFor([this] { return detector_->ProcessedFrameCount() == 1; }));
+    EXPECT_EQ(detector_->ErrorCount(), 1u);
+    EXPECT_EQ(detector_->ObservationCount(), 1u);
+    EXPECT_EQ(detector_->InferenceLatency().total_count, 1u);
+    EXPECT_GT(observation.inference_time_ms, 0.f);
+}
+
+TEST_F(YoloDetectorTest, MissingIngressLeavesE2eUnset) {
+    // 帧未携带 ingress 时间时，e2e_latency_ms 必须保持 0，
+    // 不能用纯推理耗时冒充“入口→推理完成”。
+    mock_->detections = {};
+    ASSERT_TRUE(detector_->Start());
+    PublishFrame();  // Acquire() 默认 pipeline_ingress_time_ms=0
+
+    common::VisualTargetObservation observation;
+    ASSERT_TRUE(WaitObservation(&observation));
+    EXPECT_GT(observation.inference_time_ms, 0.f);
+    EXPECT_FLOAT_EQ(observation.e2e_latency_ms, 0.f);
+    EXPECT_EQ(detector_->IngressToInferenceLatency().total_count, 0u);
+}
+
+TEST_F(YoloDetectorTest, InferenceTimingSeparatesQueueWaitAndE2e) {
+    // 队列等待/入口到完成的时间必须显著大于推理本身，证明三者口径分离：
+    // 推理只包含后端调用耗时，队列等待不叠加进 inference_time_ms。
+    mock_->detections = {};
+    mock_->detect_delay_ms = 5;
+    ASSERT_TRUE(detector_->Start());
+
+    auto handle = pool_->Acquire();
+    ASSERT_TRUE(handle.Valid());
+    std::memset(handle.Data(), 0, pool_->SlotSize());
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // 发布时刻回拨 200ms，模拟该帧在队列中已等待较久。
+    handle.SetTiming(now_ms - 200, now_ms - 200);
+    (void)frame_topic_.Emplace(std::move(handle));
+
+    common::VisualTargetObservation observation;
+    ASSERT_TRUE(WaitObservation(&observation));
+    EXPECT_GE(detector_->InputQueueLatency().average_ms, 150.0);
+    EXPECT_GE(detector_->IngressToInferenceLatency().average_ms, 150.0);
+    EXPECT_LT(observation.inference_time_ms, 100.f);
+    EXPECT_GE(observation.e2e_latency_ms, 150.f);
 }
 
 }  // namespace

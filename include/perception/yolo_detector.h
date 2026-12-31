@@ -61,7 +61,8 @@ public:
     virtual uint64_t ObservationCount() const = 0;
     /// 累计发布的“检测到目标”观测数。
     virtual uint64_t DetectedObservationCount() const = 0;
-    /// 最近推理平均耗时（毫秒）；未启动或未推理时为 0。
+    /// 最近推理耗时 EMA 平滑值（毫秒，α=0.1，仅成功推理帧）；未启动或未推理时为 0。
+    /// 需要窗口平均/P50/P95 时查 InferenceLatency()。
     virtual float InferenceTimeMsAvg() const = 0;
     /// 累计错误次数（模型推理失败等）。
     virtual uint64_t ErrorCount() const = 0;

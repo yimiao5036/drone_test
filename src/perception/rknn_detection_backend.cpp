@@ -131,6 +131,13 @@ QuantTensor MakeTensor(const int8_t* data, const rknn_tensor_attr& attr) {
     return tensor;
 }
 
+/// 预处理子阶段耗时（毫秒），由调用方在预处理总耗时封口后再写入统计，
+/// 避免子阶段统计写入被计入 Y1 总耗时。
+struct PreprocessStageTiming {
+    double rga_resize_color_ms = 0.0;
+    double letterbox_copy_ms = 0.0;
+};
+
 }  // namespace
 
 /// RknnDetectionBackend 实现细节（PIMPL）：RKNN 上下文、RGA 缓冲与推理流程。
@@ -449,15 +456,18 @@ struct RknnDetectionBackend::Impl {
     /// @return 0 成功；-1 参数非法或 RGA 失败
     // 先对完整原图等比缩放，再把缩放结果复制到填充值为 114 的模型输入画布
     // （支持矩形输入），letterbox 参数同时保存给后处理做坐标逆变换。
+    // 子阶段耗时通过 timing 返回，由 DetectFrame 统一记录（仅成功预处理才记录）。
     int Nv12LetterboxToRgb(const uint8_t* src, int src_w, int src_h, int src_wstride,
                            int target_w, int target_h, uint8_t* dst_rgb,
-                           LetterBox* letterbox, uint8_t fill_color = 114) {
+                           LetterBox* letterbox, PreprocessStageTiming* timing,
+                           uint8_t fill_color = 114) {
         last_preprocess_error_.clear();
         if (src == nullptr || dst_rgb == nullptr || target_w <= 0 ||
-            target_h <= 0 || letterbox == nullptr) {
+            target_h <= 0 || letterbox == nullptr || timing == nullptr) {
             last_preprocess_error_ = "输入指针或尺寸非法";
             return -1;
         }
+        *timing = PreprocessStageTiming{};
         const int wstride = src_wstride > 0 ? src_wstride : src_w;
         // im2d.hpp 六参数重载顺序是 width/height/format/wstride/hstride。
         // 旧代码把 format 放在最后，导致 RGA 将 height 当成 wstride，报
@@ -477,11 +487,8 @@ struct RknnDetectionBackend::Impl {
                 last_preprocess_error_ = imStrError(status);
                 return -1;
             }
-            if (collect_detailed_latency) {
-                rga_resize_color_latency.Add(
-                    static_cast<double>(MonotonicUs() - rga_start_us) / 1000.0);
-                letterbox_copy_latency.Add(0.0);
-            }
+            timing->rga_resize_color_ms =
+                static_cast<double>(MonotonicUs() - rga_start_us) / 1000.0;
             letterbox->scale = 1.f;
             letterbox->x_pad = 0;
             letterbox->y_pad = 0;
@@ -510,10 +517,8 @@ struct RknnDetectionBackend::Impl {
             last_preprocess_error_ = imStrError(status);
             return -1;
         }
-        if (collect_detailed_latency) {
-            rga_resize_color_latency.Add(
-                static_cast<double>(MonotonicUs() - rga_start_us) / 1000.0);
-        }
+        timing->rga_resize_color_ms =
+            static_cast<double>(MonotonicUs() - rga_start_us) / 1000.0;
 
         const std::int64_t letterbox_start_us = MonotonicUs();
         std::memset(dst_rgb, fill_color,
@@ -527,10 +532,8 @@ struct RknnDetectionBackend::Impl {
                                                          src_row_bytes,
                         src_row_bytes);
         }
-        if (collect_detailed_latency) {
-            letterbox_copy_latency.Add(
-                static_cast<double>(MonotonicUs() - letterbox_start_us) / 1000.0);
-        }
+        timing->letterbox_copy_ms =
+            static_cast<double>(MonotonicUs() - letterbox_start_us) / 1000.0;
         letterbox->scale = scale;
         letterbox->x_pad = pad_left;
         letterbox->y_pad = pad_top;
@@ -540,10 +543,10 @@ struct RknnDetectionBackend::Impl {
 
     /// 对一帧执行完整推理流程。
     // 检测线程调用本函数；不在这里打印逐帧成功日志，错误按累计次数节流。
-    std::vector<BackendDetection> DetectFrame(const video::FrameHandle& frame) {
-        std::vector<BackendDetection> out;
+    DetectionBackendResult DetectFrame(const video::FrameHandle& frame) {
+        DetectionBackendResult result;
         if (!loaded) {
-            return out;
+            return result;
         }
         const auto& info = frame.Info();
         if (info.format != video::PixelFormat::kYuv420SpNv12 ||
@@ -552,7 +555,7 @@ struct RknnDetectionBackend::Impl {
             if (ShouldLogThrottled(errors)) {
                 SPDLOG_WARN("RKNN 后端收到非 NV12 或空帧，跳过，累计 {}", errors);
             }
-            return out;
+            return result;
         }
         const int width = static_cast<int>(info.width);
         const int height = static_cast<int>(info.height);
@@ -562,11 +565,13 @@ struct RknnDetectionBackend::Impl {
         // 居中裁成正方形，避免丢失 16:9 画面左右区域。模型输入支持矩形
         // （画布/缩放/pad 按宽高分别计算，后处理步长按轴分离）。
         LetterBox letterbox;
+        PreprocessStageTiming preprocess_timing;
         const std::int64_t preprocess_start_us = MonotonicUs();
         const int ret = Nv12LetterboxToRgb(
             reinterpret_cast<const uint8_t*>(frame.Data()), width, height, hor_stride,
             model_width_, model_height_,
-            static_cast<uint8_t*>(input_mems_[0][0]->virt_addr), &letterbox);
+            static_cast<uint8_t*>(input_mems_[0][0]->virt_addr), &letterbox,
+            &preprocess_timing);
         if (ret != 0) {
             const uint64_t errors = error_count.fetch_add(1) + 1;
             if (ShouldLogThrottled(errors)) {
@@ -575,11 +580,15 @@ struct RknnDetectionBackend::Impl {
                                                             : last_preprocess_error_,
                              errors);
             }
-            return out;
+            return result;
         }
         if (collect_detailed_latency) {
-            preprocess_total_latency.Add(
-                static_cast<double>(MonotonicUs() - preprocess_start_us) / 1000.0);
+            // 先封口 Y1 总耗时，再写入 Y1/Y1R/Y1C，统计写入不计入 Y1。
+            const double preprocess_total_ms =
+                static_cast<double>(MonotonicUs() - preprocess_start_us) / 1000.0;
+            preprocess_total_latency.Add(preprocess_total_ms);
+            rga_resize_color_latency.Add(preprocess_timing.rga_resize_color_ms);
+            letterbox_copy_latency.Add(preprocess_timing.letterbox_copy_ms);
         }
 
         // NPU同步推理；组合核心模式由当前单上下文的core mask控制。
@@ -590,7 +599,7 @@ struct RknnDetectionBackend::Impl {
             if (ShouldLogThrottled(errors)) {
                 SPDLOG_ERROR("RKNN 推理失败: ret={}，累计 {}", run_ret, errors);
             }
-            return out;
+            return result;
         }
         const double npu_wall_ms =
             static_cast<double>(MonotonicUs() - npu_start_us) / 1000.0;
@@ -612,7 +621,9 @@ struct RknnDetectionBackend::Impl {
                 const double internal_ms =
                     static_cast<double>(perf_run.run_duration) / 1000.0;
                 npu_internal_run_latency.Add(internal_ms);
-                npu_wall_overhead_latency.Add(npu_wall_ms - internal_ms);
+                // 内部耗时由 RKNN 驱动的时钟统计，墙钟与它存在微小测量差；
+                // 负值钳到 0 再记录，避免被 LatencyStatistics 静默丢弃导致样本数不一致。
+                npu_wall_overhead_latency.Add(std::max(0.0, npu_wall_ms - internal_ms));
                 npu_perf_query_latency.Add(query_ms);
             } else {
                 npu_perf_query_available = false;
@@ -699,9 +710,15 @@ struct RknnDetectionBackend::Impl {
             (void)PostProcess(branches, model_width_, model_height_, conf_threshold,
                               nms_threshold, num_classes_, letterbox, &detections);
         }
+        // Y4 只统计后处理解码/NMS 本身；下方结果转换（YoloDetection→BackendDetection）
+        // 仍包含在总耗时内，但不计入 Y4，避免“阈值过滤+NMS”口径被放大。
+        if (collect_detailed_latency) {
+            postprocess_latency.Add(
+                static_cast<double>(MonotonicUs() - postprocess_start_us) / 1000.0);
+        }
 
         // 后处理已撤销完整原图的 letterbox，直接限制到原图范围并过滤退化框。
-        out.reserve(detections.size());
+        result.detections.reserve(detections.size());
         for (const auto& d : detections) {
             BackendDetection bd;
             bd.class_id = d.class_id;
@@ -711,14 +728,11 @@ struct RknnDetectionBackend::Impl {
             bd.x2 = ClampF(d.x2, 0.f, static_cast<float>(width));
             bd.y2 = ClampF(d.y2, 0.f, static_cast<float>(height));
             if (bd.x2 > bd.x1 && bd.y2 > bd.y1) {
-                out.push_back(bd);
+                result.detections.push_back(bd);
             }
         }
-        if (collect_detailed_latency) {
-            postprocess_latency.Add(
-                static_cast<double>(MonotonicUs() - postprocess_start_us) / 1000.0);
-        }
-        return out;
+        result.success = true;
+        return result;
     }
 };
 
@@ -802,7 +816,7 @@ bool RknnDetectionBackend::IsLoaded() const {
     return impl_->loaded;
 }
 
-std::vector<BackendDetection> RknnDetectionBackend::Detect(
+DetectionBackendResult RknnDetectionBackend::Detect(
     const video::FrameHandle& frame) {
     return impl_->DetectFrame(frame);
 }
