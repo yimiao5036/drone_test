@@ -54,6 +54,10 @@ struct VideoPipelineLatencySnapshot {
     common::LatencySummary decode_queue;
     common::LatencySummary decode;
     common::LatencySummary ingress_to_decoded;
+    // 双目拆分（stereo_split=true）：左目链路的排队、裁剪与入口端到端。
+    common::LatencySummary stereo_split_queue;
+    common::LatencySummary stereo_split_left_crop;
+    common::LatencySummary ingress_to_split;
     // 最近最多256帧的解码细分，专用于定位rkmpp长尾。
     common::LatencySummary packet_prepare;
     common::LatencySummary send_packet;

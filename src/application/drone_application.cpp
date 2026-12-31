@@ -852,6 +852,11 @@ VideoPipelineLatencySnapshot DroneApplication::VideoLatencySnapshot() const {
         snapshot.rga_dma_transfer = decoder_->RgaDmaTransferLatency();
         snapshot.frame_copy = decoder_->FrameCopyLatency();
     }
+    if (stereo_splitter_ != nullptr) {
+        snapshot.stereo_split_queue = stereo_splitter_->InputQueueLatency();
+        snapshot.stereo_split_left_crop = stereo_splitter_->LeftCropLatency();
+        snapshot.ingress_to_split = stereo_splitter_->IngressToSplitLatency();
+    }
     if (detector_ != nullptr) {
         snapshot.yolo_queue = detector_->InputQueueLatency();
         snapshot.yolo_inference = detector_->InferenceLatency();

@@ -171,6 +171,11 @@ void PrintSnapshot(const drone::application::VideoPipelineLatencySnapshot& s,
     PrintSummary("01 解码输入队列", s.decode_queue);
     PrintSummary(decode_name.c_str(), s.decode);
     PrintSummary("03 入口→解码输出", s.ingress_to_decoded);
+    if (s.ingress_to_split.total_count > 0) {
+        PrintSummary("03A 拆分输入队列", s.stereo_split_queue);
+        PrintSummary("03B 左目RGA裁剪", s.stereo_split_left_crop);
+        PrintSummary("03C 入口→左目拆分输出", s.ingress_to_split);
+    }
     PrintSummary("04 YOLO输入队列", s.yolo_queue);
     PrintSummary("05 YOLO/RKNN推理", s.yolo_inference);
     PrintSummary("06 入口→YOLO完成", s.ingress_to_inference);
@@ -195,7 +200,7 @@ void PrintSnapshot(const drone::application::VideoPipelineLatencySnapshot& s,
     std::cout << "--- YOLO后端细分（最近最多256样本，约10秒）---\n";
     PrintSummary("Y1 预处理总耗时", s.yolo_preprocess_total);
     PrintSummary("Y1R RGA缩放+颜色转换", s.yolo_rga_resize_color);
-    PrintSummary("Y1C CPU letterbox复制", s.yolo_letterbox_copy);
+    PrintSummary("Y1C CPU letterbox填充+复制", s.yolo_letterbox_copy);
     PrintSummary("Y2W rknn_run墙钟", s.yolo_npu_run);
     PrintSummary("Y2N RKNN内部执行", s.yolo_npu_internal_run);
     PrintSummary("Y2O 墙钟-内部", s.yolo_npu_wall_overhead);
@@ -204,7 +209,9 @@ void PrintSnapshot(const drone::application::VideoPipelineLatencySnapshot& s,
     PrintSummary("Y4 阈值过滤+NMS", s.yolo_postprocess);
     std::cout << "说明：RGA DMA成功时D4/D5为0；D4/D5有计数表示发生FFmpeg回退；"
                  "Y1包含Y1R/Y1C及缓冲准备开销；不包含摄像头曝光/编码/网络到机载入口，"
-                 "也不包含HM30传输、Web转码和浏览器显示。\n";
+                 "也不包含HM30传输、Web转码和浏览器显示。"
+                 "双目拆分开启时03C=03+03A+03B、06=03C+04+05（均为毫秒整数截断，存在±1ms舍入差）；"
+                 "03A/03B/03C只覆盖先发布的左目链路，不含右目裁剪与下游处理。\n";
 }
 
 void PrintEndToEndSnapshot(const drone::application::VideoPipelineLatencySnapshot& s,
