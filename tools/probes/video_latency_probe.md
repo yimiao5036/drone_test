@@ -14,7 +14,7 @@ NPU相关的细分选项（`--rknn-perf-run`、`--rknn-perf-detail`、`--npu-cor
 | 02 | 输入码流解码+NV12转存 | 解码线程处理开始到NV12帧发布；名称按实际流自动显示H.264/AVC或H.265/HEVC |
 | 03 | 入口→解码输出 | 码流进入机载进程到NV12帧发布 |
 | 03A | 拆分输入队列 | 全幅解码帧发布到拆分线程开始处理（仅 `stereo_split=true` 且左目成功输出时打印） |
-| 03B | 左目RGA裁剪 | 左目输出帧开始裁剪到可发布，不含右目裁剪 |
+| 03B | 左目裁剪 | 左目输出帧开始裁剪到可发布，不含右目裁剪（实现由 `video.stereo_crop_prefer_rga` 决定，当前默认逐行 memcpy） |
 | 03C | 入口→左目拆分输出 | 码流进入机载进程到左目拆分帧可发布（含03A与03B） |
 | 04 | YOLO输入队列 | YOLO输入帧（双目拆分时为左目拆分输出）发布到YOLO开始推理（仅成功推理帧且开启细分统计） |
 | 05 | YOLO/RKNN推理 | 成功帧的后端 `Detect()` 调用时间，含 RGA 预处理、NPU 推理和后处理（含结果转换）；不含队列等待与检测器侧统计写入 |
@@ -29,6 +29,8 @@ NPU相关的细分选项（`--rknn-perf-run`、`--rknn-perf-detail`、`--npu-cor
 | 14 | 入口→本地RTSP发布完成 | 码流进入机载进程到编码/本地RTSP写调用完成 |
 
 当 `stereo_split=true` 时，拆分器把输出帧的 `timestamp_ms` 重置为左目裁剪完成时刻，因此 `04/07` 与 `Y1~Y4` 不含拆分，而 `06/09` 以原始入口时间戳计算仍包含拆分。为消除这个未解释差额，探针单列 `03A/03B/03C`：`03C≈03+03A+03B`、`06≈03C+04+05`、`09≈03C+07+08`（时间戳为毫秒整数截断，存在±1ms舍入差）。`03A/03B/03C` 只覆盖先发布的左目链路，不包含右目裁剪及其下游处理。
+
+2026-12-31 板端 A/B：纯 NV12 裁剪走 CPU 逐行 memcpy 时 `03B` 平均 0.67ms、P95 1.13ms；RGA 裁剪平均约 2.8ms、P95 4.8ms，且 CPU 方案减少 RGA 争用，`06` 平均从约 26.9ms 降到 25.2ms。当前默认 `stereo_crop_prefer_rga=false`。
 
 探针同时输出FFmpeg识别到的实际输入编码、实际解码模式、最近一个报告区间的输入FPS/码率/关键帧数、DRM转存目标缓冲累计构建次数，并输出最近最多256帧的解码细分：
 
@@ -75,7 +77,7 @@ YOLO输入队列A/B测试可用命令行临时覆盖，不修改正式JSON：
 
 ```bash
 ./build/video_latency_probe --duration 120 --interval 10 \
-    --yolo-model ./models/candidates/model.rknn --yolo-queue 1 --npu-core all
+--yolo-model ./models/candidates/model.rknn --yolo-queue 1 --npu-core auto
 ```
 
 相对路径按探针启动时的当前目录解析；模型不存在时启动前直接拒绝。
@@ -83,18 +85,18 @@ YOLO输入队列A/B测试可用命令行临时覆盖，不修改正式JSON：
 NPU core mask可做同模型A/B：
 
 ```bash
+./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core auto
 ./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core all
 ./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core core012
-./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core core0
 ```
 
-支持`auto/core0/core01/core012/all`。每次运行仍是单上下文同步`rknn_run`；`core012`表示该次模型运行使用组合核心，不是三个请求并行。
+支持`auto/core0/core01/core012/all`。每次运行仍是单上下文同步`rknn_run`；`core012`表示该次模型运行使用组合核心，不是三个请求并行。2026-12-31 板端 A/B 中，当前模型 `auto` 的 05 平均约16ms、P95约19~20ms，优于 `all` 的平均约18.5ms、P95约27ms；生产默认已改为 `auto`，详见[NPU性能分析探针使用方法](NPU性能分析探针使用方法.md) §3.4。
 
 查询RKNN内部模型执行时间：
 
 ```bash
 ./build/video_latency_probe --duration 120 --interval 10 \
-    --yolo-queue 1 --npu-core all --rknn-perf-run
+--yolo-queue 1 --npu-core auto --rknn-perf-run
 ```
 
 启用后新增：Y2W=`rknn_run`墙钟、Y2N=`RKNN_QUERY_PERF_RUN`内部时间、Y2O=墙钟减内部、Y2Q=查询调用本身开销。该选项只用于探针；正式配置`yolo.collect_npu_internal_perf=false`。如果板端runtime不支持当前零拷贝模式下查询，程序只打印一次WARN并停止后续查询，不影响推理。
@@ -103,7 +105,7 @@ NPU core mask可做同模型A/B：
 
 ```bash
 ./build/video_latency_probe --duration 20 --interval 10 \
-    --yolo-queue 1 --npu-core all --rknn-perf-detail
+--yolo-queue 1 --npu-core auto --rknn-perf-detail
 ```
 
 该选项会使用`RKNN_FLAG_COLLECT_PERF_MASK`初始化，并在第100次成功推理后打印一次`RKNN_QUERY_PERF_DETAIL`原始报告。官方明确说明采集逐层性能会降低帧率，所以结果只用于定位耗时OP和核心分配，不能与正常吞吐基线直接比较；正式配置`yolo.collect_npu_perf_detail=false`。

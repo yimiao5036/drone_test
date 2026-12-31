@@ -48,7 +48,7 @@ cmake -S . -B build && cmake --build build -j$(nproc)
 
 ```bash
 ./build/video_latency_probe --duration 120 --interval 10 \
-    --yolo-queue 1 --npu-core all --rknn-perf-run
+    --yolo-queue 1 --npu-core auto --rknn-perf-run
 ```
 
 启用后新增三项（对应配置字段 `yolo.collect_npu_internal_perf`，正式程序保持 `false`）：
@@ -70,7 +70,7 @@ Y 系列只记录成功推理帧（RGA 预处理或 `rknn_run` 失败不进入�
 
 ```bash
 ./build/video_latency_probe --duration 20 --interval 10 \
-    --yolo-queue 1 --npu-core all --rknn-perf-detail
+    --yolo-queue 1 --npu-core auto --rknn-perf-detail
 ```
 
 以 `RKNN_FLAG_COLLECT_PERF_MASK` 初始化，第 100 次成功推理后在日志中打印一次
@@ -82,20 +82,32 @@ Y 系列只记录成功推理帧（RGA 预处理或 `rknn_run` 失败不进入�
 ### 3.4 NPU 核心掩码 A/B：`--npu-core`
 
 ```bash
+./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core auto
 ./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core all
 ./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core core012
-./build/video_latency_probe --duration 120 --interval 10 --yolo-queue 1 --npu-core core0
 ```
 
 支持 `auto/core0/core01/core012/all`（对应配置字段 `yolo.npu_core_mode`，生产为
-`all`）。每次运行仍是单上下文同步 `rknn_run`；`core012` 表示该次模型运行使用组合
+`auto`）。每次运行仍是单上下文同步 `rknn_run`；`core012` 表示该次模型运行使用组合
 核心，不是三个请求并行。
+
+**当前模型板端实测（2026-12-31，`yolo26n-drone-v13` 384×640，30 FPS 输入，两轮各45s 交替 A/B）**：
+
+| 模式 | 05 平均 | 05 P95 | 05 P99 | 05 最大 |
+|---|---|---|---|---|
+| `auto` | 16.19 / 15.92 ms | 19.97 / 18.96 ms | 22.45 / 20.08 ms | 24.87 / 24.84 ms |
+| `all` | 18.57 / 18.41 ms | 27.15 / 26.97 ms | 29.99 / 30.19 ms | 40.07 / 35.28 ms |
+
+同轮 `core01/core012` 各 60s 的 `05` 平均约 18.7~18.9ms、P95 约 27.5ms；`Y2W` 与
+`Y2N` 几乎相同，差值说明差异发生在 NPU 执行本身，而非 host 调度。当前小模型下
+`auto` 的平均延迟和长尾均优于多核组合，因此生产默认改为 `auto`；换模型后需重新
+A/B（同轮关注输入 FPS 是否一致，摄像头会因光照掉帧）。
 
 ### 3.5 候选模型对比：`--yolo-model`
 
 ```bash
 ./build/video_latency_probe --duration 120 --interval 10 \
-    --yolo-model ./models/candidates/model.rknn --yolo-queue 1 --npu-core all
+    --yolo-model ./models/candidates/model.rknn --yolo-queue 1 --npu-core auto
 ```
 
 相对路径按探针启动时的当前目录解析；模型不存在时启动前直接拒绝，不修改生产 JSON。
@@ -116,10 +128,11 @@ OS 工具显示的 NPU 利用率是**采样窗口内忙碌时间占比**，不�
    完全自洽。
 3. YOLO 输入队列容量为 1，推理慢于采集时多余帧被丢弃，帧间隙 NPU 还有空闲，
    利用率不会到 100%。
-4. 按 Amdahl 定律，83% 串行占比下组合三核的理论加速上限约 1.13 倍；
-   实测 `all/core012/core0` 三种掩码差异不足 1~4%。**提高利用率和降低单次
-   延迟是两件事**：前者靠喂更多帧（吞吐），后者只能靠减少串行 OP（改模型
-   结构），堆核心无效。
+4. 按 Amdahl 定律，83% 串行占比下组合三核的理论加速上限约 1.13 倍；旧版 640×640
+   模型曾测得 `all/core012/core0` 差异不足 1~4%。但对当前 384×640 小模型，多核组合
+   的同步/调度开销超过了分摊收益：2026-12-31 板端 A/B 中 `auto` 的 `05` 平均比 `all`
+   低约 2.5ms、P95 低约 8ms。**提高利用率和降低单次延迟是两件事**：前者靠喂更多帧
+   （吞吐），后者要么靠减少串行 OP（改模型结构），要么选对核心调度（当前用 `auto`）。
 
 ### 4.2 "单次推理时间不断变长"的定位顺序
 
@@ -139,9 +152,10 @@ OS 工具显示的 NPU 利用率是**采样窗口内忙碌时间占比**，不�
 
 - 正常模式 Y2W 与 Y2N 各百分位仅差约 0.01ms，查询开销接近 0：约 24ms 几乎
   全部属于模型内部 NPU 执行，不是 CPU 调度或 runtime 阻塞；
-- `rknn_run` 平均约 23~25ms（640×640 INT8 模型、25 FPS 并行负载）；
+- `rknn_run` 当前生产模型实测：`auto` 约 12.1~12.4ms（30 FPS 输入），`all` 约
+  14.9~15.5ms；旧版 640×640 INT8 模型、25 FPS 下约 23~25ms，不能跨模型套用；
 - governor 固定 1GHz 无收益，生产保持 `rknpu_ondemand`；
-- 生产保持 `npu_core_mode=all`。
+- 当前生产默认 `npu_core_mode=auto`（更换模型后用 `--npu-core auto/all` 重新 A/B）。
 
 ## 5. 板端系统级观察（代码外手段）
 

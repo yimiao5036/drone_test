@@ -57,7 +57,7 @@
         "fence_report_frame_gap_ms": 100
     },
     "video": {
-        "_comment": "UVC+双目拆分时图传输出分辨率与帧率默认继承单目尺寸(1280x720)与 uvc_fps(30)，消除 30fps 采集/25fps 编码的 PTS 漂移。",
+        "_comment": "UVC+双目拆分时图传输出分辨率与帧率默认继承单目尺寸(1280x720)与 uvc_fps(30)，消除 30fps 采集/25fps 编码的 PTS 漂移。stereo_crop_prefer_rga=false：纯NV12裁剪走逐行memcpy（板端实测左目裁剪平均0.67ms，RGA约2.8ms）；true可切回RGA裁剪。",
         "camera_source": "uvc",
         "stereo_split": true,
         "uvc_device": "/dev/video0",
@@ -66,15 +66,16 @@
         "uvc_fps": 30,
         "output_rtsp": "rtsp://127.0.0.1:8554/drone_{aircraft_component_id}_{aircraft_system_id}",
         "bitrate": 6000000,
-        "prefer_rga_dma_transfer": true
+        "prefer_rga_dma_transfer": true,
+        "stereo_crop_prefer_rga": false
     },
     "yolo": {
-        "_comment": "conf_threshold=0.10 为 YOLO 最低输出置信度（供 OC-SORT BYTE 低分续命区间 [0.10, 0.35)）；nms_threshold=0.45 是 NMS 重叠抑制 IoU 阈值，不是置信度阈值。",
+        "_comment": "conf_threshold=0.10 为 YOLO 最低输出置信度（供 OC-SORT BYTE 低分续命区间 [0.10, 0.35)）；nms_threshold=0.45 是 NMS 重叠抑制 IoU 阈值，不是置信度阈值。npu_core_mode=auto：当前 yolo26n v13 384x640 板端 A/B 实测 auto 比 all 平均低约2.5ms、P95低约8ms（30 FPS 输入），换模型后需用探针复测。",
         "model_path": "models/yolo26n-drone-v13-rk3588.rknn",
         "conf_threshold": 0.10,
         "nms_threshold": 0.45,
         "input_queue_capacity": 1,
-        "npu_core_mode": "all",
+        "npu_core_mode": "auto",
         "class_names": [
             "drone"
         ]

@@ -91,7 +91,7 @@ public:
 /// - 否则返回 nullptr（调用方需注入自定义后端，或 YoloDetector::Start 失败）。
 std::unique_ptr<IDetectionBackend> CreateDefaultDetectionBackend(
     const std::string& model_path, float conf_threshold, float nms_threshold,
-    const std::string& npu_core_mode = "all",
+    const std::string& npu_core_mode = "auto",
     bool collect_npu_internal_perf = false,
     bool collect_npu_perf_detail = false,
     bool collect_detailed_latency = true);

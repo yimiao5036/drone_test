@@ -2708,6 +2708,9 @@ AppConfig LoadAppConfig(const std::string& path,
     }
     config.stereo_splitter.width = config.uvc_camera.width;
     config.stereo_splitter.height = config.uvc_camera.height;
+    config.stereo_splitter.prefer_rga =
+        video.value("stereo_crop_prefer_rga",
+                    config.stereo_splitter.prefer_rga);
     // UVC 链路解码器预知 SBS 全幅分辨率：ffmpeg-rockchip 8.1 的 mjpeg_rkmpp
     // 在送包路径按 avctx->width×height 预分配输出缓冲，宽高为 0 会首包即失败
     // 且永远触发不了 info_change（详见 video_decoder.cpp TryCreateCodec 注释）。

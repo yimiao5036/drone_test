@@ -3,8 +3,10 @@
  * @brief 双目 SBS 全幅帧左右拆分部件（StereoFrameSplitter）
  *
  * 属于 drone/video 模块。职责：订阅解码器全幅 SBS 帧（如 2560×720 NV12，
- * 左半幅一目、右半幅另一目），用 RGA 裁剪（不可用时逐行 memcpy 回退）拆成
+ * 左半幅一目、右半幅另一目），拆成
  * 左右两个 1280×720 NV12 帧，分别发布到左目/右目输出主题。
+ * 裁剪默认逐行 memcpy（2026-12-31 板端实测纯 NV12 裁剪 CPU 比 RGA 快约2ms，
+ * 且减少 RGA 争用）；prefer_rga=true 时优先 RGA imcrop，失败回退 memcpy。
  *
  * 本轮（USB 双目接入 B 层）语义：
  * - 左目输出接现有 YOLO/叠加链路出图；右目输出默认仅统计，
@@ -35,7 +37,7 @@ struct StereoFrameSplitterConfig {
     std::size_t pool_capacity = 8;       ///< 左右各自输出内存池容量
     std::size_t input_queue_capacity = 1;  ///< 输入订阅队列容量（1=只处理最新帧）
     std::uint32_t stride_alignment = 64;   ///< 输出帧水平 stride 像素对齐（RGA 友好）
-    bool prefer_rga = true;              ///< 优先 RGA 裁剪；失败/无 RGA 回退 memcpy
+    bool prefer_rga = false;             ///< true=优先 RGA 裁剪（失败/无 RGA 回退 memcpy）；当前默认 CPU memcpy 更快
 };
 
 /// 双目 SBS 帧拆分器。
