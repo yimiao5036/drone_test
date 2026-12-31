@@ -214,7 +214,6 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
     }
     if (config.runtime.enable_stereo_ranging) {
         EXPECT_TRUE(config.runtime.enable_video);
-        EXPECT_EQ(config.video_source.camera_source, "uvc");
         EXPECT_TRUE(config.video_source.stereo_split);
         EXPECT_TRUE(config.runtime.enable_visual_monitor);
     }
@@ -345,9 +344,6 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
                          defaults.ground_station.fence_report_frame_gap.count()));
 
     // 视频/编码：源参数从 JSON 读取；UVC+拆分时分辨率/帧率由单一真源派生。
-    EXPECT_EQ(config.video_source.camera_source,
-              ConfigValueOr<std::string>(source, {"video", "camera_source"},
-                                         defaults.video_source.camera_source));
     EXPECT_EQ(config.video_source.stereo_split,
               ConfigValueOr<bool>(source, {"video", "stereo_split"},
                                   defaults.video_source.stereo_split));
@@ -374,24 +370,22 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
               ConfigValueOr<bool>(
                   source, {"video", "stereo_crop_prefer_rga"},
                   defaults.stereo_splitter.prefer_rga));
-    if (config.video_source.camera_source == "uvc") {
-        EXPECT_EQ(config.stereo_splitter.width, config.uvc_camera.width);
-        EXPECT_EQ(config.stereo_splitter.height, config.uvc_camera.height);
-        EXPECT_EQ(config.decoder.width, config.uvc_camera.width);
-        EXPECT_EQ(config.decoder.height, config.uvc_camera.height);
-        if (config.video_source.stereo_split &&
-            FindConfigValue(source, {"video", "width"}) == nullptr) {
-            EXPECT_EQ(config.video_sender.encode.width,
-                      config.uvc_camera.width / 2U);
-        }
-        if (FindConfigValue(source, {"video", "height"}) == nullptr) {
-            EXPECT_EQ(config.video_sender.encode.height,
-                      config.uvc_camera.height);
-        }
-        if (FindConfigValue(source, {"video", "fps"}) == nullptr) {
-            EXPECT_EQ(static_cast<uint32_t>(config.video_sender.encode.fps),
-                      config.uvc_camera.fps);
-        }
+    EXPECT_EQ(config.stereo_splitter.width, config.uvc_camera.width);
+    EXPECT_EQ(config.stereo_splitter.height, config.uvc_camera.height);
+    EXPECT_EQ(config.decoder.width, config.uvc_camera.width);
+    EXPECT_EQ(config.decoder.height, config.uvc_camera.height);
+    if (config.video_source.stereo_split &&
+        FindConfigValue(source, {"video", "width"}) == nullptr) {
+        EXPECT_EQ(config.video_sender.encode.width,
+                  config.uvc_camera.width / 2U);
+    }
+    if (FindConfigValue(source, {"video", "height"}) == nullptr) {
+        EXPECT_EQ(config.video_sender.encode.height,
+                  config.uvc_camera.height);
+    }
+    if (FindConfigValue(source, {"video", "fps"}) == nullptr) {
+        EXPECT_EQ(static_cast<uint32_t>(config.video_sender.encode.fps),
+                  config.uvc_camera.fps);
     }
     EXPECT_FLOAT_EQ(config.yolo.conf_threshold,
                     ConfigValueOr<float>(source, {"yolo", "conf_threshold"},
@@ -1029,7 +1023,6 @@ TEST(ConfigTest, RejectsInvalidYoloNpuCoreMode) {
 
 TEST(ConfigTest, DefaultsVideoSourceWhenFieldsMissing) {
     json value = ReadSourceConfig();
-    value["video"].erase("camera_source");
     value["video"].erase("stereo_split");
     value["video"].erase("uvc_device");
     value["video"].erase("uvc_width");
@@ -1044,7 +1037,6 @@ TEST(ConfigTest, DefaultsVideoSourceWhenFieldsMissing) {
         WriteTemporaryConfig(value, "drone_config_video_source_default.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_EQ(config.video_source.camera_source, "rtsp");
     EXPECT_FALSE(config.video_source.stereo_split);
     EXPECT_EQ(config.uvc_camera.device, "/dev/video0");
     EXPECT_EQ(config.uvc_camera.width, 2560u);
@@ -1053,32 +1045,8 @@ TEST(ConfigTest, DefaultsVideoSourceWhenFieldsMissing) {
     std::filesystem::remove(path);
 }
 
-TEST(ConfigTest, RejectsInvalidCameraSource) {
+TEST(ConfigTest, RejectsOddUvcWidth) {
     json value = ReadSourceConfig();
-    value["video"]["camera_source"] = "usb";
-    const auto path =
-        WriteTemporaryConfig(value, "drone_config_camera_source_invalid.json");
-
-    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                 std::invalid_argument);
-    std::filesystem::remove(path);
-}
-
-TEST(ConfigTest, RejectsStereoSplitWithoutUvcSource) {
-    json value = ReadSourceConfig();
-    value["video"]["camera_source"] = "rtsp";
-    value["video"]["stereo_split"] = true;
-    const auto path =
-        WriteTemporaryConfig(value, "drone_config_split_without_uvc.json");
-
-    EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                 std::invalid_argument);
-    std::filesystem::remove(path);
-}
-
-TEST(ConfigTest, RejectsOddUvcWidthForUvcSource) {
-    json value = ReadSourceConfig();
-    value["video"]["camera_source"] = "uvc";
     value["video"]["uvc_width"] = 2561;
     const auto path =
         WriteTemporaryConfig(value, "drone_config_uvc_odd_width.json");
@@ -1090,7 +1058,6 @@ TEST(ConfigTest, RejectsOddUvcWidthForUvcSource) {
 
 TEST(ConfigTest, ParsesUvcStereoConfiguration) {
     json value = ReadSourceConfig();
-    value["video"]["camera_source"] = "uvc";
     value["video"]["stereo_split"] = true;
     value["video"]["uvc_width"] = 3840;
     value["video"]["uvc_height"] = 1080;
@@ -1100,7 +1067,6 @@ TEST(ConfigTest, ParsesUvcStereoConfiguration) {
     const auto path = WriteTemporaryConfig(value, "drone_config_uvc_stereo.json");
 
     const auto config = drone::config::LoadAppConfig(path.string(), "/opt/drone");
-    EXPECT_EQ(config.video_source.camera_source, "uvc");
     EXPECT_TRUE(config.video_source.stereo_split);
     EXPECT_EQ(config.uvc_camera.width, 3840u);
     EXPECT_EQ(config.uvc_camera.height, 1080u);
@@ -1718,7 +1684,7 @@ TEST(ConfigTest, VisualFusionRejectsInvalidValues) {
 }
 
 TEST(ConfigTest, StereoRangingRequiresUvcSplitAndVisualMonitor) {
-    // 依赖链：enable_video + camera_source=uvc + stereo_split + enable_visual_monitor，
+    // 依赖链：enable_video + USB UVC 输入 + stereo_split + enable_visual_monitor，
     // 任一环节缺失都必须拒绝。
     {
         json value = ReadSourceConfig();
@@ -1726,17 +1692,6 @@ TEST(ConfigTest, StereoRangingRequiresUvcSplitAndVisualMonitor) {
         value["video"]["stereo_split"] = false;
         const auto path =
             WriteTemporaryConfig(value, "drone_config_stereo_no_split.json");
-        EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
-                     std::invalid_argument);
-        std::filesystem::remove(path);
-    }
-    {
-        json value = ReadSourceConfig();
-        value["runtime"]["enable_stereo_ranging"] = true;
-        value["video"]["camera_source"] = "rtsp";
-        value["video"]["stereo_split"] = false;
-        const auto path =
-            WriteTemporaryConfig(value, "drone_config_stereo_rtsp.json");
         EXPECT_THROW((void)drone::config::LoadAppConfig(path.string(), "/opt/drone"),
                      std::invalid_argument);
         std::filesystem::remove(path);
@@ -3316,9 +3271,8 @@ TEST(ConfigTest, VideoStrideAndReconnectForwardedToUvcAndSplitter) {
     // UVC 采集与双目拆分同用一份 stride，避免下游按不同 stride 读脏列。
     EXPECT_EQ(config.stereo_splitter.stride_alignment, 128U);
     EXPECT_EQ(config.compositor.stride_alignment, 128U);
-    // UVC 断流重连间隔与 RTSP 同源。
+    // UVC 断流重连间隔由 video.reconnect_delay_ms 配置。
     EXPECT_EQ(config.uvc_camera.reconnect_delay.count(), 1500);
-    EXPECT_EQ(config.camera.reconnect_delay.count(), 1500);
     std::filesystem::remove(path);
 }
 

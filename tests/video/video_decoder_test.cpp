@@ -78,7 +78,7 @@ std::vector<common::EncodedFrame> EncodeTestFrames() {
     frame->format = AV_PIX_FMT_YUV420P;
     av_frame_get_buffer(frame, 0);
 
-    // 编码器输出参数集（SPS/PPS，avcC 格式），模拟 RTSP 流级参数集
+// 编码器输出参数集（SPS/PPS，avcC 格式），模拟容器/封装提供的流级参数集
     std::vector<uint8_t> parameter_sets;
     if (enc_ctx->extradata != nullptr && enc_ctx->extradata_size > 0) {
         parameter_sets.assign(enc_ctx->extradata,
@@ -118,7 +118,7 @@ std::vector<common::EncodedFrame> EncodeTestFrames() {
     }
     flush(true);  // 冲刷编码器剩余帧
 
-    // 把参数集附加到第一条码流（模拟 CameraReceiver 的流级参数集消息）
+// 把参数集附加到第一条码流（模拟接收端的流级参数集消息）
     if (!parameter_sets.empty() && !result.empty()) {
         result.front().parameter_sets = std::move(parameter_sets);
     }
@@ -556,7 +556,7 @@ TEST(VideoDecoderTest, DetailedLatencyDisabledCollectsOnlyIngress) {
     auto sub = decoder.FrameOutput().Subscribe(4);
 
     ASSERT_TRUE(decoder.Start());
-    // receive_time_ms 即解码侧 ingress 时间戳；生产由 CameraReceiver 打，测试手动打
+// receive_time_ms 即解码侧 ingress 时间戳；生产由接收端打，测试手动打
     const auto now_ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());

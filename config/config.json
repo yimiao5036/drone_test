@@ -57,8 +57,7 @@
         "fence_report_frame_gap_ms": 100
     },
     "video": {
-        "_comment": "UVC+双目拆分时图传输出分辨率与帧率默认继承单目尺寸(1280x720)与 uvc_fps(30)，消除 30fps 采集/25fps 编码的 PTS 漂移。stereo_crop_prefer_rga=false：纯NV12裁剪走逐行memcpy（板端实测左目裁剪平均0.67ms，RGA约2.8ms）；true可切回RGA裁剪。",
-        "camera_source": "uvc",
+        "_comment": "USB UVC MJPEG 双目相机为唯一输入源（RTSP/网络摄像头输入已移除）。UVC+双目拆分时图传输出分辨率与帧率默认继承单目尺寸(1280x720)与 uvc_fps(30)，消除 30fps 采集/25fps 编码的 PTS 漂移。stereo_crop_prefer_rga=false：纯NV12裁剪走逐行memcpy（板端实测左目裁剪平均0.67ms，RGA约2.8ms）；true可切回RGA裁剪。",
         "stereo_split": true,
         "uvc_device": "/dev/video0",
         "uvc_width": 2560,

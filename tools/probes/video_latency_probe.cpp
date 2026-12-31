@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
 
         drone::common::InitializeAsyncLogger(executable_directory + "/logs",
                                               spdlog::level::info);
-        // FFmpeg 网络子系统初始化（RTSP 拉流/推流前提；Linux 上近似 no-op，
+        // FFmpeg 网络子系统初始化（RTSP 推流输出前提；Linux 上近似 no-op，
         // 进程退出即回收，无需 deinit）
         (void)avformat_network_init();
         std::signal(SIGINT, OnSignal);

@@ -2675,22 +2675,12 @@ AppConfig LoadAppConfig(const std::string& path,
 
     const json video = root.value("video", json::object());
 
-    // 输入源二选一：rtsp（现有单目链路，默认）| uvc（USB 双目 SBS 链路）。
-    config.video_source.camera_source =
-        video.value("camera_source", config.video_source.camera_source);
-    if (config.video_source.camera_source != "rtsp" &&
-        config.video_source.camera_source != "uvc") {
-        throw std::invalid_argument("video.camera_source仅支持rtsp/uvc");
-    }
+    // 输入源固定为 USB UVC MJPEG 相机；RTSP/网络摄像头输入已移除。
+    // 旧配置中的 video.camera_source 键不再读取（被忽略，不影响启动）。
     config.video_source.stereo_split =
         video.value("stereo_split", config.video_source.stereo_split);
-    if (config.video_source.stereo_split &&
-        config.video_source.camera_source != "uvc") {
-        throw std::invalid_argument(
-            "stereo_split=true时camera_source必须为uvc（拆分依赖USB双目源）");
-    }
 
-    // UVC 双目采集参数；camera_source=uvc 时强制 SBS 偶数宽（左右拆分前提）。
+    // UVC 双目采集参数；强制 SBS 偶数宽（左右拆分前提）。
     config.uvc_camera.device =
         video.value("uvc_device", config.uvc_camera.device);
     config.uvc_camera.width = static_cast<std::uint32_t>(
@@ -2702,9 +2692,8 @@ AppConfig LoadAppConfig(const std::string& path,
     config.uvc_camera.fps = static_cast<std::uint32_t>(
         ReadOptionalPositiveInt(video, "uvc_fps",
                                 static_cast<int>(config.uvc_camera.fps)));
-    if (config.video_source.camera_source == "uvc" &&
-        (config.uvc_camera.width % 2) != 0) {
-        throw std::invalid_argument("camera_source=uvc时video.uvc_width必须为偶数");
+    if ((config.uvc_camera.width % 2) != 0) {
+        throw std::invalid_argument("video.uvc_width必须为偶数（SBS双目左右拆分前提）");
     }
     config.stereo_splitter.width = config.uvc_camera.width;
     config.stereo_splitter.height = config.uvc_camera.height;
@@ -2714,22 +2703,19 @@ AppConfig LoadAppConfig(const std::string& path,
     // UVC 链路解码器预知 SBS 全幅分辨率：ffmpeg-rockchip 8.1 的 mjpeg_rkmpp
     // 在送包路径按 avctx->width×height 预分配输出缓冲，宽高为 0 会首包即失败
     // 且永远触发不了 info_change（详见 video_decoder.cpp TryCreateCodec 注释）。
-    // RTSP 链路保持 0，分辨率由码流参数集到达后再确定。
-    if (config.video_source.camera_source == "uvc") {
-        config.decoder.width = config.uvc_camera.width;
-        config.decoder.height = config.uvc_camera.height;
-    }
+    // 当前唯一输入为 UVC，解码器启动前即预知全幅分辨率。
+    config.decoder.width = config.uvc_camera.width;
+    config.decoder.height = config.uvc_camera.height;
 
     // 双目测距依赖链：右目帧来自 uvc 拆分，主目标测距与 S7 距离通道依赖
     // 视觉稳定性判定（VisualTargetMonitor）。
     if (config.runtime.enable_stereo_ranging &&
         (!config.runtime.enable_video ||
-         config.video_source.camera_source != "uvc" ||
          !config.video_source.stereo_split ||
          !config.runtime.enable_visual_monitor)) {
         throw std::invalid_argument(
-            "enable_stereo_ranging=true时必须启用视频链路、camera_source=uvc、"
-            "stereo_split=true且启用视觉稳定性判定（enable_visual_monitor）");
+            "enable_stereo_ranging=true时必须启用视频链路、stereo_split=true"
+            "且启用视觉稳定性判定（enable_visual_monitor）");
     }
     // 预置校正矩阵：仅启用双目测距时加载（禁用时不依赖该文件）；路径与
     // config.json 同目录解析（生产部署即 <可执行文件>/config/）。缺失/不自洽
@@ -2810,14 +2796,10 @@ AppConfig LoadAppConfig(const std::string& path,
         config.target_estimator.Validate();
     }
 
-    config.camera.rtsp_url = video.value(
-        "input_rtsp", std::string("rtsp://192.168.1.100:8554/live"));
-    config.camera.rtsp_transport =
-        video.value("rtsp_transport", config.camera.rtsp_transport);
-    config.camera.open_timeout = std::chrono::milliseconds(video.value(
-        "open_timeout_ms", config.camera.open_timeout.count()));
-    config.camera.reconnect_delay = std::chrono::milliseconds(video.value(
-        "reconnect_delay_ms", config.camera.reconnect_delay.count()));
+    // 网络摄像头输入已移除：video.input_rtsp / rtsp_transport / open_timeout_ms
+    // 不再读取；reconnect_delay_ms 仅用于 UVC 断流重连。
+    config.uvc_camera.reconnect_delay = std::chrono::milliseconds(video.value(
+        "reconnect_delay_ms", config.uvc_camera.reconnect_delay.count()));
 
     // 注意：decoder 池容量旧解析器默认 16，与 VideoDecoderConfig 头默认 8 不同；
     // 为保持缺省键行为不变暂保留 16，待确认组件默认口径后再统一。
@@ -2827,12 +2809,9 @@ AppConfig LoadAppConfig(const std::string& path,
         ReadOptionalPositiveInt(video, "stride_alignment",
                                 static_cast<int>(config.decoder.stride_alignment)));
     // 2026-12-03 P2-1：`video.stride_alignment` / `video.reconnect_delay_ms` 是
-    // 视频链路唯二的水平 stride 与重连间隔来源，此前只写进了 RTSP 侧
-    // （decoder/compositor/camera），UVC 采集（`uvc_camera`）与双目拆分
-    // （`stereo_splitter`）仍吃各自的头文件默认值——现场改这两项对 UVC
-    // 生产链路完全不生效。统一按单源同步，避免两套 stride 造成下游读脏列。
+    // 视频链路水平 stride 与重连间隔的唯一配置来源，统一同步到解码、叠加、
+    // UVC 采集与双目拆分，避免多套 stride 造成下游读脏列。
     config.stereo_splitter.stride_alignment = config.decoder.stride_alignment;
-    config.uvc_camera.reconnect_delay = config.camera.reconnect_delay;
     config.decoder.prefer_hardware =
         video.value("prefer_hardware_decode", config.decoder.prefer_hardware);
     config.decoder.prefer_rga_dma_transfer =
@@ -2923,19 +2902,14 @@ AppConfig LoadAppConfig(const std::string& path,
     // UVC+双目拆分时图传输出分辨率与帧率默认继承单目采集尺寸与 uvc_fps（单一真源，
     // 消除缺省 1920x1080 丢帧及 uvc_fps=30 vs fps=25 导致的 PTS 漂移）。
     const int default_encode_width =
-        (config.video_source.camera_source == "uvc" &&
-         config.video_source.stereo_split)
+        config.video_source.stereo_split
             ? static_cast<int>(config.uvc_camera.width / 2)
             : 1920;
     const int default_encode_height =
-        (config.video_source.camera_source == "uvc" &&
-         config.video_source.stereo_split)
+        config.video_source.stereo_split
             ? static_cast<int>(config.uvc_camera.height)
             : 1080;
-    const int default_encode_fps =
-        config.video_source.camera_source == "uvc"
-            ? static_cast<int>(config.uvc_camera.fps)
-            : config.video_sender.encode.fps;
+    const int default_encode_fps = static_cast<int>(config.uvc_camera.fps);
     config.video_sender.encode.width = static_cast<uint32_t>(
         ReadOptionalPositiveInt(video, "width", default_encode_width));
     config.video_sender.encode.height = static_cast<uint32_t>(
@@ -2943,7 +2917,6 @@ AppConfig LoadAppConfig(const std::string& path,
     config.video_sender.encode.fps =
         ReadOptionalPositiveInt(video, "fps", default_encode_fps);
     if (config.runtime.enable_video &&
-        config.video_source.camera_source == "uvc" &&
         static_cast<std::uint32_t>(config.video_sender.encode.fps) !=
             config.uvc_camera.fps) {
         SPDLOG_WARN(

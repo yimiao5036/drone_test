@@ -22,7 +22,6 @@
 #include "perception/target_estimator.h"
 #include "perception/yolo_detector.h"
 #include "state_machine/mission_state_machine.h"
-#include "video/camera_receiver.h"
 #include "video/video_decoder.h"
 #include "video_transmission/video_sender.h"
 
@@ -31,17 +30,6 @@ namespace {
 using namespace drone;
 
 // 生命周期：构造 → Start → Stop → 析构，全部可运行且幂等
-TEST(StubSmokeTest, CameraReceiverLifecycle) {
-    video::CameraReceiverStub stub;
-    EXPECT_FALSE(stub.IsRunning());
-    EXPECT_TRUE(stub.Start());
-    EXPECT_TRUE(stub.IsRunning());
-    EXPECT_FALSE(stub.IsConnected());  // 骨架期未实现建连
-    stub.Stop();
-    EXPECT_FALSE(stub.IsRunning());
-    stub.Stop();  // 幂等
-}
-
 TEST(StubSmokeTest, VideoDecoderLifecycle) {
     video::VideoDecoderStub stub;
     EXPECT_TRUE(stub.Start());
@@ -152,7 +140,6 @@ TEST(StubSmokeTest, HealthManagerLifecycleAndUnimplemented) {
 
 // 输出主题可访问（装配验证的基础）
 TEST(StubSmokeTest, OutputTopicsAreAccessible) {
-    video::CameraReceiverStub camera;
     video::VideoDecoderStub decoder;
     perception::YoloDetectorStub yolo;
     perception::LaserRangeFinderStub laser;
@@ -160,7 +147,6 @@ TEST(StubSmokeTest, OutputTopicsAreAccessible) {
     state_machine::MissionStateMachineStub sm;
 
     // 发布默认消息不抛异常（返回值仅用于验证可发布）
-    (void)camera.StreamOutput().Emplace();
     (void)decoder.FrameOutput().Emplace();
     (void)yolo.DetectionOutput().Emplace();
     (void)laser.RangeOutput().Emplace();

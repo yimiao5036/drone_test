@@ -22,7 +22,6 @@
 #include "perception/yolo_detector.h"
 #include "state_machine/gcs_net_fire.h"
 #include "state_machine/mission_state_machine.h"
-#include "video/camera_receiver.h"
 #include "video/frame_compositor.h"
 #include "video/stereo_frame_splitter.h"
 #include "video/uvc_camera_receiver.h"
@@ -49,11 +48,11 @@ DroneApplication::DroneApplication(config::AppConfig config)
     : config_(std::move(config)) {
     BuildComponents();
     BindTopics();
-    SPDLOG_INFO("主程序集成创建: video={} px4={} ground_station={} target_estimator={} control={} camera_source={} stereo_split={} stereo_ranging={}",
+    SPDLOG_INFO("主程序集成创建: video={} px4={} ground_station={} target_estimator={} control={} stereo_split={} stereo_ranging={}",
                 config_.runtime.enable_video, config_.runtime.enable_px4,
                 config_.runtime.enable_ground_station,
                 config_.runtime.enable_target_estimator,
-                config_.runtime.enable_control, config_.video_source.camera_source,
+                config_.runtime.enable_control,
                 config_.video_source.stereo_split,
                 config_.runtime.enable_stereo_ranging);
 }
@@ -66,13 +65,9 @@ DroneApplication::~DroneApplication() {
 // 根据 runtime 开关创建组件。这里只负责所有权，不在此处启动线程或连接设备。
 void DroneApplication::BuildComponents() {
     if (config_.runtime.enable_video) {
-        // 输入源二选一：UVC 双目（USB）与 RTSP 单目共用 ICameraReceiver 接口，
-        // 下游解码/健康/启停接线对具体类型无感。
-        if (config_.video_source.camera_source == "uvc") {
-            camera_ = std::make_unique<video::UvcCameraReceiver>(config_.uvc_camera);
-        } else {
-            camera_ = std::make_unique<video::CameraReceiver>(config_.camera);
-        }
+        // 输入固定为 USB UVC MJPEG 相机（RTSP/网络摄像头输入已移除）；
+        // 下游解码/健康/启停接线通过 ICameraReceiver 解耦。
+        camera_ = std::make_unique<video::UvcCameraReceiver>(config_.uvc_camera);
         decoder_ = std::make_unique<video::VideoDecoder>(config_.decoder);
         if (config_.video_source.stereo_split) {
             stereo_splitter_ =

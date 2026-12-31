@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
             config.source_summary.merged_fingerprint,
             config.source_summary.merged_leaf_key_count, config_sources);
 
-        // FFmpeg 网络子系统初始化（RTSP 拉流/推流的前提；Linux 上近似 no-op，
+        // FFmpeg 网络子系统初始化（RTSP 推流输出的前提；Linux 上近似 no-op，
         // 但 FFmpeg 文档要求网络使用前调用；进程退出即回收，无需 deinit）
         (void)avformat_network_init();
 
