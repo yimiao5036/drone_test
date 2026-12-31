@@ -39,7 +39,7 @@ cmake -S . -B build && cmake --build build -j$(nproc)
 |---|---|
 | Y1 | 预处理总耗时（含 Y1R/Y1C 及缓冲准备） |
 | Y1R | RGA 缩放+颜色转换 |
-| Y1C | CPU letterbox 复制 |
+| Y1C | CPU letterbox 填充+复制（只填充边框，内容区逐行或连续复制） |
 | Y2W | `rknn_run` 墙钟 |
 | Y3 | 输出布局转换（NC1HWC2→NCHW） |
 | Y4 | 阈值过滤+NMS（不含结果转换） |

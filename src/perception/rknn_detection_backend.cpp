@@ -521,16 +521,57 @@ struct RknnDetectionBackend::Impl {
             static_cast<double>(MonotonicUs() - rga_start_us) / 1000.0;
 
         const std::int64_t letterbox_start_us = MonotonicUs();
-        std::memset(dst_rgb, fill_color,
-                    static_cast<std::size_t>(target_w) * target_h * 3);
         const std::size_t src_row_bytes = static_cast<std::size_t>(new_width) * 3;
         const std::size_t dst_row_bytes = static_cast<std::size_t>(target_w) * 3;
-        for (int row = 0; row < new_height; ++row) {
-            std::memcpy(dst_rgb + (static_cast<std::size_t>(pad_top + row) *
-                                  dst_row_bytes + static_cast<std::size_t>(pad_left) * 3),
-                        resized_rgb_buffer_.data() + static_cast<std::size_t>(row) *
-                                                         src_row_bytes,
-                        src_row_bytes);
+        const int pad_right = target_w - new_width - pad_left;
+        const int pad_bottom = target_h - new_height - pad_top;
+        // 只填充 letterbox 边框，不再每帧 memset 整个模型输入画布；
+        // 内容区域随后由缩放结果完整覆盖（边框为 114）。
+        if (pad_top > 0) {
+            std::memset(dst_rgb, fill_color,
+                        static_cast<std::size_t>(pad_top) * dst_row_bytes);
+        }
+        if (pad_bottom > 0) {
+            std::memset(dst_rgb +
+                            static_cast<std::size_t>(pad_top + new_height) *
+                                dst_row_bytes,
+                        fill_color,
+                        static_cast<std::size_t>(pad_bottom) * dst_row_bytes);
+        }
+        if (pad_left > 0 || pad_right > 0) {
+            for (int row = 0; row < new_height; ++row) {
+                std::uint8_t* row_dst =
+                    dst_rgb +
+                    static_cast<std::size_t>(pad_top + row) * dst_row_bytes;
+                if (pad_left > 0) {
+                    std::memset(row_dst, fill_color,
+                                static_cast<std::size_t>(pad_left) * 3);
+                }
+                if (pad_right > 0) {
+                    std::memset(row_dst +
+                                    static_cast<std::size_t>(pad_left + new_width) * 3,
+                                fill_color,
+                                static_cast<std::size_t>(pad_right) * 3);
+                }
+            }
+        }
+        if (pad_left == 0 && pad_right == 0) {
+            // 典型 16:9 源（如 1280x720→640x384）：缩放行宽与画布一致，
+            // 内容区连续，整块 memcpy 代替逐行复制。
+            std::memcpy(dst_rgb +
+                            static_cast<std::size_t>(pad_top) * dst_row_bytes,
+                        resized_rgb_buffer_.data(),
+                        static_cast<std::size_t>(new_height) * dst_row_bytes);
+        } else {
+            for (int row = 0; row < new_height; ++row) {
+                std::memcpy(
+                    dst_rgb +
+                        (static_cast<std::size_t>(pad_top + row) * dst_row_bytes +
+                         static_cast<std::size_t>(pad_left) * 3),
+                    resized_rgb_buffer_.data() +
+                        static_cast<std::size_t>(row) * src_row_bytes,
+                    src_row_bytes);
+            }
         }
         timing->letterbox_copy_ms =
             static_cast<double>(MonotonicUs() - letterbox_start_us) / 1000.0;

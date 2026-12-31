@@ -180,6 +180,33 @@ TEST_F(StereoFrameSplitterTest, SplitsLeftAndRightEyesByMemcpy) {
     EXPECT_EQ(splitter_->RightDroppedCount(), 0u);
 }
 
+TEST_F(StereoFrameSplitterTest, ReportsLeftPathLatencyStatistics) {
+    BuildSplitter(false);
+    ASSERT_TRUE(splitter_->Start());
+    const std::int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    const std::int64_t ingress_ms = now_ms - 5;
+    PublishSplitPatternFrame(ingress_ms);
+
+    ASSERT_TRUE(WaitFor([this] { return splitter_->LeftFrameCount() >= 1; }));
+    auto left = left_sub_.TryTake();
+    ASSERT_TRUE(left.has_value());
+
+    const auto queue = splitter_->InputQueueLatency();
+    const auto crop = splitter_->LeftCropLatency();
+    const auto e2e = splitter_->IngressToSplitLatency();
+    EXPECT_EQ(queue.total_count, 1u);
+    EXPECT_EQ(crop.total_count, 1u);
+    EXPECT_EQ(e2e.total_count, 1u);
+    EXPECT_GE(queue.average_ms, 0.0);
+    EXPECT_GE(crop.average_ms, 0.0);
+    // 入口时间戳注入为 5ms 前，左目输出端到端应不小于 4ms（毫秒整数截断）。
+    EXPECT_GE(e2e.average_ms, 4.0);
+    // 左目输出 timestamp 与入口端到端口径一致。
+    EXPECT_EQ((*left)->Info().pipeline_ingress_time_ms, ingress_ms);
+}
+
 TEST_F(StereoFrameSplitterTest, SplitsWithPreferRgaEnabled) {
     BuildSplitter(true);  // x86 无 RGA 时自动走 memcpy；香橙派上走 RGA
     ASSERT_TRUE(splitter_->Start());

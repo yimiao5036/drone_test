@@ -97,6 +97,11 @@ struct StereoFrameSplitter::Impl {
     std::atomic<uint64_t> error_count{0};
     std::atomic<uint64_t> rga_fallback_count{0};
 
+    // 延迟统计（仅拆分线程写入；与探针的阶段窗口一致，容量 2048）。
+    common::LatencyStatistics split_queue_latency{2048};
+    common::LatencyStatistics left_crop_latency{2048};
+    common::LatencyStatistics ingress_to_split_latency{2048};
+
     /// 按单目尺寸创建左右输出池（构造期创建，失败即构造失败）。
     void CreatePools() {
         VideoFrameInfo frame_template;
@@ -190,7 +195,7 @@ struct StereoFrameSplitter::Impl {
                     common::Topic<FrameHandle>& output,
                     std::atomic<uint64_t>& frame_count,
                     std::atomic<uint64_t>& dropped_count,
-                    const char* eye_name) {
+                    const char* eye_name, bool record_left_stats) {
         auto handle = pool->Acquire(source.Info().pipeline_ingress_time_ms);
         if (!handle.Valid()) {
             const uint64_t count = dropped_count.fetch_add(1) + 1;
@@ -199,9 +204,20 @@ struct StereoFrameSplitter::Impl {
             }
             return;
         }
+        const std::int64_t crop_start_us = MonotonicUs();
         CropEye(source, handle, x_offset);
-        handle.SetTiming(MonotonicUs() / 1000,
+        // 左目输出先于右目发布：left 时间戳只覆盖左目裁剪，右目裁剪不计入左目链路。
+        const std::int64_t crop_end_us = MonotonicUs();
+        handle.SetTiming(crop_end_us / 1000,
                          source.Info().pipeline_ingress_time_ms);
+        if (record_left_stats) {
+            left_crop_latency.Add(
+                static_cast<double>(crop_end_us - crop_start_us) / 1000.0);
+            if (source.Info().pipeline_ingress_time_ms > 0) {
+                ingress_to_split_latency.Add(static_cast<double>(
+                    crop_end_us / 1000 - source.Info().pipeline_ingress_time_ms));
+            }
+        }
         (void)output.Emplace(std::move(handle));
         frame_count.fetch_add(1);
     }
@@ -209,6 +225,13 @@ struct StereoFrameSplitter::Impl {
     /// 校验并拆分一帧：输入非法（句柄/格式/尺寸）丢弃计错。
     void ProcessOne(const FrameHandle& frame) {
         const VideoFrameInfo& info = frame.Info();
+        // 入口→左目拆分的排队部分：源帧时间戳为解码完成时刻。
+        // 单列该阶段用于解释 03→06/09 的差额（拆分器会重置输出 timestamp_ms）。
+        const std::int64_t process_start_ms = MonotonicUs() / 1000;
+        if (frame.Valid() && info.timestamp_ms > 0) {
+            split_queue_latency.Add(
+                static_cast<double>(process_start_ms - info.timestamp_ms));
+        }
         if (!frame.Valid() || info.format != PixelFormat::kYuv420SpNv12 ||
             info.width != config.width || info.height != config.height) {
             const uint64_t count = error_count.fetch_add(1) + 1;
@@ -224,9 +247,9 @@ struct StereoFrameSplitter::Impl {
         // 实证（2026-09-22 地面站画面）：SBS 左半幅=物理右目、右半幅=物理左目，
         // 故左目输出取右半幅（x_offset=width/2），右目输出取左半幅（x_offset=0）。
         PublishEye(frame, config.width / 2, left_pool, left_output,
-                   left_frame_count, left_dropped_count, "左");
+                   left_frame_count, left_dropped_count, "左", true);
         PublishEye(frame, 0, right_pool, right_output, right_frame_count,
-                   right_dropped_count, "右");
+                   right_dropped_count, "右", false);
     }
 
     /// 消费线程主循环。
@@ -335,6 +358,18 @@ std::uint64_t StereoFrameSplitter::ErrorCount() const {
 
 std::uint64_t StereoFrameSplitter::RgaFallbackCount() const {
     return impl_->rga_fallback_count.load();
+}
+
+common::LatencySummary StereoFrameSplitter::InputQueueLatency() const {
+    return impl_->split_queue_latency.Snapshot();
+}
+
+common::LatencySummary StereoFrameSplitter::LeftCropLatency() const {
+    return impl_->left_crop_latency.Snapshot();
+}
+
+common::LatencySummary StereoFrameSplitter::IngressToSplitLatency() const {
+    return impl_->ingress_to_split_latency.Snapshot();
 }
 
 }  // namespace drone::video

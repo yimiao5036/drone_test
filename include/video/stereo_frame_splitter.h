@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "common/latency_statistics.h"
 #include "common/topic.h"
 #include "video/video_frame.h"
 
@@ -81,6 +82,12 @@ public:
     std::uint64_t RightDroppedCount() const;
     std::uint64_t ErrorCount() const;
     std::uint64_t RgaFallbackCount() const;
+    /// 输入排队延迟：全幅帧解码完成（timestamp_ms）到拆分线程开始处理。
+    common::LatencySummary InputQueueLatency() const;
+    /// 左目裁剪耗时：左目输出帧从开始裁剪到可发布（不含右目裁剪）。
+    common::LatencySummary LeftCropLatency() const;
+    /// 入口→左目拆分输出：码流入口到左目帧可发布（含排队与左目裁剪）。
+    common::LatencySummary IngressToSplitLatency() const;
 
 private:
     struct Impl;
