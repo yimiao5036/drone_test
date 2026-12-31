@@ -173,7 +173,7 @@ void PrintSnapshot(const drone::application::VideoPipelineLatencySnapshot& s,
     PrintSummary("03 入口→解码输出", s.ingress_to_decoded);
     if (s.ingress_to_split.total_count > 0) {
         PrintSummary("03A 拆分输入队列", s.stereo_split_queue);
-        PrintSummary("03B 左目RGA裁剪", s.stereo_split_left_crop);
+        PrintSummary("03B 左目裁剪", s.stereo_split_left_crop);
         PrintSummary("03C 入口→左目拆分输出", s.ingress_to_split);
     }
     PrintSummary("04 YOLO输入队列", s.yolo_queue);

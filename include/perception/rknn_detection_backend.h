@@ -34,7 +34,7 @@ public:
     /// @param model_path RKNN 模型文件路径（yolo26n_int8.rknn 等）
     /// @param conf_threshold 检测置信度阈值
     /// @param nms_threshold NMS IoU 阈值
-    /// @param npu_core_mode auto/core0/core01/core012/all
+    /// @param npu_core_mode auto/core0/core01/core012/all；默认 auto（当前小模型实测优于 all）
     /// @param collect_npu_internal_perf 是否查询RKNN_QUERY_PERF_RUN（仅诊断）
     /// @param collect_npu_perf_detail 是否采集一次RKNN_QUERY_PERF_DETAIL（仅诊断）
     /// @param collect_detailed_latency 是否采集子阶段延迟细分（false=探针首尾模式）

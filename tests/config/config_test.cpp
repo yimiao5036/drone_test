@@ -370,6 +370,10 @@ TEST(ConfigTest, LoadsCurrentProductionConfiguration) {
               ConfigValueOr<bool>(source,
                                   {"video", "prefer_rga_dma_transfer"},
                                   defaults.decoder.prefer_rga_dma_transfer));
+    EXPECT_EQ(config.stereo_splitter.prefer_rga,
+              ConfigValueOr<bool>(
+                  source, {"video", "stereo_crop_prefer_rga"},
+                  defaults.stereo_splitter.prefer_rga));
     if (config.video_source.camera_source == "uvc") {
         EXPECT_EQ(config.stereo_splitter.width, config.uvc_camera.width);
         EXPECT_EQ(config.stereo_splitter.height, config.uvc_camera.height);

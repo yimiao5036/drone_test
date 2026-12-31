@@ -78,7 +78,7 @@ struct YoloDetectorConfig {
     float conf_threshold = 0.10f;         ///< 检测置信度阈值 [0,1]，默认与 BYTE 低分续命下限对齐
     float nms_threshold = 0.45f;          ///< NMS IoU 阈值 [0,1]
     std::size_t input_queue_capacity = 2; ///< 解码帧订阅队列容量（丢最旧）
-    std::string npu_core_mode = "all";   ///< auto/core0/core01/core012/all
+    std::string npu_core_mode = "auto";  ///< auto/core0/core01/core012/all；当前小模型 auto 延迟与长尾最优
     bool collect_npu_internal_perf = false; ///< 仅诊断：查询RKNN内部推理时间
     bool collect_npu_perf_detail = false;   ///< 仅诊断：采集一次RKNN逐层性能报告
     bool collect_detailed_latency = true;   ///< 中间阶段延迟细分统计；false=只留ingress→推理完成链（探针首尾模式）
